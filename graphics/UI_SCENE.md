@@ -26,14 +26,14 @@ All 32 named upstream tests have checks in [scene_tests.vel](scene_tests.vel), [
 
 [The golden harness](scene_goldens/main.vel) with `--bench` builds and draws each fixture 41 times and prints the median in microseconds. [silk_bench](scene_goldens/silk_bench) is Silk's own golden program with the same loop around `renderFixture`, which also allocates atlas tiles for the cards fixture.
 
-Medians of seven interleaved launches on logical CPU 1 of a shared 4-core Linux x86-64 VM, December 17 2026. Vel release 687-5adadacfbff2 at -O3. Silk 0.1.0-dev.119 with `--optimization speed`. Other jobs were running on the host and slowed both programs, so differences under about 5 to 10% are noise.
+Microseconds, medians of five interleaved launches on logical CPU 2 of a shared 4-core Linux x86-64 VM, December 17 2026 (load average about 0.1 to 0.5). Vel release 716-c6d82654c2d9 at -O3, from main 13190c2. Silk 0.1.0-dev.119 with `--optimization speed`. Silk direct is from the earlier run with Vel 687 (4254 Silk LLVM on cards then), where it took 15911, 4021, 12237 and 3061. Differences under about 5 to 10% are noise.
 
-| Fixture | Silk LLVM | Vel LLVM | Silk direct | Vel direct |
-|---|---:|---:|---:|---:|
-| cards | 4254 | 3935 | 15911 | 5324 |
-| borders | 2025 | 1889 | 4021 | 2589 |
-| shadows | 2556 | 2391 | 12237 | 3329 |
-| layers | 1041 | 1155 | 3061 | 2006 |
+| Fixture | Silk LLVM | Vel LLVM | Ratio | Vel direct | Ratio |
+|---|---:|---:|---:|---:|---:|
+| cards | 3944.7 | 3343.2 | 0.85 | 4575.6 | 1.16 |
+| borders | 1815.2 | 1664.8 | 0.92 | 2355.3 | 1.30 |
+| shadows | 2401.9 | 1991.0 | 0.83 | 2889.8 | 1.20 |
+| layers | 973.4 | 1045.8 | 1.07 | 1677.5 | 1.72 |
 
 Vel LLVM is now faster than Silk on cards, borders and shadows. Layers, which has no blur, moved between 1104 and 1155 across runs against Silk's 1041 to 1209, so it is within the noise. On December 16 cards and shadows were 17% and 16% slower than Silk on LLVM, because the box-shadow blur took 41% of the cards fixture. Two changes closed that, both output-identical: `graphics.filter.gaussianBlur` now slides sums over strips of columns as Silk's does (see [FILTER.md](FILTER.md)), and box shadows, whose field is one alpha lane, go through `blurMask`, which blurs one byte per pixel instead of four, as Silk's own `blur` of a one-byte mask keeps only alpha. Two-color gradients use a 256-entry table and plain layers skip per-pixel mask work.
 
@@ -58,14 +58,18 @@ Every primitive takes a draw order from its layer's bounds tree, which is the sa
 
 Both benchmarks add primitives through the typed adders (`Quad` with a solid `Background`, and `GlyphSprite`), as the Silk twin does. The Vel benchmark also prints `wall-submit-primitive` and `feed-submit-primitive`, which build the same scenes through `Scene.submit` with a full `Primitive`.
 
-The table gives milliseconds as the median of five interleaved launches on one CPU (`taskset -c 2`), at a load average of about 2 on 4 CPUs. Before is vel-modules main at cee4c15, whose benchmark went through `Scene.submit`, and after is this change.
+The table gives milliseconds as the median of five interleaved launches on one CPU (`taskset -c 2`) on December 17 2026, at a load average of about 0.1 to 0.5. Vel is release 716-c6d82654c2d9 at -O3 from main 13190c2; Silk is 0.1.0-dev.119 with `--optimization speed`. The `Primitive` rows build the same scenes through `Scene.submit`; Silk has no such path, so their ratios are against its typed rows.
 
-| Scene | Silk LLVM | Vel LLVM before | Vel LLVM after | Silk direct | Vel direct before | Vel direct after |
-|---|---:|---:|---:|---:|---:|---:|
-| wall submit | 15.09 | 9.08 | 9.29 | 19.89 | 28.38 | 19.67 |
-| wall replay | 1.00 | 1.19 | 1.20 | 1.66 | 1.85 | 1.83 |
-| feed submit | 2.90 | 4.05 | 2.12 | 3.84 | 12.25 | 4.51 |
-| feed replay | 0.12 | 0.16 | 0.16 | 0.26 | 0.29 | 0.29 |
+| Scene | Silk LLVM | Vel LLVM | Ratio | Vel direct | Ratio |
+|---|---:|---:|---:|---:|---:|
+| wall submit | 12.47 | 9.07 | 0.73 | 15.86 | 1.27 |
+| wall replay | 0.91 | 1.24 | 1.35 | 1.73 | 1.90 |
+| feed submit | 2.74 | 2.05 | 0.75 | 3.85 | 1.40 |
+| feed replay | 0.13 | 0.16 | 1.16 | 0.26 | 1.96 |
+| wall submit, `Primitive` | | 9.05 | 0.73 | 16.91 | 1.36 |
+| feed submit, `Primitive` | | 3.87 | 1.41 | 5.74 | 2.09 |
+
+Replay is still behind Silk on LLVM. It is not a regression (it was 1.19 to 1.20 against Silk's 1.00 before) and it is not the order work: with `finish` taken out, replaying the wall costs about 1.05 of its 1.2 ms, which is the copy of 18,600 `Primitive` records of about 310 bytes each from the previous scene. Silk copies small per-kind records. Turning off the per-kind lists in `finish` changed nothing (1.12 against 1.14 ms), and copying each run of consecutive records with one `pushSlice` instead of one push per record made the wall slower (1.35 ms on LLVM, 1.64 on direct), so neither was kept. Closing the gap needs a smaller stored record, which changes `Primitive`'s public layout.
 
 Three changes made fresh submit as cheap as Silk's, with the same draw orders:
 
@@ -81,6 +85,15 @@ Making `submit` and `Primitive.glyph` inline did not move the feed's `Primitive`
 |---|---:|---:|
 | `overflow: hidden`, 3,110 primitives kept | 7.7 to 9.0 ms | 4.3 to 5.3 ms |
 | `overflow: auto`, 55,804 primitives kept | 30.9 to 37.3 ms | 35.6 to 37.6 ms |
+
+[silkui/paint_bench](../silkui/paint_bench/main.vel) now times the same feed against [its Silk twin](../silkui/paint_bench/silk/src/main.silk), which repaints every ui-tree frame in full; the Silk paint is its full frame minus its replayed frame. Microseconds, medians of seven interleaved launches on one CPU on December 17 2026 (load average about 1.1), release 716-c6d82654c2d9, with the fastest launch in brackets:
+
+| Case | Silk LLVM | Vel LLVM | Ratio | Vel direct | Ratio |
+|---|---:|---:|---:|---:|---:|
+| `overflow: hidden` | 5051 (4191) | 1615 (1309) | 0.32 | 2705 (2432) | 0.54 |
+| `overflow: auto` | 5020 (4202) | 3262 (2662) | 0.65 | 5395 (4861) | 1.07 |
+
+Silk keeps 6,424 primitives in both cases; the Vel painter keeps 3,110 when the port clips and 6,376 when it scrolls.
 
 In a scroll container the scene keeps every glyph, because the scene alone can scroll it into view, so nothing is rejected early and the time is unchanged within noise. That case spends most of its time outside the scene, in the painter's per-glyph text work, which is the next place to look for the full-paint cost.
 

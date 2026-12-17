@@ -130,13 +130,14 @@ const NANOSECONDS_PER_MILLISECOND = 1e6;
 const NANOSECONDS_PER_MICROSECOND = 1e3;
 // Instant range is 100 million days (inclusive) before or after epoch.
 const MS_MAX = MILLISECONDS_PER_DAY * 1e8;
-const NS_MIN = bigInt(NANOSECONDS_PER_DAY).multiply(-1e8);
-export const NS_MAX = bigInt(NANOSECONDS_PER_DAY).multiply(1e8);
+const DAY_NS = 86400000000000n;
+const NS_MIN = DAY_NS * -100000000n;
+export const NS_MAX = DAY_NS * 100000000n;
 // PlainDateTime range is 24 hours wider (exclusive) than the Instant range on
 // both ends, to allow for valid Instant=>PlainDateTime conversion for all
 // built-in time zones (whose offsets must have a magnitude less than 24 hours).
-const DATETIME_NS_MIN = NS_MIN.subtract(NANOSECONDS_PER_DAY).add(bigInt.one);
-const DATETIME_NS_MAX = NS_MAX.add(NANOSECONDS_PER_DAY).subtract(bigInt.one);
+const DATETIME_NS_MIN = NS_MIN - DAY_NS + 1n;
+const DATETIME_NS_MAX = NS_MAX + DAY_NS - 1n;
 const YEAR_MIN = -271821;
 const YEAR_MAX = 275760;
 const BEFORE_FIRST_DST = ISODateToEpochDays(1847, 1, 1) * MILLISECONDS_PER_DAY; // 1847-01-01T00:00:00Z
@@ -191,6 +192,15 @@ const ICU_LEGACY_TIME_ZONE_IDS = new SetCtor([
 ]);
 
 export function SnapToInteger(arg, nonIntHandling, property = 'value', minimum = -Infinity, maximum = Infinity) {
+  // Fast path for finite numbers, which ToNumber returns unchanged.
+  if (typeof arg === 'number' && arg - arg === 0) {
+    let mv = arg === 0 ? 0 : arg;
+    if (nonIntHandling === 'truncate') mv = MathTrunc(mv);
+    else if (mv % 1 !== 0) throw new RangeErrorCtor(`'${property}' must be an integer, not ${arg}`);
+    if (mv < minimum) throw new RangeErrorCtor(`'${property}' cannot be less than ${minimum}`);
+    if (mv > maximum) throw new RangeErrorCtor(`'${property}' cannot be greater than ${maximum}`);
+    return mv;
+  }
   const number = ToNumber(arg);
   if (NumberIsNaN(number) || !NumberIsFinite(number)) {
     throw new RangeErrorCtor(`'${property}' cannot be Infinity or NaN`);
@@ -350,6 +360,32 @@ function processAnnotations(annotations) {
 }
 
 function ParseISODateTime(isoString) {
+  const fast = NativeZones.parseDateTime(isoString);
+  if (fast !== undefined) {
+    const year = fast[0];
+    const month = fast[1];
+    const day = fast[2];
+    if (year === 0 && isoString[0] === '-') throw new RangeErrorCtor(`invalid RFC 9557 string: ${isoString}`);
+    const annotations = fast[11];
+    const calendar = annotations === '' ? undefined : processAnnotations(annotations);
+    if (!IsValidISODate(year, month, day)) throw new RangeErrorCtor(`${isoString} is not a valid date`);
+    let time = 'start-of-day';
+    if (fast[3]) {
+      let second = fast[6];
+      if (second === 60) second = 59;
+      let millisecond = 0;
+      let microsecond = 0;
+      let nanosecond = 0;
+      if (fast[7] !== undefined) {
+        const fraction = fast[7] + '000000000';
+        millisecond = +Call(StringPrototypeSlice, fraction, [0, 3]);
+        microsecond = +Call(StringPrototypeSlice, fraction, [3, 6]);
+        nanosecond = +Call(StringPrototypeSlice, fraction, [6, 9]);
+      }
+      time = CreateTimeRecord(fast[4], fast[5], second, millisecond, microsecond, nanosecond);
+    }
+    return { year, month, day, time, tzAnnotation: fast[10], offset: fast[8], z: fast[9], calendar };
+  }
   // ZDT is the superset of fields for every other Temporal type
   const match = Call(RegExpPrototypeExec, PARSE.zoneddatetime, [isoString]);
   if (!match) throw new RangeErrorCtor(`invalid RFC 9557 string: ${isoString}`);
@@ -894,15 +930,23 @@ export function ToSecondsStringPrecisionRecord(smallestUnit, precision) {
 
 export const REQUIRED = SymbolCtor('~required~');
 
-export function GetTemporalUnitValuedOption(options, key, requiredOrUndefined = undefined) {
-  const allowedStrings = [];
-  for (let index = 0; index < TEMPORAL_UNITS.length; index++) {
-    const unitInfo = TEMPORAL_UNITS[index];
-    const plural = unitInfo[0];
-    const singular = unitInfo[1];
-    Call(ArrayPrototypePush, allowedStrings, [singular, plural]);
+let UNIT_OPTION_STRINGS;
+function unitOptionStrings() {
+  if (UNIT_OPTION_STRINGS === undefined) {
+    const allowedStrings = [];
+    for (let index = 0; index < TEMPORAL_UNITS.length; index++) {
+      const unitInfo = TEMPORAL_UNITS[index];
+      const plural = unitInfo[0];
+      const singular = unitInfo[1];
+      Call(ArrayPrototypePush, allowedStrings, [singular, plural]);
+    }
+    Call(ArrayPrototypePush, allowedStrings, ['auto']);
+    UNIT_OPTION_STRINGS = allowedStrings;
   }
-  Call(ArrayPrototypePush, allowedStrings, ['auto']);
+  return UNIT_OPTION_STRINGS;
+}
+
+export function GetTemporalUnitValuedOption(options, key, requiredOrUndefined = undefined) {
   const value = options[key];
   if (value === undefined) {
     if (requiredOrUndefined === REQUIRED) throw new RangeErrorCtor(`'${key}' option is required`);
@@ -910,7 +954,7 @@ export function GetTemporalUnitValuedOption(options, key, requiredOrUndefined = 
   }
   let retval = ToString(value);
   if (retval === 'auto') return 'auto';
-  validateStringValue(key, retval, allowedStrings);
+  validateStringValue(key, retval, unitOptionStrings());
   if (Call(MapPrototypeHas, SINGULAR_FOR, [retval])) retval = Call(MapPrototypeGet, SINGULAR_FOR, [retval]);
   return retval;
 }
@@ -1509,7 +1553,7 @@ export function InterpretISODateTimeOffset(
   const possibleEpochNs = GetPossibleEpochNanoseconds(timeZone, dt);
   for (let index = 0; index < possibleEpochNs.length; index++) {
     const candidate = possibleEpochNs[index];
-    const candidateOffset = utcEpochNs.subtract(candidate).toJSNumber();
+    const candidateOffset = NumberCtor(utcEpochNs - candidate);
     const roundedCandidateOffset = RoundNumberToIncrement(candidateOffset, NANOSECONDS_PER_MINUTE, 'halfExpand');
     if (candidateOffset === offsetNs || (matchMinute && roundedCandidateOffset === offsetNs)) {
       return candidate;
@@ -1903,13 +1947,16 @@ export function FormatUTCOffsetNanoseconds(offsetNs) {
   return `${sign}${timeString}`;
 }
 
+function ISODateTimeFromParts(p) {
+  return {
+    isoDate: { year: p[0], month: p[1], day: p[2] },
+    time: { hour: p[3], minute: p[4], second: p[5], millisecond: p[6], microsecond: p[7], nanosecond: p[8], deltaDays: 0 }
+  };
+}
+
 export function GetISODateTimeFor(timeZone, epochNs) {
   const offsetNs = GetOffsetNanosecondsFor(timeZone, epochNs);
-  let {
-    isoDate: { year, month, day },
-    time: { hour, minute, second, millisecond, microsecond, nanosecond }
-  } = GetISOPartsFromEpoch(epochNs);
-  return BalanceISODateTime(year, month, day, hour, minute, second, millisecond, microsecond, nanosecond + offsetNs);
+  return ISODateTimeFromParts(NativeZones.isoParts(epochNs, offsetNs));
 }
 
 export function GetEpochNanosecondsFor(timeZone, isoDateTime, disambiguation) {
@@ -1939,10 +1986,10 @@ export function DisambiguatePossibleEpochNanoseconds(possibleEpochNs, timeZone, 
   if (disambiguation === 'reject') throw new RangeErrorCtor('multiple instants found');
   const utcns = GetUTCEpochNanoseconds(isoDateTime);
 
-  const dayBefore = utcns.minus(NANOSECONDS_PER_DAY);
+  const dayBefore = utcns - DAY_NS;
   ValidateEpochNanoseconds(dayBefore);
   const offsetBefore = GetOffsetNanosecondsFor(timeZone, dayBefore);
-  const dayAfter = utcns.plus(NANOSECONDS_PER_DAY);
+  const dayAfter = utcns + DAY_NS;
   ValidateEpochNanoseconds(dayAfter);
   const offsetAfter = GetOffsetNanosecondsFor(timeZone, dayAfter);
   const nanoseconds = offsetAfter - offsetBefore;
@@ -2014,13 +2061,14 @@ export function GetStartOfDay(timeZone, isoDate) {
   assert(!IsOffsetTimeZoneIdentifier(timeZone), 'should only be reached with named time zone');
 
   const utcns = GetUTCEpochNanoseconds(isoDateTime);
-  const dayBefore = utcns.minus(NANOSECONDS_PER_DAY);
+  const dayBefore = utcns - DAY_NS;
   ValidateEpochNanoseconds(dayBefore);
   return GetNamedTimeZoneNextTransition(timeZone, dayBefore);
 }
 
 // Fast version of es-abstract ToZeroPaddedDecimalString without assertions
 function ToZeroPaddedDecimalString(n, minLength) {
+  if (minLength === 2 && n >= 0 && n < 100) return n < 10 ? '0' + n : '' + n;
   const s = StringCtor(n);
   return Call(StringPrototypePadStart, s, [minLength, '0']);
 }
@@ -2057,12 +2105,7 @@ export function FormatFractionalSeconds(subSecondNanoseconds, precision) {
 }
 
 export function FormatTimeString(hour, minute, second, subSecondNanoseconds, precision) {
-  let result = `${ISODateTimePartString(hour)}:${ISODateTimePartString(minute)}`;
-  if (precision === 'minute') return result;
-
-  result += `:${ISODateTimePartString(second)}`;
-  result += FormatFractionalSeconds(subSecondNanoseconds, precision);
-  return result;
+  return NativeZones.format(undefined, undefined, undefined, hour, minute, second, subSecondNanoseconds, precision);
 }
 
 export function TemporalInstantToString(instant, timeZone, precision) {
@@ -2081,7 +2124,7 @@ export function TemporalInstantToString(instant, timeZone, precision) {
 
 function formatAsDecimalNumber(num) {
   if (num <= NumberMaxSafeInteger) return Call(NumberPrototypeToString, num, [10]);
-  return bigInt(num).toString();
+  return '' + bigInt(num);
 }
 
 export function TemporalDurationToString(duration, precision) {
@@ -2132,10 +2175,7 @@ export function TemporalDurationToString(duration, precision) {
 }
 
 function ISODateToString({ year, month, day }) {
-  const yearString = ISOYearString(year);
-  const monthString = ISODateTimePartString(month);
-  const dayString = ISODateTimePartString(day);
-  return `${yearString}-${monthString}-${dayString}`;
+  return NativeZones.format(year, month, day);
 }
 
 export function TemporalDateToString(date, showCalendar = 'auto') {
@@ -2154,13 +2194,9 @@ export function ISODateTimeToString(isoDateTime, calendar, precision, showCalend
     isoDate: { year, month, day },
     time: { hour, minute, second, millisecond, microsecond, nanosecond }
   } = isoDateTime;
-  const yearString = ISOYearString(year);
-  const monthString = ISODateTimePartString(month);
-  const dayString = ISODateTimePartString(day);
   const subSecondNanoseconds = millisecond * 1e6 + microsecond * 1e3 + nanosecond;
-  const timeString = FormatTimeString(hour, minute, second, subSecondNanoseconds, precision);
-  const calendarString = FormatCalendarAnnotation(calendar, showCalendar);
-  return `${yearString}-${monthString}-${dayString}T${timeString}${calendarString}`;
+  const text = NativeZones.format(year, month, day, hour, minute, second, subSecondNanoseconds, precision);
+  return text + FormatCalendarAnnotation(calendar, showCalendar);
 }
 
 export function TemporalMonthDayToString(monthDay, showCalendar = 'auto') {
@@ -2252,13 +2288,15 @@ export function GetAvailableNamedTimeZoneIdentifier(identifier) {
 }
 
 function floorSeconds(epochNanoseconds) {
-  const { quotient, remainder } = bigInt(epochNanoseconds).divmod(1e9);
-  return +remainder < 0 ? +quotient - 1 : +quotient;
+  const ns = bigInt(epochNanoseconds);
+  const quotient = NumberCtor(ns / 1000000000n);
+  return ns % 1000000000n < 0n ? quotient - 1 : quotient;
 }
 
 function ceilSeconds(epochNanoseconds) {
-  const { quotient, remainder } = bigInt(epochNanoseconds).divmod(1e9);
-  return +remainder > 0 ? +quotient + 1 : +quotient;
+  const ns = bigInt(epochNanoseconds);
+  const quotient = NumberCtor(ns / 1000000000n);
+  return ns % 1000000000n > 0n ? quotient + 1 : quotient;
 }
 
 export function GetNamedTimeZoneOffsetNanoseconds(id, epochNanoseconds) {
@@ -2297,70 +2335,37 @@ export function GetUTCEpochNanoseconds(isoDateTime) {
   const epochDays = ISODateToEpochDays(year, month, day);
   const nanosecondOfDay =
     hour * 3600e9 + minute * 60e9 + second * 1e9 + millisecond * 1e6 + microsecond * 1e3 + nanosecond;
-  return bigInt(epochDays).multiply(NANOSECONDS_PER_DAY).plus(nanosecondOfDay);
+  return BigIntCtor(epochDays) * DAY_NS + BigIntCtor(nanosecondOfDay);
 }
 
 export function GetISOPartsFromEpoch(epochNanoseconds) {
-  const { quotient, remainder } = bigInt(epochNanoseconds).divmod(1e6);
-  let epochMilliseconds = +quotient;
-  let nanos = +remainder;
-  if (nanos < 0) {
-    nanos += 1e6;
-    epochMilliseconds -= 1;
-  }
-  const microsecond = MathFloor(nanos / 1e3) % 1e3;
-  const nanosecond = nanos % 1e3;
-
-  // Civil date of the epoch day (H. Hinnant's algorithm) without Date, so
-  // the full Temporal range is covered.
-  const epochDays = MathFloor(epochMilliseconds / 86400000);
-  let msOfDay = epochMilliseconds - epochDays * 86400000;
-  const z = epochDays + 719468;
-  const era = MathFloor(z / 146097);
-  const doe = z - era * 146097;
-  const yoe = MathFloor((doe - MathFloor(doe / 1460) + MathFloor(doe / 36524) - MathFloor(doe / 146096)) / 365);
-  const doy = doe - (365 * yoe + MathFloor(yoe / 4) - MathFloor(yoe / 100));
-  const mp = MathFloor((5 * doy + 2) / 153);
-  const day = doy - MathFloor((153 * mp + 2) / 5) + 1;
-  const month = mp < 10 ? mp + 3 : mp - 9;
-  const year = yoe + era * 400 + (month <= 2 ? 1 : 0);
-  const hour = MathFloor(msOfDay / 3600000);
-  msOfDay -= hour * 3600000;
-  const minute = MathFloor(msOfDay / 60000);
-  msOfDay -= minute * 60000;
-  const second = MathFloor(msOfDay / 1000);
-  const millisecond = msOfDay - second * 1000;
-
+  const p = NativeZones.isoParts(bigInt(epochNanoseconds), 0);
   return {
-    epochMilliseconds,
-    isoDate: { year, month, day },
-    time: { hour, minute, second, millisecond, microsecond, nanosecond }
+    epochMilliseconds: p[9],
+    isoDate: { year: p[0], month: p[1], day: p[2] },
+    time: { hour: p[3], minute: p[4], second: p[5], millisecond: p[6], microsecond: p[7], nanosecond: p[8] }
   };
 }
 
 export function GetNamedTimeZoneDateTimeParts(id, epochNanoseconds) {
   const offsetNs = GetNamedTimeZoneOffsetNanoseconds(id, epochNanoseconds);
-  const {
-    isoDate: { year, month, day },
-    time: { hour, minute, second, millisecond, microsecond, nanosecond }
-  } = GetISOPartsFromEpoch(bigInt(epochNanoseconds).plus(offsetNs));
-  return BalanceISODateTime(year, month, day, hour, minute, second, millisecond, microsecond, nanosecond);
+  return ISODateTimeFromParts(NativeZones.isoParts(bigInt(epochNanoseconds), offsetNs));
 }
 
 export function GetNamedTimeZoneNextTransition(id, epochNanoseconds) {
   if (id === 'UTC') return null; // UTC fast path
   const seconds = NativeZones.nextTransitionSeconds(id, floorSeconds(epochNanoseconds));
   if (seconds === null) return null;
-  const result = bigInt(seconds).multiply(1e9);
-  return result.greater(NS_MAX) ? null : result;
+  const result = BigIntCtor(seconds) * 1000000000n;
+  return result > NS_MAX ? null : result;
 }
 
 export function GetNamedTimeZonePreviousTransition(id, epochNanoseconds) {
   if (id === 'UTC') return null; // UTC fast path
   const seconds = NativeZones.previousTransitionSeconds(id, ceilSeconds(epochNanoseconds));
   if (seconds === null) return null;
-  const result = bigInt(seconds).multiply(1e9);
-  return result.lesser(NS_MIN) ? null : result;
+  const result = BigIntCtor(seconds) * 1000000000n;
+  return result < NS_MIN ? null : result;
 }
 
 // The goal of this function is to find the exact time(s) that correspond to a
@@ -2376,10 +2381,10 @@ function GetNamedTimeZoneEpochNanoseconds(id, isoDateTime) {
   // even if isoDateTime represents a valid wall time in a non-UTC time zone.
   // The TZDB does not describe any transitions that would occur in that extra
   // day, so we just clip in order not to throw in GetFormatterParts.
-  let nsEarlier = ns.minus(NANOSECONDS_PER_DAY);
-  if (nsEarlier.lesser(NS_MIN)) nsEarlier = NS_MIN;
-  let nsLater = ns.plus(NANOSECONDS_PER_DAY);
-  if (nsLater.greater(NS_MAX)) nsLater = NS_MAX;
+  let nsEarlier = ns - DAY_NS;
+  if (nsEarlier < NS_MIN) nsEarlier = NS_MIN;
+  let nsLater = ns + DAY_NS;
+  if (nsLater > NS_MAX) nsLater = NS_MAX;
   const earlierOffsetNs = GetNamedTimeZoneOffsetNanoseconds(id, nsEarlier);
   const laterOffsetNs = GetNamedTimeZoneOffsetNanoseconds(id, nsLater);
 
@@ -2391,7 +2396,7 @@ function GetNamedTimeZoneEpochNanoseconds(id, isoDateTime) {
   const found = earlierOffsetNs === laterOffsetNs ? [earlierOffsetNs] : [earlierOffsetNs, laterOffsetNs];
   const candidates = Call(ArrayPrototypeMap, found, [
     (offsetNanoseconds) => {
-      const epochNanoseconds = bigInt(ns).minus(offsetNanoseconds);
+      const epochNanoseconds = ns - BigIntCtor(offsetNanoseconds);
       const parts = GetNamedTimeZoneDateTimeParts(id, epochNanoseconds);
       if (CompareISODateTime(isoDateTime, parts) !== 0) return undefined;
       ValidateEpochNanoseconds(epochNanoseconds);
@@ -2409,12 +2414,10 @@ export function LeapYear(year) {
   return isDiv4 && (!isDiv100 || isDiv400);
 }
 
+const ISO_MONTH_DAYS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
 export function ISODaysInMonth(year, month) {
-  const DoM = {
-    standard: [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31],
-    leapyear: [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-  };
-  return DoM[LeapYear(year) ? 'leapyear' : 'standard'][month - 1];
+  if (month === 2) return LeapYear(year) ? 29 : 28;
+  return ISO_MONTH_DAYS[month - 1];
 }
 
 export function DurationSign(duration) {
@@ -2465,7 +2468,24 @@ export function BalanceISOYearMonth(year, month) {
   return { year, month };
 }
 
+// The ISO date `epochDays` days after 1970-01-01 (Hinnant's civil_from_days).
+export function ISODateFromEpochDays(epochDays) {
+  const z = epochDays + 719468;
+  const era = MathFloor(z / 146097);
+  const doe = z - era * 146097;
+  const yoe = MathFloor((doe - MathFloor(doe / 1460) + MathFloor(doe / 36524) - MathFloor(doe / 146096)) / 365);
+  const doy = doe - (365 * yoe + MathFloor(yoe / 4) - MathFloor(yoe / 100));
+  const mp = MathFloor((5 * doy + 2) / 153);
+  const day = doy - MathFloor((153 * mp + 2) / 5) + 1;
+  const month = mp < 10 ? mp + 3 : mp - 9;
+  return { year: yoe + era * 400 + (month <= 2 ? 1 : 0), month, day };
+}
+
 export function AddDaysToISODate(isoDate, days) {
+  // Exact while the day counts stay far inside the safe integer range.
+  if (MathAbs(days) < 2 ** 40) {
+    return ISODateFromEpochDays(ISODateToEpochDays(isoDate.year, isoDate.month, isoDate.day + days));
+  }
   let day = isoDate.day + days;
   let { year, month } = BalanceISOYearMonth(isoDate.year, isoDate.month);
 
@@ -2658,18 +2678,28 @@ function CreateTimeRecordInfallible(hour, minute, second, millisecond, microseco
 }
 
 function RejectDateRange(isoDate) {
-  // Noon avoids trouble at edges of DateTime range (excludes midnight)
-  const isoDateTime = { isoDate, time: NoonTimeRecord() };
-  const ns = GetUTCEpochNanoseconds(isoDateTime);
-  if (ns.lesser(DATETIME_NS_MIN) || ns.greater(DATETIME_NS_MAX)) {
-    const dateString = ISODateToString(isoDateTime.isoDate);
+  // Noon avoids trouble at edges of DateTime range (excludes midnight), so
+  // only whole days need checking.
+  const days = ISODateToEpochDays(isoDate.year, isoDate.month, isoDate.day);
+  if (!(days >= -100000001 && days <= 100000000)) {
+    const dateString = ISODateToString(isoDate);
     throw new RangeErrorCtor(`${dateString} is outside of supported range`);
   }
 }
 
+// Whether GetUTCEpochNanoseconds(isoDateTime) lies within
+// DATETIME_NS_MIN..DATETIME_NS_MAX, without BigInt arithmetic.
+function ISODateTimeWithinLimits(isoDateTime) {
+  const { year, month, day } = isoDateTime.isoDate;
+  const days = ISODateToEpochDays(year, month, day);
+  if (days > -100000001 && days <= 100000000) return true;
+  if (days !== -100000001) return false;
+  const { hour, minute, second, millisecond, microsecond, nanosecond } = isoDateTime.time;
+  return hour + minute + second + millisecond + microsecond + nanosecond > 0;
+}
+
 export function RejectDateTimeRange(isoDateTime) {
-  const ns = GetUTCEpochNanoseconds(isoDateTime);
-  if (ns.lesser(DATETIME_NS_MIN) || ns.greater(DATETIME_NS_MAX)) {
+  if (!ISODateTimeWithinLimits(isoDateTime)) {
     const dateTimeString = ISODateTimeToString(isoDateTime, 'iso8601', 'auto', 'never');
     throw new RangeErrorCtor(`${dateTimeString} is outside of supported range`);
   }
@@ -2677,15 +2707,14 @@ export function RejectDateTimeRange(isoDateTime) {
 
 // Same as above, but throws a different, non-user-facing error
 function AssertISODateTimeWithinLimits(isoDateTime) {
-  const ns = GetUTCEpochNanoseconds(isoDateTime);
   assert(
-    ns.geq(DATETIME_NS_MIN) && ns.leq(DATETIME_NS_MAX),
+    ISODateTimeWithinLimits(isoDateTime),
     `${ISODateTimeToString(isoDateTime, 'iso8601', 'auto', 'never')} is outside the representable range`
   );
 }
 
 export function IsWithinEpochNanosecondsInterval(epochNanoseconds) {
-  return !(epochNanoseconds.lesser(NS_MIN) || epochNanoseconds.greater(NS_MAX));
+  return !(epochNanoseconds < NS_MIN || epochNanoseconds > NS_MAX);
 }
 
 // Polyfill-only convenience function replacing some call sites of
@@ -2706,6 +2735,19 @@ function RejectYearMonthRange({ year, month }) {
 }
 
 export function RejectDuration(y, mon, w, d, h, min, s, ms, µs, ns) {
+  // Fields below 2^31 in magnitude with one sign always pass: the time
+  // units then total far less than 2^53 seconds.
+  const small = 2147483648;
+  if (
+    (y >= 0 && mon >= 0 && w >= 0 && d >= 0 && h >= 0 && min >= 0 && s >= 0 && ms >= 0 && µs >= 0 && ns >= 0 &&
+      y < small && mon < small && w < small && d < small && h < small && min < small && s < small &&
+      ms < small && µs < small && ns < small) ||
+    (y <= 0 && mon <= 0 && w <= 0 && d <= 0 && h <= 0 && min <= 0 && s <= 0 && ms <= 0 && µs <= 0 && ns <= 0 &&
+      y > -small && mon > -small && w > -small && d > -small && h > -small && min > -small && s > -small &&
+      ms > -small && µs > -small && ns > -small)
+  ) {
+    return;
+  }
   let sign = 0;
   const fields = [y, mon, w, d, h, min, s, ms, µs, ns];
   for (let index = 0; index < fields.length; index++) {
@@ -2749,14 +2791,15 @@ export function ToInternalDurationRecord(duration) {
 }
 
 export function ToInternalDurationRecordWith24HourDays(duration) {
-  const time = TimeDuration.fromComponents(
+  const time = TimeDuration.fromDurationFields(
     GetSlot(duration, HOURS),
     GetSlot(duration, MINUTES),
     GetSlot(duration, SECONDS),
     GetSlot(duration, MILLISECONDS),
     GetSlot(duration, MICROSECONDS),
-    GetSlot(duration, NANOSECONDS)
-  ).add24HourDays(GetSlot(duration, DAYS));
+    GetSlot(duration, NANOSECONDS),
+    GetSlot(duration, DAYS)
+  );
   const date = {
     years: GetSlot(duration, YEARS),
     months: GetSlot(duration, MONTHS),
@@ -2892,7 +2935,6 @@ export function ISODateToEpochDays(year, month, day) {
   const resolvedMonth = modulo(month - 1, 12) + 1;
   let shiftedYear = resolvedYear;
   let shiftedMonth = resolvedMonth - 3;
-  const dayIsInRange = day >= 1 && day <= ISODaysInMonth(resolvedYear, resolvedMonth);
   if (shiftedMonth < 0) {
     shiftedYear--;
     shiftedMonth += 12;
@@ -2903,10 +2945,8 @@ export function ISODateToEpochDays(year, month, day) {
   assert(yearOfCycle >= 0 && yearOfCycle <= 399, 'yearOfCycle in range 0..399');
   const dayOfYear = MathTrunc((153 * shiftedMonth + 2) / 5) + day - 1;
   assert(dayOfYear >= 0, 'dayOfYear positive');
-  if (dayIsInRange) assert(dayOfYear <= 365, 'dayOfYear in range 0..365');
   const dayOfCycle = yearOfCycle * 365 + MathTrunc(yearOfCycle / 4) - MathTrunc(yearOfCycle / 100) + dayOfYear;
   assert(dayOfCycle >= 0, 'dayOfCycle positive');
-  if (dayIsInRange) assert(dayOfCycle <= 146096, 'dayOfCycle in range 0..146096');
   return cycle * 146097 + dayOfCycle - 719468;
 }
 
@@ -2964,9 +3004,9 @@ function DifferenceISODateTime(isoDateTime1, isoDateTime2, calendar, largestUnit
 }
 
 export function DifferenceZonedDateTime(epochNanosecondsFrom, epochNanosecondsTo, timeZone, calendar, largestUnit) {
-  const nsDiff = epochNanosecondsTo.subtract(epochNanosecondsFrom);
-  if (nsDiff.isZero()) return { date: ZeroDateDuration(), time: TimeDuration.ZERO };
-  const sign = nsDiff.lt(0) ? 1 : -1;
+  const nsDiff = epochNanosecondsTo - epochNanosecondsFrom;
+  if (nsDiff === 0n) return { date: ZeroDateDuration(), time: TimeDuration.ZERO };
+  const sign = nsDiff < 0n ? 1 : -1;
 
   // Convert start/end instants to datetimes
   const isoDtStart = GetISODateTimeFor(timeZone, epochNanosecondsFrom);
@@ -3158,7 +3198,7 @@ function NudgeToCalendarUnit(
 
   // Round the smallestUnit within the epoch-nanosecond span
   if (sign === 1) {
-    if (!(nudgeWindow.startEpochNs.leq(destEpochNs) && destEpochNs.leq(nudgeWindow.endEpochNs))) {
+    if (!(nudgeWindow.startEpochNs <= destEpochNs && destEpochNs <= nudgeWindow.endEpochNs)) {
       // Retry nudge window if it's out of bounds
       nudgeWindow = ComputeNudgeWindow(
         sign,
@@ -3172,13 +3212,13 @@ function NudgeToCalendarUnit(
         true
       );
       assert(
-        nudgeWindow.startEpochNs.leq(destEpochNs) && destEpochNs.leq(nudgeWindow.endEpochNs),
+        nudgeWindow.startEpochNs <= destEpochNs && destEpochNs <= nudgeWindow.endEpochNs,
         `${unit} was 0 days long`
       );
       didExpandCalendarUnit = true;
     }
   } else if (sign == -1) {
-    if (!(nudgeWindow.endEpochNs.leq(destEpochNs) && destEpochNs.leq(nudgeWindow.startEpochNs))) {
+    if (!(nudgeWindow.endEpochNs <= destEpochNs && destEpochNs <= nudgeWindow.startEpochNs)) {
       // Retry nudge window if it's out of bounds
       nudgeWindow = ComputeNudgeWindow(
         sign,
@@ -3192,7 +3232,7 @@ function NudgeToCalendarUnit(
         true
       );
       assert(
-        nudgeWindow.endEpochNs.leq(destEpochNs) && destEpochNs.leq(nudgeWindow.startEpochNs),
+        nudgeWindow.endEpochNs <= destEpochNs && destEpochNs <= nudgeWindow.startEpochNs,
         `${unit} was 0 days long`
       );
       didExpandCalendarUnit = true;
@@ -3200,7 +3240,7 @@ function NudgeToCalendarUnit(
   }
   ({ r1, r2, startEpochNs, endEpochNs, startDuration, endDuration } = nudgeWindow);
 
-  assert(!endEpochNs.equals(startEpochNs), 'startEpochNs must ≠ endEpochNs');
+  assert(endEpochNs !== startEpochNs, 'startEpochNs must ≠ endEpochNs');
   const numerator = TimeDuration.fromEpochNsDiff(startEpochNs, destEpochNs);
   const denominator = TimeDuration.fromEpochNsDiff(startEpochNs, endEpochNs);
   const unsignedRoundingMode = GetUnsignedRoundingMode(roundingMode, sign < 0 ? 'negative' : 'positive');
@@ -3217,7 +3257,7 @@ function NudgeToCalendarUnit(
     // Calculate total with a trick to minimize rounding error, due to the lack
     // of fma() in JS. total is only used when calling from total(), which is
     // definitely not the case when increment ≠ 1
-    const fakeNumerator = new TimeDuration(denominator.totalNs.times(r1).add(numerator.totalNs.times(sign)));
+    const fakeNumerator = new TimeDuration(denominator.totalNs * BigIntCtor(r1) + numerator.totalNs * BigIntCtor(sign));
     total = fakeNumerator.fdiv(denominator.totalNs);
     assert(MathAbs(r1) <= MathAbs(total) && MathAbs(total) <= MathAbs(r2), 'r1 ≤ total ≤ r2');
   }
@@ -3294,7 +3334,7 @@ function NudgeToDayOrTime(duration, destEpochNs, largestUnit, increment, smalles
   const timeDuration = duration.time.add24HourDays(duration.date.days);
   // Convert to nanoseconds and round
   const unitLength = Call(MapPrototypeGet, NS_PER_TIME_UNIT, [smallestUnit]);
-  const roundedTime = timeDuration.round(bigInt(increment).multiply(unitLength), roundingMode);
+  const roundedTime = timeDuration.round(BigIntCtor(increment) * BigIntCtor(unitLength), roundingMode);
   const diffTime = roundedTime.subtract(timeDuration);
 
   // Determine if whole days expanded
@@ -3384,7 +3424,7 @@ function BubbleRelativeDuration(
       endEpochNs = GetUTCEpochNanoseconds(endDateTime);
     }
 
-    const didExpandToEnd = nudgedEpochNs.compare(endEpochNs) !== -sign;
+    const didExpandToEnd = bigInt.compare(nudgedEpochNs, endEpochNs) !== -sign;
 
     // Is nudgedEpochNs at the end-of-unit? This means it should bubble-up to
     // the next highest unit (and possibly further...)
@@ -3544,7 +3584,7 @@ export function DifferencePlainDateTimeWithTotal(isoDateTime1, isoDateTime2, cal
   RejectDateTimeRange(isoDateTime2);
   const duration = DifferenceISODateTime(isoDateTime1, isoDateTime2, calendar, unit);
 
-  if (unit === 'nanosecond') return duration.time.totalNs.toJSNumber();
+  if (unit === 'nanosecond') return NumberCtor(duration.time.totalNs);
 
   const originEpochNs = GetUTCEpochNanoseconds(isoDateTime1);
   const destEpochNs = GetUTCEpochNanoseconds(isoDateTime2);
@@ -3849,7 +3889,7 @@ export function DifferenceTemporalZonedDateTime(operation, zonedDateTime, other,
       );
     }
 
-    if (ns1.equals(ns2)) return new Duration();
+    if (ns1 === ns2) return new Duration();
 
     const duration = DifferenceZonedDateTimeWithRounding(
       ns1,
@@ -4052,23 +4092,24 @@ export function RoundNumberToIncrement(quantity, increment, mode) {
 }
 
 export function RoundNumberToIncrementAsIfPositive(quantity, increment, mode) {
-  const { quotient, remainder } = quantity.divmod(increment);
+  increment = bigInt(increment);
+  const quotient = quantity / increment;
+  const remainder = quantity % increment;
   const unsignedRoundingMode = GetUnsignedRoundingMode(mode, 'positive');
   let r1, r2;
-  if (quantity.lt(0)) {
-    r1 = quotient.add(-1);
+  if (quantity < 0n) {
+    r1 = quotient - 1n;
     r2 = quotient;
   } else {
     r1 = quotient;
-    r2 = quotient.add(1);
+    r2 = quotient + 1n;
   }
   // Similar to the comparison in RoundNumberToIncrement, but multiplied by an
   // extra sign to make sure we treat it as positive
-  const cmp = remainder.times(2).abs().compare(increment) * (quantity.lt(0) ? -1 : 1);
-  const rounded = remainder.isZero()
-    ? quotient
-    : ApplyUnsignedRoundingMode(r1, r2, cmp, r1.isEven(), unsignedRoundingMode);
-  return rounded.times(increment);
+  const cmp = bigInt.compare(bigInt.abs(remainder * 2n), increment) * (quantity < 0n ? -1 : 1);
+  const rounded =
+    remainder === 0n ? quotient : ApplyUnsignedRoundingMode(r1, r2, cmp, r1 % 2n === 0n, unsignedRoundingMode);
+  return rounded * increment;
 }
 
 export function RoundTemporalInstant(epochNs, increment, unit, roundingMode) {
@@ -4133,7 +4174,7 @@ export function RoundTime(
 export function RoundTimeDuration(timeDuration, increment, unit, roundingMode) {
   const divisor = Call(MapPrototypeGet, NS_PER_TIME_UNIT, [unit]);
   // Use bigInt multiplication to avoid exceeding MAX_SAFE_INTEGER
-  return timeDuration.round(bigInt(divisor).multiply(increment), roundingMode);
+  return timeDuration.round(BigIntCtor(divisor) * BigIntCtor(increment), roundingMode);
 }
 
 export function TotalTimeDuration(timeDuration, unit) {
@@ -4168,15 +4209,16 @@ export function CompareISODateTime(isoDateTime1, isoDateTime2) {
 
 // rounding modes supported: floor, ceil
 export function epochNsToMs(epochNanoseconds, mode) {
-  const { quotient, remainder } = bigInt(epochNanoseconds).divmod(1e6);
-  let epochMilliseconds = +quotient;
-  if (mode === 'floor' && +remainder < 0) epochMilliseconds -= 1;
-  if (mode === 'ceil' && +remainder > 0) epochMilliseconds += 1;
+  const ns = bigInt(epochNanoseconds);
+  let epochMilliseconds = NumberCtor(ns / 1000000n);
+  const remainder = ns % 1000000n;
+  if (mode === 'floor' && remainder < 0n) epochMilliseconds -= 1;
+  if (mode === 'ceil' && remainder > 0n) epochMilliseconds += 1;
   return epochMilliseconds;
 }
 
 export function BigIntIfAvailable(wrapper) {
-  return typeof BigIntCtor === 'undefined' ? wrapper : wrapper.value;
+  return wrapper;
 }
 
 export function ToBigInt(arg) {
@@ -4246,7 +4288,7 @@ export function GetOptionsObject(options) {
 export function CanonicalizeCalendar(id) {
   id = ASCIILowercase(id);
 
-  if (!Call(ArrayPrototypeIncludes, BUILTIN_CALENDAR_IDS, [ASCIILowercase(id)])) {
+  if (!Call(ArrayPrototypeIncludes, BUILTIN_CALENDAR_IDS, [id])) {
     throw new RangeErrorCtor(`invalid calendar identifier ${id}`);
   }
 
@@ -4272,16 +4314,7 @@ export function ASCIILowercase(str) {
   // values. For example, Turkish's "I" character was the source of a security
   // issue involving "file://" URLs. See
   // https://haacked.com/archive/2012/07/05/turkish-i-problem-and-why-you-should-care.aspx/.
-  let lowercase = '';
-  for (let ix = 0; ix < str.length; ix++) {
-    const code = Call(StringPrototypeCharCodeAt, str, [ix]);
-    if (code >= 0x41 && code <= 0x5a) {
-      lowercase += StringFromCharCode(code + 0x20);
-    } else {
-      lowercase += StringFromCharCode(code);
-    }
-  }
-  return lowercase;
+  return NativeZones.asciiLowercase(str);
 }
 
 // This function isn't in the spec, but we put it in the polyfill to avoid

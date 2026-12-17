@@ -133,15 +133,15 @@ has an adapter. Here they stay Loom DOM guests in frames.
 
 Use a current self-hosted Vel. Run the following from `loom/guide/native`,
 including when launching an existing binary, so that Album can read
-`../assets/`. The standalone [package](native/vel.toml) uses SilkUI's
-retained tree, event host, font shaping and CPU renderer. The snapshot
-uses no display or GPU. The other commands require X11. For readback
-checks use an unobscured disposable 24-bit X server.
+`../assets/`. Album, Hello, Search, Swatches and the tree window run the
+loom.ui ports of the original examples in [views](views) behind
+loom.host's `Host`, drawn on the CPU ([windows.vel](native/windows.vel)).
+The commands require X11. For readback checks use a disposable 24-bit X
+server.
 
 ```sh
-vel run --backend=llvm -O3 -- tree-hello /tmp/hello.png
 vel run --backend=llvm -O3 -- album
-vel run --backend=direct -O3 -- tree-window
+vel run --backend=direct -O3 -- swatches
 for backend in direct llvm
 do
   vel build --backend="$backend" -O3 --cfg allocChecks || exit 1
@@ -152,14 +152,32 @@ do
 done
 ```
 
-[tree-hello](native/tree.vel) writes a 960 × 480 PNG at double the
-guide's CSS dimensions. The tree-window fixture feeds two clicks, checks
-the changed label and reads a window pixel. [Album](native/album.vel)
-loads the PNG and JPEG files on two [background workers](../images.vel), renders both SVG
-icons and uses the two Geist faces. Its test checks the open image pixel,
-selection, filter, like button and typed search. The [other windows](native/samples.vel)
-exercise counter updates, a real second X11 window and a cancellable
-OS thread. Search joins its worker on completion, cancellation or close.
+Each check clicks through the example, reads presented pixels back and
+waits for the expected text: Hello counts, the tree window says "Clicked
+again", Search starts, cancels and restarts its worker thread and waits
+for 348513, and Swatches opens its preview as a second X11 window, picks
+a color and closes the preview from its own window.
+Album serves its photos from `../assets/` as the view names them,
+draws its SVG icons in their text color, uses the two Geist faces and
+checks selection, the like button, the liked filter and typed search.
+
+### Shots
+
+`loom-guide-shots` draws the pictures upstream `silk-ui/docs/shots`
+draws, from the same views run with no window, the same input and the
+same 2x CPU snapshot. [expected](native/expected) holds upstream's
+pictures for the ported ones and `shots.py` compares them; all match
+exactly. `sh loom/check goldens` runs both.
+
+```sh
+vel build --target loom-guide-shots --backend=direct -O3
+python3 shots.py --strict
+python3 shots.py --reference <ui-docs-shots output> --sheet /tmp/sheets native-hello
+```
+
+Not ported yet: `native-pad` and `native-pad-closing` (multiline
+input), `native-plans-sheet` and `native-inbox-tailwind` (loom.ui does
+not yet apply stylesheets to class names).
 
 Pad shares its model with [the native Loom examples](../examples/native/README.md)
 and supports both CPU and WebGPU drawing. Run these commands from

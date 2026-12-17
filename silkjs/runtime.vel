@@ -39,6 +39,7 @@ import shared_memory as shared
 import date
 import time_zone as zones
 import calendar as calendars
+import temporal_text as temporalText
 import date_parse
 import std.mem.ops { replace, take }
 import big as integers
@@ -328,6 +329,8 @@ pub owned struct VM {
   frames: Vec<Frame>,
   shadows: Vec<Shadow>,
   stack: Vec<Value>,
+  // A substitute first argument for a Temporal fallback (see temporalHost).
+  temporalArgument: Value,
   handlers: Vec<Handler>,
   resources: Vec<Resource>,
   locals: Vec<Value>,
@@ -359,6 +362,9 @@ pub owned struct VM {
   // Whether the compiled function running now names callees in "is not a function" errors
   // (its img.NAMED flag), for jitInvoke.
   pub jitNamed: bool,
+  // A frame (index + 1, 0 for none) that a compiled run pushed and then left early: leanFrame
+  // resumes on it instead of pushing a new one, so closures made before the exit keep it.
+  jitResumeFrame: usize,
   // Per string id: which built-in name lists the text is in (KEY_* bits, 0 = not yet
   // computed). Cleared when the string table sweeps (ids are reused after a sweep).
   keyClasses: Vec<u8>,
@@ -482,7 +488,8 @@ fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args
 fn jitCall(vm: &mut VM, f: &FunctionCode, fid: u32, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value) -> Result<Value, AllocError>;
 fn inheritClass(vm: &mut VM,ctor: Value,parent: Value) -> Result<Value,AllocError>;
 fn nameMethod(vm: &mut VM,fnValue: Value,key: Value,getter: bool,setter: bool) -> Result<bool,AllocError>;
-fn jitStep(vm: &mut VM, inst: Instruction, a: Value, b: Value) -> Result<Value, AllocError>;
+fn jitStep(vm: &mut VM, inst: Instruction, a: Value, b: Value, own: usize) -> Result<Value, AllocError>;
+fn frameEnd(vm: &mut VM, f: &FunctionCode, frame: usize, base: usize, callee: Value);
 // Array descriptor flags and object kinds use separate tag spaces.
 const LOCKED_ARRAY: u8 = 128;
 const ARGUMENTS_KIND: u8 = 245;
@@ -514,6 +521,10 @@ const EVAL_VARS_KIND: u8 = 235;
 const ERROR_KIND: u8 = 238;
 // Frozen null-prototype objects made by JSON.rawJSON carry [[IsRawJSON]].
 const RAW_JSON_KIND: u8 = 236;
+// Temporal objects keep their internal slots in a hidden array linked from
+// classBody: element 0 is a bitmask of present slots, element n slot n.
+const TEMPORAL_KIND: u8 = 233;
+const TEMPORAL_SLOTS: usize = 24;
 fn isDate(vm: &VM, object: Value) -> bool {
   return object.tag == .Object && vm.objects.asSlice()[object.id].kind == DATE_KIND;
 }
@@ -551,6 +562,22 @@ fn start(vm: &mut VM) -> Result<Value, AllocError>;
 fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError>;
 fn temporalNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocError>;
 fn calendarNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocError>;
+fn temporalEpoch(vm: &VM, v: Value, out: &mut [2]i64) -> bool;
+fn temporalSlot(vm: &VM, object: Value, id: Value) -> Value;
+fn temporalHost(vm: &mut VM, frame: &NativeFrame) -> Result<NativeResult, AllocError>;
+fn temporalTrunc(x: f64) -> f64;
+fn temporalAbs(x: f64) -> f64;
+fn temporalAttach(vm: &mut VM, object: Value) -> Result<bool, AllocError>;
+fn temporalPut(vm: &mut VM, object: Value, id: u32, value: Value);
+fn temporalNewDate(vm: &mut VM, proto: Value, y: i64, m: i64, d: i64, calendar: Value) -> Result<Value, AllocError>;
+fn temporalDurationFields(vm: &mut VM, value: Value, out: &mut [10]f64) -> Result<i32, AllocError>;
+fn temporalHas(vm: &VM, object: Value, mask: u32) -> bool;
+fn temporalGet(vm: &VM, object: Value, id: u32) -> Value;
+fn temporalInt(vm: &VM, record: Value, key: str) -> i64;
+fn temporalMethod(vm: &mut VM, frame: &NativeFrame) -> Result<Option<Value>, AllocError>;
+fn temporalPlainDate(vm: &mut VM, frame: &NativeFrame, id: i32) -> Result<Option<Value>, AllocError>;
+fn temporalDate(out: &mut ByteBuf, y: i64, m: i64, d: i64) -> Result<bool, AllocError>;
+fn temporalDigits(out: &mut ByteBuf, n: i64, width: i64) -> Result<bool, AllocError>;
 impl VM {
   // Embedders can replay deterministic streams. Otherwise Math.random
   // obtains an independent seed from the host at the first call.
@@ -571,7 +598,7 @@ impl VM {
       .atomics=atomics.Context.new(), .nativeLimit=128, .callLimit=128, .sources=Vec<DynamicSource>.new(a), .recursiveSites=Vec<SelfReturn>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
-      .stack = Vec<Value>.new(a), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .keyClasses = Vec<u8>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
+      .stack = Vec<Value>.new(a), .temporalArgument = undefined(), .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .keyClasses = Vec<u8>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
       .templates = Vec<Value>.new(a),
       .heapLog=Vec<HeapRecorder>.new(a), .cpu=Vec<CpuRecorder>.new(a), .controls=Vec<DebugSession>.new(a), .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
     return vm;
@@ -7735,6 +7762,35 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
         if (consumed == 2) vm.stack.truncate(height-1);
         continue;
       }
+      if (a.tag == .Number && b.tag == .Number) {
+        // Plain number arithmetic and relations without the generic
+        // operator: no coercion can run, so nothing can fault.
+        p := a.number;
+        q := b.number;
+        relation := true;
+        yes := false;
+        if (mode == 60 || mode == tok.TOK_LT) yes = p < q;
+        else if (mode == 62 || mode == tok.TOK_GT) yes = p > q;
+        else if (mode == tok.TOK_LTE) yes = p <= q;
+        else if (mode == tok.TOK_GTE) yes = p >= q;
+        else relation = false;
+        if (relation) {
+          if (x != 0) {
+            if (!yes) pc = x;
+            vm.stack.truncate(base);
+          } else {
+            vm.stack.asMutSlice()[base] = boolean(yes);
+            if (consumed == 2) vm.stack.truncate(height-1);
+          }
+          continue;
+        }
+        if (x == 0 && (mode == 43 || mode == 45 || mode == 42 || mode == 47)) {
+          r := mode == 43 ? p + q : mode == 45 ? p - q : mode == 42 ? p * q : p / q;
+          vm.stack.asMutSlice()[base] = number(r);
+          if (consumed == 2) vm.stack.truncate(height-1);
+          continue;
+        }
+      }
       vm.stack.truncate(base);
       out = try binary(vm, mode, a, b);
       if (x != 0 && vm.fault == .None) {
@@ -7982,7 +8038,11 @@ fn leanCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
   return result;
 }
 
-pub const JIT_WORDS: usize = 3;
+pub const JIT_WORDS: usize = 4;
+// Bit of an entry's third word: the code needs a VM frame (it makes closures). The fourth
+// word then points at the u32 count and slot numbers of its locals that closures capture,
+// which live in vm.locals instead of in the code.
+pub const JIT_NEEDS_FRAME: u64 = 0x8000000000000000;
 // More deoptimizations than this send a function back to the interpreter.
 const JIT_DEOPT_LIMIT: u64 = 16;
 
@@ -7998,7 +8058,10 @@ fn jitCall(vm: &mut VM, f: &FunctionCode, fid: u32, parent: usize, receiver: Val
   }
   if (word <= 1 || argc < @cast<usize>(f.params) || vm.steps >= vm.limit)
     return leanFrame(vm,f,parent,receiver,args,argc,callee,nullptr);
-  need := unsafe { @cast<usize>(*(vm.jitEntries + @cast<usize>(fid) * JIT_WORDS + 2)) };
+  needWord := unsafe { *(vm.jitEntries + @cast<usize>(fid) * JIT_WORDS + 2) };
+  need := @cast<usize>(needWord & 0xffffffffu64);
+  framed := (needWord & JIT_NEEDS_FRAME) != 0;
+  if (framed && f.transient) return leanFrame(vm,f,parent,receiver,args,argc,callee,nullptr);
   if (vm.jitBlockTop + need > vm.jitBlockWords) return leanFrame(vm,f,parent,receiver,args,argc,callee,nullptr);
   block := unsafe { vm.jitBlocks + vm.jitBlockTop };
   if (need != 0) unsafe { *block = 0; }
@@ -8017,6 +8080,26 @@ fn jitCall(vm: &mut VM, f: &FunctionCode, fid: u32, parent: usize, receiver: Val
   frameBlock[0] = @cast<u64>(@cast<usize>(@cast<*u8>(&mut thisValue)));
   frameBlock[1] = @cast<u64>(parent);
   frameBlock[6] = @cast<u64>(@cast<usize>(@cast<*u8>(block)));
+  // A function that makes closures gets its frame and locals as leanFrame sets them up;
+  // word 2 is the frame (index + 1) the captured locals and new closures use.
+  height := vm.stack.len();
+  base := vm.locals.len();
+  frame := vm.frames.len();
+  if (framed) {
+    data: Frame = { parent, base, receiver, args, argc, false, false, callee.id+1, 0, f.slots };
+    try vm.frames.push(data);
+    if (f.directArgs && f.params <= f.slots) {
+      present := argc < f.params ? argc : @cast<usize>(f.params);
+      if (present != 0) try vm.locals.pushSlice(vm.stack.asSlice()[args..args+present]);
+      if (present != f.params) try vm.locals.pushRepeated(undefined(),f.params-present);
+      if (f.slots != f.params) try vm.locals.pushRepeated(item(.Uninitialized,0),f.slots-f.params);
+    } else try vm.locals.pushRepeated(item(.Uninitialized,0),f.slots);
+    if (f.selfSlot != NO_NODE && (!f.directArgs || f.selfSlot >= f.params))
+      vm.locals.asMutSlice()[base+f.selfSlot] = callee;
+    frameBlock[2] = @cast<u64>(frame + 1);
+    // The stack may have moved while locals grew? No: cells point into vm.stack, which
+    // pushes to locals do not touch.
+  }
   named := vm.jitNamed;
   vm.jitNamed = (f.flags & img.NAMED) != 0;
   // What leanFrame sets for the callee (execute()), which the helpers' reads, stores, calls
@@ -8037,10 +8120,27 @@ fn jitCall(vm: &mut VM, f: &FunctionCode, fid: u32, parent: usize, receiver: Val
   vm.jitNamed = named;
   vm.jitBlockTop -= need;
   vm.steps += @cast<u64>(start - counter);
-  if (exit == 0) return .Ok(unsafe { *@cast<*const Value>(state) });
-  // A helper that ran script which threw (or hit a limit) left with the fault pending: the
-  // code has no handlers (the translator refuses them), so the call ends here.
-  if (vm.fault != .None) return .Ok(undefined());
+  if (exit == 0 || vm.fault != .None) {
+    // A helper that ran script which threw (or hit a limit) left with the fault pending: the
+    // code has no handlers (the translator refuses them), so the call ends here.
+    result := exit == 0 && vm.fault == .None ? unsafe { *@cast<*const Value>(state) } : undefined();
+    if (framed) { vm.stack.truncate(height); frameEnd(vm,f,frame,base,callee); }
+    return .Ok(result);
+  }
+  if (framed) {
+    // The exit state holds the code's locals; the captured ones are in vm.locals. Write
+    // those into the state and resume on this frame.
+    list := unsafe { @cast<*const u32>(@cast<usize>(*(vm.jitEntries + @cast<usize>(fid) * JIT_WORDS + 3))) };
+    cells := unsafe { @cast<*Value>(state + 2) };
+    if (list != nullptr) {
+      count := unsafe { @cast<usize>(*list) };
+      for (i: usize = 0; i < count; i++) {
+        slot := unsafe { @cast<usize>(*(list + 1 + i)) };
+        unsafe { *(cells + slot) = vm.locals.asSlice()[base + slot]; }
+      }
+    }
+    vm.jitResumeFrame = frame + 1;
+  }
   deopts := unsafe { vm.jitEntries + @cast<usize>(fid) * JIT_WORDS + 1 };
   unsafe {
     *deopts = *deopts + 1;
@@ -8051,10 +8151,10 @@ fn jitCall(vm: &mut VM, f: &FunctionCode, fid: u32, parent: usize, receiver: Val
 
 /// For the JIT's helpers: the Call at pc with callee, receiver and argc arguments (cells),
 /// as the tier makes it. A throw leaves vm.fault set.
-pub fn jitInvoke(vm: &mut VM, pc: u32, callee: Value, receiver: Value, cells: *const Value, argc: usize) -> Result<Value, AllocError> {
+pub fn jitInvoke(vm: &mut VM, own: usize, pc: u32, callee: Value, receiver: Value, cells: *const Value, argc: usize) -> Result<Value, AllocError> {
   inst := vm.program.instructions.asSlice()[@cast<usize>(pc)];
   vm.offset = inst.source;
-  if (inst.op != Op.Call && inst.op != Op.Construct) return jitStep(vm, inst, callee, receiver);
+  if (inst.op != Op.Call && inst.op != Op.Construct) return jitStep(vm, inst, callee, receiver, own);
   if (vm.jitNamed && callee.tag != .Function && callee.tag != .Native && inst.y < inst.source) {
     source := vm.images.asSlice()[0].text(vm.program.strings.imageBytes());
     msg := try ByteBuf.fromStr(vm.a,source[inst.y..inst.source]);
@@ -8073,8 +8173,22 @@ pub fn jitInvoke(vm: &mut VM, pc: u32, callee: Value, receiver: Value, cells: *c
 
 // The literal and store instructions compiled code makes through CALL_FAST (a and b are
 // the operands, top last), as the tier's arms do them. Returns the value the tier pushes.
-fn jitStep(vm: &mut VM, inst: Instruction, a: Value, b: Value) -> Result<Value, AllocError> {
+fn jitStep(vm: &mut VM, inst: Instruction, a: Value, b: Value, own: usize) -> Result<Value, AllocError> {
   op := inst.op;
+  if (op == Op.Closure) {
+    // As the tier's arm, in the compiled function's own frame (own - 1).
+    if (own == 0) return .Ok(vm.fail(.Invalid));
+    environment := own - 1;
+    out := try vm.make(.Function);
+    vm.objects.asMutSlice()[out.id].function = inst.x;
+    if(vm.sites[vm.depth].moduleId==NO_NODE && vm.scriptScope.tag==.Object && vm.scriptScope.id<REALM_MASK)
+      vm.objects.asMutSlice()[out.id].identity=vm.scriptScope.id+1;
+    vm.objects.asMutSlice()[out.id].base = environment;
+    home := vm.program.functions()[inst.x].classInitializer ? out : vm.home;
+    vm.objects.asMutSlice()[out.id].home = link(home);
+    vm.frames.asMutSlice()[environment].retained = true;
+    return .Ok(out);
+  }
   if (op == Op.Object || op == Op.Array) {
     out := try vm.make(op == Op.Array ? Tag.Array : Tag.Object);
     if (inst.x != 0) {
@@ -8120,15 +8234,24 @@ pub fn jitRead(vm: &mut VM, pc: u32, obj: Value, key: Value) -> Result<Value, Al
 
 // The local index the Load or Store at pc names in the activation enclosing a compiled call
 // (y >= 1 levels out from parent), or NO_NODE when it is out of range.
-fn jitSlot(vm: &VM, parent: usize, pc: u32) -> usize {
+fn jitSlot(vm: &VM, parent: usize, own: usize, pc: u32) -> usize {
   inst := vm.program.instructions.asSlice()[@cast<usize>(pc)];
   cursor := parent;
   depth := inst.y;
-  if (depth == 0) return NO_NODE;
-  depth--;
-  while (depth != 0) { cursor = vm.frames.asSlice()[cursor].parent; depth--; }
-  env := &vm.frames.asSlice()[cursor];
   slot := inst.x & 0x3fffffffu32;
+  // Depth 0 (and an Arg's copy into local y - 1) is the compiled function's own frame,
+  // which it has (own = frame + 1) when it makes closures.
+  if (inst.op == Op.Arg) { depth = 0; slot = inst.y - 1; }
+  // A LoadField's mode is the depth; its y is the key.
+  if (inst.op == Op.LoadField) depth = @cast<u32>(inst.mode);
+  if (depth == 0) {
+    if (own == 0) return NO_NODE;
+    cursor = own - 1;
+  } else {
+    depth--;
+    while (depth != 0) { cursor = vm.frames.asSlice()[cursor].parent; depth--; }
+  }
+  env := &vm.frames.asSlice()[cursor];
   idx := env.shadow == 0 ? env.base + slot : location(vm, env, slot);
   return idx < vm.locals.len() ? idx : NO_NODE;
 }
@@ -8136,7 +8259,7 @@ fn jitSlot(vm: &VM, parent: usize, pc: u32) -> usize {
 /// For the JIT's helpers: the Load at pc of an enclosing function's variable, into out.
 /// False (nothing changed) where the interpreter must run it: a binding cell, a read before
 /// initialization that throws, a bad index.
-pub fn jitLoad(vm: &mut VM, parent: usize, pc: u32, out: &mut Value) -> Result<bool, AllocError> {
+pub fn jitLoad(vm: &mut VM, parent: usize, own: usize, pc: u32, out: &mut Value) -> Result<bool, AllocError> {
   inst := vm.program.instructions.asSlice()[@cast<usize>(pc)];
   if (inst.op == Op.Global) {
     // A plain global read (y 0; mode 1 is typeof's probe). A fault is left in vm.fault
@@ -8154,7 +8277,7 @@ pub fn jitLoad(vm: &mut VM, parent: usize, pc: u32, out: &mut Value) -> Result<b
     *out = v;
     return .Ok(true);
   }
-  idx := jitSlot(vm, parent, pc);
+  idx := jitSlot(vm, parent, own, pc);
   if (idx == NO_NODE) return .Ok(false);
   v := vm.locals.asSlice()[idx];
   if (v.tag == .Binding) return .Ok(false);
@@ -8168,18 +8291,23 @@ pub fn jitLoad(vm: &mut VM, parent: usize, pc: u32, out: &mut Value) -> Result<b
 
 /// For the JIT's helpers: the Store at pc into an enclosing function's variable. False
 /// (nothing changed) for a constant, a binding cell, a write before initialization.
-pub fn jitStore(vm: &mut VM, parent: usize, pc: u32, value: Value) -> bool {
+pub fn jitStore(vm: &mut VM, parent: usize, own: usize, pc: u32, value: Value) -> bool {
   if (vm.program.instructions.asSlice()[@cast<usize>(pc)].op == Op.Throw) {
     vm.offset = vm.program.instructions.asSlice()[@cast<usize>(pc)].source;
     vm.faultDepth = vm.depth; vm.uncatchable = false; vm.thrown = value; vm.fault = .Exception;
     return false;
   }
-  idx := jitSlot(vm, parent, pc);
+  idx := jitSlot(vm, parent, own, pc);
   if (idx == NO_NODE) return false;
-  x := vm.program.instructions.asSlice()[@cast<usize>(pc)].x;
+  inst := vm.program.instructions.asSlice()[@cast<usize>(pc)];
+  x := inst.x;
   current := vm.locals.asSlice()[idx];
-  if (current.tag == .Binding || (x & 0x40000000u32) != 0) return false;
-  if (current.tag == .Uninitialized && (x & 0x80000000u32) != 0) return false;
+  if (current.tag == .Binding) return false;
+  // Init and an Arg's copy initialize the slot; a Store or Update checks it.
+  if (inst.op != Op.Init && inst.op != Op.Arg) {
+    if ((x & 0x40000000u32) != 0) return false;
+    if (current.tag == .Uninitialized && (x & 0x80000000u32) != 0) return false;
+  }
   vm.locals.asMutSlice()[idx] = value;
   return true;
 }
@@ -8189,8 +8317,21 @@ fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args
   base := vm.locals.len();
   frame := vm.frames.len();
   data: Frame = { parent, base, receiver, args, argc, false, false, callee.id+1, 0, f.slots };
-  if (!f.transient) try vm.frames.push(data);
-  if (resume != nullptr) {
+  reused := resume != nullptr && vm.jitResumeFrame != 0;
+  if (reused) {
+    // jitCall's frame, whose locals hold the compiled run's state (it wrote them back).
+    frame = vm.jitResumeFrame - 1;
+    vm.jitResumeFrame = 0;
+    data = vm.frames.asSlice()[frame];
+    base = data.base;
+    cells := unsafe { @cast<*const Value>(resume + 2) };
+    depth := unsafe { @cast<usize>(*(resume + 1) & 0xffffffffu64) };
+    for (i: usize = 0; i < @cast<usize>(f.slots); i++) vm.locals.asMutSlice()[base + i] = unsafe { *(cells + i) };
+    for (i: usize = 0; i < depth; i++) try vm.stack.push(unsafe { *(cells + @cast<usize>(f.slots) + i) });
+    vm.resumeAt = unsafe { @cast<u32>(*resume) } + 1;
+  } else if (!f.transient) try vm.frames.push(data);
+  if (reused) {
+  } else if (resume != nullptr) {
     // The state of an exit: pc, operand stack depth, then the locals and
     // the operand stack as Values, 16 bytes each from word 2.
     cells := unsafe { @cast<*const Value>(resume + 2) };
@@ -8234,6 +8375,13 @@ fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args
   }
   // frameCall()
   vm.stack.truncate(height);
+  frameEnd(vm,f,frame,base,callee);
+  return .Ok(result);
+}
+
+// The end of a lean frame (frameCall()): drop the frame and its locals unless a closure
+// retained it, else release the locals the function lists as dead after return.
+fn frameEnd(vm: &mut VM, f: &FunctionCode, frame: usize, base: usize, callee: Value) {
   if (f.transient && vm.frames.len() == frame) vm.locals.truncate(base);
   else if (!f.transient && vm.frames.len() == frame + 1 && !vm.frames.asSlice()[frame].retained && frame != 0) {
     vm.frames.truncate(frame);
@@ -8250,7 +8398,6 @@ fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args
       if (!inspected) for (i:usize=0;i<released.len;i++) vm.locals.asMutSlice()[base+released[i]]=undefined();
     }
   }
-  return .Ok(result);
 }
 
 // The general loop. `tier` above repeats the arms for common opcodes.
@@ -12974,6 +13121,34 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
     vm.host = slot;
     return answer;
   }
+  {
+    // The most frequent intrinsics in application code answer before the
+    // label cascade below. No earlier case matches any of these labels.
+    hot := vm.program.strings.text(callee.id);
+    if (hot.len == 2 && eq(hot,"is")) {
+      if (construct) return .Ok(vm.fail(.TypeError));
+      return .Ok(boolean(identical(vm.arg(args,argc,0),vm.arg(args,argc,1))));
+    }
+    if (hot.len == 4 && eq(hot,"call")) {
+      if (construct || (receiver.tag != .Function && !(receiver.tag == .Native && nativeCallable(vm,receiver))))
+        return .Ok(vm.fail(.TypeError));
+      thisArg := vm.arg(args,argc,0);
+      return invoke(vm,receiver,thisArg,args+(argc > 0 ? 1 : 0),argc > 0 ? argc-1 : 0,false);
+    }
+    if (hot.len == 4 && eq(hot,"keys")) {
+      if (construct) return .Ok(vm.fail(.TypeError));
+      first := vm.arg(args,argc,0);
+      if (first.tag == .Object && !vm.isView(first) && !vm.isProxy(first) && !vm.objects.asSlice()[first.id].namespace) return objectKeys(vm,first);
+    }
+    if (hot.len == 14 && eq(hot,"hasOwnProperty")) {
+      first := vm.arg(args,argc,0);
+      if (first.tag == .String && receiver.tag == .Object && !vm.isProxy(receiver) && !vm.isView(receiver) &&
+          !isBox(vm,receiver) && !vm.objects.asSlice()[receiver.id].namespace) {
+        if (construct) return .Ok(vm.fail(.TypeError));
+        return .Ok(boolean(vm.field(receiver,first) < vm.objects.asSlice()[receiver.id].fields.len()));
+      }
+    }
+  }
   if (!nativeCallable(vm,callee)) return .Ok(vm.fail(.TypeError));
   // %Function.prototype% accepts any arguments and returns undefined.
   if (vm.name(callee,"Function.prototype")) return .Ok(construct ? vm.fail(.TypeError) : undefined());
@@ -13096,25 +13271,6 @@ fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: us
   if (label.len == 30 && eq(label,"Function.prototype.hasInstance")) {
     if (construct) return .Ok(vm.fail(.TypeError));
     return instanceOf(vm,first,receiver,true);
-  }
-  if (label.len == 2 && eq(label,"is")) {
-    if (construct) return .Ok(vm.fail(.TypeError));
-    return .Ok(boolean(identical(first,second)));
-  }
-  if (label.len == 4 && eq(label,"keys")) {
-    if (construct) return .Ok(vm.fail(.TypeError));
-    if (first.tag == .Object && !vm.isView(first) && !vm.isProxy(first) && !vm.objects.asSlice()[first.id].namespace) return objectKeys(vm,first);
-  }
-  if (label.len == 4 && eq(label,"call")) {
-    if (construct || (receiver.tag != .Function && !(receiver.tag == .Native && nativeCallable(vm,receiver))))
-      return .Ok(vm.fail(.TypeError));
-    return invoke(vm,receiver,first,args+(argc > 0 ? 1 : 0),argc > 0 ? argc-1 : 0,false);
-  }
-  if (label.len == 14 && eq(label,"hasOwnProperty") && first.tag == .String &&
-      receiver.tag == .Object && !vm.isProxy(receiver) && !vm.isView(receiver) && !isBox(vm,receiver) &&
-      !vm.objects.asSlice()[receiver.id].namespace) {
-    if (construct) return .Ok(vm.fail(.TypeError));
-    return .Ok(boolean(vm.field(receiver,first) < vm.objects.asSlice()[receiver.id].fields.len()));
   }
   // Copy only the method name so callbacks may grow the string table.
   bytes: [40]u8 = {};
@@ -16765,6 +16921,56 @@ fn temporalNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocE
   op := vm.asText(vm.arg(args,argc,0));
   first := vm.arg(args,argc,1);
   second := vm.arg(args,argc,2);
+  // Internal slots, by small integer id. The most frequent calls come first.
+  if (op.len == 3 && op[0] == 103 && op[1] == 101 && op[2] == 116) { // get
+    return .Ok(temporalSlot(vm, first, second));
+  }
+  if (eq(op,"has")) {
+    // Whether every slot in bitmask second is present.
+    if (first.tag != .Object || second.tag != .Number) return .Ok(boolean(false));
+    obj := &vm.objects.asSlice()[first.id];
+    if (obj.kind != TEMPORAL_KIND) return .Ok(boolean(false));
+    present := vm.list(obj.classBody.value().id).asSlice()[0];
+    want := @cast<u32>(second.number);
+    return .Ok(boolean((@cast<u32>(present.number) & want) == want));
+  }
+  if (eq(op,"set")) {
+    if (first.tag != .Object || second.tag != .Number) return .Ok(undefined());
+    obj := &vm.objects.asSlice()[first.id];
+    if (obj.kind != TEMPORAL_KIND) return .Ok(undefined());
+    id := @cast<usize>(second.number);
+    if (id == 0 || id >= TEMPORAL_SLOTS) return .Ok(undefined());
+    record := obj.classBody.value();
+    value := vm.arg(args,argc,3);
+    values := vm.listMut(record.id).asMutSlice();
+    values[id] = value;
+    values[0] = number(@cast<f64>(@cast<u32>(values[0].number) | (1u32 << @cast<u32>(id))));
+    return .Ok(undefined());
+  }
+  if (eq(op,"native")) {
+    // A host function for method id first that falls back to second, the
+    // polyfill's function, whenever the native path declines.
+    if (first.tag != .Number || second.tag != .Function) return .Ok(undefined());
+    nameKey := try vm.string("name");
+    nameValue := try vm.getProperty(second, nameKey, second);
+    lengthKey := try vm.string("length");
+    lengthValue := try vm.getProperty(second, lengthKey, second);
+    name := ByteBuf.new(vm.a);
+    if (nameValue.tag == .String) try name.pushStr(vm.asText(nameValue));
+    length: i32 = lengthValue.tag == .Number ? @cast<i32>(lengthValue.number) : 0;
+    captures: [2]Value = { second, vm.arg(args,argc,3) };
+    spec: NativeSpec = { .callback = temporalHost, .protocol = .GenericMagic, .length = length, .magic = @cast<i32>(first.number) };
+    return vm.makeNative(name.asStr(), spec, captures[..]);
+  }
+  if (eq(op,"create")) {
+    if (first.tag != .Object) return .Ok(boolean(false));
+    {
+      obj := &vm.objects.asSlice()[first.id];
+      if (obj.kind != 0 || obj.proxy.tag != .Undefined || obj.classBody.tag != .Undefined) return .Ok(boolean(false));
+    }
+    try temporalAttach(vm, first);
+    return .Ok(boolean(true));
+  }
   if (eq(op,"find")) {
     if (first.tag != .String) return .Ok(number(-1.0));
     return .Ok(number(@cast<f64>(zones.find(vm.asText(first)))));
@@ -16783,6 +16989,127 @@ fn temporalNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocE
     found := eq(op,"next") ? zones.nextTransition(zone,seconds) : zones.previousTransition(zone,seconds);
     if (found == zones.NO_TRANSITION) return .Ok(item(.Null,0));
     return .Ok(number(@cast<f64>(found)));
+  }
+  if (eq(op,"isoParts")) {
+    // [year, month, day, hour, minute, second, millisecond, microsecond,
+    //  nanosecond, epoch milliseconds] of BigInt nanoseconds first plus
+    // Number nanoseconds second (less than a day).
+    split: [2]i64 = { 0, 0 };
+    if (!temporalEpoch(vm, first, &mut split) || second.tag != .Number || !f64IsFinite(second.number)) return .Ok(undefined());
+    offset := @cast<i64>(second.number);
+    secs := split[0] + offset / 1000000000;
+    nanos := split[1] + offset % 1000000000;
+    if (nanos < 0) { nanos = nanos + 1000000000; secs = secs - 1; }
+    if (nanos >= 1000000000) { nanos = nanos - 1000000000; secs = secs + 1; }
+    days := secs >= 0 ? secs / 86400 : (secs - 86399) / 86400;
+    daySeconds := secs - days * 86400;
+    civil: [3]i64 = { 0, 0, 0 };
+    calendars.civilFromDays(days, &mut civil);
+    parts: [10]i64 = { civil[0], civil[1], civil[2], daySeconds / 3600, daySeconds / 60 % 60, daySeconds % 60,
+      nanos / 1000000, nanos / 1000 % 1000, nanos % 1000, secs * 1000 + nanos / 1000000 };
+    out := try vm.make(.Array);
+    for (i: usize = 0; i < 10; i++) try vm.add(out, number(@cast<f64>(parts[i])));
+    return .Ok(out);
+  }
+  if (eq(op,"isoUntil")) {
+    // [years, months, weeks, days] from ISO epoch day first to second with
+    // largest unit third (calendar.vel's YEAR, MONTH, WEEK or DAY).
+    third := vm.arg(args,argc,3);
+    if (first.tag != .Number || second.tag != .Number || third.tag != .Number) return .Ok(undefined());
+    one := calendars.of(calendars.ISO, @cast<i64>(first.number));
+    two := calendars.of(calendars.ISO, @cast<i64>(second.number));
+    if (one.status != calendars.OK || two.status != calendars.OK) return .Ok(undefined());
+    p := calendars.until(calendars.ISO, one, two, @cast<i32>(third.number));
+    if (p.status != calendars.OK) return .Ok(undefined());
+    out := try vm.make(.Array);
+    try vm.add(out, number(@cast<f64>(p.years)));
+    try vm.add(out, number(@cast<f64>(p.months)));
+    try vm.add(out, number(@cast<f64>(p.weeks)));
+    try vm.add(out, number(@cast<f64>(p.days)));
+    return .Ok(out);
+  }
+  if (eq(op,"format")) {
+    // ISO 8601 text of year, month, day (first three, or undefined for a
+    // time only) and hour, minute, second, sub-second nanoseconds (next four,
+    // or undefined for a date only) at precision: -1 auto, -2 minute, 0..9.
+    out := ByteBuf.new(vm.a);
+    year := vm.arg(args,argc,1);
+    hour := vm.arg(args,argc,4);
+    if (year.tag == .Number) {
+      y := @cast<i64>(year.number);
+      if (y < 0 || y > 9999) {
+        try out.push(y < 0 ? 45 : 43);
+        try temporalDigits(&mut out, y < 0 ? -y : y, 6);
+      } else try temporalDigits(&mut out, y, 4);
+      try out.push(45);
+      try temporalDigits(&mut out, @cast<i64>(vm.arg(args,argc,2).number), 2);
+      try out.push(45);
+      try temporalDigits(&mut out, @cast<i64>(vm.arg(args,argc,3).number), 2);
+      if (hour.tag == .Number) try out.push(84);
+    }
+    if (hour.tag == .Number) {
+      precision := @cast<i64>(vm.arg(args,argc,8).number);
+      try temporalDigits(&mut out, @cast<i64>(hour.number), 2);
+      try out.push(58);
+      try temporalDigits(&mut out, @cast<i64>(vm.arg(args,argc,5).number), 2);
+      if (precision != -2) {
+        try out.push(58);
+        try temporalDigits(&mut out, @cast<i64>(vm.arg(args,argc,6).number), 2);
+        sub := @cast<i64>(vm.arg(args,argc,7).number);
+        digits: i64 = precision;
+        if (precision == -1) {
+          digits = 9;
+          rest := sub;
+          if (rest == 0) digits = 0;
+          else while (rest % 10 == 0) { rest = rest / 10; digits = digits - 1; }
+        }
+        if (digits > 0) {
+          try out.push(46);
+          scale: i64 = 100000000;
+          for (k: i64 = 0; k < digits; k++) {
+            try out.push(@cast<u8>(48 + sub / scale % 10));
+            scale = scale / 10;
+          }
+        }
+      }
+    }
+    return vm.string(out.asStr());
+  }
+  if (eq(op,"parseDateTime")) {
+    if (first.tag != .String) return .Ok(undefined());
+    copy := ByteBuf.new(vm.a);
+    try copy.pushStr(vm.asText(first));
+    text := copy.asStr();
+    r := temporalText.parseDateTime(text);
+    if (!r.ok) return .Ok(undefined());
+    out := try vm.make(.Array);
+    try vm.add(out, number(@cast<f64>(r.year)));
+    try vm.add(out, number(@cast<f64>(r.month)));
+    try vm.add(out, number(@cast<f64>(r.day)));
+    try vm.add(out, boolean(r.hasTime));
+    try vm.add(out, number(@cast<f64>(r.hour)));
+    try vm.add(out, number(@cast<f64>(r.minute)));
+    try vm.add(out, number(@cast<f64>(r.second)));
+    fraction := r.fractionLen == 0 ? undefined() : try vm.string(text[r.fractionStart..r.fractionStart + r.fractionLen]);
+    try vm.add(out, fraction);
+    offset := r.offsetLen == 0 ? undefined() : try vm.string(text[r.offsetStart..r.offsetStart + r.offsetLen]);
+    try vm.add(out, offset);
+    try vm.add(out, boolean(r.z));
+    zone := r.zoneLen == 0 ? undefined() : try vm.string(text[r.zoneStart..r.zoneStart + r.zoneLen]);
+    try vm.add(out, zone);
+    annotations := try vm.string(text[r.annotationStart..r.annotationStart + r.annotationLen]);
+    try vm.add(out, annotations);
+    return .Ok(out);
+  }
+  if (eq(op,"lower")) {
+    if (first.tag != .String) return .Ok(first);
+    text := vm.asText(first);
+    upper := false;
+    for (i: usize = 0; i < text.len; i++) if (text[i] >= 65 && text[i] <= 90) upper = true;
+    if (!upper) return .Ok(first);
+    out := ByteBuf.new(vm.a);
+    for (i: usize = 0; i < text.len; i++) try out.push(text[i] >= 65 && text[i] <= 90 ? text[i] + 32 : text[i]);
+    return vm.string(out.asStr());
   }
   if (eq(op,"zones")) {
     out := ByteBuf.new(vm.a);
@@ -16804,6 +17131,268 @@ fn temporalNative(vm: &mut VM, args: usize, argc: usize) -> Result<Value, AllocE
     return vm.bigIntWords(ns < 0, words);
   }
   return .Ok(undefined());
+}
+
+// Split BigInt nanoseconds into floor seconds and nanoseconds 0..1e9-1.
+// Only magnitudes below 2^96 are handled, which covers every Temporal value.
+// Native Temporal methods. Each id names one polyfill method that the
+// prelude replaced with a host function; temporalMethod returns .None to
+// run the polyfill's own function instead. Ids by type:
+//   100-199 PlainDate
+// Slot ids follow silkjs/temporal/polyfill/slots.mjs.
+const TSLOT_EPOCH: u32 = 1;
+const TSLOT_ISO_DATE: u32 = 2;
+const TSLOT_ISO_DATE_TIME: u32 = 3;
+const TSLOT_TIME: u32 = 4;
+const TSLOT_CALENDAR: u32 = 5;
+const TSLOT_DATE_BRAND: u32 = 6;
+
+// A native method that already read its first argument declines with
+// TEMPORAL_REPLACED and leaves a substitute value, such as a plain record of
+// the values it read, in vm.temporalArgument for the polyfill to use instead.
+fn temporalHost(vm: &mut VM, frame: &NativeFrame) -> Result<NativeResult, AllocError> {
+  vm.temporalArgument = item(.Hole, 0);
+  match try temporalMethod(vm, frame) {
+    .Some(v) => { return .Ok({ .value = v }); },
+    .None => {},
+  }
+  if (vm.fault != .None) return .Ok({ .value = undefined() });
+  original := vm.capture(frame.callee, 0);
+  args := Vec<Value>.new(vm.a);
+  for (i: usize = 0; i < frame.count; i++) try args.push(vm.nativeArgument(frame, i));
+  if (vm.temporalArgument.tag != .Hole) {
+    if (args.len() == 0) try args.push(vm.temporalArgument);
+    else args.asMutSlice()[0] = vm.temporalArgument;
+    vm.temporalArgument = item(.Hole, 0);
+  }
+  result := try vm.call(original, frame.receiver, args.asSlice());
+  return .Ok({ .value = result });
+}
+
+fn temporalTrunc(x: f64) -> f64 {
+  if (!(x > -9e18 && x < 9e18)) return x;
+  return @cast<f64>(@cast<i64>(x));
+}
+fn temporalAbs(x: f64) -> f64 { return x < 0.0 ? -x : x; }
+
+fn temporalAttach(vm: &mut VM, object: Value) -> Result<bool, AllocError> {
+  record := try vm.make(.Array);
+  try vm.add(record, number(0.0));
+  for (i: usize = 1; i < TEMPORAL_SLOTS; i++) try vm.add(record, undefined());
+  obj := &mut vm.objects.asMutSlice()[object.id];
+  obj.kind = TEMPORAL_KIND;
+  obj.uncloneable = true;
+  obj.classBody = link(record);
+  return .Ok(true);
+}
+
+fn temporalPut(vm: &mut VM, object: Value, id: u32, value: Value) {
+  record := vm.objects.asSlice()[object.id].classBody.value();
+  values := vm.listMut(record.id).asMutSlice();
+  values[@cast<usize>(id)] = value;
+  values[0] = number(@cast<f64>(@cast<u32>(values[0].number) | (1u32 << id)));
+}
+
+// A new PlainDate with prototype proto (%Temporal.PlainDate.prototype%).
+fn temporalNewDate(vm: &mut VM, proto: Value, y: i64, m: i64, d: i64, calendar: Value) -> Result<Value, AllocError> {
+  result := try vm.object(0);
+  _ := try vm.setPrototype(result, proto, false);
+  try temporalAttach(vm, result);
+  iso := try vm.object(3);
+  try vm.setField(iso, "year", number(@cast<f64>(y)));
+  try vm.setField(iso, "month", number(@cast<f64>(m)));
+  try vm.setField(iso, "day", number(@cast<f64>(d)));
+  temporalPut(vm, result, TSLOT_ISO_DATE, iso);
+  temporalPut(vm, result, TSLOT_CALENDAR, calendar);
+  temporalPut(vm, result, TSLOT_DATE_BRAND, boolean(true));
+  return .Ok(result);
+}
+
+// Duration fields of value in slot order (years ... nanoseconds). Returns
+// 0 when value is a Temporal.Duration, 1 when a property bag was read into
+// out (vm.temporalArgument then holds a plain record of what was read),
+// 2 when value is something else and was not touched.
+const DURATION_KEYS: [10]str = { "days", "hours", "microseconds", "milliseconds", "minutes", "months", "nanoseconds", "seconds", "weeks", "years" };
+const DURATION_SLOT_OF_KEY: [10]usize = { 3, 4, 8, 7, 5, 1, 9, 6, 2, 0 };
+fn temporalDurationFields(vm: &mut VM, value: Value, out: &mut [10]f64) -> Result<i32, AllocError> {
+  if (temporalHas(vm, value, 1u32 << 10)) {
+    for (i: usize = 0; i < 10; i++) out[i] = temporalGet(vm, value, @cast<u32>(10 + i)).number;
+    return .Ok(0);
+  }
+  if (value.tag != .Object) return .Ok(2);
+  clean := true;
+  any := false;
+  present: [10]bool = {};
+  read: [10]f64 = {};
+  for (i: usize = 0; i < 10; i++) out[i] = 0.0;
+  for (k: usize = 0; k < 10; k++) {
+    key := try vm.string(DURATION_KEYS[k]);
+    v := try vm.getProperty(value, key, value);
+    if (vm.fault != .None) return .Ok(1);
+    if (v.tag == .Undefined) continue;
+    any = true;
+    if (v.tag != .Number) {
+      v = try vm.coerce(v, .Number);
+      if (vm.fault != .None) return .Ok(1);
+    }
+    present[k] = true;
+    read[k] = v.number;
+    n := v.number;
+    if (!f64IsFinite(n) || n != temporalTrunc(n) || n >= 2147483648.0 || n <= -2147483648.0) clean = false;
+    out[DURATION_SLOT_OF_KEY[k]] = n + 0.0;
+  }
+  // Mixed signs and every unusual value are left to the polyfill.
+  sign: f64 = 0.0;
+  for (i: usize = 0; i < 10; i++) {
+    if (out[i] == 0.0) continue;
+    s := out[i] < 0.0 ? -1.0 : 1.0;
+    if (sign != 0.0 && s != sign) clean = false;
+    sign = s;
+  }
+  if (any && clean) return .Ok(0);
+  // Hand the values read so far to the polyfill as a plain record. No
+  // script runs between here and the fallback call, so nothing can see it.
+  record := try vm.object(10);
+  for (k: usize = 0; k < 10; k++) if (present[k]) try vm.setField(record, DURATION_KEYS[k], number(read[k]));
+  vm.temporalArgument = record;
+  return .Ok(1);
+}
+
+// Whether object is a Temporal object with every slot in mask.
+fn temporalHas(vm: &VM, object: Value, mask: u32) -> bool {
+  if (object.tag != .Object) return false;
+  obj := &vm.objects.asSlice()[object.id];
+  if (obj.kind != TEMPORAL_KIND) return false;
+  present := @cast<u32>(vm.list(obj.classBody.value().id).asSlice()[0].number);
+  return (present & mask) == mask;
+}
+
+fn temporalGet(vm: &VM, object: Value, id: u32) -> Value {
+  return vm.list(vm.objects.asSlice()[object.id].classBody.value().id).asSlice()[@cast<usize>(id)];
+}
+
+fn temporalInt(vm: &VM, record: Value, key: str) -> i64 {
+  v := vm.getField(record, key);
+  return v.tag == .Number ? @cast<i64>(v.number) : 0;
+}
+
+fn temporalMethod(vm: &mut VM, frame: &NativeFrame) -> Result<Option<Value>, AllocError> {
+  id := frame.magic;
+  if (id >= 100 && id < 200) return temporalPlainDate(vm, frame, id);
+  return .Ok(.None);
+}
+
+// PlainDate: 100 year, 101 month, 102 day, 103 calendarId, 104 toString,
+// 105 toJSON, 106 add, 107 subtract, 108 equals. Only the ISO 8601 calendar is native so far.
+fn temporalPlainDate(vm: &mut VM, frame: &NativeFrame, id: i32) -> Result<Option<Value>, AllocError> {
+  receiver := frame.receiver;
+  if (!temporalHas(vm, receiver, (1u32 << TSLOT_DATE_BRAND) | (1u32 << TSLOT_ISO_DATE))) return .Ok(.None);
+  calendar := temporalGet(vm, receiver, TSLOT_CALENDAR);
+  if (id == 103) return .Ok(.Some(calendar));
+  if (calendar.tag != .String || !eq(vm.asText(calendar), "iso8601")) return .Ok(.None);
+  iso := temporalGet(vm, receiver, TSLOT_ISO_DATE);
+  if (id == 100) return .Ok(.Some(vm.getField(iso, "year")));
+  if (id == 101) return .Ok(.Some(vm.getField(iso, "month")));
+  if (id == 102) return .Ok(.Some(vm.getField(iso, "day")));
+  if (id == 106 || id == 107) {
+    // add, subtract with the default options.
+    if (vm.nativeArgument(frame, 1).tag != .Undefined) return .Ok(.None);
+    fields: [10]f64 = {};
+    durationLike := vm.nativeArgument(frame, 0);
+    status := try temporalDurationFields(vm, durationLike, &mut fields);
+    if (status != 0 || vm.fault != .None) return .Ok(.None);
+    sign := id == 107 ? -1.0 : 1.0;
+    // Time units count as whole days of 24 hours.
+    seconds := fields[4] * 3600.0 + fields[5] * 60.0 + fields[6] + temporalTrunc(fields[7] / 1e3) + temporalTrunc(fields[8] / 1e6) + temporalTrunc(fields[9] / 1e9);
+    sub := (fields[7] - temporalTrunc(fields[7] / 1e3) * 1e3) * 1e6 + (fields[8] - temporalTrunc(fields[8] / 1e6) * 1e6) * 1e3 + (fields[9] - temporalTrunc(fields[9] / 1e9) * 1e9);
+    seconds = seconds + temporalTrunc(sub / 1e9);
+    days := fields[3] + fields[2] * 7.0 + temporalTrunc(seconds / 86400.0);
+    if (!(temporalAbs(days) < 1e15)) return .Ok(.None);
+    start := calendars.of(calendars.ISO, calendars.daysFromCivil(temporalInt(vm, iso, "year"), temporalInt(vm, iso, "month"), temporalInt(vm, iso, "day")));
+    if (start.status != calendars.OK) return .Ok(.None);
+    moved := calendars.add(calendars.ISO, start, @cast<i64>(sign * fields[0]), @cast<i64>(sign * fields[1]), @cast<i64>(sign * days), true);
+    if (moved.status != calendars.OK || moved.epochDay < -100000001 || moved.epochDay > 100000000) return .Ok(.None);
+    proto := vm.capture(frame.callee, 1);
+    result := try temporalNewDate(vm, proto, moved.year, moved.month, moved.day, calendar);
+    return .Ok(.Some(result));
+  }
+  if (id == 108) {
+    // equals with another PlainDate.
+    other := vm.nativeArgument(frame, 0);
+    if (!temporalHas(vm, other, (1u32 << TSLOT_DATE_BRAND) | (1u32 << TSLOT_ISO_DATE))) return .Ok(.None);
+    otherCalendar := temporalGet(vm, other, TSLOT_CALENDAR);
+    otherIso := temporalGet(vm, other, TSLOT_ISO_DATE);
+    same := temporalInt(vm, iso, "year") == temporalInt(vm, otherIso, "year") &&
+      temporalInt(vm, iso, "month") == temporalInt(vm, otherIso, "month") &&
+      temporalInt(vm, iso, "day") == temporalInt(vm, otherIso, "day") &&
+      otherCalendar.tag == .String && eq(vm.asText(otherCalendar), "iso8601");
+    return .Ok(.Some(boolean(same)));
+  }
+  if (id == 104 || id == 105) {
+    if (id == 104 && vm.nativeArgument(frame, 0).tag != .Undefined) return .Ok(.None);
+    out := ByteBuf.new(vm.a);
+    try temporalDate(&mut out, temporalInt(vm, iso, "year"), temporalInt(vm, iso, "month"), temporalInt(vm, iso, "day"));
+    return .Ok(.Some(try vm.string(out.asStr())));
+  }
+  return .Ok(.None);
+}
+
+fn temporalDate(out: &mut ByteBuf, y: i64, m: i64, d: i64) -> Result<bool, AllocError> {
+  if (y < 0 || y > 9999) {
+    try out.push(y < 0 ? 45 : 43);
+    try temporalDigits(out, y < 0 ? -y : y, 6);
+  } else try temporalDigits(out, y, 4);
+  try out.push(45);
+  try temporalDigits(out, m, 2);
+  try out.push(45);
+  try temporalDigits(out, d, 2);
+  return .Ok(true);
+}
+
+// Slot id of a Temporal object, or undefined when absent or not Temporal.
+fn temporalSlot(vm: &VM, object: Value, id: Value) -> Value {
+  if (object.tag != .Object || id.tag != .Number) return undefined();
+  obj := &vm.objects.asSlice()[object.id];
+  if (obj.kind != TEMPORAL_KIND) return undefined();
+  n := @cast<usize>(id.number);
+  if (n == 0 || n >= TEMPORAL_SLOTS) return undefined();
+  return vm.list(obj.classBody.value().id).asSlice()[n];
+}
+
+fn temporalEpoch(vm: &VM, v: Value, out: &mut [2]i64) -> bool {
+  if (v.tag != .BigInt) return false;
+  n := integers.count(&vm.program.strings, v);
+  if (n > 3) return false;
+  rem: u64 = 0;
+  q: [3]u64 = { 0, 0, 0 };
+  for (k: usize = 0; k < 3; k++) {
+    i := 2 - k;
+    cur := (rem << 32) | @cast<u64>(integers.limb(&vm.program.strings, v, i));
+    q[i] = cur / 1000000000u64;
+    rem = cur % 1000000000u64;
+  }
+  if (q[2] != 0 || q[1] >= 0x7fffffffu64) return false;
+  quotient := @cast<i64>(q[0] | (q[1] << 32));
+  remainder := @cast<i64>(rem);
+  if (v.number < 0) {
+    quotient = -quotient;
+    remainder = -remainder;
+    if (remainder < 0) { remainder = remainder + 1000000000; quotient = quotient - 1; }
+  }
+  out[0] = quotient;
+  out[1] = remainder;
+  return true;
+}
+
+fn temporalDigits(out: &mut ByteBuf, n: i64, width: i64) -> Result<bool, AllocError> {
+  scale: i64 = 1;
+  count: i64 = 1;
+  while (count < width || n / scale >= 10) { scale = scale * 10; count = count + 1; }
+  while (scale > 0) {
+    try out.push(@cast<u8>(48 + n / scale % 10));
+    scale = scale / 10;
+  }
+  return .Ok(true);
 }
 
 fn calendarInteger(v: Value) -> i64 {

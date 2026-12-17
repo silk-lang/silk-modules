@@ -95,26 +95,22 @@ signal and `--watch-preserve-output` retains the previous terminal output.
 
 ## Package commands
 
-The CLI integrates [silkjs_pm](../silkjs_pm/). From a directory with a package.json, these commands install project dependencies or work with the shared workspace. The examples below assume the workspace contains a package named `app`.
+The CLI integrates [silkjs_pm](../silkjs_pm/), the Vel translation of the Silk package manager. From a directory with a package.json, these commands install dependencies, change them, and run scripts and commands. The examples below assume a workspace with a package named `app`.
 
 ```sh
 "$exe" install
-"$exe" ci --offline
+"$exe" ci
 "$exe" install --filter app...
 "$exe" add --filter app left-pad@1.3.0
 "$exe" update left-pad
 "$exe" remove --filter app left-pad
-"$exe" run --filter app build -- 'two words'
+"$exe" run --filter app build 'two words'
 "$exe" run -r test
 "$exe" exec --filter app sh -c 'echo "$npm_package_name"'
+"$exe" dlx cowsay hello
 ```
 
-- `install` or `i` reuses a matching sjs.lock, keeping compatible pins during re-resolution. `ci` or `install --frozen-lockfile` requires a matching lockfile. With `--offline`, metadata and verified archives must already be cached. A current lockfile skips metadata requests. Set `SILKJS_STORE` to override `$HOME/.silkjs/store`. The user, workspace root and current directory .npmrc files supply HTTPS registry, offline and save-exact settings, in increasing precedence.
-- `add` accepts package names and explicit ranges. A bare name saves a caret range from latest. Use `-E` for the exact release, `-D` for development, `-O` for optional or `-P` for production. `remove` also accepts the aliases `rm`, `un` and `uninstall`. `update`, `up` and `upgrade` refresh all pins or just the named packages.
-- The CLI discovers the enclosing workspace from package.json and uses its root lockfile. `-w` selects the root for edits and scripts. `--filter name` or `-F name` selects a member. Repeat filters for an install. Append `...` to include workspace dependencies. Unselected workspace links survive filtered installs.
-- `dlx [--offline] package[@range] [args...]` installs into the store and runs the selected binary in the calling directory. An exact version reuses its lock. Tags and ranges are resolved again. Only use packages you trust.
-- `run` or `run-script` lists project scripts or executes one with its pre/post hooks. `-r` runs the named scripts of workspace members in dependency order, excluding the root. `exec` invokes a command directly. Both propagate the child status. Local and root node_modules/.bin precede PATH. The CLI provides a temporary fallback for `node` when it is absent from PATH.
-- Only use trusted scripts and project directories. `run` and `exec` launch processes with the caller's OS permissions. Install commands run project lifecycle scripts and dependency scripts explicitly approved in the root manifest’s `allowBuilds`. Use `--ignore-scripts` to skip both. The installer refuses unmanaged node_modules directories. It replaces managed trees, so edits inside them can be lost. See [installation limits](../silkjs_pm/README.md#installing-on-posix).
+[The package manager README](../silkjs_pm/README.md) describes the commands, the store, `sjs.lock`, workspaces, catalogs, peer contexts and `allowBuilds`. Only use trusted scripts and project directories: `run`, `exec` and `dlx` launch processes with the caller's OS permissions, and installs run the lifecycle scripts of the project and of the dependencies that `allowBuilds` names.
 
 ## Embedding
 
@@ -317,11 +313,10 @@ Set `VEL` to an absolute compiler path or use a `vel` on PATH. The CLI script bu
 
 ```sh
 bash cli_tests.sh
-bash pm_tests.sh
 (cd example && vel run --backend=direct && vel run --backend=llvm)
 ```
 
-[pm_tests.sh](pm_tests.sh) takes an optional absolute path to the executable. It uses Python 3 to generate a temporary offline cache and trusted package fixtures adapted from [package-manager-smoke.cjs](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/package-manager-smoke.cjs). It checks exact manifest edits, lockfile reuse without metadata, stale and missing lock failures, failed adds, isolated dependency loading, nested workspaces, filtered installs, script ordering, node fallback and child exit status. It never requests a registry.
+The package manager has its own tests and a side-by-side harness against the Silk original. See [silkjs_pm](../silkjs_pm/README.md#tests).
 
 For an optional differential run with the pinned checkout and Node installed, use the following command. The script executes the trusted files in [the engine fixture list](../silkjs/runtime-fixtures.txt) and [the host fixture list](host-fixtures.txt). The lists contain 252 scripts. The longest number conversion workload uses an explicit budget of 100 million VM instructions. The embedded runtime and CLI smoke checks passed on both backends at `-O0` and `-O3`.
 

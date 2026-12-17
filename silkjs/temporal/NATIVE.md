@@ -1,0 +1,67 @@
+# Native Temporal methods
+
+Temporal starts as the bundled TC39 polyfill (`polyfill/`). Its methods are
+being replaced one by one with engine functions written in Vel. The polyfill
+stays as the fallback, so Test262 must pass at every step.
+
+## How it fits together
+
+- **Slots.** Every Temporal object is a VM object of kind `TEMPORAL_KIND`.
+  Its internal slots live in a hidden array linked from `classBody`. Element 0
+  is a bitmask of the slots that are present, and element n holds slot n. The
+  ids are in `polyfill/slots.mjs` and are mirrored by the `TSLOT_*` constants
+  in `runtime.vel`. The polyfill's `CreateSlots`, `HasSlot`, `GetSlot` and
+  `SetSlot` call the engine. Native code uses `temporalHas`, `temporalGet`,
+  `temporalPut` and `temporalAttach`.
+- **Methods.** `installNative(target, { name: id, ... }, prototype)` in
+  `native.mjs` replaces methods and getters with host functions. Each host
+  function keeps the polyfill function as capture 0 and `prototype` as
+  capture 1. The prototype is the intrinsic prototype the method creates
+  objects with, such as `%Temporal.PlainDate.prototype%`. The function name,
+  length and property attributes are copied from the polyfill.
+- **Dispatch.** `temporalHost` calls `temporalMethod`, which dispatches on
+  the method id. If a handler returns `.None`, the polyfill function runs
+  with the same receiver and arguments. A handler that has already read a
+  property bag from the first argument must not let the polyfill read it
+  again. It stores a plain record of the values it read in
+  `vm.temporalArgument` before returning `.None` (see
+  `temporalDurationFields`).
+
+## Rules for a native handler
+
+1. Decline (return `.None`) before doing anything observable whenever the
+   case is not handled natively: another calendar, options other than
+   `undefined`, a receiver without the expected slots, and so on.
+2. After an observable step (a property read, `ToNumber` or `ToString` on
+   user values), either finish natively or decline through
+   `vm.temporalArgument`. Never repeat an observable step.
+3. Create results with the captured intrinsic prototype, never with the
+   receiver's prototype.
+4. Keep exact spec arithmetic. Use `calendar.vel`, `time_zone.vel` and the
+   helpers beside `temporalNative`.
+
+## Id ranges
+
+| Ids | Type | Thread |
+|---|---|---|
+| 100-199 | PlainDate | foundation (template) |
+| 200-299 | PlainTime | A |
+| 300-399 | PlainDateTime | A |
+| 400-499 | PlainYearMonth | A |
+| 500-599 | PlainMonthDay | A |
+| 600-699 | Instant | B |
+| 700-799 | ZonedDateTime | B |
+| 800-899 | Now | B |
+| 900-999 | Duration | C |
+
+Add each type's handler as its own function, like `temporalPlainDate`, and add
+one line for its range in `temporalMethod`. That keeps merges between threads
+small.
+
+## Checks
+
+- `python3 builtins.py RUNNER --test262 T --quickjs Q --only Temporal intl402/Temporal --jobs 3`
+  in `silkjs_test262` must report 0 failures.
+- Compare outputs with the original engine
+  (`silkjs-engine --experimental`, built from `modules/silkjs/modules/engine`).
+- Measure in the runtime CLI at `-O3` against the original engine.

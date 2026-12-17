@@ -1,0 +1,428 @@
+// Port of src/pkg/semver.silk.
+//
+// Versions and version ranges with the rules of node-semver, the scheme npm
+// packages use.
+//
+// A `Version` is `major.minor.patch` with an optional prerelease, and it
+// borrows the prerelease text from the bytes it was parsed from. A `Range` is
+// one or more comparator sets joined by `||`; a version satisfies the range
+// when it satisfies every comparator of one set. Carets, tildes, x-ranges,
+// hyphen ranges and partial versions are rewritten to plain comparators when
+// the range is parsed, so matching a version does no parsing.
+//
+// Nothing here knows about a registry or a manifest: a package manager for
+// another ecosystem can use the same types with its own range syntax.
+import pkg.fail { Fail, ok }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+/// A parsed version. `pre` is the prerelease text without its leading `-`, or empty.
+pub struct Version<'a> {
+  pub major: u64,
+  pub minor: u64,
+  pub patch: u64,
+  pub pre: str<'a>,
+}
+
+/// How a comparator relates a candidate version to its own version.
+pub enum Op {
+  Less,
+  LessOrEqual,
+  Greater,
+  GreaterOrEqual,
+  Equal,
+}
+
+/// One comparator of a range. `last` marks the final comparator of its `||` alternative.
+pub struct Comparator<'a> {
+  pub op: Op,
+  pub version: Version<'a>,
+  pub last: bool,
+}
+
+/// A parsed range: its comparators in order, each `||` alternative ending at a `last` one.
+pub owned struct Range<'a> {
+  comparators: Vec<Comparator<'a>>,
+}
+
+struct Number {
+  valid: bool,
+  value: u64,
+  next: usize,
+}
+
+// A version with fields that may be missing or wildcards, as ranges write them.
+struct Partial<'a> {
+  valid: bool,
+  parts: usize,
+  major: u64,
+  minor: u64,
+  patch: u64,
+  pre: str<'a>,
+  next: usize,
+}
+
+fn digit(byte: u8) -> bool { return byte >= 48 && byte <= 57; }
+
+fn space(byte: u8) -> bool { return byte == 32 || byte == 9 || byte == 10 || byte == 13; }
+
+fn identifierByte(byte: u8) -> bool {
+  return digit(byte) || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 45;
+}
+
+fn wildcard(byte: u8) -> bool { return byte == 120 || byte == 88 || byte == 42; }
+
+fn number(bytes: str, at: usize) -> Number {
+  index := at;
+  value: u64 = 0;
+  invalid: Number = { false, 0, 0 };
+  while (index < bytes.len && digit(bytes[index])) {
+    // Stop before the value leaves the range JavaScript holds exactly, as node-semver does.
+    if (value > 900719925474099) { invalid.next = index; return invalid; }
+    value = value * 10 + @cast<u64>(bytes[index] - 48);
+    index++;
+  }
+  invalid.next = index;
+  if (index == at) return invalid;
+  if (index - at > 1 && bytes[at] == 48) return invalid;
+  found: Number = { true, value, index };
+  return found;
+}
+
+// The end of the prerelease or build text that starts at `at`: dot-separated, non-empty identifiers.
+fn identifiersEnd(bytes: str, at: usize) -> usize {
+  index := at;
+  fieldStart := at;
+  while (index < bytes.len) {
+    byte := bytes[index];
+    if (byte == 46) {
+      if (index == fieldStart) return at;
+      fieldStart = index + 1;
+    } else if (!identifierByte(byte)) {
+      break;
+    }
+    index++;
+  }
+  if (index == fieldStart) return at;
+  return index;
+}
+
+fn trimStart(bytes: str, at: usize) -> usize {
+  index := at;
+  while (index < bytes.len && space(bytes[index])) index++;
+  return index;
+}
+
+fn numeric(field: str) -> bool {
+  for (index: usize = 0; index < field.len; index++) if (!digit(field[index])) return false;
+  return field.len > 0;
+}
+
+fn compareNumbers(left: u64, right: u64) -> i32 {
+  if (left < right) return -1;
+  if (left > right) return 1;
+  return 0;
+}
+
+fn compareFields(left: str, right: str) -> i32 {
+  leftNumeric := numeric(left);
+  rightNumeric := numeric(right);
+  if (leftNumeric && rightNumeric) {
+    if (left.len != right.len) return compareNumbers(@cast<u64>(left.len), @cast<u64>(right.len));
+  } else if (leftNumeric) {
+    return -1;
+  } else if (rightNumeric) {
+    return 1;
+  }
+  for (index: usize = 0; index < left.len && index < right.len; index++) {
+    if (left[index] != right[index]) return compareNumbers(@cast<u64>(left[index]), @cast<u64>(right[index]));
+  }
+  return compareNumbers(@cast<u64>(left.len), @cast<u64>(right.len));
+}
+
+fn fieldEnd(bytes: str, at: usize) -> usize {
+  index := at;
+  while (index < bytes.len && bytes[index] != 46) index++;
+  return index;
+}
+
+// Orders two prerelease texts. No prerelease is greater than any prerelease.
+fn comparePre(left: str, right: str) -> i32 {
+  if (left.len == 0 && right.len == 0) return 0;
+  if (left.len == 0) return 1;
+  if (right.len == 0) return -1;
+  leftAt: usize = 0;
+  rightAt: usize = 0;
+  while (true) {
+    if (leftAt >= left.len && rightAt >= right.len) return 0;
+    if (leftAt >= left.len) return -1;
+    if (rightAt >= right.len) return 1;
+    leftEnd := fieldEnd(left, leftAt);
+    rightEnd := fieldEnd(right, rightAt);
+    order := compareFields(left[leftAt..leftEnd], right[rightAt..rightEnd]);
+    if (order != 0) return order;
+    leftAt = leftEnd + 1;
+    rightAt = rightEnd + 1;
+  }
+  return 0;
+}
+
+fn bytes2(bytes: str, at: usize, first: u8, second: u8) -> bool {
+  return at + 1 < bytes.len && bytes[at] == first && bytes[at + 1] == second;
+}
+
+// Reads `X[.Y[.Z]][-pre][+build]` at `at`. A wildcard field ends the numeric parts.
+fn readPartial<'a>(bytes: str<'a>, at: usize) -> Partial<'a> {
+  partial: Partial<'a> = { false, 0, 0, 0, 0, "", at };
+  index := at;
+  field: usize = 0;
+  wild := false;
+  while (field < 3) {
+    if (index < bytes.len && wildcard(bytes[index])) {
+      wild = true;
+      index++;
+    } else {
+      parsed := number(bytes, index);
+      if (!parsed.valid) return partial;
+      if (!wild) {
+        if (field == 0) partial.major = parsed.value;
+        else if (field == 1) partial.minor = parsed.value;
+        else partial.patch = parsed.value;
+        partial.parts = field + 1;
+      }
+      index = parsed.next;
+    }
+    field++;
+    if (index < bytes.len && bytes[index] == 46 && field < 3) index++;
+    else break;
+  }
+  if (index < bytes.len && bytes[index] == 45) {
+    end := identifiersEnd(bytes, index + 1);
+    if (end == index + 1) return partial;
+    if (partial.parts == 3) partial.pre = bytes[index + 1..end];
+    index = end;
+  }
+  if (index < bytes.len && bytes[index] == 43) {
+    end := identifiersEnd(bytes, index + 1);
+    if (end == index + 1) return partial;
+    index = end;
+  }
+  partial.valid = true;
+  partial.next = index;
+  return partial;
+}
+
+impl<'a> Version<'a> {
+  /// A version with no prerelease.
+  pub fn make(major: u64, minor: u64, patch: u64) -> Version<'a> {
+    version: Version<'a> = { major, minor, patch, "" };
+    return version;
+  }
+
+  /// Parses a complete version such as `1.2.3`, `v1.2.3-beta.1` or `1.2.3+build`. Surrounding
+  /// spaces and one leading `v` or `=` are ignored. Returns none for anything else.
+  pub fn parse(text: str<'a>) -> Option<Version<'a>> {
+    at := trimStart(text, 0);
+    if (at < text.len && (text[at] == 118 || text[at] == 86 || text[at] == 61)) at++;
+    partial := readPartial(text, at);
+    if (!partial.valid || partial.parts != 3) return .None;
+    if (trimStart(text, partial.next) != text.len) return .None;
+    version: Version<'a> = { partial.major, partial.minor, partial.patch, partial.pre };
+    return .Some(version);
+  }
+
+  /// Orders two versions: negative when `self` is lower, zero when equal, positive when higher.
+  /// Build metadata never takes part.
+  pub fn compare(self: &Self, other: &Version) -> i32 {
+    if (self.major != other.major) return compareNumbers(self.major, other.major);
+    if (self.minor != other.minor) return compareNumbers(self.minor, other.minor);
+    if (self.patch != other.patch) return compareNumbers(self.patch, other.patch);
+    return comparePre(self.pre, other.pre);
+  }
+
+  /// Whether the version has a prerelease.
+  pub fn isPrerelease(self: &Self) -> bool { return self.pre.len > 0; }
+}
+
+fn lowest<'a>(major: u64, minor: u64, patch: u64) -> Version<'a> {
+  version: Version<'a> = { major, minor, patch, "0" };
+  return version;
+}
+
+fn passes(op: Op, order: i32) -> bool {
+  return match op {
+    .Less => order < 0,
+    .LessOrEqual => order <= 0,
+    .Greater => order > 0,
+    .GreaterOrEqual => order >= 0,
+    .Equal => order == 0,
+  };
+}
+
+fn push<'a>(a: AllocRef, list: &mut Vec<Comparator<'a>>, op: Op, version: Version<'a>) -> Result<bool, Fail> {
+  comparator: Comparator<'a> = { op, version, false };
+  try ok(a, list.push(comparator));
+  return .Ok(true);
+}
+
+// The exclusive upper bound of the versions that share the given leading fields of `partial`.
+fn ceiling<'a>(partial: &Partial<'a>, fields: usize) -> Version<'a> {
+  if (fields == 1) return lowest(partial.major + 1, 0, 0);
+  if (fields == 2) return lowest(partial.major, partial.minor + 1, 0);
+  return lowest(partial.major, partial.minor, partial.patch + 1);
+}
+
+fn floor<'a>(partial: &Partial<'a>) -> Version<'a> {
+  version: Version<'a> = { partial.major, partial.minor, partial.patch, partial.pre };
+  return version;
+}
+
+// Appends the comparators one written comparator stands for. `kind` is the operator as written:
+// 0 none or `=`, 1 `<`, 2 `<=`, 3 `>`, 4 `>=`, 5 `^`, 6 `~`.
+fn expand<'a>(a: AllocRef, list: &mut Vec<Comparator<'a>>, kind: u8, partial: &Partial<'a>) -> Result<bool, Fail> {
+  parts := partial.parts;
+  if (parts == 0) {
+    // `*`, `>=*` and `<=*` match everything; `<*` and `>*` match nothing.
+    if (kind == 1 || kind == 3) return push(a, list, Op.Less, lowest(0, 0, 0));
+    return push(a, list, Op.GreaterOrEqual, Version.make(0, 0, 0));
+  }
+  if (kind == 5) {
+    try push(a, list, Op.GreaterOrEqual, floor(partial));
+    fields: usize = 1;
+    if (partial.major == 0 && parts >= 2) {
+      fields = 2;
+      if (partial.minor == 0 && parts == 3) fields = 3;
+    }
+    return push(a, list, Op.Less, ceiling(partial, fields));
+  }
+  if (kind == 6) {
+    try push(a, list, Op.GreaterOrEqual, floor(partial));
+    fields: usize = 2;
+    if (parts == 1) fields = 1;
+    return push(a, list, Op.Less, ceiling(partial, fields));
+  }
+  if (parts == 3) {
+    op := Op.Equal;
+    if (kind == 1) op = Op.Less;
+    else if (kind == 2) op = Op.LessOrEqual;
+    else if (kind == 3) op = Op.Greater;
+    else if (kind == 4) op = Op.GreaterOrEqual;
+    return push(a, list, op, floor(partial));
+  }
+  if (kind == 0) {
+    try push(a, list, Op.GreaterOrEqual, floor(partial));
+    return push(a, list, Op.Less, ceiling(partial, parts));
+  }
+  if (kind == 1) {
+    version: Version<'a> = { partial.major, partial.minor, 0, "0" };
+    return push(a, list, Op.Less, version);
+  }
+  if (kind == 2) return push(a, list, Op.Less, ceiling(partial, parts));
+  if (kind == 3) {
+    bound := ceiling(partial, parts);
+    version: Version<'a> = { bound.major, bound.minor, 0, "" };
+    return push(a, list, Op.GreaterOrEqual, version);
+  }
+  return push(a, list, Op.GreaterOrEqual, floor(partial));
+}
+
+// Whether ` - ` follows at `at`: the separator of a hyphen range.
+fn hyphenAt(bytes: str, at: usize) -> usize {
+  start := trimStart(bytes, at);
+  if (start == at || start >= bytes.len || bytes[start] != 45) return at;
+  after := trimStart(bytes, start + 1);
+  if (after == start + 1) return at;
+  return after;
+}
+
+impl<'a> Range<'a> {
+  /// Parses a range such as `^1.2.3`, `>=1.0.0 <2`, `1.x || 2.x` or `1.2.3 - 2`. Returns none
+  /// when the text is not a range, for example a dist-tag or a URL.
+  pub fn parse(a: AllocRef, text: str<'a>) -> Result<Option<Range<'a>>, Fail> {
+    list := Vec<Comparator<'a>>.new(a);
+    at: usize = 0;
+    while (true) {
+      setStart := list.len();
+      at = trimStart(text, at);
+      // One `||` alternative: comparators up to `||` or the end.
+      while (at < text.len && !bytes2(text, at, 124, 124)) {
+        kind: u8 = 0;
+        first := text[at];
+        if (first == 94) {
+          kind = 5;
+          at++;
+        } else if (first == 126) {
+          kind = 6;
+          at++;
+          if (at < text.len && text[at] == 62) at++;
+        } else if (first == 60) {
+          kind = 1;
+          at++;
+          if (at < text.len && text[at] == 61) { kind = 2; at++; }
+        } else if (first == 62) {
+          kind = 3;
+          at++;
+          if (at < text.len && text[at] == 61) { kind = 4; at++; }
+        } else if (first == 61) {
+          at++;
+        }
+        at = trimStart(text, at);
+        if (at < text.len && (text[at] == 118 || text[at] == 86)) at++;
+        partial := readPartial(text, at);
+        if (!partial.valid) return .Ok(.None);
+        at = partial.next;
+        upperAt := hyphenAt(text, at);
+        if (upperAt != at && kind == 0) {
+          upperStart := upperAt;
+          if (upperStart < text.len && (text[upperStart] == 118 || text[upperStart] == 86)) upperStart++;
+          upper := readPartial(text, upperStart);
+          if (!upper.valid) return .Ok(.None);
+          at = upper.next;
+          if (partial.parts > 0) try push(a, &mut list, Op.GreaterOrEqual, floor(&partial));
+          if (upper.parts == 3) try push(a, &mut list, Op.LessOrEqual, floor(&upper));
+          else if (upper.parts > 0) try push(a, &mut list, Op.Less, ceiling(&upper, upper.parts));
+          if (partial.parts == 0 && upper.parts == 0) try push(a, &mut list, Op.GreaterOrEqual, Version.make(0, 0, 0));
+        } else {
+          try expand(a, &mut list, kind, &partial);
+        }
+        if (at < text.len && !space(text[at]) && !bytes2(text, at, 124, 124)) return .Ok(.None);
+        at = trimStart(text, at);
+      }
+      if (list.len() == setStart) {
+        // An empty alternative is `*`.
+        try push(a, &mut list, Op.GreaterOrEqual, Version.make(0, 0, 0));
+      }
+      lastIndex := list.len() - 1;
+      list.asMutSlice()[lastIndex].last = true;
+      if (at >= text.len) break;
+      at += 2;
+    }
+    range: Range<'a> = { list };
+    return .Ok(.Some(range));
+  }
+
+  /// The comparators of the range, in order.
+  pub fn all(self: &Self) -> &[Comparator<'a>] { return self.comparators.asSlice(); }
+
+  /// Whether `version` satisfies the range. A prerelease version satisfies an alternative only
+  /// when one of its comparators has a prerelease on the same `major.minor.patch`, unless
+  /// `includePrerelease` is set.
+  pub fn satisfies(self: &Self, version: &Version, includePrerelease: bool) -> bool {
+    all := self.comparators.asSlice();
+    good := true;
+    allowed := includePrerelease || version.pre.len == 0;
+    for (index: usize = 0; index < all.len; index++) {
+      comparator := all[index];
+      if (good && !passes(comparator.op, version.compare(&comparator.version))) good = false;
+      if (comparator.version.pre.len > 0 && comparator.version.major == version.major &&
+        comparator.version.minor == version.minor && comparator.version.patch == version.patch) allowed = true;
+      if (comparator.last) {
+        if (good && allowed) return true;
+        good = true;
+        allowed = includePrerelease || version.pre.len == 0;
+      }
+    }
+    return false;
+  }
+}
+

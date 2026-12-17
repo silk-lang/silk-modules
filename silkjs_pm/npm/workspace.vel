@@ -1,0 +1,316 @@
+// Port of src/npm/workspace.silk.
+//
+// A workspace: the project at the root and the packages its `workspaces` field names, which
+// are installed together and can depend on each other.
+//
+// `workspaces` in the root `package.json` is a list of patterns for package directories, such
+// as `packages/*`, or an object with that list under `packages`. A directory is a package of
+// the workspace when a pattern matches its path, no pattern with a leading `!` does, and it has
+// a `package.json`. Directories named `node_modules` are never looked into. A project without
+// the field is a workspace of one.
+//
+// The Silk WorkspaceError (message and subject) is the package manager's `Fail`.
+import npm.manifest { Manifest }
+import pkg.fail { Fail, failure, ok }
+import pkg.files { Listed, list, readOptional }
+import pkg.glob { Dots, Pattern }
+import pkg.text { compare, same, startsWith }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+/// The file a project lists its dependencies in.
+pub const MANIFEST: str<'static> = "package.json";
+
+/// One package of a workspace.
+pub owned struct Member {
+  /// The directory of the package relative to the root, with `/` between segments; `.` for the
+  /// root project itself.
+  pub path: ByteBuf,
+  /// Its `package.json`.
+  pub manifest: Manifest,
+}
+
+/// The packages that are installed together.
+pub owned struct Workspace {
+  home: ByteBuf,
+  members: Vec<Member>,
+}
+
+/// A workspace and the package of it that a directory is.
+pub owned struct Located {
+  pub workspace: Workspace,
+  /// The index of the package in `Workspace.all`.
+  pub member: usize,
+}
+
+fn join(a: AllocRef, directory: str, name: str) -> Result<ByteBuf, Fail> {
+  path := try ok(a, ByteBuf.fromStr(a, directory));
+  if (!same(name, ".")) {
+    try ok(a, path.pushStr("/"));
+    try ok(a, path.pushStr(name));
+  }
+  return .Ok(path);
+}
+
+// The manifest in `directory`, or none when the directory has no `package.json`.
+fn manifestIn(a: AllocRef, directory: str) -> Result<Option<Manifest>, Fail> {
+  path := try join(a, directory, MANIFEST);
+  text := match try readOptional(a, path.asStr()) { .Some(value) => value, .None => { return .Ok(.None); } };
+  return match try Manifest.parse(a, text.asStr()) {
+    .Some(value) => .Ok(.Some(value)),
+    .None => .Err(failure(a, "this package.json is not valid:", path.asStr())),
+  };
+}
+
+// One pattern of `workspaces`, compiled.
+owned struct Rule {
+  whole: Pattern,
+  // The patterns of the first segment, the first two, and so on, up to `open` segments.
+  prefixes: Vec<Pattern>,
+  // How many segments the pattern has.
+  segments: usize,
+  // How many segments come before the first `**`; `segments` when there is none.
+  open: usize,
+}
+
+// A pattern as paths are written here: without `./` before it or `/` after it.
+fn plain(pattern: str) -> str {
+  start: usize = 0;
+  while (start + 1 < pattern.len && pattern[start] == 46 && pattern[start + 1] == 47) start = start + 2;
+  end := pattern.len;
+  while (end > start && pattern[end - 1] == 47) end = end - 1;
+  return pattern[start..end];
+}
+
+fn compile(a: AllocRef, pattern: str) -> Result<Rule, Fail> {
+  whole := try Pattern.makeBytes(a, pattern);
+  rule: Rule = { whole, Vec<Pattern>.new(a), 0, 0 };
+  opened := false;
+  start: usize = 0;
+  for (index: usize = 0; index <= pattern.len; index++) {
+    if (index == pattern.len || pattern[index] == 47) {
+      segment := pattern[start..index];
+      stars := false;
+      for (at: usize = 0; at + 1 < segment.len; at++) {
+        if (segment[at] == 42 && segment[at + 1] == 42) stars = true;
+      }
+      if (stars) opened = true;
+      if (!opened) {
+        prefix := try Pattern.makeBytes(a, pattern[0..index]);
+        try ok(a, rule.prefixes.push(prefix));
+        rule.open = rule.open + 1;
+      }
+      rule.segments = rule.segments + 1;
+      start = index + 1;
+    }
+  }
+  return .Ok(rule);
+}
+
+// The first `count` segments of `path`.
+fn head(path: str, count: usize) -> str {
+  seen: usize = 0;
+  for (index: usize = 0; index < path.len; index++) {
+    if (path[index] == 47) {
+      seen = seen + 1;
+      if (seen == count) return path[0..index];
+    }
+  }
+  return path;
+}
+
+// Whether a directory below `path`, which has `depth` segments, could match the rule.
+fn leadsOn(a: AllocRef, rule: &Rule, path: str, depth: usize) -> Result<bool, Fail> {
+  if (depth >= rule.segments && rule.open == rule.segments) return .Ok(false);
+  known := depth < rule.open ? depth : rule.open;
+  if (known == 0) return .Ok(true);
+  matched := try rule.prefixes.asSlice()[known - 1].matchesBytes(a, head(path, known), Dots.Hide);
+  return .Ok(matched.matches);
+}
+
+fn matchesAny(a: AllocRef, rules: &[Rule], path: str) -> Result<bool, Fail> {
+  for (index: usize = 0; index < rules.len; index++) {
+    matched := try rules[index].whole.matchesBytes(a, path, Dots.Hide);
+    if (matched.matches) return .Ok(true);
+  }
+  return .Ok(false);
+}
+
+// Looks through the directories below `path` of the root for packages, and adds their paths to
+// `found`. `path` is empty for the root itself and has `depth` segments.
+fn search(a: AllocRef, root: str, path: str, depth: usize, included: &[Rule], excluded: &[Rule], found: &mut Vec<ByteBuf>) -> Result<bool, Fail> {
+  onward := false;
+  for (index: usize = 0; index < included.len; index++) {
+    if (try leadsOn(a, &included[index], path, depth)) onward = true;
+  }
+  if (!onward) return .Ok(true);
+  directory := depth == 0 ? try ok(a, ByteBuf.fromStr(a, root)) : try join(a, root, path);
+  entries := match try list(a, directory.asStr()) { .None => { return .Ok(true); }, .Some(value) => value };
+  all := entries.asSlice();
+  for (index: usize = 0; index < all.len; index++) {
+    name := all[index].name.asStr();
+    enter := all[index].directory && !all[index].link && !same(name, "node_modules");
+    if (!enter) continue;
+    below := try ok(a, ByteBuf.fromStr(a, path));
+    if (depth > 0) try ok(a, below.pushStr("/"));
+    try ok(a, below.pushStr(name));
+    inside := below.asStr();
+    if ((try matchesAny(a, included, inside)) && !(try matchesAny(a, excluded, inside))) {
+      manifest := try join(a, root, inside);
+      try ok(a, manifest.pushStr("/"));
+      try ok(a, manifest.pushStr(MANIFEST));
+      present := match try readOptional(a, manifest.asStr()) { .Some(_) => true, .None => false };
+      if (present) {
+        copy := try ok(a, ByteBuf.fromStr(a, inside));
+        try ok(a, found.push(copy));
+      }
+    }
+    try search(a, root, inside, depth + 1, included, excluded, found);
+  }
+  return .Ok(true);
+}
+
+// The indices of `paths` in the order of the paths.
+fn ordered(a: AllocRef, paths: &[ByteBuf]) -> Result<Vec<usize>, Fail> {
+  order := Vec<usize>.new(a);
+  for (index: usize = 0; index < paths.len; index++) {
+    at := index;
+    try ok(a, order.push(index));
+    places := order.asMutSlice();
+    while (at > 0 && compare(paths[places[at - 1]].asStr(), paths[index].asStr()) > 0) {
+      places[at] = places[at - 1];
+      at = at - 1;
+    }
+    places[at] = index;
+  }
+  return .Ok(order);
+}
+
+impl Workspace {
+  /// A workspace of the one project `manifest`, in the directory `root`.
+  pub fn single(a: AllocRef, root: str, manifest: Manifest) -> Result<Workspace, Fail> {
+    members := Vec<Member>.new(a);
+    path := try ok(a, ByteBuf.fromStr(a, "."));
+    member: Member = { path, manifest };
+    try ok(a, members.push(member));
+    home := try ok(a, ByteBuf.fromStr(a, root));
+    made: Workspace = { home, members };
+    return .Ok(made);
+  }
+
+  /// Adds the package `manifest` in the directory `path` of the root, after the others.
+  pub fn add(self: &mut Self, a: AllocRef, path: str, manifest: Manifest) -> Result<bool, Fail> {
+    copy := try ok(a, ByteBuf.fromStr(a, path));
+    member: Member = { copy, manifest };
+    try ok(a, self.members.push(member));
+    return .Ok(true);
+  }
+
+  /// Puts `manifest` in the place of the manifest of package `index`.
+  pub fn replace(self: &mut Self, index: usize, manifest: Manifest) {
+    self.members.asMutSlice()[index].manifest = manifest;
+  }
+
+  /// The directory of the root project.
+  pub fn root(self: &Self) -> str { return self.home.asStr(); }
+
+  /// The packages: the root project first, and then the others ordered by path.
+  pub fn all(self: &Self) -> &[Member] { return self.members.asSlice(); }
+
+  /// The index of the package named `name`.
+  pub fn named(self: &Self, name: str) -> Option<usize> {
+    all := self.all();
+    for (index: usize = 0; index < all.len; index++) {
+      manifest := &all[index].manifest;
+      if (name.len > 0 && same(manifest.text(manifest.name), name)) return .Some(index);
+    }
+    return .None;
+  }
+
+  /// The index of the package in the directory `path` of the root.
+  pub fn at(self: &Self, path: str) -> Option<usize> {
+    all := self.all();
+    for (index: usize = 0; index < all.len; index++) {
+      if (same(all[index].path.asStr(), path)) return .Some(index);
+    }
+    return .None;
+  }
+
+  /// The directory of package `index`.
+  pub fn directory(self: &Self, a: AllocRef, index: usize) -> Result<ByteBuf, Fail> {
+    return join(a, self.home.asStr(), self.all()[index].path.asStr());
+  }
+
+  /// Reads the workspace whose root project is in the directory `root`.
+  ///
+  /// Fails when the root has no `package.json`, when a `package.json` is not valid, or when two
+  /// packages have the same name.
+  pub fn load(a: AllocRef, root: str) -> Result<Workspace, Fail> {
+    manifest := match try manifestIn(a, root) {
+      .Some(value) => value,
+      .None => { return .Err(failure(a, "there is no package.json in", root)); },
+    };
+    included := Vec<Rule>.new(a);
+    excluded := Vec<Rule>.new(a);
+    patterns := manifest.allWorkspaces();
+    for (index: usize = 0; index < patterns.len; index++) {
+      pattern := manifest.text(patterns[index]);
+      if (pattern.len > 0 && pattern[0] == 33) {
+        rule := try compile(a, plain(pattern[1..]));
+        try ok(a, excluded.push(rule));
+      } else if (plain(pattern).len > 0) {
+        rule := try compile(a, plain(pattern));
+        try ok(a, included.push(rule));
+      }
+    }
+    workspace := try Workspace.single(a, root, manifest);
+    if (included.len() == 0) return .Ok(workspace);
+    found := Vec<ByteBuf>.new(a);
+    try search(a, root, "", 0, included.asSlice(), excluded.asSlice(), &mut found);
+    paths := found.asSlice();
+    order := try ordered(a, paths);
+    for (index: usize = 0; index < paths.len; index++) {
+      path := paths[order.asSlice()[index]].asStr();
+      directory := try join(a, root, path);
+      if let .Some(member) = try manifestIn(a, directory.asStr()) {
+        if let .Some(_) = workspace.named(member.text(member.name)) {
+          return .Err(failure(a, "two packages of the workspace have the name", member.text(member.name)));
+        }
+        try workspace.add(a, path, member);
+      }
+    }
+    return .Ok(workspace);
+  }
+
+  /// Finds the workspace that the package in `directory` belongs to: the directory itself when
+  /// its `package.json` has `workspaces`, else the nearest directory above whose workspace has
+  /// it as a package, and else the directory alone. Only an absolute `directory` is looked
+  /// above.
+  ///
+  /// Fails as `Workspace.load` does.
+  pub fn locate(a: AllocRef, directory: str) -> Result<Located, Fail> {
+    own := match try manifestIn(a, directory) {
+      .Some(value) => value,
+      .None => { return .Err(failure(a, "there is no package.json in", directory)); },
+    };
+    if (own.allWorkspaces().len == 0 && startsWith(directory, "/")) {
+      end := directory.len;
+      while (end > 1) {
+        end = end - 1;
+        if (directory[end] != 47) continue;
+        above := directory[0..end];
+        outer := match try manifestIn(a, above) { .Some(value) => value, .None => { continue; } };
+        if (outer.allWorkspaces().len == 0) continue;
+        workspace := try Workspace.load(a, above);
+        if let .Some(member) = workspace.at(directory[end + 1..]) {
+          found: Located = { workspace, member };
+          return .Ok(found);
+        }
+      }
+    }
+    alone := try Workspace.load(a, directory);
+    made: Located = { alone, 0 };
+    return .Ok(made);
+  }
+}

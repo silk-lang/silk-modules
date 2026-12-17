@@ -1,134 +1,189 @@
-# SilkJS package manager library
+# SilkJS package manager
 
-A library port of [SilkJS pm](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/pm). The core runs offline with caller-supplied documents or a local cache. An optional HTTPS transport fetches public registry data. It uses Vel's `std.json` and `std.semver`. Run the [fixtures](tests.vel) from the repository root.
+The package manager of the SilkJS runtime, translated module by module from the Silk original in
+[silk-lang/modules `silkjs/modules/pm/src`](https://github.com/silk-lang/modules/tree/main/silkjs/modules/pm/src).
+It is part of the runtime executable: `silkjs install`, `add`, `remove`, `update`, `ci`, `run`,
+`exec` and `dlx` run [`cli.execute`](cli.vel) before the JavaScript engine starts. Each Vel file
+names the Silk file it comes from, and keeps its functions, its messages and its tests.
 
-```sh
-vel task check silkjs_pm both
-vel task optimized silkjs_pm both
+| Command | What it does |
+|---|---|
+| `silkjs install` | Installs what `package.json` lists. The lockfile decides the versions while it matches. |
+| `silkjs install --frozen-lockfile`, `silkjs ci` | The same, and fails when the lockfile is missing or out of date. |
+| `silkjs install --filter <name>` | Installs for one package of the workspace. `--filter <name>...` adds the packages of the workspace it depends on. The flag can be repeated. |
+| `silkjs add <name>[@range or tag]...` | Adds dependencies and installs them. `-D` for development, `-O` for optional, `-E` for an exact version. |
+| `silkjs remove <name>...` | Takes dependencies out and removes what nothing needs any more. |
+| `silkjs update [name]...` | Moves the named packages, or all, to the newest versions the ranges allow. |
+| `silkjs run <script> [argument]...` | Runs a script of `package.json`, between its `pre` and `post` scripts when it has them. Without a name it lists the scripts. `-r` runs it in every package of the workspace. |
+| `silkjs exec <command> [argument]...` | Runs a command of the dependencies. |
+| `silkjs dlx <name>[@range or tag] [argument]...` | Runs the command of a package the project does not have. |
+
+An install resolves the dependencies against the registry, downloads what the store at
+`$SILKJS_STORE` (or `~/.silkjs/store`) does not have, and links an isolated `node_modules`: each
+package once under `node_modules/.sjs`, with its dependencies as sibling links. Tarballs are
+unpacked on a thread pool while later ones still download, and a resolution starts the downloads
+of the packages it has settled while it still asks for the metadata of the rest. What the graph
+no longer has is removed from `node_modules`.
+
+The resolved graph is written to `sjs.lock`, one line per package. The next install reads it and
+asks the registry nothing when it still matches `package.json`. The graph holds the packages of
+every platform, so the file is the same on every machine; the install skips what the host cannot
+run.
+
+The metadata the registry sends is kept in the `metadata` directory of the store. A resolution
+within five minutes of the last one, such as an `add` after an install, asks the registry
+nothing. After that the registry is asked whether each document changed, and sends only the ones
+that did.
+
+A package gets its peer dependencies from what is above it: the nearest package, up to the
+project, that depends on something under that name. When the same version of a package is used
+with different peers, each use is a node of its own in the graph, with its own entry in the
+lockfile and its own directory, named after the peers: `node_modules/.sjs/plugin@1.0.0_host@2.1.0`.
+A peer nothing above provides is installed for the package that asks, and an optional one is
+left out.
+
+## Scripts and commands
+
+`run` and `exec` work in the directory of the package, with `node_modules/.bin` of the package
+and of the root of the workspace first on `PATH`, the input and the output of the terminal, and
+the variables scripts read (`npm_lifecycle_event`, `npm_package_name`, `INIT_CWD` and the others
+named below). They end with the exit code of what ran. The words after the script name go to
+the script as they are, each as one argument; a `--` before them is left out. In a workspace,
+`--filter <name>` and `-w` before the script name choose the package, and `run -r <script>` runs
+the script in every package that has it, a package after the ones it depends on, until one fails.
+
+`dlx` installs the package in a project of its own in the store, `dlx/<name>@<range>`, and runs
+its command in the working directory: the one command it has, or the one named like the package.
+A range that is one version is installed once; anything else is resolved again each time, so
+`dlx create-thing` gets today's `latest`. Install scripts do not run for it.
+
+The last place on `PATH` is the `commands` directory of the store. The runtime puts itself there
+under the name `node`, so a script that calls `node` works on a machine that has the runtime
+alone, and a Node.js on `PATH` comes first where there is one. Called as `node`, the runtime has
+no package manager commands: `node install` runs the file `install`.
+
+## Install scripts
+
+A package can have `preinstall`, `install` and `postinstall` scripts, which build what it needs
+on the machine. They are commands the author of the package wrote, so none of them runs unless
+the root project names the package in `allowBuilds` of its `package.json`:
+
+```json
+{ "allowBuilds": { "esbuild": true, "sharp@0.33.5": true, "core-js": false } }
 ```
 
-## Selecting a release
+`true` runs the scripts, for every version or for the one after `@`. A package that has scripts
+and is not named is listed when it is installed; `false` leaves it out of that list.
 
-Parse npm's JSON document for a package with `JsonDoc.parse`, then index it once with `Packument.read(alloc, &doc, doc.root())`. Retain the document as long as any of its strings, versions, manifests or graph nodes are in use. The API borrows decoded strings and stores object IDs for the selected versions. Vel's JSON parser materializes the full JSON tree, so peak memory on large registry documents may exceed the upstream streaming parser's.
+An allowed package is copied from the store and not linked, so its scripts change the copy of
+the project alone. The scripts run with `sh` in the directory of the package when everything is
+linked, a package after its dependencies, with the commands of its dependencies and of the
+project on `PATH` and the `npm_lifecycle_event`, `npm_package_name`, `npm_package_version`,
+`npm_package_json`, `npm_config_user_agent` and `INIT_CWD` variables. A package with a
+`binding.gyp` and no `install` script runs `node-gyp rebuild`, which has to be on `PATH`. A
+script that fails stops the install with the end of what it wrote, and the next install tries
+again.
 
-- `select(selector)` accepts npm ranges, exact versions and tags. A satisfying `latest` takes precedence over newer releases. Otherwise the highest matching version wins. SemVer prerelease rules apply. Entries with invalid versions or missing tarballs are ignored.
-- `exact(spelling)` and `tagged(name)` return indices into the usable versions in source order. `get(index)` returns a `Published` record with version, original spelling, manifest, tarball URL and integrity or shasum strings. No digest is verified here.
-- `Manifest.read(&doc, object)` accepts a JSON object. Use `dependencies`, `bins`, `workspacePatterns`, `script`, `catalogSpec`, `buildRule` and `supports` to inspect it. Optional dependencies replace their production twins. A version-specific build rule overrides a package-wide one. No scripts run.
+A repository holds sources where a registry holds what was built from them, and `prepare` is
+the script that builds. So a dependency that is a repository and has a `prepare` script is
+built when `allowBuilds` names it: its files are put in a directory of the store, an install
+there brings its development dependencies and runs its install scripts and `prepare`, and the
+files that are there then are the package. The build is kept in the store and happens once per
+commit. A repository that is not allowed is installed as it is, and listed.
 
-## Hosted Git repositories and tarballs
+The `preinstall`, `install`, `postinstall` and `prepare` scripts of the project's own packages
+are the project's own commands and need no allowing. They run at the end of every install, in
+that order, a package after the packages of the workspace it depends on and the root project
+last, with the input and the output of the install. One that fails fails the install.
 
-`Repository.parse` accepts GitHub, GitLab and Bitbucket shorthands and Git URLs.
-`Refs.over` iterates upload-pack pkt-lines. `resolve` handles named refs, peeled
-tags, commit IDs and npm SemVer selectors. The installer pins the selected
-commit in its archive URL. It can also read remote tarballs and local
-`file:` archives. Use `discoverFrom` to provide the project root, or `discover`
-for paths relative to the current directory. Local file references are
-accepted from project manifests only. Set each member’s `Manifest.directory`
-to its workspace-relative path before discovery and resolution. The CLI does
-this automatically. A `file:` directory is copied and checked against a digest
-of relative paths, executable flags and SHA-256 file hashes. Symlinks, Git
-history and nested node_modules directories are skipped. A `link:` directory
-is used in place and its bin commands are exposed without installing into it.
+## Dependencies from elsewhere
 
-Direct sources use the package name from the archive. The version key includes
-Silk's digest suffix. Different aliases of the same bytes share a graph node.
-The first download establishes a SHA-512 integrity string. Subsequent
-installations from the lockfile verify the contents before extraction.
-Use `add file:demo.tgz` or `add owner/repo#semver:^1` to infer the package name.
-The transport controls supported URL schemes. The bundled network client
-uses HTTPS.
+A dependency does not have to come from the registry. Besides a range or a tag, and
+`npm:<name>@<range>` for a package under another name, its value can be:
 
-## Resolving a graph
+| Value | What is installed |
+| --- | --- |
+| `https://example.com/pad-1.0.0.tgz` | The tarball at that address. |
+| `file:vendor/pad-1.0.0.tgz` | A tarball of the project. |
+| `file:../pad` | A copy of the files of a directory, without its `node_modules` and `.git`, with the dependencies its `package.json` declares. A change to the directory reaches the project with the next install. |
+| `link:../pad` | A link to a directory as it is. Nothing of it is installed. |
+| `github:owner/repo`, `owner/repo`, `gitlab:owner/repo`, `bitbucket:owner/repo`, `git+https://github.com/owner/repo.git`, `git+ssh://git@github.com/owner/repo.git`, `git@github.com:owner/repo.git` | The files of one commit of a repository on GitHub, GitLab or Bitbucket. `#` and a branch, a tag or a commit picks it, `#semver:^1.2` takes the highest tag in a range, and nothing is the default branch. |
 
-Pass cached registry responses to `JsonDoc.parseMany(alloc, sources)` and index them with `Registry.read(alloc, &docs)`. Each response must have a unique package name. Pass the resulting registry, the root project's manifest followed by the other workspace members and optional version pins to `Graph.resolve(alloc, &registry, members, pins)`. The first `importerCount()` nodes are the workspace members in input order. Follow `target(index, alias)` or iterate `edges(index)` to read dependency nodes with `node(index)`.
+A path starts from the directory of the `package.json` it is written in, and only the packages
+of the project can use `file:` and `link:`. The lockfile has every such path as seen from the
+root of the workspace.
 
-Resolution processes direct dependencies first, reuses compatible selections and honors matching pins before consulting the registry tags and versions. Omit a package's pin to update it. Registry aliases, explicit workspace links, root catalogs, optional dependencies, installation platform constraints, required and optional peers are supported. Development dependencies are included for workspace members. Nodes for other platforms stay in the graph. Use their manifest's `supports(os, cpu, libc)` to check availability.
+The package of a tarball, a directory or a repository has the name and version its own
+`package.json` gives, with a `+` and a few digits of its digest after the version, as in
+`pad@1.0.0+3fa94c1e`. The lockfile records where it came from and its digest: for a repository
+that is the tarball of the commit, so every later install gets the same commit, and for a
+directory a digest of its files, so a frozen install refuses a directory that changed.
 
-The resolver propagates peer requirements up dependency paths, binds the nearest available provider and shares equal contexts. Different host versions inside one project or across workspace members produce distinct package nodes. `suffix(index)` returns a peer suffix such as `_host@2.0.0`. `key(alloc, index)` includes the package name and version. Contexts are compared by direct provider identity. A provider with the same version but distinct peer environments of its own can still be conflated.
+A repository is installed without git: the host is asked which commit a branch or a tag is at
+and for the tarball of that commit. That is why only the three hosts are known. A repository
+that needs a password, and one that has to be built with its `prepare` script before it can be
+used, are not supported yet.
 
-## Registry and archive cache
+`add` takes all of these after a name and `@`, and a tarball or a repository without a name
+too: `add github:owner/repo` adds it under the name its `package.json` has.
 
-1. Create a `Cache.new(directory)` and pass a mutable `Transport`. For offline use set `cache.offline = true` and supply an `OfflineClient` value initialized with `{}`. Supply an empty slice of `std.npm.ini.NpmIni` or parse the npmrc files you want to use, in order of increasing priority.
-2. Call `discover(alloc, &cache, &mut client, files, members, pins)`. This returns a vector of documents for the root and transitive dependencies. For a single package use `cache.document(alloc, &mut client, files, name)`. The cache respects scoped registry settings and encodes scoped names. Documents are stored by registry URL, reused for 300 seconds by default and revalidated with their ETag. Set `freshSeconds = 0` to revalidate immediately.
-3. Keep the documents alive. Pass `docs.asSlice()` to `Registry.readDocuments`, then use `Graph.resolve` as above. The discovery pass may fetch extra metadata for alternative versions or peer fallbacks.
+`add` and `remove` edit `package.json` in its text: the formatting and the order of the keys
+stay as they are.
 
-`verify(data, integrity, shasum)` accepts SHA-1, SHA-256, SHA-384 and SHA-512 SRI strings. Any matching digest of the strongest recognized algorithm qualifies. A 40-digit hexadecimal SHA-1 shasum is accepted when SRI is absent. `cache.acquire(alloc, &mut client, url, integrity, shasum)` verifies cached and downloaded bytes before returning a gzip archive. It caches the compressed content using atomic writes. An invalid archive digest fails the install.
+## Workspaces
 
-The optional [network package](network/lib.vel) provides `Https.new(alloc)` with connection pooling and certificate verification. Add a path dependency on `silkjs_pm/network` and link OpenSSL 3 with `-lssl -lcrypto`. From that directory run `vel run --backend=direct` or `vel run --backend=llvm` to verify package integration and rejection of plaintext URLs without accessing the network. The transport does not follow redirects or send credentials. The maximum HTTP response size is 256 MiB.
+A `package.json` with `workspaces` is the root of a workspace: the field lists patterns for the
+directories of its packages, such as `["packages/*", "apps/**", "!apps/legacy"]`, or holds that
+list under `packages`. The packages are installed together:
 
-## Lockfile and frozen installs
+- There is one `sjs.lock` and one `node_modules/.sjs`, at the root. Each package has its own
+  `node_modules` with links into it, so it can load what it declares and nothing else.
+- A dependency written `workspace:*`, `workspace:^`, `workspace:~` or `workspace:<range>` is
+  another package of the workspace, by name, and becomes a link to its directory. A range has
+  to allow the version of that package. `workspace:<name>@*` links it under another name.
+- `catalog:` as a range stands for the range the root project keeps for that name, in `catalog`
+  or `workspaces.catalog`; `catalog:<name>` reads `catalogs.<name>`. The lockfile records the
+  catalogs, so changing one resolves again.
+- Every command works from the directory of any package and installs for the whole workspace.
+  `add`, `remove`, `run` and `exec` work on the package they are run in; `--filter <name>`
+  (`-F`) picks another one by name, and `-w` the root project.
+- `install --filter <name>` makes the `node_modules` of that package alone and fetches only
+  what it uses, which is what the image of one service wants. A package of the workspace it
+  depends on is linked, and gets its own dependencies when the filter is `<name>...`. The
+  lockfile always covers the whole workspace, and the other packages keep what they have.
+- `.npmrc` is read from the home directory, then the root of the workspace, then the working
+  directory.
 
-Pass the workspace directories relative to the project root in importer order, starting with `"."`. Use `writeLock(alloc, &graph, paths)` for deterministic v1 bytes or `saveLock(alloc, "sjs.lock", &graph, paths)` for atomic replacement. Read with `loadLock(alloc, "sjs.lock")`, then `Lock.read(alloc, &doc)`. Retain the document throughout the lock's lifetime. A lock contains a resolved graph and the directory mapping. The loaded graph can be used without the registry documents. The format preserves links, platform constraints, binaries, installation flags and integrity. It omits transitive dependency kinds and workspace versions.
+## Layout
 
-- Check `lock.matches(alloc, members, paths)` before a frozen install. It compares importer paths, names, dependency declarations and catalogs independent of declaration order.
-- Use `lock.pins(alloc)` to seed a resolution after changing the manifest.
-- Use `lock.encode(alloc)` to preserve the lock's top-level catalogs on serialization.
+- `pkg/` knows nothing about npm: versions and ranges, the content-addressable store, tarballs
+  and gzip, integrity checks, name interning, file linking, globs, the ref list of a git server,
+  kept HTTP documents with their validators, a one-pass JSON walker and an editor for JSON text.
+- `npm/` is what is specific to the npm ecosystem: manifests, registry metadata, the registry
+  client, `.npmrc`, workspaces, the resolver, the lockfile, the `node_modules` layout, install
+  scripts and the commands.
+- `host/` gives what Silk passes in through effects and services: the HTTP interface, the thread
+  pool, child processes, and the environment and clock.
+- `cli.vel` is the command line, and `lib.vel` what other packages use.
+- `network/` is a separate package with the native HTTP client (std.http over TCP and TLS, with
+  `HTTPS_PROXY`, `NO_PROXY` and 64 parallel requests) and the hashing that uses OpenSSL. It is
+  apart so that only the runtime executable links OpenSSL. `pkg/digest.vel` hashes in Vel
+  until `network` installs the faster one with `accelerate`.
 
-## Installing on POSIX
+## Tests
 
-Call `install(alloc, &cache, &mut client, &graph, project, paths, InstallOptions.new("linux", "x64", "glibc"))` with the actual host settings. For frozen installs pass `&lock.graph` and `lock.paths()`. The root and member directories must already exist. Use trusted workspace and cache directories, keep the cache outside `node_modules`, and serialize installations targeting the same project.
+```sh
+vel test --root . tests.vel                 # the unit tests, from the Silk *_tests.silk files
+(cd network && vel test)                    # the HTTP client against loopback servers
+vel task check silkjs_pm both               # from the repository root, both backends
+```
 
-Packages are staged in a private directory. The installer skips unreachable platform-specific packages, checks integrity, unpacks regular files and directories, then creates relative dependency links and executable `.bin` links. The default uncompressed size limit per archive is 256 MiB. Archive symlinks, unsafe paths and bundled `node_modules` are rejected. The virtual store uses `node_modules/.sjs/name@version/node_modules/name`. Existing `node_modules` directories without the Vel management marker are refused. Matching package directories are reused after checking their recorded digest, outgoing links and build policy. Publication replaces the managed tree and can discard manual edits. Publication uses a rename per workspace with best-effort rollback. A crash during publication can leave staging or backup directories.
+[parity/](parity/) plays the same scenarios on this port and on the Silk original against a
+loopback registry and compares exit codes, output, `sjs.lock`, the `node_modules` tree and the
+requests the registry saw:
 
-The result counts installed package instances, relinked packages, dependency symlinks, command symlinks and skipped install scripts. The low-level installer does not execute scripts. The offline tests use upstream registry documents, a real gzip archive, a cyclic scoped dependency, workspace links, lockfile fixtures and deliberate digest failures. They exercise cold, warm and frozen installation, stale package removal and preservation of the previous tree after failure.
+```sh
+python3 parity/run.py --port path/to/silkjs --ref path/to/pm [-k scenario] [-v]
+```
 
-### Shared files
-
-`Store.at(alloc, root)` reads and writes Silk’s SHA-256 file tree and package
-indexes. The installer verifies cached archives and checks recorded files
-before reuse. Executable variants have separate inodes. The installer uses
-hard links for immutable files and copies for approved builds or across
-filesystems. Use trusted cache directories and leave shared files read-only.
-
-`Documents.at(alloc, root)` supports Silk's metadata files with validators
-and timestamps. `Names.new(alloc)` assigns stable numeric IDs to byte strings.
-
-## CLI integration
-
-The [SilkJS executable](../silkjs_runtime/README.md#package-commands) dispatches package commands through `isCommand(verb)` and `executeWithRegistry(alloc, args, &mut transport, executable)`. The first element of args is the verb. The executable is the absolute path to SilkJS used as a fallback for scripts invoking node. This entry point reads the process environment and workspace, writes project files, and launches commands with the caller’s permissions. Use only trusted projects. [The offline CLI tests](../silkjs_runtime/pm_tests.sh) cover the integrated package workflow.
-
-The CLI uses directory-scoped authentication from npmrc files. The most
-specific matching HTTPS directory can supply a bearer token, a Basic value,
-or a username with a base64-encoded password. A different host, port or path
-does not inherit those settings. Only the user file expands environment
-references. Unset variables remain literal. Project and workspace files never
-read environment values through substitution. The original `execute` entry
-point retains the plain `Transport` API for clients handling their own headers.
-Run `python3 silkjs_pm/registry_tests.py /path/to/silkjs` to test a temporary
-loopback registry with OpenSSL, including a cycle and offline cross-project reuse.
-
-The workspace loader recognizes array and object workspaces, compiled UTF-8 globs with `*`, `?`, recursive `**`, character classes, brace lists and order-independent exclusions. It skips symbolic-link directories, node_modules and .git. The manifest editor preserves unrelated JSON source, edits production, development and optional dependency properties and removes emptied groups. It resolves and installs before publishing manifest edits. Each file is replaced atomically. A filesystem failure after installation can leave the lockfile, manifest and installed tree out of sync.
-
-`installSelected` accepts the same parameters as `install` plus a boolean slice in importer order. Empty selects every member. A filtered install still resolves the entire lockfile, links only selected members, and keeps existing virtual-store entries for unselected consumers. The next unfiltered install removes obsolete store entries.
-
-Install commands run the project’s preinstall, install, postinstall and prepare
-hooks in dependency order, finishing with the root. Dependency builds require
-an explicit true rule in the root manifest’s `allowBuilds`. Version-specific
-rules override package-wide rules. A successful build writes a `.built`
-marker. Failed scripts propagate their exit status and a subsequent install
-starts incomplete builds from clean files. Pass `--ignore-scripts` or set
-`ignore-scripts=true` in .npmrc to disable both project and dependency hooks.
-Run [local source checks](local_tests.sh) and [lifecycle checks](lifecycle_tests.sh)
-with Bash, passing the absolute path to the SilkJS executable.
-
-When a permitted repository snapshot has a prepare hook, SilkJS copies it
-into a temporary directory under the store, installs its development
-dependencies, and runs the project hooks there. The prepared index is keyed
-by source integrity with the Silk `#prepared` suffix. Another project can
-reuse that build even offline. A generated lockfile and installed modules
-stay out of the captured result. Build commands have the caller’s permissions.
-Run `python3 silkjs_pm/prepare_tests.py /path/to/silkjs` for the offline
-reuse and failure cleanup tests.
-
-The HTTPS CLI runs at most three additional downloads alongside its
-foreground request. Metadata for independent names can overlap, and eligible
-tarballs can start while the graph is still expanding. Results are consumed
-in graph order and verified before entering the cache. Offline clients and
-the original caller-provided `Transport` retain their serial behavior.
-The loopback test uses paired server-side events to require actual overlap.
-A complete, unchanged install rechecks every importer link and archive
-before leaving the managed tree in place.
-
-## Remaining scope
-
-The CLI still lacks extended glob operators, brace ranges and plain HTTP registry support. Explicit invalid registry settings fail instead of selecting a public fallback. Live registry performance and parity with upstream Silk installation times remain unverified. In local measurements, overlapping HTTPS transfers reduced cold wall time and cost additional CPU. Warm results varied by backend.
+The reference `pm` is built in the modules checkout with `cd silkjs/modules/pm && silk build --release`.

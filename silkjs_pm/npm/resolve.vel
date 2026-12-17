@@ -1,0 +1,1469 @@
+// Port of src/npm/resolve.silk.
+//
+// Resolves the dependencies of a project into a graph of exact package versions.
+//
+// The walk is breadth first and in waves: every package a wave needs metadata for is asked of
+// the [`Registry`] in one call, so the fetches run at the same time. A range is satisfied by a
+// version already in the graph when one fits, which keeps one copy of a package where the
+// ranges allow it, and else by the version npm would pick. Packages for other platforms stay in
+// the graph, so one resolution serves every machine.
+//
+// A workspace is resolved as one graph. Each of its packages is an importer: it has its own
+// dependencies, and they share the packages behind them. A dependency with the `workspace:`
+// protocol is a link to another package of the workspace and never asks the registry.
+//
+// A package gets its peer dependencies from the packages above it: the nearest one that depends
+// on something under that name, up to the importer. The same version of a package can so be in
+// the graph more than once, as one node for each set of peers it is used with, which is what
+// lets two packages of a workspace use one plugin with two versions of its host. A peer that
+// nothing above provides falls back to a fitting version already in the graph, or is resolved
+// like a dependency of the package that asks for it; an optional one is left out.
+//
+// A dependency can also name a tarball, by its URL or, in a package of the workspace, as
+// `file:` and its path. Such a tarball is fetched while the graph is resolved, since its
+// `package.json` is the only place that says what it is and what it depends on. Its package has
+// the name and version of that file, and after the version a `+` and a few digits of the digest
+// of the tarball, so it is never taken for a version of the registry. `file:` and the path of a
+// directory is the same with the files of the directory for the tarball: they are installed as
+// a copy, with the dependencies the directory declares, and a change to them is a new package.
+//
+// A dependency can name a git repository on GitHub, GitLab or Bitbucket, in any of the
+// spellings of [`npm.git`]. The host is asked which commit the branch or tag is at, and the
+// tarball it serves of that commit is then a tarball dependency like any other. No git is run.
+//
+// `link:` and a path, in a package of the workspace, is a directory to link as it is. The graph
+// has no package for it and nothing of it is resolved.
+//
+// The Silk ResolveError (kind, subject, message) is the package manager's `Fail`; `kindOf`
+// gives the kind back from the message, which is unique to it.
+import npm.git { Repository, tagged }
+import npm.manifest { DEVELOPMENT, Manifest, OPTIONAL, PEER, PRODUCTION }
+import npm.packument { Packument }
+import npm.registry { Registry, RegistryError }
+import npm.workspace { Workspace }
+import pkg.fail { Fail, exhausted, failure, isMemory, ok }
+import pkg.files { joined, readOptional }
+import pkg.git_refs { commitOf, isHex }
+import pkg.integrity { integrityOf }
+import pkg.names { Names }
+import pkg.semver { Range, Version }
+import pkg.store { Store, directoryFiles, fileOf }
+import pkg.text { compare, endsWith, same, startsWith }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+/// The machine packages are installed for, in the words of the `os`, `cpu` and `libc` fields.
+pub struct Host {
+  pub os: str<'static>,
+  pub cpu: str<'static>,
+  /// Empty when the system has no notion of a C library flavor.
+  pub libc: str<'static>,
+}
+
+impl Host {
+  /// The machine this program was built for. Linux is taken to be glibc.
+  pub fn current() -> Host {
+    os: str<'static> = "unknown";
+    libc: str<'static> = "";
+    static if (Target.os == TargetOs.Darwin) { os = "darwin"; }
+    static if (Target.os == TargetOs.Linux) { os = "linux"; libc = "glibc"; }
+    static if (Target.os == TargetOs.Windows) { os = "win32"; }
+    cpu: str<'static> = "wasm32";
+    static if (Target.arch == TargetArch.Aarch64) { cpu = "arm64"; }
+    static if (Target.arch == TargetArch.X86_64) { cpu = "x64"; }
+    host: Host = { os, cpu, libc };
+    return host;
+  }
+}
+
+/// A dependency link: the name the dependent sees, and the package behind it.
+pub struct Edge {
+  /// The interned name the package is installed under for the dependent.
+  pub alias: usize,
+  /// The index of the package in the graph.
+  pub target: usize,
+}
+
+struct Place {
+  start: usize,
+  length: usize,
+}
+
+/// A `link:` dependency on a directory that is not a package of the workspace: the name the
+/// dependent sees, and where the directory is.
+pub struct Outside {
+  /// The interned name the directory is linked under.
+  pub alias: usize,
+  path: Place,
+}
+
+// A peer a package asks for.
+struct PeerLink {
+  alias: usize,
+  // What the peer is when nothing above the package provides it: a package index plus one, or 0.
+  fallback: usize,
+}
+
+// One use of a package: the package with the peers it has here.
+owned struct Node {
+  package: usize,
+  // What tells this node from the others of its package; empty for a package without peers.
+  suffix: Place,
+  // The targets are nodes.
+  edges: Vec<Edge>,
+}
+
+/// One exact version of a package in the graph.
+pub owned struct Package {
+  /// The interned name of the package on the registry.
+  pub name: usize,
+  version: Place,
+  tarball: Place,
+  integrity: Place,
+  shasum: Place,
+  /// The manifest of this version.
+  pub manifest: Manifest,
+  // What the package depends on, peers apart; the targets are packages.
+  edges: Vec<Edge>,
+  peers: Vec<PeerLink>,
+  // The next package with the same name, plus one; 0 at the end of the chain.
+  next: usize,
+  // Whether a resolution took it from a tarball a dependency names, and not from the registry.
+  remote: bool,
+}
+
+// One package of the workspace, with what it depends on.
+owned struct Importer {
+  path: Place,
+  // The targets are nodes; while the graph is resolved, packages.
+  edges: Vec<Edge>,
+  // The other packages of the workspace it depends on; the target is an importer.
+  locals: Vec<Edge>,
+  // The directories outside the workspace it links.
+  outside: Vec<Outside>,
+}
+
+fn edgeOf(alias: usize, target: usize) -> Edge {
+  edge: Edge = { alias, target };
+  return edge;
+}
+
+fn found(value: Option<usize>) -> bool {
+  return match value { .Some(_) => true, .None => false };
+}
+
+fn isVersion(text: str) -> bool {
+  return match Version.parse(text) { .Some(_) => true, .None => false };
+}
+
+fn isRepository(spec: str) -> bool {
+  return match Repository.parse(spec) { .Some(_) => true, .None => false };
+}
+
+fn keep(a: AllocRef, text: &mut ByteBuf, value: str) -> Result<Place, Fail> {
+  start := text.len();
+  try ok(a, text.pushStr(value));
+  place: Place = { start, value.len };
+  return .Ok(place);
+}
+
+/// The resolved packages of a workspace and the links between them.
+///
+/// A package is one version of a name, with its tarball and manifest. A node is a package as it
+/// is installed: with its dependencies, and with the peers it found. Most packages have one
+/// node. The links of the graph are between nodes.
+pub owned struct Graph {
+  /// The names of packages and aliases; an [`Edge`] and a [`Package`] hold numbers of it.
+  pub names: Names,
+  text: ByteBuf,
+  packages: Vec<Package>,
+  nodes: Vec<Node>,
+  importers: Vec<Importer>,
+}
+
+impl Graph {
+  fn slice(self: &Self, place: Place) -> str {
+    return self.text.asStr()[place.start..place.start + place.length];
+  }
+
+  /// A graph with no packages.
+  pub fn make(a: AllocRef) -> Graph {
+    graph: Graph = { Names.make(a), ByteBuf.new(a), Vec<Package>.new(a), Vec<Node>.new(a), Vec<Importer>.new(a) };
+    return graph;
+  }
+
+  /// Adds a package and returns its index.
+  pub fn addPackage(self: &mut Self, a: AllocRef, name: str, version: str, tarball: str, integrity: str, shasum: str, manifest: Manifest)
+      -> Result<usize, Fail> {
+    id := try self.names.intern(a, name);
+    versionPlace := try keep(a, &mut self.text, version);
+    tarballPlace := try keep(a, &mut self.text, tarball);
+    integrityPlace := try keep(a, &mut self.text, integrity);
+    shasumPlace := try keep(a, &mut self.text, shasum);
+    package: Package = { id, versionPlace, tarballPlace, integrityPlace, shasumPlace, manifest, Vec<Edge>.new(a), Vec<PeerLink>.new(a), 0, false };
+    try ok(a, self.packages.push(package));
+    return .Ok(self.packages.len() - 1);
+  }
+
+  /// Adds a node of the package at `package` and returns its index. `suffix` tells it from the
+  /// other nodes of that package, and is empty when there is one.
+  pub fn addNode(self: &mut Self, a: AllocRef, package: usize, suffix: str) -> Result<usize, Fail> {
+    place := try keep(a, &mut self.text, suffix);
+    node: Node = { package, place, Vec<Edge>.new(a) };
+    try ok(a, self.nodes.push(node));
+    return .Ok(self.nodes.len() - 1);
+  }
+
+  /// Makes the node at `from` depend on the node at `target` under the name `alias`.
+  pub fn addEdge(self: &mut Self, a: AllocRef, from: usize, alias: str, target: usize) -> Result<bool, Fail> {
+    id := try self.names.intern(a, alias);
+    try ok(a, self.nodes.asMutSlice()[from].edges.push(edgeOf(id, target)));
+    return .Ok(true);
+  }
+
+  /// Adds an importer, the package of the workspace in the directory `path` of the root, and
+  /// returns its index. The root project has the path `.`.
+  pub fn addImporter(self: &mut Self, a: AllocRef, path: str) -> Result<usize, Fail> {
+    place := try keep(a, &mut self.text, path);
+    importer: Importer = { place, Vec<Edge>.new(a), Vec<Edge>.new(a), Vec<Outside>.new(a) };
+    try ok(a, self.importers.push(importer));
+    return .Ok(self.importers.len() - 1);
+  }
+
+  /// Makes importer `from` depend on the node at `target` under the name `alias`.
+  pub fn addImporterEdge(self: &mut Self, a: AllocRef, from: usize, alias: str, target: usize) -> Result<bool, Fail> {
+    id := try self.names.intern(a, alias);
+    try ok(a, self.importers.asMutSlice()[from].edges.push(edgeOf(id, target)));
+    return .Ok(true);
+  }
+
+  /// Gives the dependency of importer `from` that it has under the name `alias` the name
+  /// `renamed`, for a dependency whose name was not known before it was resolved.
+  pub fn renameImporterEdge(self: &mut Self, a: AllocRef, from: usize, alias: str, renamed: str) -> Result<bool, Fail> {
+    old := try self.names.intern(a, alias);
+    new := try self.names.intern(a, renamed);
+    edges := self.importers.asMutSlice()[from].edges.asMutSlice();
+    for (index: usize = 0; index < edges.len; index++) {
+      if (edges[index].alias == old) edges[index].alias = new;
+    }
+    return .Ok(true);
+  }
+
+  /// Makes importer `from` depend on importer `target` under the name `alias`.
+  pub fn addLocalEdge(self: &mut Self, a: AllocRef, from: usize, alias: str, target: usize) -> Result<bool, Fail> {
+    id := try self.names.intern(a, alias);
+    try ok(a, self.importers.asMutSlice()[from].locals.push(edgeOf(id, target)));
+    return .Ok(true);
+  }
+
+  /// Makes importer `from` link the directory at `path` under the name `alias`. The path is
+  /// absolute, or starts from the root of the workspace.
+  pub fn addOutsideEdge(self: &mut Self, a: AllocRef, from: usize, alias: str, path: str) -> Result<bool, Fail> {
+    id := try self.names.intern(a, alias);
+    place := try keep(a, &mut self.text, path);
+    link: Outside = { id, place };
+    try ok(a, self.importers.asMutSlice()[from].outside.push(link));
+    return .Ok(true);
+  }
+
+  /// Whether the package at `index` is for `host`, by its `os`, `cpu` and `libc` fields. An
+  /// install leaves out the packages that are not.
+  pub fn supports(self: &Self, index: usize, host: Host) -> bool {
+    return self.package(index).manifest.supports(host.os, host.cpu, host.libc);
+  }
+
+  /// How many packages the graph has.
+  pub fn count(self: &Self) -> usize {
+    return self.packages.len();
+  }
+
+  /// The package at `index`.
+  pub fn package(self: &Self, index: usize) -> &Package {
+    return &self.packages.asSlice()[index];
+  }
+
+  /// The registry name of the package at `index`.
+  pub fn name(self: &Self, index: usize) -> str {
+    return self.names.bytes(self.packages.asSlice()[index].name);
+  }
+
+  /// The version of the package at `index`.
+  pub fn version(self: &Self, index: usize) -> str {
+    return self.slice(self.packages.asSlice()[index].version);
+  }
+
+  /// The tarball URL of the package at `index`.
+  pub fn tarball(self: &Self, index: usize) -> str {
+    return self.slice(self.packages.asSlice()[index].tarball);
+  }
+
+  /// The integrity string of the tarball. Empty when the registry has none.
+  pub fn integrity(self: &Self, index: usize) -> str {
+    return self.slice(self.packages.asSlice()[index].integrity);
+  }
+
+  /// The hex SHA-1 of the tarball. Empty when the registry has none.
+  pub fn shasum(self: &Self, index: usize) -> str {
+    return self.slice(self.packages.asSlice()[index].shasum);
+  }
+
+  /// How many nodes the graph has.
+  pub fn nodeCount(self: &Self) -> usize {
+    return self.nodes.len();
+  }
+
+  /// The index of the package that the node at `node` is a use of.
+  pub fn nodePackage(self: &Self, node: usize) -> usize {
+    return self.nodes.asSlice()[node].package;
+  }
+
+  /// What tells the node at `node` from the other nodes of its package: empty, or text that
+  /// starts with `_` and names the peers it has.
+  pub fn nodeSuffix(self: &Self, node: usize) -> str {
+    return self.slice(self.nodes.asSlice()[node].suffix);
+  }
+
+  /// What the node at `node` depends on, peers included. The targets are nodes.
+  pub fn nodeEdges(self: &Self, node: usize) -> &[Edge] {
+    return self.nodes.asSlice()[node].edges.asSlice();
+  }
+
+  /// How many importers the graph has.
+  pub fn importerCount(self: &Self) -> usize {
+    return self.importers.len();
+  }
+
+  /// The directory of importer `index`, relative to the root; `.` for the root project.
+  pub fn importerPath(self: &Self, index: usize) -> str {
+    return self.slice(self.importers.asSlice()[index].path);
+  }
+
+  /// The importer in the directory `path` of the root.
+  pub fn importerAt(self: &Self, path: str) -> Option<usize> {
+    for (index: usize = 0; index < self.importerCount(); index++) {
+      if (same(self.importerPath(index), path)) return .Some(index);
+    }
+    return .None;
+  }
+
+  /// The nodes importer `index` depends on.
+  pub fn importerEdges(self: &Self, index: usize) -> &[Edge] {
+    return self.importers.asSlice()[index].edges.asSlice();
+  }
+
+  /// The directories outside the workspace that importer `index` links.
+  pub fn importerOutside(self: &Self, index: usize) -> &[Outside] {
+    return self.importers.asSlice()[index].outside.asSlice();
+  }
+
+  /// Where the directory of `link` is: an absolute path, or one from the root of the workspace.
+  pub fn outsidePath(self: &Self, link: Outside) -> str {
+    return self.slice(link.path);
+  }
+
+  /// The packages of the workspace importer `index` depends on. The target of each edge is an
+  /// importer.
+  pub fn importerLocals(self: &Self, index: usize) -> &[Edge] {
+    return self.importers.asSlice()[index].locals.asSlice();
+  }
+}
+
+const UNSUPPORTED: str<'static> = "this kind of dependency is not supported yet";
+const NO_CATALOG_ENTRY: str<'static> = "the catalog of the root project has no entry for";
+const NO_WORKSPACE_PACKAGE: str<'static> = "no package of the workspace has this name";
+const WORKSPACE_VERSION: str<'static> = "the package of the workspace does not have a version this range allows";
+const NO_REPOSITORY: str<'static> = "the repository could not be reached, or has no such branch, tag or commit";
+const NO_DIRECTORY: str<'static> = "the directory cannot be read";
+const NO_TARBALL: str<'static> = "the tarball could not be fetched";
+const NO_METADATA: str<'static> = "the registry did not give the metadata of this package";
+const NO_VERSION: str<'static> = "no published version matches";
+const BAD_METADATA: str<'static> = "the registry metadata of this version is not valid";
+const NO_DIRECTORY_MANIFEST: str<'static> = "the directory has no package.json";
+const NO_TARBALL_MANIFEST: str<'static> = "the tarball has no package.json";
+const NOT_A_TARBALL: str<'static> = "this is not a package tarball";
+const BAD_MANIFEST: str<'static> = "the package.json of this dependency is not valid";
+
+// A dependency waiting to be resolved.
+struct Pending {
+  // The dependent's package index plus one; 0 for an importer.
+  parent: usize,
+  // The importer that depends, when `parent` is 0.
+  importer: usize,
+  alias: usize,
+  // The interned registry name.
+  name: usize,
+  // The range or tag, in the graph's text.
+  selector: Place,
+  // The spec as written, in the graph's text.
+  spec: Place,
+  optional: bool,
+  unsupported: bool,
+  // A `workspace:` dependency: `name` is a package of the workspace.
+  local: bool,
+  // A tarball by URL or path, which `selector` is.
+  remote: bool,
+  // A `link:` to a directory, whose path `selector` is.
+  outside: bool,
+  // A git repository, which `selector` names; `remote` is set too.
+  git: bool,
+  // A `file:` directory, whose path `selector` has; `remote` is set too.
+  directory: bool,
+}
+
+/// Where the tarballs of resolved packages are fetched to. The resolver names each package as
+/// soon as it is in the graph and puts the downloads in the same round of requests as the
+/// metadata it waits for next, so downloading starts while the graph still grows.
+pub interface Tarballs {
+  /// Notes that package `index` of `graph` is going to be installed.
+  fn expect(self: &mut Self, a: AllocRef, graph: &Graph, index: usize) -> Result<bool, Fail>;
+  /// Notes that package `index` of `graph` is going to be installed, and hands over its
+  /// tarball, which the resolver had to fetch to know the package.
+  fn supply(self: &mut Self, a: AllocRef, graph: &Graph, index: usize, tarball: ByteBuf) -> Result<bool, Fail>;
+  /// The URLs to fetch in the next round, or none. Each call hands out URLs once.
+  fn next(self: &mut Self, a: AllocRef) -> Result<Vec<ByteBuf>, Fail>;
+  /// Takes the answers for the URLs that `next` returned last, in the same order.
+  fn take(self: &mut Self, a: AllocRef, answers: Vec<Result<ByteBuf, RegistryError>>) -> Result<bool, Fail>;
+}
+
+owned struct Work {
+  graph: Graph,
+  packuments: Vec<Packument>,
+  // Per name: 0 not asked for, 1 asked for and not available, else the packument index plus two.
+  documents: Vec<usize>,
+  // Per name: the first package of that name, plus one.
+  first: Vec<usize>,
+}
+
+// The failure of `pending`: its alias, `@` and its spec as written.
+fn reject(a: AllocRef, work: &Work, pending: &Pending, message: str<'static>) -> Fail {
+  subject := match ByteBuf.fromStr(a, work.graph.names.bytes(pending.alias)) { .Ok(v) => v, .Err(_) => { return exhausted(a); } };
+  match subject.pushStr("@") { .Ok(_) => {}, .Err(_) => { return exhausted(a); } };
+  match subject.pushStr(work.graph.slice(pending.spec)) { .Ok(_) => {}, .Err(_) => { return exhausted(a); } };
+  made: Fail = { message, subject };
+  return made;
+}
+
+/// Whether what a graph records as the tarball of a package is one, going by its name, and not
+/// a directory.
+pub fn isTarball(location: str) -> bool {
+  return endsWith(location, ".tgz") || endsWith(location, ".tar.gz");
+}
+
+// Queues one dependency: works out the registry name and the range or tag its spec asks for.
+fn queue(a: AllocRef, work: &mut Work, wave: &mut Vec<Pending>, parent: usize, importer: usize, alias: str, spec: str, optional: bool)
+    -> Result<bool, Fail> {
+  aliasId := try work.graph.names.intern(a, alias);
+  specStart := work.graph.text.len();
+  try ok(a, work.graph.text.pushStr(spec));
+  whole: Place = { specStart, spec.len };
+  pending: Pending = { parent, importer, aliasId, aliasId, whole, whole, optional, false, false, false, false, false, false };
+  if (startsWith(spec, "workspace:")) {
+    // `workspace:range`, or `workspace:name@range` for a package under another name. Only the
+    // packages of the workspace can ask for one another.
+    pending.local = true;
+    pending.unsupported = parent != 0;
+    at: usize = 10;
+    for (index: usize = 11; index < spec.len; index++) {
+      if (spec[index] == 64) at = index;
+    }
+    if (at > 10) {
+      pending.name = try work.graph.names.intern(a, spec[10..at]);
+      at = at + 1;
+    }
+    selector: Place = { specStart + at, spec.len - at };
+    pending.selector = selector;
+  } else if (startsWith(spec, "npm:")) {
+    // `npm:name@range`. The name may start with the `@` of a scope.
+    at := spec.len;
+    for (index: usize = 5; index < spec.len; index++) {
+      if (spec[index] == 64) at = index;
+    }
+    pending.name = try work.graph.names.intern(a, spec[4..at]);
+    if (at < spec.len) {
+      selector: Place = { specStart + at + 1, spec.len - at - 1 };
+      pending.selector = selector;
+    } else {
+      selector: Place = { specStart, 0 };
+      pending.selector = selector;
+    }
+  } else if (startsWith(spec, "link:")) {
+    // A directory, as it is: nothing of it is installed. The path starts from the package
+    // that names it, which only one of the workspace has.
+    pending.outside = true;
+    pending.unsupported = parent != 0;
+    selector: Place = { specStart + 5, spec.len - 5 };
+    pending.selector = selector;
+  } else if (isRepository(spec)) {
+    pending.remote = true;
+    pending.git = true;
+  } else if ((startsWith(spec, "https://") || startsWith(spec, "http://")) && !endsWith(spec, ".git")) {
+    pending.remote = true;
+  } else if (startsWith(spec, "file:")) {
+    // A tarball or a directory. The path starts from the package that names it, which only
+    // one of the workspace has.
+    pending.remote = true;
+    pending.directory = !isTarball(spec);
+    pending.unsupported = parent != 0;
+  } else {
+    // Anything else with a `:` or a `/` is a protocol, a path or a repository shorthand.
+    for (index: usize = 0; index < spec.len; index++) {
+      if (spec[index] == 58 || spec[index] == 47) pending.unsupported = true;
+    }
+  }
+  try ok(a, wave.push(pending));
+  return .Ok(true);
+}
+
+// Fetches the metadata the wave needs and does not have, and with it the tarballs that wait.
+fn fetch(a: AllocRef, work: &mut Work, wave: &[Pending], registry: &mut dyn Registry, tarballs: &mut dyn Tarballs) -> Result<bool, Fail> {
+  total := work.graph.names.count();
+  known := work.documents.len();
+  if (known < total) try ok(a, work.documents.pushRepeated(0, total - known));
+  wanted := Vec<usize>.new(a);
+  for (index: usize = 0; index < wave.len; index++) {
+    pending := wave[index];
+    if (!pending.unsupported && !pending.local && !pending.remote && !pending.outside && work.documents.asSlice()[pending.name] == 0) {
+      work.documents.asMutSlice()[pending.name] = 1;
+      try ok(a, wanted.push(pending.name));
+    }
+  }
+  if (wanted.len() == 0) return .Ok(true);
+  urls := try tarballs.next(a);
+  fetched := try registry.fetch(a, &work.graph.names, wanted.asSlice(), urls.asSlice());
+  answers := fetched.documents;
+  try tarballs.take(a, fetched.tarballs);
+  // Results are in order; take them from the end.
+  index := wanted.len();
+  while (index > 0) {
+    index = index - 1;
+    answer := match answers.pop() { .None => { continue; }, .Some(v) => v };
+    document := match answer { .Err(_) => { continue; }, .Ok(v) => v };
+    packument := match try Packument.parse(a, document) { .None => { continue; }, .Some(v) => v };
+    name := wanted.asSlice()[index];
+    slot := work.packuments.len() + 2;
+    work.documents.asMutSlice()[name] = slot;
+    try ok(a, work.packuments.push(packument));
+  }
+  return .Ok(true);
+}
+
+// The highest package of `name` already in the graph that satisfies `range`, plus one; 0 for none.
+fn existing(work: &Work, name: usize, range: &Range) -> usize {
+  best: usize = 0;
+  at: usize = name < work.first.len() ? work.first.asSlice()[name] : 0;
+  while (at != 0) {
+    if let .Some(version) = Version.parse(work.graph.version(at - 1)) {
+      if (range.satisfies(&version, false)) {
+        better := true;
+        if (best != 0) {
+          if let .Some(current) = Version.parse(work.graph.version(best - 1)) {
+            better = version.compare(&current) > 0;
+          }
+        }
+        if (better) best = at;
+      }
+    }
+    at = work.graph.packages.asSlice()[at - 1].next;
+  }
+  return best;
+}
+
+// The package of `name` spelled `version` already in the graph, plus one; 0 for none.
+fn exact(work: &Work, name: usize, version: str) -> usize {
+  at: usize = name < work.first.len() ? work.first.asSlice()[name] : 0;
+  while (at != 0) {
+    if (same(work.graph.version(at - 1), version)) return at;
+    at = work.graph.packages.asSlice()[at - 1].next;
+  }
+  return 0;
+}
+
+fn link(a: AllocRef, work: &mut Work, pending: &Pending, target: usize) -> Result<bool, Fail> {
+  edge := edgeOf(pending.alias, target);
+  if (pending.parent == 0) {
+    try ok(a, work.graph.importers.asMutSlice()[pending.importer].edges.push(edge));
+  } else {
+    try ok(a, work.graph.packages.asMutSlice()[pending.parent - 1].edges.push(edge));
+  }
+  return .Ok(true);
+}
+
+// Links an importer to the package of the workspace its `workspace:` dependency names.
+fn linkLocal(a: AllocRef, work: &mut Work, workspace: &Workspace, pending: &Pending) -> Result<bool, Fail> {
+  target := match workspace.named(work.graph.names.bytes(pending.name)) {
+    .Some(value) => value,
+    .None => {
+      if (pending.optional) return .Ok(true);
+      return .Err(reject(a, work, pending, NO_WORKSPACE_PACKAGE));
+    },
+  };
+  // `*`, `^` and `~` take the package whatever its version; a range has to allow it.
+  selector := try ok(a, ByteBuf.fromStr(a, work.graph.slice(pending.selector)));
+  wanted := selector.asStr();
+  if (wanted.len > 0 && !same(wanted, "*") && !same(wanted, "^") && !same(wanted, "~")) {
+    manifest := &workspace.all()[target].manifest;
+    allowed := false;
+    if let .Some(range) = try Range.parse(a, wanted) {
+      if let .Some(version) = Version.parse(manifest.text(manifest.version)) {
+        allowed = range.satisfies(&version, true);
+      }
+    }
+    if (!allowed) return .Err(reject(a, work, pending, WORKSPACE_VERSION));
+  }
+  try ok(a, work.graph.importers.asMutSlice()[pending.importer].locals.push(edgeOf(pending.alias, target)));
+  return .Ok(true);
+}
+
+// Adds a package to the graph and queues its dependencies. Returns the package index. A
+// `chained` package is one that ranges of its name can be satisfied by.
+fn insert(a: AllocRef, work: &mut Work, next: &mut Vec<Pending>, name: usize, optional: bool, manifest: Manifest, versionText: str,
+    tarball: str, integrity: str, shasum: str, chained: bool) -> Result<usize, Fail> {
+  version := try keep(a, &mut work.graph.text, versionText);
+  tarballPlace := try keep(a, &mut work.graph.text, tarball);
+  integrityPlace := try keep(a, &mut work.graph.text, integrity);
+  shasumPlace := try keep(a, &mut work.graph.text, shasum);
+
+  position := work.graph.packages.len();
+  dependencies := manifest.allDependencies();
+  for (each: usize = 0; each < dependencies.len; each++) {
+    dependency := dependencies[each];
+    if (dependency.kind == PRODUCTION || dependency.kind == OPTIONAL) {
+      try queue(a, work, next, position + 1, 0, manifest.text(dependency.name), manifest.text(dependency.spec),
+        dependency.kind == OPTIONAL || optional);
+    }
+  }
+
+  total := work.graph.names.count();
+  known := work.first.len();
+  if (known < total) try ok(a, work.first.pushRepeated(0, total - known));
+  following: usize = chained ? work.first.asSlice()[name] : 0;
+  package: Package = { name, version, tarballPlace, integrityPlace, shasumPlace, manifest, Vec<Edge>.new(a), Vec<PeerLink>.new(a), following, !chained };
+  try ok(a, work.graph.packages.push(package));
+  if (chained) work.first.asMutSlice()[name] = position + 1;
+  return .Ok(position);
+}
+
+// Adds version `index` of a packument to the graph and queues its dependencies. Returns the
+// package index plus one.
+fn add(a: AllocRef, work: &mut Work, next: &mut Vec<Pending>, pending: &Pending, document: usize, index: usize, tarballs: &mut dyn Tarballs)
+    -> Result<usize, Fail> {
+  manifest := match try Manifest.parse(a, work.packuments.asSlice()[document].object(index)) {
+    .Some(value) => value,
+    .None => { return .Err(reject(a, work, pending, BAD_METADATA)); },
+  };
+  tarball := try work.packuments.asSlice()[document].tarball(a, index);
+  integrity := try work.packuments.asSlice()[document].integrity(a, index);
+  shasum := try work.packuments.asSlice()[document].shasum(a, index);
+  versionText := try ok(a, ByteBuf.fromStr(a, work.packuments.asSlice()[document].versionText(index)));
+  position := try insert(a, work, next, pending.name, pending.optional, manifest, versionText.asStr(), tarball.asStr(), integrity.asStr(),
+    shasum.asStr(), true);
+  try tarballs.expect(a, &work.graph, position);
+  return .Ok(position + 1);
+}
+
+// The package of the graph that came from the tarball at `location`, or from a tarball a
+// dependency names that has the digest `integrity`, plus one; 0 for none. An empty value
+// matches nothing.
+fn held(graph: &Graph, location: str, integrity: str) -> usize {
+  for (index: usize = 0; index < graph.count(); index++) {
+    if ((location.len > 0 && same(graph.tarball(index), location))
+        || (integrity.len > 0 && graph.packages.asSlice()[index].remote && same(graph.integrity(index), integrity))) {
+      return index + 1;
+    }
+  }
+  return 0;
+}
+
+/// The path of what a graph records as `location`, which is `file:` and a path: an absolute
+/// one, or one below `root`, the directory of the workspace.
+pub fn localPath(a: AllocRef, root: str, location: str) -> Result<ByteBuf, Fail> {
+  below := location[5..];
+  path := ByteBuf.new(a);
+  if (below.len == 0 || below[0] != 47) {
+    try ok(a, path.pushStr(root));
+    try ok(a, path.pushStr("/"));
+  }
+  try ok(a, path.pushStr(below));
+  return .Ok(path);
+}
+
+/// The bytes of the tarball a graph records as `location`, which is `file:` and a path. None
+/// when it cannot be read.
+pub fn localTarball(a: AllocRef, root: str, location: str) -> Result<Option<ByteBuf>, Fail> {
+  path := try localPath(a, root, location);
+  return readOptional(a, path.asStr());
+}
+
+/// The digest of the files of the directory a graph records as `location`, which is `file:`
+/// and a path, as the graph has it for the integrity of the package. None when the directory
+/// cannot be read.
+pub fn directoryDigest(a: AllocRef, root: str, location: str) -> Result<Option<ByteBuf>, Fail> {
+  path := try localPath(a, root, location);
+  return match directoryFiles(a, path.asStr(), Option<&Store>.None) {
+    .Ok(found) => match found {
+      .Some(files) => .Ok(.Some(try files.digest(a))),
+      .None => .Ok(.None),
+    },
+    .Err(error) => isMemory(&error) ? .Err(error) : .Ok(.None),
+  };
+}
+
+// Fetches what is at the URL `location`, in one round with the tarballs that wait.
+fn download(a: AllocRef, work: &Work, location: str, registry: &mut dyn Registry, tarballs: &mut dyn Tarballs) -> Result<Option<ByteBuf>, Fail> {
+  urls := try tarballs.next(a);
+  try ok(a, urls.push(try ok(a, ByteBuf.fromStr(a, location))));
+  none := Vec<usize>.new(a);
+  fetched := try registry.fetch(a, &work.graph.names, none.asSlice(), urls.asSlice());
+  answers := fetched.tarballs;
+  own := answers.pop();
+  try tarballs.take(a, answers);
+  return match own {
+    .None => .Ok(.None),
+    .Some(answer) => match answer {
+      .Ok(value) => .Ok(.Some(value)),
+      .Err(_) => .Ok(.None),
+    },
+  };
+}
+
+// The address of the tarball of the commit that a dependency on a git repository asks for.
+// None when the host does not answer, or the repository has no such branch, tag or commit.
+fn commitTarball(a: AllocRef, work: &Work, spec: str, registry: &mut dyn Registry, tarballs: &mut dyn Tarballs) -> Result<Option<ByteBuf>, Fail> {
+  repository := match Repository.parse(spec) {
+    .Some(value) => value,
+    .None => { return .Ok(.None); },
+  };
+  wanted := repository.committish;
+  if (wanted.len == 40 && isHex(wanted)) {
+    // A whole commit needs no question.
+    return .Ok(.Some(try repository.archiveUrl(a, wanted)));
+  }
+  address := try repository.refsUrl(a);
+  listing := match try download(a, work, address.asStr(), registry, tarballs) {
+    .Some(value) => value,
+    .None => { return .Ok(.None); },
+  };
+  refs := listing.asStr();
+  commit: Option<str> = .None;
+  if (startsWith(wanted, "semver:")) {
+    if let .Some(range) = try Range.parse(a, wanted[7..]) {
+      commit = tagged(refs, &range);
+    }
+  } else {
+    commit = commitOf(refs, wanted);
+  }
+  return match commit {
+    .Some(value) => .Ok(.Some(try repository.archiveUrl(a, value))),
+    .None => .Ok(.None),
+  };
+}
+
+const HEX: str<'static> = "0123456789abcdef";
+
+// Resolves a dependency on a tarball: fetches it, reads what package it is, and adds it.
+fn settleRemote(a: AllocRef, work: &mut Work, next: &mut Vec<Pending>, pending: &Pending, workspace: &Workspace, registry: &mut dyn Registry,
+    tarballs: &mut dyn Tarballs) -> Result<bool, Fail> {
+  spec := try ok(a, ByteBuf.fromStr(a, work.graph.slice(pending.selector)));
+  location := ByteBuf.new(a);
+  if (pending.git) {
+    // The graph has the tarball of the commit, so the lockfile pins the commit.
+    location = match try commitTarball(a, work, spec.asStr(), registry, tarballs) {
+      .Some(value) => value,
+      .None => {
+        if (pending.optional) return .Ok(true);
+        return .Err(reject(a, work, pending, NO_REPOSITORY));
+      },
+    };
+  } else if (startsWith(spec.asStr(), "file:")) {
+    // The graph has the path as seen from the root of the workspace.
+    path := try joined(a, work.graph.importerPath(pending.importer), spec.asStr()[5..]);
+    try ok(a, location.pushStr("file:"));
+    try ok(a, location.pushStr(path.asStr()));
+  } else {
+    try ok(a, location.pushStr(spec.asStr()));
+  }
+  target := held(&work.graph, location.asStr(), "");
+  if (target != 0) {
+    try link(a, work, pending, target - 1);
+    return .Ok(true);
+  }
+  content := ByteBuf.new(a);
+  integrity := ByteBuf.new(a);
+  if (pending.directory) {
+    integrity = match try directoryDigest(a, workspace.root(), location.asStr()) {
+      .Some(value) => value,
+      .None => {
+        if (pending.optional) return .Ok(true);
+        return .Err(reject(a, work, pending, NO_DIRECTORY));
+      },
+    };
+  } else {
+    fetched: Option<ByteBuf> = .None;
+    if (startsWith(location.asStr(), "file:")) {
+      fetched = try localTarball(a, workspace.root(), location.asStr());
+    } else {
+      fetched = try download(a, work, location.asStr(), registry, tarballs);
+    }
+    content = match fetched {
+      .Some(value) => value,
+      .None => {
+        if (pending.optional) return .Ok(true);
+        return .Err(reject(a, work, pending, NO_TARBALL));
+      },
+    };
+    integrity = try integrityOf(a, content.asStr());
+  }
+  // The same bytes under another address are the same package.
+  target = held(&work.graph, "", integrity.asStr());
+  if (target != 0) {
+    try link(a, work, pending, target - 1);
+    return .Ok(true);
+  }
+  document := ByteBuf.new(a);
+  if (pending.directory) {
+    path := try localPath(a, workspace.root(), location.asStr());
+    try ok(a, path.pushStr("/package.json"));
+    document = match try readOptional(a, path.asStr()) {
+      .Some(value) => value,
+      .None => { return .Err(reject(a, work, pending, NO_DIRECTORY_MANIFEST)); },
+    };
+  } else {
+    document = match fileOf(a, content.asStr(), "package.json") {
+      .Ok(found) => match found {
+        .Some(value) => value,
+        .None => { return .Err(reject(a, work, pending, NO_TARBALL_MANIFEST)); },
+      },
+      .Err(error) => {
+        if (isMemory(&error)) return .Err(error);
+        return .Err(reject(a, work, pending, NOT_A_TARBALL));
+      },
+    };
+  }
+  manifest := match try Manifest.parse(a, document.asStr()) {
+    .Some(value) => value,
+    .None => { return .Err(reject(a, work, pending, BAD_MANIFEST)); },
+  };
+  name := pending.alias;
+  if (manifest.text(manifest.name).len > 0) name = try work.graph.names.intern(a, manifest.text(manifest.name));
+  version := ByteBuf.new(a);
+  written := manifest.text(manifest.version);
+  if (isVersion(written)) {
+    try ok(a, version.pushStr(written));
+  } else {
+    try ok(a, version.pushStr("0.0.0"));
+  }
+  build := false;
+  for (index: usize = 0; index < version.len(); index++) {
+    if (version.asBytes()[index] == 43) build = true;
+  }
+  try ok(a, version.pushStr(build ? "." : "+"));
+  digest: u64 = 14695981039346656037u64;
+  marks := integrity.asBytes();
+  for (index: usize = 0; index < marks.len; index++) {
+    digest = (digest ^ @cast<u64>(marks[index])) * 1099511628211u64;
+  }
+  for (index: usize = 0; index < 8; index++) {
+    try ok(a, version.push(HEX[@cast<usize>(digest % 16u64)]));
+    digest = digest / 16u64;
+  }
+  position := try insert(a, work, next, name, pending.optional, manifest, version.asStr(), location.asStr(), integrity.asStr(), "", false);
+  if (pending.directory) {
+    try tarballs.expect(a, &work.graph, position);
+  } else {
+    try tarballs.supply(a, &work.graph, position, content);
+  }
+  try link(a, work, pending, position);
+  return .Ok(true);
+}
+
+// The highest version of `name` in an earlier graph that satisfies `range` and is still
+// published, as an index into the packument.
+fn preferred(earlier: &Graph, fresh: &[ByteBuf], work: &Work, name: usize, document: usize, range: &Range) -> Option<usize> {
+  wanted := work.graph.names.bytes(name);
+  for (skipped: usize = 0; skipped < fresh.len; skipped++) {
+    if (same(fresh[skipped].asStr(), wanted)) return .None;
+  }
+  id := match earlier.names.find(wanted) {
+    .Some(value) => value,
+    .None => { return .None; },
+  };
+  packument := &work.packuments.asSlice()[document];
+  best: Option<usize> = .None;
+  for (index: usize = 0; index < earlier.count(); index++) {
+    if (earlier.packages.asSlice()[index].name != id) continue;
+    version := match Version.parse(earlier.version(index)) { .Some(v) => v, .None => { continue; } };
+    if (!range.satisfies(&version, true)) continue;
+    found := match packument.exact(earlier.version(index)) { .Some(v) => v, .None => { continue; } };
+    better := true;
+    if let .Some(current) = best {
+      published := packument.version(current);
+      better = version.compare(&published) > 0;
+    }
+    if (better) best = .Some(found);
+  }
+  return best;
+}
+
+// Resolves one dependency: links the dependent to a package, adding the package when it is new.
+fn settle(a: AllocRef, work: &mut Work, next: &mut Vec<Pending>, pending: &Pending, workspace: &Workspace, previous: Option<&Graph>,
+    fresh: &[ByteBuf], registry: &mut dyn Registry, tarballs: &mut dyn Tarballs) -> Result<bool, Fail> {
+  if (pending.local && !pending.unsupported) return linkLocal(a, work, workspace, pending);
+  if (pending.unsupported) {
+    if (pending.optional) return .Ok(true);
+    return .Err(reject(a, work, pending, UNSUPPORTED));
+  }
+  if (pending.remote) return settleRemote(a, work, next, pending, workspace, registry, tarballs);
+  if (pending.outside) {
+    wanted := try ok(a, ByteBuf.fromStr(a, work.graph.slice(pending.selector)));
+    path := try joined(a, work.graph.importerPath(pending.importer), wanted.asStr());
+    alias := try ok(a, ByteBuf.fromStr(a, work.graph.names.bytes(pending.alias)));
+    // The importers are the packages of the workspace, in their order.
+    match workspace.at(path.asStr()) {
+      .Some(member) => { try work.graph.addLocalEdge(a, pending.importer, alias.asStr(), member); },
+      .None => { try work.graph.addOutsideEdge(a, pending.importer, alias.asStr(), path.asStr()); },
+    };
+    return .Ok(true);
+  }
+  state := work.documents.asSlice()[pending.name];
+  if (state < 2) {
+    if (pending.optional) return .Ok(true);
+    return .Err(reject(a, work, pending, NO_METADATA));
+  }
+  document := state - 2;
+  selector := try ok(a, ByteBuf.fromStr(a, work.graph.slice(pending.selector)));
+  target: usize = 0;
+  chosen: Option<usize> = .None;
+  match try Range.parse(a, selector.asStr()) {
+    .Some(range) => {
+      target = existing(work, pending.name, &range);
+      if (target == 0) {
+        chosen = match previous {
+          .Some(earlier) => preferred(earlier, fresh, work, pending.name, document, &range),
+          .None => .None,
+        };
+      }
+      if (target == 0 && !found(chosen)) chosen = work.packuments.asSlice()[document].pick(&range);
+    },
+    .None => {
+      chosen = work.packuments.asSlice()[document].tagged(selector.asStr());
+    },
+  };
+  if (target == 0) {
+    index := match chosen {
+      .Some(value) => value,
+      .None => {
+        if (pending.optional) return .Ok(true);
+        return .Err(reject(a, work, pending, NO_VERSION));
+      },
+    };
+    versionText := try ok(a, ByteBuf.fromStr(a, work.packuments.asSlice()[document].versionText(index)));
+    target = exact(work, pending.name, versionText.asStr());
+    if (target == 0) target = try add(a, work, next, pending, document, index, tarballs);
+  }
+  if (target != 0) try link(a, work, pending, target - 1);
+  return .Ok(true);
+}
+
+// Resolves a wave and every wave it leads to.
+fn drain(a: AllocRef, work: &mut Work, first: Vec<Pending>, workspace: &Workspace, previous: Option<&Graph>, fresh: &[ByteBuf],
+    registry: &mut dyn Registry, tarballs: &mut dyn Tarballs) -> Result<bool, Fail> {
+  wave := first;
+  while (wave.len() > 0) {
+    try fetch(a, work, wave.asSlice(), registry, tarballs);
+    next := Vec<Pending>.new(a);
+    for (index: usize = 0; index < wave.len(); index++) {
+      pending := wave.asSlice()[index];
+      try settle(a, work, &mut next, &pending, workspace, previous, fresh, registry, tarballs);
+    }
+    wave = next;
+  }
+  return .Ok(true);
+}
+
+// A peer a package asks for, copied out of its manifest.
+struct Peer {
+  package: usize,
+  name: Place,
+  spec: Place,
+  optional: bool,
+}
+
+fn hasEdge(edges: &[Edge], alias: usize) -> Option<usize> {
+  for (index: usize = 0; index < edges.len; index++) {
+    if (edges[index].alias == alias) return .Some(edges[index].target);
+  }
+  return .None;
+}
+
+// Settles what the peers of the packages from `from` on fall back to. Peers nothing in the
+// graph can satisfy are queued into `wave` as dependencies of the package that asks.
+fn peers(a: AllocRef, work: &mut Work, from: usize, wave: &mut Vec<Pending>) -> Result<bool, Fail> {
+  scratch := ByteBuf.new(a);
+  wants := Vec<Peer>.new(a);
+  for (index: usize = from; index < work.graph.count(); index++) {
+    manifest := &work.graph.packages.asSlice()[index].manifest;
+    dependencies := manifest.allDependencies();
+    for (each: usize = 0; each < dependencies.len; each++) {
+      if (dependencies[each].kind == PEER) {
+        name := try keep(a, &mut scratch, manifest.text(dependencies[each].name));
+        spec := try keep(a, &mut scratch, manifest.text(dependencies[each].spec));
+        want: Peer = { index, name, spec, dependencies[each].optionalPeer };
+        try ok(a, wants.push(want));
+      }
+    }
+  }
+  all := wants.asSlice();
+  for (index: usize = 0; index < all.len; index++) {
+    want := all[index];
+    name := scratch.asStr()[want.name.start..want.name.start + want.name.length];
+    spec := scratch.asStr()[want.spec.start..want.spec.start + want.spec.length];
+    alias := try work.graph.names.intern(a, name);
+    if (found(hasEdge(work.graph.packages.asSlice()[want.package].edges.asSlice(), alias))) continue;
+    // What an importer installs under that name is what the package is most likely to find
+    // above it, so nothing else is resolved for the peer; the root project is asked first.
+    target: usize = 0;
+    for (importer: usize = 0; target == 0 && importer < work.graph.importerCount(); importer++) {
+      target = match hasEdge(work.graph.importerEdges(importer), alias) { .Some(value) => value + 1, .None => 0 };
+    }
+    if (target == 0 && !want.optional) {
+      if let .Some(range) = try Range.parse(a, spec) {
+        target = existing(work, alias, &range);
+      }
+    }
+    if (target != 0 || want.optional) {
+      link: PeerLink = { alias, target };
+      try ok(a, work.graph.packages.asMutSlice()[want.package].peers.push(link));
+    } else {
+      // A peer that cannot be found is not an error: the package is installed without it.
+      try queue(a, work, wave, want.package + 1, 0, name, spec, true);
+    }
+  }
+  return .Ok(true);
+}
+
+// A peer name that a package, or something below it, looks for above the package, and what it
+// found there.
+struct Binding {
+  alias: usize,
+  // The node that was found. When `loose`, the node is still being made, and this is its package.
+  target: usize,
+  loose: bool,
+  // Where a loose binding was found.
+  scope: usize,
+  slot: usize,
+}
+
+// What an importer or a node depends on, which is where the nodes below look for their peers.
+owned struct Scope {
+  // The scope above, plus one; 0 for an importer.
+  parent: usize,
+  // The targets are packages.
+  edges: Vec<Edge>,
+  // Per edge: 0 before its node is made, 1 while it is being made, else the node plus two.
+  children: Vec<usize>,
+}
+
+// A peer edge of a node whose target was still being made.
+struct Patch {
+  node: usize,
+  alias: usize,
+  scope: usize,
+  slot: usize,
+}
+
+struct Found {
+  scope: usize,
+  slot: usize,
+}
+
+owned struct Instances {
+  // Per package: the peer names that it, or anything below it, takes from above.
+  needs: Vec<Vec<usize>>,
+  scopes: Vec<Scope>,
+  // Per node: what its package's needs were bound to.
+  bindings: Vec<Vec<Binding>>,
+  // Per node: the next node of the same package, plus one.
+  following: Vec<usize>,
+  // Per package: its newest node, plus one.
+  newest: Vec<usize>,
+  patches: Vec<Patch>,
+}
+
+fn holds(list: &[usize], value: usize) -> bool {
+  for (index: usize = 0; index < list.len; index++) {
+    if (list[index] == value) return true;
+  }
+  return false;
+}
+
+// Adds to the needs of package `index` the needs of package `child` that `index` does not
+// provide itself. Returns whether anything was added.
+fn inherit(a: AllocRef, graph: &Graph, needs: &mut Vec<Vec<usize>>, index: usize, child: usize) -> Result<bool, Fail> {
+  edges := graph.packages.asSlice()[index].edges.asSlice();
+  added := false;
+  for (each: usize = 0; each < needs.asSlice()[child].len(); each++) {
+    name := needs.asSlice()[child].asSlice()[each];
+    if (found(hasEdge(edges, name)) || holds(needs.asSlice()[index].asSlice(), name)) continue;
+    try ok(a, needs.asMutSlice()[index].push(name));
+    added = true;
+  }
+  return .Ok(added);
+}
+
+// Per package: the peer names it takes from above, for itself or for what is below it.
+fn peerNeeds(a: AllocRef, graph: &Graph) -> Result<Vec<Vec<usize>>, Fail> {
+  needs := Vec<Vec<usize>>.new(a);
+  for (index: usize = 0; index < graph.count(); index++) {
+    peers := graph.packages.asSlice()[index].peers.asSlice();
+    own := Vec<usize>.new(a);
+    for (each: usize = 0; each < peers.len; each++) try ok(a, own.push(peers[each].alias));
+    try ok(a, needs.push(own));
+  }
+  changed := true;
+  while (changed) {
+    changed = false;
+    for (index: usize = 0; index < graph.count(); index++) {
+      edges := graph.packages.asSlice()[index].edges.asSlice();
+      peers := graph.packages.asSlice()[index].peers.asSlice();
+      for (each: usize = 0; each < edges.len; each++) {
+        if (try inherit(a, graph, &mut needs, index, edges[each].target)) changed = true;
+      }
+      for (each: usize = 0; each < peers.len; each++) {
+        if (peers[each].fallback != 0) {
+          if (try inherit(a, graph, &mut needs, index, peers[each].fallback - 1)) changed = true;
+        }
+      }
+    }
+  }
+  return .Ok(needs);
+}
+
+// The nearest scope from `from` upward that has an edge named `alias`.
+fn lookup(state: &Instances, from: usize, alias: usize) -> Option<Found> {
+  scopes := state.scopes.asSlice();
+  at := from + 1;
+  while (at != 0) {
+    edges := scopes[at - 1].edges.asSlice();
+    for (slot: usize = 0; slot < edges.len; slot++) {
+      if (edges[slot].alias == alias) {
+        found: Found = { at - 1, slot };
+        return .Some(found);
+      }
+    }
+    at = scopes[at - 1].parent;
+  }
+  return .None;
+}
+
+fn bindingOf(bound: &[Binding], alias: usize) -> Option<Binding> {
+  for (index: usize = 0; index < bound.len; index++) {
+    if (bound[index].alias == alias) return .Some(bound[index]);
+  }
+  return .None;
+}
+
+fn hasBinding(value: Option<Binding>) -> bool {
+  return match value { .Some(_) => true, .None => false };
+}
+
+fn sameBindings(left: &[Binding], right: &[Binding]) -> bool {
+  if (left.len != right.len) return false;
+  for (index: usize = 0; index < left.len; index++) {
+    if (left[index].alias != right[index].alias || left[index].target != right[index].target || left[index].loose != right[index].loose) {
+      return false;
+    }
+  }
+  return true;
+}
+
+impl Instances {
+  // The node for edge `slot` of scope `scope`, plus one; 0 while that node is being made.
+  fn settled(self: &mut Self, a: AllocRef, graph: &mut Graph, scope: usize, slot: usize) -> Result<usize, Fail> {
+    current := self.scopes.asSlice()[scope].children.asSlice()[slot];
+    if (current == 1) return .Ok(0);
+    if (current >= 2) return .Ok(current - 1);
+    self.scopes.asMutSlice()[scope].children.asMutSlice()[slot] = 1;
+    node := try self.instance(a, graph, scope, slot);
+    self.scopes.asMutSlice()[scope].children.asMutSlice()[slot] = node + 2;
+    return .Ok(node + 1);
+  }
+
+  // Finds or makes the node for edge `slot` of scope `scope`: the package of the edge, with the
+  // peers that it and what is below it find from that scope upward.
+  fn instance(self: &mut Self, a: AllocRef, graph: &mut Graph, scope: usize, slot: usize) -> Result<usize, Fail> {
+    package := self.scopes.asSlice()[scope].edges.asSlice()[slot].target;
+    bound := Vec<Binding>.new(a);
+    for (each: usize = 0; each < self.needs.asSlice()[package].len(); each++) {
+      alias := self.needs.asSlice()[package].asSlice()[each];
+      found := match lookup(self, scope, alias) {
+        .None => { continue; },
+        .Some(value) => value,
+      };
+      if (found.scope == scope && found.slot == slot) {
+        // The package itself, under the name of its own peer.
+        continue;
+      }
+      got := try self.settled(a, graph, found.scope, found.slot);
+      if (got == 0) {
+        base := self.scopes.asSlice()[found.scope].edges.asSlice()[found.slot].target;
+        binding: Binding = { alias, base, true, found.scope, found.slot };
+        try ok(a, bound.push(binding));
+      } else {
+        binding: Binding = { alias, got - 1, false, 0, 0 };
+        try ok(a, bound.push(binding));
+      }
+    }
+    at := self.newest.asSlice()[package];
+    while (at != 0) {
+      if (sameBindings(self.bindings.asSlice()[at - 1].asSlice(), bound.asSlice())) return .Ok(at - 1);
+      at = self.following.asSlice()[at - 1];
+    }
+
+    node := try graph.addNode(a, package, "");
+    // What is below finds this node when it looks for the edge it is made for.
+    self.scopes.asMutSlice()[scope].children.asMutSlice()[slot] = node + 2;
+    try ok(a, self.following.push(self.newest.asSlice()[package]));
+    self.newest.asMutSlice()[package] = node + 1;
+    kept := try ok(a, Vec<Binding>.fromSlice(a, bound.asSlice()));
+    try ok(a, self.bindings.push(kept));
+
+    // What the package depends on: its dependencies, and the peers nothing above provides.
+    edges := Vec<Edge>.new(a);
+    children := Vec<usize>.new(a);
+    dependencies := graph.packages.asSlice()[package].edges.len();
+    for (each: usize = 0; each < dependencies; each++) {
+      try ok(a, edges.push(graph.packages.asSlice()[package].edges.asSlice()[each]));
+      try ok(a, children.push(0));
+    }
+    peers := graph.packages.asSlice()[package].peers.len();
+    for (each: usize = 0; each < peers; each++) {
+      peer := graph.packages.asSlice()[package].peers.asSlice()[each];
+      if (peer.fallback != 0 && !hasBinding(bindingOf(bound.asSlice(), peer.alias))) {
+        try ok(a, edges.push(edgeOf(peer.alias, peer.fallback - 1)));
+        try ok(a, children.push(0));
+      }
+    }
+    below := edges.len();
+    own := self.scopes.len();
+    made: Scope = { scope + 1, edges, children };
+    try ok(a, self.scopes.push(made));
+
+    links := Vec<Edge>.new(a);
+    for (each: usize = 0; each < below; each++) {
+      alias := self.scopes.asSlice()[own].edges.asSlice()[each].alias;
+      child := try self.settled(a, graph, own, each);
+      if (child != 0) try ok(a, links.push(edgeOf(alias, child - 1)));
+    }
+    for (each: usize = 0; each < peers; each++) {
+      peer := graph.packages.asSlice()[package].peers.asSlice()[each];
+      if let .Some(binding) = bindingOf(bound.asSlice(), peer.alias) {
+        if (binding.loose) {
+          patch: Patch = { node, peer.alias, binding.scope, binding.slot };
+          try ok(a, self.patches.push(patch));
+        } else {
+          try ok(a, links.push(edgeOf(peer.alias, binding.target)));
+        }
+      }
+    }
+    graph.nodes.asMutSlice()[node].edges = links;
+    return .Ok(node);
+  }
+}
+
+// Names the nodes that have peers: `_name@version` for each peer found, in the order of the
+// names, with a number after it when two nodes of a package would have the same text.
+fn nameNodes(a: AllocRef, graph: &mut Graph, state: &Instances) -> Result<bool, Fail> {
+  for (node: usize = 0; node < graph.nodeCount(); node++) {
+    bound := state.bindings.asSlice()[node].asSlice();
+    count := bound.len;
+    if (count == 0) continue;
+    // The bindings in the order of their names.
+    order := Vec<usize>.new(a);
+    for (each: usize = 0; each < count; each++) {
+      name := graph.names.bytes(bound[each].alias);
+      at := each;
+      try ok(a, order.push(each));
+      places := order.asMutSlice();
+      while (at > 0 && compare(graph.names.bytes(bound[places[at - 1]].alias), name) > 0) {
+        places[at] = places[at - 1];
+        at = at - 1;
+      }
+      places[at] = each;
+    }
+    text := ByteBuf.new(a);
+    for (each: usize = 0; each < count; each++) {
+      binding := bound[order.asSlice()[each]];
+      package := binding.loose ? binding.target : graph.nodePackage(binding.target);
+      try ok(a, text.pushStr("_"));
+      start := text.len();
+      try ok(a, text.pushStr(graph.names.bytes(binding.alias)));
+      written := text.asMutBytes();
+      for (index: usize = start; index < written.len; index++) {
+        if (written[index] == 47) written[index] = 43;
+      }
+      try ok(a, text.pushStr("@"));
+      try ok(a, text.pushStr(graph.version(package)));
+    }
+    if (text.len() > 96) {
+      // A long list of peers is named by a digest of it, so paths stay short.
+      digest: u64 = 14695981039346656037u64;
+      all := text.asBytes();
+      for (index: usize = 0; index < all.len; index++) {
+        digest = (digest ^ @cast<u64>(all[index])) * 1099511628211u64;
+      }
+      brief := try ok(a, ByteBuf.fromStr(a, "_"));
+      for (digit: usize = 0; digit < 16; digit++) {
+        try ok(a, brief.push(HEX[@cast<usize>(digest % 16u64)]));
+        digest = digest / 16u64;
+      }
+      text = brief;
+    }
+    package := graph.nodePackage(node);
+    twins: usize = 1;
+    for (earlier: usize = 0; earlier < node; earlier++) {
+      if (graph.nodePackage(earlier) != package) continue;
+      other := graph.nodeSuffix(earlier);
+      if (startsWith(other, text.asStr())) {
+        rest := other.len - text.len();
+        if (rest == 0 || other[text.len()] == 46) twins = twins + 1;
+      }
+    }
+    if (twins > 1) {
+      try ok(a, text.pushStr("."));
+      try ok(a, text.pushU64(@cast<u64>(twins)));
+    }
+    place := try keep(a, &mut graph.text, text.asStr());
+    graph.nodes.asMutSlice()[node].suffix = place;
+  }
+  return .Ok(true);
+}
+
+// Makes the nodes of a resolved graph: walks down from each importer, and gives every package
+// the peers it finds above it there.
+fn instantiate(a: AllocRef, graph: &mut Graph) -> Result<bool, Fail> {
+  needs := try peerNeeds(a, graph);
+  state: Instances = { needs, Vec<Scope>.new(a), Vec<Vec<Binding>>.new(a), Vec<usize>.new(a), Vec<usize>.new(a), Vec<Patch>.new(a) };
+  try ok(a, state.newest.pushRepeated(0, graph.count()));
+  for (importer: usize = 0; importer < graph.importerCount(); importer++) {
+    edges := Vec<Edge>.new(a);
+    children := Vec<usize>.new(a);
+    asked := graph.importerEdges(importer).len;
+    for (each: usize = 0; each < asked; each++) {
+      try ok(a, edges.push(graph.importerEdges(importer)[each]));
+      try ok(a, children.push(0));
+    }
+    scope := state.scopes.len();
+    made: Scope = { 0, edges, children };
+    try ok(a, state.scopes.push(made));
+    links := Vec<Edge>.new(a);
+    for (each: usize = 0; each < asked; each++) {
+      alias := state.scopes.asSlice()[scope].edges.asSlice()[each].alias;
+      child := try state.settled(a, graph, scope, each);
+      if (child != 0) try ok(a, links.push(edgeOf(alias, child - 1)));
+    }
+    graph.importers.asMutSlice()[importer].edges = links;
+  }
+  for (patch: usize = 0; patch < state.patches.len(); patch++) {
+    waiting := state.patches.asSlice()[patch];
+    made := state.scopes.asSlice()[waiting.scope].children.asSlice()[waiting.slot];
+    if (made >= 2) try ok(a, graph.nodes.asMutSlice()[waiting.node].edges.push(edgeOf(waiting.alias, made - 2)));
+  }
+  return nameNodes(a, graph, &state);
+}
+
+/// Resolves the production, development and optional dependencies of every package of
+/// `workspace`. The graph has an importer for each of them, in the same order.
+///
+/// The graph is the same on every machine: packages for other platforms are part of it, and
+/// [`Graph.supports`] tells an install which ones to leave out. With `previous`, the graph of an
+/// earlier resolution, a version that graph has is preferred over a newer one wherever the range
+/// allows, so changing one dependency does not move the others. The packages named in `fresh`
+/// are the exception: they get the newest version their ranges allow, which is an update.
+///
+/// # Errors
+///
+/// - `Fail` for a dependency that cannot be resolved, with the dependency as written for the
+///   subject and a message `kindOf` knows; an optional dependency that cannot be resolved is
+///   left out instead. `Fail` (out of memory) if the allocator fails.
+pub fn resolve(a: AllocRef, workspace: &Workspace, previous: Option<&Graph>, fresh: &[ByteBuf], registry: &mut dyn Registry,
+    tarballs: &mut dyn Tarballs) -> Result<Graph, Fail> {
+  work: Work = { Graph.make(a), Vec<Packument>.new(a), Vec<usize>.new(a), Vec<usize>.new(a) };
+  wave := Vec<Pending>.new(a);
+  members := workspace.all();
+  for (member: usize = 0; member < members.len; member++) {
+    root := &members[member].manifest;
+    importer := try work.graph.addImporter(a, members[member].path.asStr());
+    dependencies := root.allDependencies();
+    for (index: usize = 0; index < dependencies.len; index++) {
+      dependency := dependencies[index];
+      if (dependency.kind == PRODUCTION || dependency.kind == DEVELOPMENT || dependency.kind == OPTIONAL) {
+        name := root.text(dependency.name);
+        spec := root.text(dependency.spec);
+        if (startsWith(spec, "catalog:")) {
+          // The range is the one the root project keeps for that name.
+          catalog := spec[8..];
+          spec = match members[0].manifest.catalogSpec(catalog, name) {
+            .Some(value) => value,
+            .None => {
+              subject := try ok(a, ByteBuf.fromStr(a, name));
+              try ok(a, subject.pushStr("@"));
+              try ok(a, subject.pushStr(spec));
+              return .Err(failure(a, NO_CATALOG_ENTRY, subject.asStr()));
+            },
+          };
+        }
+        try queue(a, &mut work, &mut wave, 0, importer, name, spec, dependency.kind == OPTIONAL);
+      }
+    }
+  }
+  try drain(a, &mut work, wave, workspace, previous, fresh, registry, tarballs);
+  linked: usize = 0;
+  while (linked < work.graph.count()) {
+    more := Vec<Pending>.new(a);
+    until := work.graph.count();
+    try peers(a, &mut work, linked, &mut more);
+    linked = until;
+    try drain(a, &mut work, more, workspace, previous, fresh, registry, tarballs);
+  }
+  graph := work.graph;
+  try instantiate(a, &mut graph);
+  return .Ok(graph);
+}
+
+// Declared after the functions that take a `dyn Registry`: a variant named like the imported
+// interface hides it from the declarations that follow (compiler bug, see velbugs).
+/// Why a resolution failed.
+pub enum ResolveErrorKind {
+  /// The dependency uses a protocol that is not supported yet.
+  Unsupported,
+  /// A `catalog:` dependency names a package the catalog of the root project does not have.
+  Catalog,
+  /// A `workspace:` dependency names no package of the workspace, or one whose version the
+  /// range does not allow.
+  Workspace,
+  /// The registry could not give the metadata of the package, or the tarball a dependency names
+  /// could not be fetched.
+  Registry,
+  /// No published version satisfies the range, or the tag does not exist.
+  NoVersion,
+  /// The metadata of the package is not valid.
+  Metadata,
+}
+
+/// The kind of a failed resolution, from the message of its `Fail`. None for a failure that
+/// is not one of a resolution, such as running out of memory.
+pub fn kindOf(message: str) -> Option<ResolveErrorKind> {
+  if (same(message, UNSUPPORTED)) return .Some(ResolveErrorKind.Unsupported);
+  if (same(message, NO_CATALOG_ENTRY)) return .Some(ResolveErrorKind.Catalog);
+  if (same(message, NO_WORKSPACE_PACKAGE) || same(message, WORKSPACE_VERSION)) return .Some(ResolveErrorKind.Workspace);
+  if (same(message, NO_REPOSITORY) || same(message, NO_DIRECTORY) || same(message, NO_TARBALL) || same(message, NO_METADATA)) {
+    return .Some(ResolveErrorKind.Registry);
+  }
+  if (same(message, NO_VERSION)) return .Some(ResolveErrorKind.NoVersion);
+  if (same(message, BAD_METADATA) || same(message, NO_DIRECTORY_MANIFEST) || same(message, NO_TARBALL_MANIFEST)
+      || same(message, NOT_A_TARBALL) || same(message, BAD_MANIFEST)) {
+    return .Some(ResolveErrorKind.Metadata);
+  }
+  return .None;
+}
