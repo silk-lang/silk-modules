@@ -65,8 +65,13 @@ export function heap(host) {
     new DataView(memory.buffer).setUint32(slot, ptr, true)
     return 0
   }
+  // C fmin and fmax return the other operand when one is NaN.
+  const fmin = (x, y) => x !== x ? y : y !== y ? x : Math.min(x, y)
+  const fmax = (x, y) => x !== x ? y : y !== y ? x : Math.max(x, y)
   const math = {
-    floorf: Math.floor, sinf: Math.sin, cosf: Math.cos, fmaxf: Math.max, fminf: Math.min, sqrtf: Math.sqrt, powf: Math.pow, atan2f: Math.atan2, fabsf: Math.abs, hypotf: Math.hypot,
+    fmin, fmax, asin: Math.asin, acos: Math.acos, atan: Math.atan, exp2: x => 2 ** x, log2: Math.log2,
+    log10: Math.log10, round: x => Math.sign(x) * Math.round(Math.abs(x)),
+    floorf: Math.floor, sinf: Math.sin, cosf: Math.cos, fmaxf: fmax, fminf: fmin, sqrtf: Math.sqrt, powf: Math.pow, atan2f: Math.atan2, fabsf: Math.abs, hypotf: Math.hypot,
     exp: Math.exp, log: Math.log, sqrt: Math.sqrt, cbrt: Math.cbrt, sin: Math.sin, cos: Math.cos,
     tan: Math.tan, hypot: Math.hypot, ceil: Math.ceil, floor: Math.floor,
     trunc: Math.trunc, atan2: Math.atan2, pow: Math.pow, fmod: (x, y) => x % y,

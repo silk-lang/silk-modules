@@ -34,7 +34,7 @@ The older `TextDocument` API in [text_ranges.vel](text_ranges.vel) stays for the
 
 * There is no change handler. `delta()` holds the changes of the last update.
 * `NodeRef` borrows the tree and holds a preorder index, so it expires at the next update. `compareTreeOrder` compares preorder indices.
-* Calls that trap upstream return false or None here. For example, `Range.setStart` with a position in another node leaves the range unchanged and returns false.
+* Calls that trap upstream return false or None here. For example, `Range.setStart` with a position in another node leaves the range unchanged and returns false, and `Range.boundingBoxes` gives no boxes when character metrics are shorter than a run.
 * A text run without character lengths counts Unicode scalars, where upstream counts no characters.
 * The children of a graft node include the root of its subtree.
 * `toolkitVersion()` returns an empty string when there is none. `hasToolkitVersion()` tells the cases apart.

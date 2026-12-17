@@ -1,0 +1,311 @@
+// Port of the command half of loom/modules/devtools/src/devtools.silk: how
+// the host performs the devtools' queued commands over a Link, each turning
+// into the message that reports what came back.
+import loom.devtools_ui.data { Detail, Snapshot, NO_PARENT, parseTree, parseDetail, parseEvents, parseStats,
+  parseStatus, parseFrames, parseIssues, parseExtensions, parseChanges, readInfo, ChangeRow, Issue, Asked,
+  PART_STATUS, PART_ROWS, PART_STATS, PART_EVENTS, PART_DETAIL, PART_PICK, PART_EDITS, PART_ALL,
+  textField, flagField, idField, get }
+import loom.devtools_ui.model { Message, Command, Panel, Link, MAX_FRAMES, TOPIC_COUNT, topicNamed, writeString }
+import ui_inspect { TOPIC_TREE, TOPIC_FRAME, TOPIC_EVENTS, TOPIC_ROOTS, TOPIC_PICK, TOPIC_EDITS, topicName }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.json { JsonDoc, JsonId }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+fn request(link: &Link, line: str, reply: &mut ByteBuf) -> bool { return unsafe { (*link.request)(link.context, line, reply) }; }
+fn notify(link: &Link, line: str) -> bool { return unsafe { (*link.notify)(link.context, line) }; }
+
+fn failed(a: AllocRef, text: str) -> Result<Message, AllocError> { return .Ok(Message.Failed(try ByteBuf.fromStr(a, text))); }
+
+// Sends `line` and returns the parsed reply when the app answered ok, or none
+// with the reason in `error`.
+fn ask(a: AllocRef, link: &Link, line: str, error: &mut ByteBuf) -> Result<Option<JsonDoc>, AllocError> {
+  reply := ByteBuf.new(a);
+  if (!request(link, line, &mut reply)) {
+    error.clear();
+    _ := try error.pushStr("cannot reach the app: ");
+    _ := try error.pushStr(reply.asStr());
+    return .Ok(.None);
+  }
+  doc := match JsonDoc.parse(a, reply.asStr()) {
+    .Ok(d) => d,
+    .Err(_) => {
+      error.clear();
+      _ := try error.pushStr("the app's reply is not JSON");
+      return .Ok(.None);
+    },
+  };
+  if (flagField(&doc, doc.root(), "ok")) return .Ok(.Some(doc));
+  error.clear();
+  _ := try error.pushStr("the app answered: ");
+  _ := try error.pushStr(textField(&doc, doc.root(), "error"));
+  return .Ok(.None);
+}
+
+// `{"cmd":"<cmd>","<key>":<value>}`.
+fn requestLine(a: AllocRef, cmd: str, key: str, value: u64) -> Result<ByteBuf, AllocError> {
+  line := try ByteBuf.fromStr(a, "{\"cmd\":\"");
+  _ := try line.pushStr(cmd);
+  _ := try line.pushStr("\",\"");
+  _ := try line.pushStr(key);
+  _ := try line.pushStr("\":");
+  _ := try line.pushU64(value);
+  _ := try line.pushStr("}");
+  return .Ok(line);
+}
+
+fn inspectNode(a: AllocRef, link: &Link, node: u32) -> Result<Option<Detail>, AllocError> {
+  line := try requestLine(a, "inspect", "node", @cast<u64>(node));
+  error := ByteBuf.new(a);
+  if let .Some(doc) = try ask(a, link, line.asStr(), &mut error) { return .Ok(.Some(try parseDetail(a, &doc, doc.root()))); }
+  return .Ok(.None);
+}
+
+fn subscribeLine(a: AllocRef, topics: u32, names: &Vec<ByteBuf>) -> Result<ByteBuf, AllocError> {
+  line := try ByteBuf.fromStr(a, "{\"cmd\":\"subscribe\",\"topics\":[");
+  first := true;
+  for (i: usize = 0; i < TOPIC_COUNT; i++) {
+    if ((topics & (1u32 << @cast<u32>(i))) == 0) continue;
+    if (!first) { _ := try line.pushStr(","); }
+    first = false;
+    _ := try writeString(&mut line, topicName(i));
+  }
+  for (k: usize = 0; k < names.len(); k++) {
+    if (!first) { _ := try line.pushStr(","); }
+    first = false;
+    _ := try writeString(&mut line, names.asSlice()[k].asStr());
+  }
+  _ := try line.pushStr("]}");
+  return .Ok(line);
+}
+
+// Subscribes to exactly `topics`, with two notifications.
+fn subscribe(a: AllocRef, link: &Link, topics: u32, names: &Vec<ByteBuf>) -> Result<bool, AllocError> {
+  if (!notify(link, "{\"cmd\":\"unsubscribe\"}")) return .Ok(false);
+  line := try subscribeLine(a, topics, names);
+  return .Ok(notify(link, line.asStr()));
+}
+
+fn pickedOf(doc: &JsonDoc, reply: JsonId) -> u32 {
+  if let .Some(node) = get(doc, reply, "picked") { return match idField(doc, node, "id") { .Some(id) => id, .None => NO_PARENT }; }
+  return NO_PARENT;
+}
+
+fn syncAll(a: AllocRef, link: &Link, since: u64, selected: u32, panel: Panel, topics: u32, names: &Vec<ByteBuf>) -> Result<Message, AllocError> {
+  error := ByteBuf.new(a);
+  snapshot := Snapshot.empty(a, since + 1);
+  snapshot.parts = PART_ALL;
+  if let .Some(doc) = try ask(a, link, "{\"cmd\":\"hello\"}", &mut error) {
+    _ := try parseStatus(&doc, doc.root(), &mut snapshot.status);
+    snapshot.info = readInfo(&doc, doc.root());
+    ids := Vec<ByteBuf>.new(a);
+    _ := try parseExtensions(a, &doc, doc.root(), &mut ids, &mut snapshot.panels);
+    snapshot.extensions = .Some(ids);
+  } else return .Ok(Message.Failed(error));
+  // Before the reads, so no change after them goes unheard.
+  if (!try subscribe(a, link, topics, names)) {
+    _ := try error.pushStr("cannot reach the app");
+    return .Ok(Message.Failed(error));
+  }
+  if let .Some(doc) = try ask(a, link, "{\"cmd\":\"tree\"}", &mut error) { _ := try parseTree(a, &doc, doc.root(), &mut snapshot.rows); }
+  else return .Ok(Message.Failed(error));
+  if let .Some(doc) = try ask(a, link, "{\"cmd\":\"stats\"}", &mut error) { _ := try parseStats(a, &doc, doc.root(), &mut snapshot.stats); }
+  else return .Ok(Message.Failed(error));
+  events := try requestLine(a, "events", "since", since);
+  if let .Some(doc) = try ask(a, link, events.asStr(), &mut error) { snapshot.next = try parseEvents(a, &doc, doc.root(), &mut snapshot.events); }
+  else return .Ok(Message.Failed(error));
+  if (selected != NO_PARENT) snapshot.detail = try inspectNode(a, link, selected);
+  // What came with protocol 2: an older app answers "unknown cmd" and the panels stay empty.
+  quiet := ByteBuf.new(a);
+  if (panel == Panel.Frames) {
+    frames := try requestLine(a, "frames", "limit", MAX_FRAMES);
+    if let .Some(doc) = try ask(a, link, frames.asStr(), &mut quiet) { snapshot.frames = .Some(try parseFrames(a, &doc, doc.root())); }
+  }
+  if let .Some(doc) = try ask(a, link, "{\"cmd\":\"pickMode\"}", &mut quiet) {
+    snapshot.picking = flagField(&doc, doc.root(), "on");
+    snapshot.picked = pickedOf(&doc, doc.root());
+  }
+  if let .Some(doc) = try ask(a, link, "{\"cmd\":\"edits\"}", &mut quiet) {
+    snapshot.openChanges = try parseChanges(a, &doc, doc.root(), &mut snapshot.changes);
+  }
+  return .Ok(Message.Synced(snapshot));
+}
+
+// Takes the app's notifications and reads again what they say changed.
+fn pull(a: AllocRef, link: &Link, since: u64, selected: u32, panel: Panel) -> Result<Message, AllocError> {
+  notes := Vec<ByteBuf>.new(a);
+  open := unsafe { (*link.take)(link.context, &mut notes) };
+  snapshot := Snapshot.empty(a, since + 1);
+  changed: u32 = 0;
+  for (i: usize = 0; i < notes.len(); i++) {
+    doc := match JsonDoc.parse(a, notes.asSlice()[i].asStr()) { .Ok(d) => d, .Err(_) => { continue; } };
+    event := textField(&doc, doc.root(), "event");
+    if (event.len == 0) {
+      // The reply to a request sent with `ask`.
+      _ := try snapshot.replies.push(try ByteBuf.fromStr(a, notes.asSlice()[i].asStr()));
+    } else if (topicNamed(event) == 0) {
+      _ := try snapshot.news.push(try ByteBuf.fromStr(a, event));
+    }
+    topic := topicNamed(event);
+    changed = changed | topic;
+    if (topic == TOPIC_TREE || topic == TOPIC_FRAME) {
+      _ := try parseStatus(&doc, doc.root(), &mut snapshot.status);
+      snapshot.info.take(readInfo(&doc, doc.root()));
+      snapshot.parts = snapshot.parts | PART_STATUS;
+    }
+  }
+  error := ByteBuf.new(a);
+  if (!open && changed == 0 && snapshot.news.len() == 0 && snapshot.replies.len() == 0) {
+    return failed(a, "cannot reach the app: it closed the session");
+  }
+  if ((changed & (TOPIC_TREE | TOPIC_ROOTS)) != 0) {
+    if let .Some(doc) = try ask(a, link, "{\"cmd\":\"tree\"}", &mut error) {
+      _ := try parseTree(a, &doc, doc.root(), &mut snapshot.rows);
+      snapshot.parts = snapshot.parts | PART_ROWS;
+    } else return .Ok(Message.Failed(error));
+    if (selected != NO_PARENT) {
+      snapshot.detail = try inspectNode(a, link, selected);
+      snapshot.parts = snapshot.parts | PART_DETAIL;
+    }
+  }
+  if ((changed & TOPIC_EVENTS) != 0) {
+    events := try requestLine(a, "events", "since", since);
+    if let .Some(doc) = try ask(a, link, events.asStr(), &mut error) {
+      snapshot.next = try parseEvents(a, &doc, doc.root(), &mut snapshot.events);
+      snapshot.parts = snapshot.parts | PART_EVENTS;
+    } else return .Ok(Message.Failed(error));
+  }
+  quiet := ByteBuf.new(a);
+  if ((changed & (TOPIC_FRAME | TOPIC_TREE)) != 0) snapshot.drew = panel == Panel.Frames;
+  if ((changed & TOPIC_PICK) != 0) {
+    if let .Some(doc) = try ask(a, link, "{\"cmd\":\"pickMode\"}", &mut quiet) {
+      snapshot.picking = flagField(&doc, doc.root(), "on");
+      snapshot.picked = pickedOf(&doc, doc.root());
+      snapshot.parts = snapshot.parts | PART_PICK;
+    }
+  }
+  if ((changed & TOPIC_EDITS) != 0) {
+    if let .Some(doc) = try ask(a, link, "{\"cmd\":\"edits\"}", &mut quiet) {
+      snapshot.openChanges = try parseChanges(a, &doc, doc.root(), &mut snapshot.changes);
+      snapshot.parts = snapshot.parts | PART_EDITS;
+    }
+  }
+  return .Ok(Message.Synced(snapshot));
+}
+
+// Reads the last frame's stats and the timeline.
+fn readFrames(a: AllocRef, link: &Link) -> Result<Message, AllocError> {
+  error := ByteBuf.new(a);
+  snapshot := Snapshot.empty(a, 1);
+  if let .Some(doc) = try ask(a, link, "{\"cmd\":\"stats\"}", &mut error) {
+    _ := try parseStats(a, &doc, doc.root(), &mut snapshot.stats);
+    snapshot.parts = snapshot.parts | PART_STATS;
+  } else return .Ok(Message.Failed(error));
+  quiet := ByteBuf.new(a);
+  frames := try requestLine(a, "frames", "limit", MAX_FRAMES);
+  if let .Some(doc) = try ask(a, link, frames.asStr(), &mut quiet) { snapshot.frames = .Some(try parseFrames(a, &doc, doc.root())); }
+  return .Ok(Message.Synced(snapshot));
+}
+
+fn highlightLine(a: AllocRef, node: u32, selected: u32) -> Result<ByteBuf, AllocError> {
+  line := try ByteBuf.fromStr(a, "{\"cmd\":\"highlight\"");
+  if (node != NO_PARENT) { _ := try line.pushStr(",\"nodes\":["); _ := try line.pushU64(@cast<u64>(node)); _ := try line.pushStr("]"); }
+  if (selected != NO_PARENT) { _ := try line.pushStr(",\"selected\":["); _ := try line.pushU64(@cast<u64>(selected)); _ := try line.pushStr("]"); }
+  _ := try line.pushStr("}");
+  return .Ok(line);
+}
+
+fn highlightNode(a: AllocRef, link: &Link, node: u32, selected: u32) -> Result<Message, AllocError> {
+  line := try highlightLine(a, node, selected);
+  if (!notify(link, line.asStr())) return failed(a, "cannot reach the app");
+  return .Ok(Message.Sent);
+}
+
+fn pick(a: AllocRef, link: &Link, on: bool) -> Result<Message, AllocError> {
+  error := ByteBuf.new(a);
+  if let .Some(doc) = try ask(a, link, on ? "{\"cmd\":\"pickMode\",\"on\":true}" : "{\"cmd\":\"pickMode\",\"on\":false}", &mut error) {
+    return .Ok(Message.Picking(flagField(&doc, doc.root(), "on")));
+  }
+  return .Ok(Message.Failed(error));
+}
+
+// What the panels show after an edit: the edit log and the node again, or
+// why the app refused.
+fn afterEdit(a: AllocRef, link: &Link, line: str, node: u32, draft: bool) -> Result<Message, AllocError> {
+  error := ByteBuf.new(a);
+  if let .None = try ask(a, link, line, &mut error) { return .Ok(Message.StyleRefused(error)); }
+  changes := Vec<ChangeRow>.new(a);
+  open: usize = 0;
+  quiet := ByteBuf.new(a);
+  if let .Some(doc) = try ask(a, link, "{\"cmd\":\"edits\"}", &mut quiet) { open = try parseChanges(a, &doc, doc.root(), &mut changes); }
+  detail := Detail.none(a);
+  if (node != NO_PARENT) {
+    if let .Some(d) = try inspectNode(a, link, node) { detail = d; }
+  }
+  return .Ok(Message.Edited(changes, open, detail, draft));
+}
+
+fn setStyle(a: AllocRef, link: &Link, node: u32, declarations: str, draft: bool) -> Result<Message, AllocError> {
+  line := try ByteBuf.fromStr(a, "{\"cmd\":\"setStyle\",\"node\":");
+  _ := try line.pushU64(@cast<u64>(node));
+  _ := try line.pushStr(",\"style\":");
+  _ := try writeString(&mut line, declarations);
+  _ := try line.pushStr("}");
+  return afterEdit(a, link, line.asStr(), node, draft);
+}
+
+fn askLater(a: AllocRef, link: &Link, line: str, purpose: u32, index: usize) -> Result<Message, AllocError> {
+  id := unsafe { (*link.ask)(link.context, line) };
+  if (id == 0) return failed(a, "cannot reach the app");
+  asked: Asked = { .id = id, .purpose = purpose, .index = index };
+  return .Ok(Message.Asked(asked));
+}
+
+fn runAudit(a: AllocRef, link: &Link) -> Result<Message, AllocError> {
+  error := ByteBuf.new(a);
+  if let .Some(doc) = try ask(a, link, "{\"cmd\":\"audit\"}", &mut error) {
+    issues := Vec<Issue>.new(a);
+    line := ByteBuf.new(a);
+    _ := try parseIssues(a, &doc, doc.root(), &mut issues, &mut line);
+    return .Ok(Message.Audited(issues, line));
+  }
+  return .Ok(Message.Failed(error));
+}
+
+fn highlightAndInspect(a: AllocRef, link: &Link, node: u32) -> Result<Message, AllocError> {
+  error := ByteBuf.new(a);
+  line := try highlightLine(a, NO_PARENT, node);
+  if let .None = try ask(a, link, line.asStr(), &mut error) { return .Ok(Message.Failed(error)); }
+  if let .Some(d) = try inspectNode(a, link, node) { return .Ok(Message.Inspected(d)); }
+  return .Ok(Message.Inspected(Detail.none(a)));
+}
+
+fn unhighlight(a: AllocRef, link: &Link) -> Result<Message, AllocError> {
+  error := ByteBuf.new(a);
+  if let .Some(_) = try ask(a, link, "{\"cmd\":\"highlight\"}", &mut error) { return .Ok(Message.Inspected(Detail.none(a))); }
+  return .Ok(Message.Failed(error));
+}
+
+fn subscribed(a: AllocRef, link: &Link, topics: u32, names: &Vec<ByteBuf>) -> Result<Message, AllocError> {
+  if (try subscribe(a, link, topics, names)) { return .Ok(Message.Sent); }
+  return failed(a, "cannot reach the app");
+}
+
+// Runs `command` over `link`; the message reports what came back.
+pub fn perform(a: AllocRef, link: &Link, command: Command) -> Result<Message, AllocError> {
+  return match command {
+    .Sync(since, selected, panel, topics, names) => syncAll(a, link, since, selected, panel, topics, &names),
+    .Pull(since, selected, panel) => pull(a, link, since, selected, panel),
+    .Frames => readFrames(a, link),
+    .Subscribe(topics, names) => subscribed(a, link, topics, &names),
+    .Ask(line, purpose, index) => askLater(a, link, line.asStr(), purpose, index),
+    .Highlight(node, selected) => highlightNode(a, link, node, selected),
+    .Inspect(node) => highlightAndInspect(a, link, node),
+    .Unhighlight => unhighlight(a, link),
+    .Pick(on) => pick(a, link, on),
+    .SetStyle(node, declarations, draft) => setStyle(a, link, node, declarations.asStr(), draft),
+    .Edit(line, selected) => afterEdit(a, link, line.asStr(), selected, false),
+    .Audit => runAudit(a, link),
+  };
+}

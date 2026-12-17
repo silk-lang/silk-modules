@@ -1,0 +1,651 @@
+//! Vel SilkJS bytecode to the JIT's SSA form (silkjs_jit.ssa), for the functions the first
+//! tier compiles: numeric code over the function's own locals.
+//!
+//! The translator runs one abstract interpreter twice over the function's instructions. The
+//! first run (`emit` off) finds every block start's state: the kind of each local and operand
+//! stack entry (a double, a bool, undefined or uninitialized) and the stack depth, joining the
+//! states of every way in. A join of different kinds, or anything the tier does not compile,
+//! refuses the function with a reason. The second run emits SSA: each block start becomes an
+//! SSA block with one parameter per local and stack entry (ssa.ValueInfo.state), the entry
+//! block guards the arguments, and every guard and loop poll gets an exit that writes the
+//! interpreter state as the general loop would have it before that instruction.
+//!
+//! Exit state layout (silkjs runtime.vel leanFrame): the function's `slots` locals, then the
+//! operand stack. A Vel number is always a double, so the code works on f64 values and boxes
+//! them back as Numbers.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.num { f64ToBits }
+import silkjs as js { Bytecode, FunctionCode, Instruction, Op as JsOp, Tag, Value }
+import silkjs_jit { Function, Op, Type, Own, RootKind, SlotMode, Imm, Cmp, NONE }
+
+// Token numbers of Binary and Unary modes (silkjs tokens.vel and character codes).
+const TOK_SHL: i32 = -106;
+const TOK_SAR: i32 = -105;
+const TOK_SHR: i32 = -104;
+const TOK_LT: i32 = -103;
+const TOK_LTE: i32 = -102;
+const TOK_GT: i32 = -101;
+const TOK_GTE: i32 = -100;
+const TOK_EQ: i32 = -99;
+const TOK_STRICT_EQ: i32 = -98;
+const TOK_NEQ: i32 = -97;
+const TOK_STRICT_NEQ: i32 = -96;
+const TOK_VOID: i32 = -76;
+
+// Function flags the tier refuses (silkjs ast.vel GENERATOR, ASYNC; bytecode.vel ASYNC_BODY,
+// READS_NEW_TARGET, WAITING, DEBUG_FRAME). leanCall refuses them before any run, so a
+// translated function never has them; the test is kept here for code given directly.
+pub const NO_SLOT: u32 = 4294967295;
+/// Operand stack entries a compiled function may hold (runtime state buffer size).
+pub const MAX_DEPTH: u32 = 32;
+/// Locals a compiled function may have.
+pub const MAX_LOCALS: u32 = 256;
+/// Instructions a compiled function may have.
+pub const MAX_CODE: u32 = 4096;
+
+const K_NONE: u8 = 0;
+const K_F64: u8 = 1;
+const K_BOOL: u8 = 2;
+const K_UNDEF: u8 = 3;
+const K_UNINIT: u8 = 4;
+// A boxed value of any tag but Uninitialized (Type.Value): arguments, non-number constants,
+// and where numbers, bools and undefined meet each other.
+const K_VALUE: u8 = 5;
+// Paths meeting with different kinds: never read before written again, written as
+// uninitialized on exits.
+const K_DEAD: u8 = 6;
+
+pub enum TranslateError { OutOfMemory, Refused(str<'static>) }
+/// The instruction the translator looked at last (for refusal reports).
+
+struct Entry { kind: u8, v: u32 }
+
+fn fromAlloc<T>(r: Result<T, AllocError>) -> Result<T, TranslateError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+}
+
+
+/// The abstract interpreter's state and, in the emitting run, the SSA under construction.
+owned struct Translator {
+  a: AllocRef,
+  emit: bool,
+  ssa: Function,
+  slots: u32,
+  start: u32,
+  end: u32,
+  // Per instruction (pc - start): whether a block starts there, its known state (kinds of
+  // locals then stack, with the depth), and its SSA block.
+  starts: Vec<bool>,
+  known: Vec<bool>,
+  depths: Vec<u32>,
+  kinds: Vec<u8>,
+  blocks: Vec<u32>,
+  work: Vec<u32>,
+  // The running state: locals then stack.
+  cur: Vec<Entry>,
+  block: u32,
+  // Per SSA block: its Imm values made so far (undefined, uninitialized), or NONE.
+  undefinedIn: u32,
+  uninitIn: u32,
+  maxDepth: u32,
+  lastPc: u32,
+  args: Vec<u32>,
+}
+
+impl Translator {
+  fn width(self: &Self) -> usize { return @cast<usize>(self.slots + MAX_DEPTH); }
+
+  fn imm(self: &mut Self, kind: u8) -> Result<u32, AllocError> {
+    if (kind == K_UNDEF) {
+      if (self.undefinedIn == NONE) self.undefinedIn = try self.ssa.emit(self.block, Op.Imm, true, Type.Value, Own.Imm, NONE, NONE, @cast<i32>(@cast<u8>(Imm.Undefined)), self.start);
+      return .Ok(self.undefinedIn);
+    }
+    if (self.uninitIn == NONE) self.uninitIn = try self.ssa.emit(self.block, Op.Imm, true, Type.Value, Own.Imm, NONE, NONE, @cast<i32>(@cast<u8>(Imm.Uninitialized)), self.start);
+    return .Ok(self.uninitIn);
+  }
+
+  // The SSA value of an entry in the current block (Imm kinds are made in the block).
+  fn valueOf(self: &mut Self, e: Entry) -> Result<u32, AllocError> {
+    if (e.kind == K_UNDEF || e.kind == K_UNINIT) return self.imm(e.kind);
+    if (e.kind == K_DEAD) return self.imm(K_UNINIT);
+    return .Ok(e.v);
+  }
+
+  // The boxed value of an entry (its kind is not dead).
+  fn boxed(self: &mut Self, e: Entry, pc: u32) -> Result<u32, AllocError> {
+    if (e.kind == K_VALUE) return .Ok(e.v);
+    if (e.kind == K_F64) return self.ssa.emit(self.block, Op.BoxF64, true, Type.Value, Own.Imm, e.v, NONE, 0, pc);
+    if (e.kind == K_BOOL) return self.ssa.emit(self.block, Op.BoxBool, true, Type.Value, Own.Imm, e.v, NONE, 0, pc);
+    return self.imm(e.kind == K_UNINIT ? K_UNINIT : K_UNDEF);
+  }
+
+  fn push(self: &mut Self, kind: u8, v: u32) -> Result<bool, TranslateError> {
+    if (self.cur.len() >= @cast<usize>(self.slots + MAX_DEPTH)) return .Err(.Refused("an operand stack deeper than the tier keeps"));
+    try fromAlloc(self.cur.push(Entry { kind: kind, v: v }));
+    depth := @cast<u32>(self.cur.len()) - self.slots;
+    if (depth > self.maxDepth) self.maxDepth = depth;
+    return .Ok(true);
+  }
+
+  fn pop(self: &mut Self) -> Result<Entry, TranslateError> {
+    if (self.cur.len() <= @cast<usize>(self.slots)) return .Err(.Refused("an operand stack underflow"));
+    e := self.cur.asSlice()[self.cur.len() - 1];
+    self.cur.truncate(self.cur.len() - 1);
+    return .Ok(e);
+  }
+
+  fn peek(self: &Self) -> Result<Entry, TranslateError> {
+    if (self.cur.len() <= @cast<usize>(self.slots)) return .Err(.Refused("an operand stack underflow"));
+    return .Ok(self.cur.asSlice()[self.cur.len() - 1]);
+  }
+
+  // Gives the instruction emitted last an exit at pc with the state `cur` holds now.
+  fn exitHere(self: &mut Self, pc: u32) -> Result<bool, AllocError> {
+    last := self.ssa.lastInst();
+    depth := @cast<u32>(self.cur.len()) - self.slots;
+    _ := try self.ssa.exitFor(last, pc, depth);
+    for (i: usize = 0; i < self.cur.len(); i++) {
+      e := self.cur.asSlice()[i];
+      if (e.kind == K_F64) try self.ssa.slotAt(e.v, SlotMode.F64, NONE);
+      else if (e.kind == K_BOOL) try self.ssa.slotAt(e.v, SlotMode.Bool, NONE);
+      else if (e.kind == K_VALUE) try self.ssa.slotAt(e.v, SlotMode.Dup, NONE);
+      else { v := try self.imm(e.kind == K_DEAD ? K_UNINIT : e.kind); try self.ssa.slotAt(v, SlotMode.Imm, NONE); }
+    }
+    return .Ok(true);
+  }
+
+  // A double operand: refuses any other kind.
+  // Makes the stack entry `fromTop` below the top a double: a boxed value is unboxed with a
+  // guard that leaves at pc (the state before the instruction). Refuses other kinds.
+  fn numeric(self: &mut Self, fromTop: usize, pc: u32) -> Result<bool, TranslateError> {
+    if (self.cur.len() <= @cast<usize>(self.slots) + fromTop) return .Err(.Refused("an operand stack underflow"));
+    at := self.cur.len() - 1 - fromTop;
+    e := self.cur.asSlice()[at];
+    if (e.kind == K_F64) return .Ok(true);
+    if (e.kind != K_VALUE) return .Err(.Refused("an operator on a value that is not known to be a number"));
+    v := NONE;
+    if (self.emit) {
+      v = try fromAlloc(self.ssa.emit(self.block, Op.UnboxF64, true, Type.F64, Own.Unboxed, e.v, NONE, 0, pc));
+      try fromAlloc(self.exitHere(pc));
+    }
+    self.cur.asMutSlice()[at] = Entry { kind: K_F64, v: v };
+    return .Ok(true);
+  }
+
+  // ToBoolean of an entry, as a bool.
+  fn truthy(self: &mut Self, e: Entry, pc: u32) -> Result<Entry, TranslateError> {
+    if (e.kind == K_BOOL) return .Ok(e);
+    if (e.kind == K_DEAD) return .Err(.Refused("a test of a value whose kind differs where paths meet"));
+    if (!self.emit) return .Ok(Entry { kind: K_BOOL, v: NONE });
+    b := try fromAlloc(self.boxed(e, pc));
+    return .Ok(Entry { kind: K_BOOL, v: try fromAlloc(self.ssa.emit(self.block, Op.Truthy, true, Type.Bool, Own.Unboxed, b, NONE, 0, pc)) });
+  }
+
+  // Whether an equality's operands are all known numbers (then it compares doubles).
+  fn numbersOnly(self: &Self, y: u32, constants: &[Value]) -> bool {
+    n := self.cur.len();
+    if (n < @cast<usize>(self.slots) + 1 || self.cur.asSlice()[n - 1].kind != K_F64) return false;
+    if (y != 0) return constants[@cast<usize>(y - 1)].tag == Tag.Number;
+    return n >= @cast<usize>(self.slots) + 2 && self.cur.asSlice()[n - 2].kind == K_F64;
+  }
+
+  fn number(self: &mut Self) -> Result<u32, TranslateError> {
+    e := try self.pop();
+    if (e.kind != K_F64) return .Err(.Refused("an operator on a value that is not known to be a number"));
+    return .Ok(e.v);
+  }
+
+  fn constF64(self: &mut Self, x: f64, pc: u32) -> Result<u32, AllocError> {
+    index := @cast<i32>(self.ssa.numbers.len());
+    try self.ssa.numbers.push(f64ToBits(x));
+    return self.ssa.emit(self.block, Op.ConstF64, true, Type.F64, Own.Unboxed, NONE, NONE, index, pc);
+  }
+
+  fn f64Op(self: &mut Self, op: Op, a: u32, b: u32, pc: u32) -> Result<u32, AllocError> {
+    return self.ssa.emit(self.block, op, true, Type.F64, Own.Unboxed, a, b, 0, pc);
+  }
+
+  fn toInt(self: &mut Self, a: u32, pc: u32) -> Result<u32, AllocError> {
+    return self.ssa.emit(self.block, Op.ToInt32, true, Type.I32, Own.Unboxed, a, NONE, 0, pc);
+  }
+
+  fn toDouble(self: &mut Self, a: u32, pc: u32) -> Result<u32, AllocError> {
+    return self.ssa.emit(self.block, Op.ToF64, true, Type.F64, Own.Unboxed, a, NONE, 0, pc);
+  }
+
+  // Records the state flowing to target: the first way in fixes it, later ones must agree.
+  fn join(self: &mut Self, target: u32) -> Result<bool, TranslateError> {
+    if (target < self.start || target >= self.end) return .Err(.Refused("a jump out of the function"));
+    at := @cast<usize>(target - self.start);
+    depth := @cast<u32>(self.cur.len()) - self.slots;
+    row := at * self.width();
+    if (!self.known.asSlice()[at]) {
+      self.known.asMutSlice()[at] = true;
+      self.depths.asMutSlice()[at] = depth;
+      for (i: usize = 0; i < self.cur.len(); i++) self.kinds.asMutSlice()[row + i] = self.cur.asSlice()[i].kind;
+      try fromAlloc(self.work.push(target));
+      return .Ok(true);
+    }
+    if (self.depths.asSlice()[at] != depth) return .Err(.Refused("operand stacks of different depths meet"));
+    widened := false;
+    for (i: usize = 0; i < self.cur.len(); i++) {
+      have := self.kinds.asSlice()[row + i];
+      kind := self.cur.asSlice()[i].kind;
+      if (have == kind || have == K_DEAD) continue;
+      // Different kinds meet: boxed where both can be, dead where one is uninitialized (any
+      // read of it refuses the function); the target runs again with the wider state.
+      wider := (have == K_UNINIT || kind == K_UNINIT || kind == K_DEAD) ? K_DEAD : K_VALUE;
+      if (wider == have) continue;
+      self.kinds.asMutSlice()[row + i] = wider;
+      widened = true;
+    }
+    if (widened) {
+      if (self.emit) return .Err(.Refused("a state that widened while emitting"));
+      try fromAlloc(self.work.push(target));
+    }
+    return .Ok(true);
+  }
+
+  // The edge to the block at target with the running state as its arguments.
+  fn edgeTo(self: &mut Self, target: u32) -> Result<u32, AllocError> {
+    at := @cast<usize>(target - self.start);
+    row := at * self.width();
+    target := self.blocks.asSlice()[at];
+    // Imm values and boxes first, so that none is made between the edges of a branch.
+    _ := try self.imm(K_UNDEF);
+    _ := try self.imm(K_UNINIT);
+    self.args.truncate(0);
+    for (i: usize = 0; i < self.cur.len(); i++) {
+      e := self.cur.asSlice()[i];
+      want := self.kinds.asSlice()[row + i];
+      if (want == K_DEAD) e = Entry { kind: K_DEAD, v: NONE };
+      else if (want == K_VALUE) { at := self.lastPc; e = Entry { kind: K_VALUE, v: try self.boxed(e, at) }; }
+      v := try self.valueOf(e);
+      try self.args.push(v);
+    }
+    edge := try self.ssa.newEdge(target);
+    for (i: usize = 0; i < self.args.len(); i++) try self.ssa.edgeArgument(self.args.asSlice()[i]);
+    return .Ok(edge);
+  }
+
+  // Starts emitting the block at pc: its parameters become the running state.
+  fn enter(self: &mut Self, pc: u32) -> Result<bool, AllocError> {
+    at := @cast<usize>(pc - self.start);
+    self.block = self.blocks.asSlice()[at];
+    self.undefinedIn = NONE;
+    self.uninitIn = NONE;
+    self.cur.truncate(0);
+    count := @cast<usize>(self.slots + self.depths.asSlice()[at]);
+    row := at * self.width();
+    for (i: usize = 0; i < count; i++) {
+      kind := self.kinds.asSlice()[row + i];
+      ty := Type.Value;
+      own := Own.Imm;
+      if (kind == K_F64) { ty = Type.F64; own = Own.Unboxed; }
+      else if (kind == K_BOOL) { ty = Type.Bool; own = Own.Unboxed; }
+      else if (kind == K_VALUE) own = Own.Owned;
+      v := try self.ssa.addParam(self.block, ty, own);
+      try self.cur.push(Entry { kind: kind, v: v });
+    }
+    _ := try self.imm(K_UNDEF);
+    _ := try self.imm(K_UNINIT);
+    return .Ok(true);
+  }
+
+  // A conditional transfer on the bool `cond`: true goes to `yes`, false to `no`.
+  fn branch(self: &mut Self, cond: u32, yes: u32, no: u32, pc: u32) -> Result<bool, TranslateError> {
+    try self.join(yes);
+    try self.join(no);
+    if (!self.emit) return .Ok(true);
+    edge := try fromAlloc(self.edgeTo(yes));
+    _ := try fromAlloc(self.edgeTo(no));
+    try fromAlloc(self.ssa.terminate(self.block, Op.Branch, cond, edge, pc));
+    return .Ok(true);
+  }
+
+  fn jump(self: &mut Self, target: u32, pc: u32) -> Result<bool, TranslateError> {
+    try self.join(target);
+    if (!self.emit) return .Ok(true);
+    if (target <= pc) {
+      // A back edge polls the interrupt counter, leaving at the loop header.
+      _ := try fromAlloc(self.ssa.emit(self.block, Op.Poll, false, Type.I32, Own.Unboxed, NONE, NONE, 0, target));
+      try fromAlloc(self.exitHere(target));
+    }
+    edge := try fromAlloc(self.edgeTo(target));
+    try fromAlloc(self.ssa.terminate(self.block, Op.Jump, NONE, edge, pc));
+    return .Ok(true);
+  }
+
+  fn compare(self: &mut Self, cmp: Cmp, a: u32, b: u32, pc: u32) -> Result<u32, AllocError> {
+    return self.ssa.emit(self.block, Op.CmpF64, true, Type.Bool, Own.Unboxed, a, b, @cast<i32>(@cast<u8>(cmp)), pc);
+  }
+
+  // The result of Binary `mode` on doubles a and b: (kind, value).
+  fn binary(self: &mut Self, rawMode: i32, a: u32, b: u32, pc: u32) -> Result<Entry, TranslateError> {
+    mode := rawMode;
+    if (mode == 60) mode = TOK_LT;
+    if (mode == 62) mode = TOK_GT;
+    if (!self.emit) {
+      if (mode == 43 || mode == 45 || mode == 42 || mode == 47 || mode == 37 || mode == 38 || mode == 124 || mode == 94 ||
+          mode == TOK_SHL || mode == TOK_SAR || mode == TOK_SHR) return .Ok(Entry { kind: K_F64, v: NONE });
+      if (mode == TOK_LT || mode == TOK_LTE || mode == TOK_GT || mode == TOK_GTE || mode == TOK_EQ || mode == TOK_STRICT_EQ ||
+          mode == TOK_NEQ || mode == TOK_STRICT_NEQ) return .Ok(Entry { kind: K_BOOL, v: NONE });
+      return .Err(.Refused("an operator the tier does not compile"));
+    }
+    if (mode == 43) return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.f64Op(Op.AddF64, a, b, pc)) });
+    if (mode == 45) return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.f64Op(Op.SubF64, a, b, pc)) });
+    if (mode == 42) return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.f64Op(Op.MulF64, a, b, pc)) });
+    if (mode == 47) return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.f64Op(Op.DivF64, a, b, pc)) });
+    if (mode == 37) return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.f64Op(Op.ModF64, a, b, pc)) });
+    if (mode == 38 || mode == 124 || mode == 94 || mode == TOK_SHL || mode == TOK_SAR) {
+      x := try fromAlloc(self.toInt(a, pc));
+      y := try fromAlloc(self.toInt(b, pc));
+      op := Op.BitAnd;
+      if (mode == 124) op = Op.BitOr;
+      else if (mode == 94) op = Op.BitXor;
+      else if (mode == TOK_SHL) op = Op.Shl;
+      else if (mode == TOK_SAR) op = Op.Sar;
+      r := try fromAlloc(self.ssa.emit(self.block, op, true, Type.I32, Own.Unboxed, x, y, 0, pc));
+      return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.toDouble(r, pc)) });
+    }
+    if (mode == TOK_SHR) return .Err(.Refused("an unsigned shift"));
+    cmp := Cmp.Lt;
+    if (mode == TOK_LTE) cmp = Cmp.Le;
+    else if (mode == TOK_GT) cmp = Cmp.Gt;
+    else if (mode == TOK_GTE) cmp = Cmp.Ge;
+    else if (mode == TOK_EQ || mode == TOK_STRICT_EQ) cmp = Cmp.Eq;
+    else if (mode == TOK_NEQ || mode == TOK_STRICT_NEQ) cmp = Cmp.Ne;
+    else if (mode != TOK_LT) return .Err(.Refused("an operator the tier does not compile"));
+    return .Ok(Entry { kind: K_BOOL, v: try fromAlloc(self.compare(cmp, a, b, pc)) });
+  }
+
+  // Runs the block that starts at pc until it transfers control.
+  fn run(self: &mut Self, program: &Bytecode, f: &FunctionCode, startPc: u32) -> Result<bool, TranslateError> {
+    pc := startPc;
+    code := program.instructions.asSlice();
+    constants := program.constants();
+    while (true) {
+      if (pc >= self.end) return .Err(.Refused("code that runs off the end of the function"));
+      if (pc != startPc && self.starts.asSlice()[@cast<usize>(pc - self.start)]) return self.jump(pc, pc - 1);
+      inst := code[@cast<usize>(pc)];
+      self.lastPc = pc;
+      op := inst.op;
+      mode := @cast<i32>(inst.mode);
+      x := inst.x;
+      y := inst.y;
+      next := pc + 1;
+      if (op == JsOp.Constant) {
+        c := constants[@cast<usize>(x)];
+        if (c.tag == Tag.Number) {
+          v := NONE;
+          if (self.emit) v = try fromAlloc(self.constF64(c.number, pc));
+          try self.push(K_F64, v);
+        } else if (c.tag == Tag.Undefined) try self.push(K_UNDEF, NONE);
+        else if (c.tag == Tag.Pattern) return .Err(.Refused("a RegExp literal"));
+        else {
+          v := NONE;
+          if (self.emit) {
+            v = try fromAlloc(self.ssa.emit(self.block, Op.AtomValue, true, Type.Value, Own.Owned, NONE, NONE, 0, pc));
+            try fromAlloc(self.exitHere(pc));
+          }
+          try self.push(K_VALUE, v);
+        }
+      } else if (op == JsOp.Undefined) {
+        try self.push(K_UNDEF, NONE);
+      } else if (op == JsOp.Load || op == JsOp.Store || op == JsOp.Init || op == JsOp.Update) {
+        slot := x & 0x3fffffffu32;
+        if (y != 0) return .Err(.Refused("a variable of an enclosing function"));
+        if (slot >= self.slots) return .Err(.Refused("a local outside the frame"));
+        index := @cast<usize>(slot);
+        local := self.cur.asSlice()[index];
+        tdz := (x & 0x80000000u32) != 0;
+        if (local.kind == K_DEAD && op != JsOp.Init && !(op == JsOp.Store && !tdz)) return .Err(.Refused("a read of a local whose kind differs where paths meet"));
+        if (op == JsOp.Load) {
+          if (local.kind == K_UNINIT) {
+            if (tdz) return .Err(.Refused("a read that throws before initialization"));
+            try self.push(K_UNDEF, NONE);
+          } else try self.push(local.kind, local.v);
+        } else if (op == JsOp.Store || op == JsOp.Init) {
+          if (op == JsOp.Store && (x & 0x40000000u32) != 0) return .Err(.Refused("an assignment to a constant"));
+          if (op == JsOp.Store && tdz && local.kind == K_UNINIT) return .Err(.Refused("a write that throws before initialization"));
+          value := Entry { kind: K_NONE, v: NONE };
+          if (op == JsOp.Store && mode == 0) value = try self.peek();
+          else value = try self.pop();
+          self.cur.asMutSlice()[index] = value;
+        } else {
+          if ((x & 0x40000000u32) != 0) return .Err(.Refused("an update of a constant"));
+          if (local.kind == K_VALUE) {
+            // Unboxed with a guard that leaves before the update.
+            u := NONE;
+            if (self.emit) {
+              u = try fromAlloc(self.ssa.emit(self.block, Op.UnboxF64, true, Type.F64, Own.Unboxed, local.v, NONE, 0, pc));
+              try fromAlloc(self.exitHere(pc));
+            }
+            local = Entry { kind: K_F64, v: u };
+          }
+          if (local.kind != K_F64) return .Err(.Refused("an update of a value that is not known to be a number"));
+          v := NONE;
+          if (self.emit) {
+            one := try fromAlloc(self.constF64(mode > 0 ? 1.0 : -1.0, pc));
+            v = try fromAlloc(self.f64Op(Op.AddF64, local.v, one, pc));
+          }
+          self.cur.asMutSlice()[index] = Entry { kind: K_F64, v: v };
+          try self.push(K_F64, mode == 2 || mode == -2 ? local.v : v);
+        }
+      } else if (op == JsOp.Arg) {
+        if (x >= f.params) return .Err(.Refused("an argument past the declared parameters"));
+        v := NONE;
+        if (self.emit) {
+          cell := try fromAlloc(self.ssa.emit(self.block, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, @cast<i32>(x), pc));
+          self.ssa.setOwnership(cell, Own.Borrowed, RootKind.Argument, x);
+          v = cell;
+        }
+        if (y != 0) {
+          if (y - 1 >= self.slots) return .Err(.Refused("a local outside the frame"));
+          self.cur.asMutSlice()[@cast<usize>(y - 1)] = Entry { kind: K_VALUE, v: v };
+        } else try self.push(K_VALUE, v);
+      } else if (op == JsOp.Pop) {
+        _ := try self.pop();
+      } else if (op == JsOp.Dup) {
+        e := try self.peek();
+        try self.push(e.kind, e.v);
+      } else if (op == JsOp.Unary) {
+        if (mode == 45 || mode == 43 || mode == 126) try self.numeric(0, pc);
+        e := try self.pop();
+        if (mode == TOK_VOID) try self.push(K_UNDEF, NONE);
+        else if (mode == 33) {
+          e = try self.truthy(e, pc);
+          v := NONE;
+          if (self.emit) v = try fromAlloc(self.ssa.emit(self.block, Op.NotBool, true, Type.Bool, Own.Unboxed, e.v, NONE, 0, pc));
+          try self.push(K_BOOL, v);
+        } else {
+          if (e.kind != K_F64) return .Err(.Refused("an operator on a value that is not known to be a number"));
+          v := e.v;
+          if (mode == 45) { if (self.emit) v = try fromAlloc(self.f64Op(Op.NegF64, e.v, NONE, pc)); }
+          else if (mode == 126) {
+            if (self.emit) {
+              i := try fromAlloc(self.toInt(e.v, pc));
+              n := try fromAlloc(self.ssa.emit(self.block, Op.BitNot, true, Type.I32, Own.Unboxed, i, NONE, 0, pc));
+              v = try fromAlloc(self.toDouble(n, pc));
+            }
+          } else if (mode != 43) return .Err(.Refused("an operator the tier does not compile"));
+          try self.push(K_F64, v);
+        }
+      } else if (op == JsOp.Binary && (mode == TOK_STRICT_EQ || mode == TOK_STRICT_NEQ || mode == TOK_EQ || mode == TOK_NEQ) &&
+                 !self.numbersOnly(y, constants)) {
+        // Equality of values that are not all numbers: the equals helper (== leaves where it
+        // would coerce).
+        if (y == 0 && self.cur.len() < @cast<usize>(self.slots) + 2) return .Err(.Refused("an operand stack underflow"));
+        if (self.cur.len() < @cast<usize>(self.slots) + 1) return .Err(.Refused("an operand stack underflow"));
+        r := NONE;
+        if (self.emit) {
+          top := self.cur.asSlice()[self.cur.len() - 1];
+          if (top.kind == K_DEAD) return .Err(.Refused("a test of a value whose kind differs where paths meet"));
+          left := NONE;
+          right := NONE;
+          if (y != 0) {
+            c := constants[@cast<usize>(y - 1)];
+            left = try fromAlloc(self.boxed(top, pc));
+            if (c.tag == Tag.Number) { k := try fromAlloc(self.constF64(c.number, pc)); right = try fromAlloc(self.boxed(Entry { kind: K_F64, v: k }, pc)); }
+            else if (c.tag == Tag.Undefined) right = try fromAlloc(self.imm(K_UNDEF));
+            else {
+              right = try fromAlloc(self.ssa.emit(self.block, Op.AtomValue, true, Type.Value, Own.Owned, NONE, NONE, 0, pc));
+              try fromAlloc(self.exitHere(pc));
+            }
+          } else {
+            under := self.cur.asSlice()[self.cur.len() - 2];
+            if (under.kind == K_DEAD) return .Err(.Refused("a test of a value whose kind differs where paths meet"));
+            left = try fromAlloc(self.boxed(under, pc));
+            right = try fromAlloc(self.boxed(top, pc));
+          }
+          strict := mode == TOK_STRICT_EQ || mode == TOK_STRICT_NEQ ? 1 : 0;
+          r = try fromAlloc(self.ssa.emit(self.block, Op.Equals, true, Type.Bool, Own.Unboxed, left, right, strict, pc));
+          try fromAlloc(self.exitHere(pc));
+          if (mode == TOK_STRICT_NEQ || mode == TOK_NEQ) r = try fromAlloc(self.ssa.emit(self.block, Op.NotBool, true, Type.Bool, Own.Unboxed, r, NONE, 0, pc));
+        } else if (y != 0 && constants[@cast<usize>(y - 1)].tag == Tag.Pattern) return .Err(.Refused("a RegExp literal"));
+        _ := try self.pop();
+        if (y == 0) { _ := try self.pop(); }
+        if (x != 0) return self.branch(r, next, x, pc);
+        try self.push(K_BOOL, r);
+      } else if (op == JsOp.Binary) {
+        b := NONE;
+        try self.numeric(0, pc);
+        if (y == 0) try self.numeric(1, pc);
+        if (y != 0) {
+          c := constants[@cast<usize>(y - 1)];
+          if (c.tag != Tag.Number) return .Err(.Refused("an operator with a constant that is not a number"));
+          if (self.emit) b = try fromAlloc(self.constF64(c.number, pc));
+        } else b = try self.number();
+        a := try self.number();
+        r := try self.binary(mode, a, b, pc);
+        if (x != 0) {
+          if (r.kind != K_BOOL) return .Err(.Refused("a branch on a value that is not known to be a bool"));
+          return self.branch(r.v, next, x, pc);
+        }
+        try self.push(r.kind, r.v);
+      } else if (op == JsOp.Jump) {
+        return self.jump(x, pc);
+      } else if (op == JsOp.FalseJump || op == JsOp.TrueJump) {
+        e := try self.pop();
+        e = try self.truthy(e, pc);
+        if (op == JsOp.FalseJump) return self.branch(e.v, next, x, pc);
+        return self.branch(e.v, x, next, pc);
+      } else if (op == JsOp.Return) {
+        e := try self.pop();
+        if (e.kind == K_DEAD) return .Err(.Refused("a return of a value whose kind differs where paths meet"));
+        if (!self.emit) return .Ok(true);
+        boxed := NONE;
+        if (e.kind == K_F64) boxed = try fromAlloc(self.ssa.emit(self.block, Op.BoxF64, true, Type.Value, Own.Imm, e.v, NONE, 0, pc));
+        else if (e.kind == K_BOOL) boxed = try fromAlloc(self.ssa.emit(self.block, Op.BoxBool, true, Type.Value, Own.Imm, e.v, NONE, 0, pc));
+        else if (e.kind == K_VALUE) boxed = try fromAlloc(self.ssa.emit(self.block, Op.Retain, true, Type.Value, Own.Owned, e.v, NONE, 0, pc));
+        else boxed = try fromAlloc(self.imm(e.kind == K_UNINIT ? K_UNDEF : e.kind));
+        try fromAlloc(self.ssa.terminate(self.block, Op.Return, boxed, NONE, pc));
+        return .Ok(true);
+      } else return .Err(.Refused("an instruction the tier does not compile"));
+      pc = next;
+    }
+    return .Ok(true);
+  }
+}
+
+/// Block starts: the entry, every jump target and every instruction after a transfer.
+fn findStarts(t: &mut Translator, code: &[Instruction]) -> Result<bool, TranslateError> {
+  t.starts.asMutSlice()[0] = true;
+  for (pc := t.start; pc < t.end; pc++) {
+    inst := code[@cast<usize>(pc)];
+    op := inst.op;
+    target := NONE;
+    transfers := false;
+    if (op == JsOp.Jump || op == JsOp.FalseJump || op == JsOp.TrueJump) { target = inst.x; transfers = true; }
+    else if (op == JsOp.Binary && inst.x != 0) { target = inst.x; transfers = true; }
+    else if (op == JsOp.Return) transfers = true;
+    if (target != NONE) {
+      if (target < t.start || target >= t.end) return .Err(.Refused("a jump out of the function"));
+      t.starts.asMutSlice()[@cast<usize>(target - t.start)] = true;
+    }
+    if (transfers && pc + 1 < t.end) t.starts.asMutSlice()[@cast<usize>(pc + 1 - t.start)] = true;
+  }
+  return .Ok(true);
+}
+
+/// What translation gives: the SSA and the deepest operand stack an exit writes.
+pub owned struct Translated { pub ssa: Function, pub maxDepth: u32 }
+
+/// Translates function `fid` of program.
+pub fn translate(a: AllocRef, program: &Bytecode, fid: u32, failPc: *u32) -> Result<Translated, TranslateError> {
+  f := program.functions()[@cast<usize>(fid)];
+  if (f.end <= f.start || f.end - f.start > MAX_CODE) return .Err(.Refused("a function too long or empty for the tier"));
+  if (f.slots > MAX_LOCALS) return .Err(.Refused("too many locals"));
+  if (f.selfSlot != NO_SLOT) return .Err(.Refused("a function that names itself"));
+  if (f.directArgs && f.params > f.slots) return .Err(.Refused("parameters outside the frame"));
+  if (f.params > 16) return .Err(.Refused("too many parameters"));
+  count := @cast<usize>(f.end - f.start);
+  t := Translator {
+    a: a, emit: false, ssa: Function.make(a, f.params, f.slots), slots: f.slots, start: f.start, end: f.end,
+    starts: Vec<bool>.new(a), known: Vec<bool>.new(a), depths: Vec<u32>.new(a), kinds: Vec<u8>.new(a),
+    blocks: Vec<u32>.new(a), work: Vec<u32>.new(a), cur: Vec<Entry>.new(a), block: 0,
+    undefinedIn: NONE, uninitIn: NONE, maxDepth: 0, lastPc: f.start, args: Vec<u32>.new(a),
+  };
+  t.ssa.uncounted = true;
+  try fromAlloc(t.starts.pushRepeated(false, count));
+  try fromAlloc(t.known.pushRepeated(false, count));
+  try fromAlloc(t.depths.pushRepeated(0, count));
+  try fromAlloc(t.kinds.pushRepeated(K_NONE, count * t.width()));
+  try fromAlloc(t.blocks.pushRepeated(NONE, count));
+  code := program.instructions.asSlice();
+  try findStarts(&mut t, code);
+  // The state at the first instruction: parameters as guarded doubles, the rest uninitialized.
+  for (i: u32 = 0; i < f.slots; i++) {
+    kind := K_UNINIT;
+    if (f.directArgs && i < f.params) kind = K_VALUE;
+    try fromAlloc(t.cur.push(Entry { kind: kind, v: NONE }));
+  }
+  try t.join(f.start);
+  while (t.work.len() != 0) {
+    pc := t.work.asSlice()[t.work.len() - 1];
+    t.work.truncate(t.work.len() - 1);
+    at := @cast<usize>(pc - t.start);
+    t.cur.truncate(0);
+    row := at * t.width();
+    n := @cast<usize>(t.slots + t.depths.asSlice()[at]);
+    for (i: usize = 0; i < n; i++) try fromAlloc(t.cur.push(Entry { kind: t.kinds.asSlice()[row + i], v: NONE }));
+    r := t.run(program, &f, pc);
+    unsafe { *failPc = t.lastPc; }
+    match r { .Err(e) => { return .Err(e); }, .Ok(_) => {} }
+  }
+  // Emit: an entry block that guards the arguments, then one block per reached start.
+  t.emit = true;
+  entry := try fromAlloc(t.ssa.block());
+  for (i: usize = 0; i < count; i++) {
+    if (t.known.asSlice()[i]) t.blocks.asMutSlice()[i] = try fromAlloc(t.ssa.block());
+  }
+  t.block = entry;
+  t.undefinedIn = NONE;
+  t.uninitIn = NONE;
+  _ := try fromAlloc(t.imm(K_UNDEF));
+  _ := try fromAlloc(t.imm(K_UNINIT));
+  t.cur.truncate(0);
+  cells := Vec<u32>.new(a);
+  for (i: u32 = 0; i < f.slots; i++) {
+    if (f.directArgs && i < f.params) {
+      cell := try fromAlloc(t.ssa.emit(entry, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, @cast<i32>(i), f.start));
+      t.ssa.setOwnership(cell, Own.Borrowed, RootKind.Argument, i);
+      try fromAlloc(cells.push(cell));
+      try fromAlloc(t.cur.push(Entry { kind: K_VALUE, v: cell }));
+    } else try fromAlloc(t.cur.push(Entry { kind: K_UNINIT, v: NONE }));
+  }
+  first := try fromAlloc(t.edgeTo(f.start));
+  try fromAlloc(t.ssa.terminate(entry, Op.Jump, NONE, first, f.start));
+  for (i: usize = 0; i < count; i++) {
+    if (!t.known.asSlice()[i]) continue;
+    pc := t.start + @cast<u32>(i);
+    try fromAlloc(t.enter(pc));
+    r := t.run(program, &f, pc);
+    unsafe { *failPc = t.lastPc; }
+    match r { .Err(e) => { return .Err(e); }, .Ok(_) => {} }
+  }
+  try fromAlloc(t.ssa.compact());
+  return .Ok(Translated { ssa: t.ssa, maxDepth: t.maxDepth });
+}

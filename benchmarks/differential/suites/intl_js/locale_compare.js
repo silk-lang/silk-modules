@@ -1,0 +1,1 @@
+bench(20000, function (n) { var a = ['résumé', 'resume', 'Résumé', 'apple', 'Äpfel', 'zebra', 'Zürich', 'eclair', 'éclair']; for (var i = 0; i < n; i++) mix(a[i % 9].localeCompare(a[(i * 7) % 9], 'fr')); });

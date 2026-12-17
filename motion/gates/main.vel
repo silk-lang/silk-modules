@@ -1,0 +1,577 @@
+// Motion gates from gfx/modules/tests/src that need the full renderer:
+// m2 gate 8 (CPU oracle parity with a GfxRenderer UiEncode composite),
+// m2 gate 9 (offline export and 180 degree shutter), the shutter golden
+// of m2 gate 10, m3b2 gate 17 part B (layout plane mesh draw) and m3b2
+// gate 18 (GfxCanvasBridge). The assertions and tolerances are the original ones.
+// Gate 8 runs on a retained scene shaped like the original grid (a 3D
+// canvas cell and two caption cells) drawn by a MotionTree, since the Vel
+// UI tree does not apply kinetic glyph offsets itself.
+//
+// Run from this directory after `sh gpu/prepare.sh` at the repository root.
+// Set VK_DRIVER_FILES to select a software Vulkan driver.
+import gfx_gpu { GfxDevice, GfxError, readbackRgba8, gpu }
+import gfx_render {
+  GfxRenderer, ResourceStore, RenderGraph, RenderView, RenderPass, PassKind, TargetId, MeshDraw, SpriteDraw,
+  MeshHandle, TextureHandle, GraphError
+}
+import gfx_math { Vec3, Vec4, Quat, Transform, lookAtRh, mat4Mul, perspectiveRhZo }
+import motion_export {
+  ExportSpec, ExportError, ShutterAccumulator, sampleTimeSec, encodeFramePng, decodeFramePng, formatFrameName,
+  compareRgba8
+}
+import modules { graphics, motion, gfxMath, sprites }
+import motion_gpu { MotionHost, MotionUiPass, StorePlaneGpu, planeMeshDraw }
+import gfx_ui_bridge { GfxCanvasBridge, BridgeTransport }
+import modules { silkui, event }
+import ui_renderer { TextSettings }
+import webgpu_sys as sys
+import std.collections.vec { Vec }
+import std.mem { AllocRef, makeSystemAllocator }
+import std.mem.layout { AllocError }
+import std.fs
+import std.io
+import m1
+
+const DAWN: str = "../../build/gpu/libvel_dawn.so";
+
+struct Report { failures: u32 }
+
+impl Report {
+  fn expect(self: &mut Self, ok: bool, what: str) {
+    if (ok) return;
+    self.failures++;
+    io.print("FAIL ");
+    io.println(what);
+  }
+}
+
+fn oom<T>(r: Result<T,AllocError>) -> Result<T,GfxError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) };
+}
+
+fn graph<T>(r: Result<T,GraphError>) -> Result<T,GfxError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.ValidationFailed) };
+}
+
+fn export<T>(r: Result<T,ExportError>) -> Result<T,GfxError> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => e == ExportError.OutOfMemory ? .Err(.OutOfMemory) : .Err(.ValidationFailed) };
+}
+
+fn pass(kind: PassKind, target: TargetId, viewIndex: usize, clear: bool) -> RenderPass {
+  p := RenderPass.make(kind,target);
+  p.viewIndex = viewIndex;
+  p.clear = clear;
+  return p;
+}
+
+fn sameBytes(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false;
+  for (i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false;
+  return true;
+}
+
+struct ShutterScene {
+  cube: MeshHandle, cubeTex: TextureHandle, whiteTex: TextureHandle, outTex: TextureHandle, w: u32, h: u32,
+}
+
+fn makeShutterScene(gfx: &mut GfxDevice, store: &mut ResourceStore, w: u32, h: u32) -> Result<ShutterScene,GfxError> {
+  cube := try store.createCubeMesh(gfx);
+  checker: [16]u8 = { 255,255,255,255, 210,220,255,255, 210,220,255,255, 255,255,255,255 };
+  cubeTex := try store.createRgba8Texture(gfx,"shut-checker",2,2,checker);
+  white: [4]u8 = { 255,255,255,255 };
+  whiteTex := try store.createRgba8Texture(gfx,"shut-white",1,1,white);
+  outTex := try store.createRenderTarget(gfx,"shut-out",w,h,sys.WGPUTextureFormat_RGBA8Unorm);
+  sc: ShutterScene = { cube,cubeTex,whiteTex,outTex,w,h };
+  return .Ok(sc);
+}
+
+fn renderShutterSample(gfx: &mut GfxDevice, a: AllocRef, store: &ResourceStore, renderer: &mut GfxRenderer,
+    sc: ShutterScene, t: f32) -> Result<Vec<u8>,GfxError> {
+  aspect := @cast<f32>(sc.w)/@cast<f32>(sc.h);
+  proj := perspectiveRhZo(0.8,aspect,0.1,50.0);
+  cam := lookAtRh(Vec3.new(0.0,0.35,2.2),Vec3.zero(),Vec3.new(0.0,1.0,0.0));
+  views: [1]RenderView = { RenderView.make(a,sc.w,sc.h) };
+  views[0].clearColor = Vec4.new(0.02,0.02,0.06,1.0);
+  views[0].viewProj = mat4Mul(proj,cam);
+  xform: Transform = { Vec3.zero(),Quat.fromAxisAngle(Vec3.new(0.0,1.0,0.0),0.4+t*4.0),Vec3.one() };
+  try oom<bool>(views[0].meshes.push(MeshDraw.make(sc.cube,sc.cubeTex,xform.toMat4(),Vec4.new(1.0,0.85,0.35,1.0))));
+  // A white bar sweeping through the unobstructed top strip (y 2 to 17).
+  sprite: SpriteDraw = { Vec4.new(8.0+480.0*t,2.0,24.0,15.0),Vec4.new(0.0,0.0,1.0,1.0),Vec4.new(1.0,1.0,1.0,1.0),sc.whiteTex };
+  try oom<bool>(views[0].sprites.push(sprite));
+  g := RenderGraph.make(a);
+  hdr := try graph<TargetId>(g.declareTransient(sc.w,sc.h,.Rgba16Float));
+  srgb := try graph<TargetId>(g.importExternal(sc.outTex,sc.w,sc.h,.Rgba8Unorm));
+  try graph<usize>(g.addPass(pass(.Opaque3D,hdr,0,true)));
+  try graph<usize>(g.addPass(RenderPass.image(.ToneMapToPremulSrgb,hdr,srgb)));
+  try graph<usize>(g.addPass(pass(.Sprites2D,srgb,0,false)));
+  try renderer.executeGraph(gfx,store,&mut g,views,.None);
+  texture := try store.getTexture(gfx,sc.outTex);
+  return readbackRgba8(gfx,a,texture.texture,sc.w,sc.h);
+}
+
+fn renderShutterFrame(gfx: &mut GfxDevice, a: AllocRef, store: &ResourceStore, renderer: &mut GfxRenderer,
+    sc: ShutterScene, acc: &mut ShutterAccumulator, spec: ExportSpec, frameIndex: u32) -> Result<Vec<u8>,GfxError> {
+  try export<bool>(spec.validate());
+  acc.reset();
+  for (si: u32 = 0; si < spec.subSamples; si++) {
+    px := try renderShutterSample(gfx,a,store,renderer,sc,sampleTimeSec(spec,frameIndex,si));
+    try export<bool>(acc.addPremulSrgbFrame(px.asSlice()));
+  }
+  return export<Vec<u8>>(acc.resolvePremulSrgb(a));
+}
+
+fn writeOut(a: AllocRef, prefix: &[u8], frame: u32, ext: &[u8], data: &[u8]) -> Result<bool,GfxError> {
+  name := try oom(formatFrameName(a,prefix,frame,ext));
+  return match fs.writeFile(a,@cast<str>(name.asBytes()),data) { .Ok(_) => .Ok(true), .Err(_) => .Err(.ValidationFailed) };
+}
+
+// m2 gate 9: deterministic PNG and raw export, 180 degree shutter invariance.
+fn gateOfflineExport(r: &mut Report, gfx: &mut GfxDevice, a: AllocRef, store: &mut ResourceStore,
+    renderer: &mut GfxRenderer) -> Result<bool,GfxError> {
+  w: u32 = 128;
+  h: u32 = 96;
+  sc := try makeShutterScene(gfx,store,w,h);
+  acc := try export(ShutterAccumulator.make(a,w,h));
+  sharp := ExportSpec.sharp(w,h,24.0,0,4);
+  blur := ExportSpec.shutter180(w,h,24.0,0,4,8);
+  match fs.mkdirAll(a,"../../build/export-test") { .Ok(_) => {}, .Err(_) => { return .Err(.ValidationFailed); } }
+
+  sharpFrame1 := Vec<u8>.new(a);
+  for (fi: u32 = 0; fi < 4; fi++) {
+    raw := try renderShutterFrame(gfx,a,store,renderer,sc,&mut acc,sharp,fi);
+    png := try export(encodeFramePng(a,w,h,raw.asSlice()));
+    try writeOut(a,"../../build/export-test/sharp_",fi,".png",png.asSlice());
+    try writeOut(a,"../../build/export-test/sharp_",fi,".rgba",raw.asSlice());
+    name := try oom(formatFrameName(a,"../../build/export-test/sharp_",fi,".png"));
+    disk := match fs.readFile(a,@cast<str>(name.asBytes())) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed); } };
+    decoded := try export(decodeFramePng(a,disk.asBytes()));
+    stats := try export(compareRgba8(raw.asSlice(),decoded.data(),w,h,1));
+    r.expect(stats.differingPixels == 0,"Gate 9 sharp offline PNG round-trip is exact");
+    if (fi == 1) try oom<bool>(sharpFrame1.pushSlice(raw.asSlice()));
+  }
+
+  forward := Vec<Vec<u8>>.new(a);
+  blurFrame1 := Vec<u8>.new(a);
+  for (fi: u32 = 0; fi < 4; fi++) {
+    resolved := try renderShutterFrame(gfx,a,store,renderer,sc,&mut acc,blur,fi);
+    png := try export(encodeFramePng(a,w,h,resolved.asSlice()));
+    try writeOut(a,"../../build/export-test/blur180_",fi,".png",png.asSlice());
+    if (fi == 1) try oom<bool>(blurFrame1.pushSlice(resolved.asSlice()));
+    try oom<bool>(forward.push(png));
+  }
+  for (idx: u32 = 4; idx > 0; idx--) {
+    rev := try renderShutterFrame(gfx,a,store,renderer,sc,&mut acc,blur,idx-1);
+    png := try export(encodeFramePng(a,w,h,rev.asSlice()));
+    r.expect(sameBytes(forward.asSlice()[idx-1].asSlice(),png.asSlice()),
+      "Gate 9 backward seek matches forward offline 180-deg PNG bit-for-bit");
+  }
+
+  sharpRaw := sharpFrame1.asSlice();
+  blurRaw := blurFrame1.asSlice();
+  trail: u32 = 0;
+  peak: u8 = 0;
+  for (y: usize = 2; y < 17; y++) {
+    for (x: usize = 0; x < @cast<usize>(w); x++) {
+      i := (y*@cast<usize>(w)+x)*4;
+      if (sharpRaw[i] <= 35 && blurRaw[i] > 40) {
+        trail++;
+        if (blurRaw[i] > peak) peak = blurRaw[i];
+      }
+    }
+  }
+  r.expect(trail >= 100 && peak > 165,"Gate 9 linear-light 180-deg shutter produces bright physical motion trail");
+  io.println("PASS gate 9: Offline PNG/raw export and linear 180-deg shutter invariance");
+  return .Ok(true);
+}
+
+fn verifyGolden(r: &mut Report, a: AllocRef, path: str, w: u32, h: u32, pixels: &[u8]) -> Result<bool,GfxError> {
+  disk := match fs.readFile(a,path) { .Ok(v) => v, .Err(_) => { r.expect(false,"Gate 10 golden fixture PNG exists on disk"); return .Ok(false); } };
+  decoded := try export(decodeFramePng(a,disk.asBytes()));
+  diff := try export(compareRgba8(decoded.data(),pixels,w,h,4));
+  r.expect(diff.differingPixels*1000 <= diff.totalPixels*15,
+    "Gate 10 golden PNG fixture matches rendered pixels within cross-driver tolerance");
+  return .Ok(true);
+}
+
+// The shutter golden of m2 gate 10: frame 1 with eight linear sub-samples.
+fn gateShutterGolden(r: &mut Report, gfx: &mut GfxDevice, a: AllocRef, store: &mut ResourceStore,
+    renderer: &mut GfxRenderer) -> Result<bool,GfxError> {
+  sc := try makeShutterScene(gfx,store,128,96);
+  acc := try export(ShutterAccumulator.make(a,128,96));
+  spec := ExportSpec.shutter180(128,96,24.0,0,4,8);
+  px := try renderShutterFrame(gfx,a,store,renderer,sc,&mut acc,spec,1);
+  try verifyGolden(r,a,"fixtures/shutter_180_frame1_128x96.png",128,96,px.asSlice());
+  io.println("PASS gate 10: shutter golden PNG fixture");
+  return .Ok(true);
+}
+
+// The caption cells of the grid scene: five glyph clusters each. Caption 1
+// follows its kinetic offsets, caption 2 has none bound.
+struct GridTree<'s> {
+  scene: &'s mut graphics.Scene, tile: graphics.AtlasTile, dy: [5]f32, revision: u64,
+}
+
+fn failed<T,E>(r: Result<T,E>) -> bool { return match r { .Ok(_) => false, .Err(_) => true }; }
+
+impl<'s> motion.MotionTree for GridTree<'s> {
+  fn rootRevision(self: &Self, rootId: u32) -> u64 { return self.revision; }
+  fn textHash(self: &Self, nodeId: u32) -> Option<u64> { return .Some(motion.hashText("Hello")); }
+  fn setKineticGlyphs(self: &mut Self, offsets: &[motion.KineticGlyphOffset]) -> bool {
+    for (i: usize = 0; i < 5; i++) self.dy[i] = 0;
+    for (i: usize = 0; i < offsets.len; i++) {
+      o := offsets[i];
+      if (o.nodeId == 1 && o.logicalSourceCluster < 5) self.dy[o.logicalSourceCluster] = o.dy;
+    }
+    return true;
+  }
+  fn frame(self: &mut Self, timeSec: f64) -> bool {
+    self.scene.clear();
+    m := graphics.ContentMask.new(graphics.Bounds.rect(0,0,512,256));
+    if (failed(self.scene.submit(graphics.Primitive.quad(graphics.Bounds.rect(0,0,512,160),m,0x050510ffu32)))) return false;
+    if (failed(self.scene.submit(graphics.Primitive.surface(graphics.Bounds.rect(0,0,128,128),m,1,128,128)))) return false;
+    for (i: usize = 0; i < 5; i++) {
+      x := @cast<f32>(i)*22.0;
+      g1 := graphics.Primitive.glyph(graphics.Bounds.rect(140.0+x,24.0+self.dy[i],16,20),m,self.tile,0xffffffffu32);
+      g2 := graphics.Primitive.glyph(graphics.Bounds.rect(320.0+x,24.0,16,20),m,self.tile,0xffffffffu32);
+      if (failed(self.scene.submit(g1)) || failed(self.scene.submit(g2))) return false;
+    }
+    return match self.scene.finish() { .Ok(_) => true, .Err(_) => false };
+  }
+}
+
+fn bounded(lo: f32, hi: f32, limit: u32) -> [2]u32 {
+  a: u32 = lo < 0 ? 0 : @cast<u32>(lo);
+  b: u32 = hi < 0 ? 0 : @cast<u32>(hi)+1;
+  r: [2]u32 = { a > limit ? limit : a, b > limit ? limit : b };
+  return r;
+}
+
+fn centroidY(px: &[u8], w: u32, h: u32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+  xs := bounded(x0,x1,w);
+  ys := bounded(y0,y1,h);
+  sum: f32 = 0;
+  count: u32 = 0;
+  for (y: u32 = ys[0]; y < ys[1]; y++) {
+    for (x: u32 = xs[0]; x < xs[1]; x++) {
+      i := @cast<usize>((y*w+x)*4);
+      if (px[i] > 120 && px[i+1] > 120 && px[i+2] > 120) { sum += @cast<f32>(y); count++; }
+    }
+  }
+  return count == 0 ? -1.0f : sum/@cast<f32>(count);
+}
+
+fn crop(a: AllocRef, px: &[u8], w: u32, h: u32, x0: f32, y0: f32, x1: f32, y1: f32) -> Result<Vec<u8>,GfxError> {
+  xs := bounded(x0,x1,w);
+  ys := bounded(y0,y1,h);
+  out := Vec<u8>.new(a);
+  for (y: u32 = ys[0]; y < ys[1]; y++) {
+    try oom<bool>(out.pushSlice(px[@cast<usize>((y*w+xs[0])*4)..@cast<usize>((y*w+xs[1])*4)]));
+  }
+  return .Ok(out);
+}
+
+fn cubeView(a: AllocRef, cube: MeshHandle, tex: TextureHandle) -> Result<RenderView,GfxError> {
+  v := RenderView.make(a,128,128);
+  v.clearColor = Vec4.new(0.05,0.08,0.18,1.0);
+  v.viewProj = mat4Mul(perspectiveRhZo(0.8,1.0,0.1,50.0),lookAtRh(Vec3.new(0.0,0.3,2.0),Vec3.zero(),Vec3.new(0.0,1.0,0.0)));
+  model: Transform = { Vec3.zero(),Quat.fromAxisAngle(Vec3.new(0.0,1.0,0.0),0.5),Vec3.one() };
+  try oom<bool>(v.meshes.push(MeshDraw.make(cube,tex,model.toMat4(),Vec4.new(1.0,0.9,0.4,1.0))));
+  return .Ok(v);
+}
+
+// renderGridGpuComposite: the cube cell, tone mapped into the canvas
+// surface, then the UI composite through the graph's UiEncode pass.
+fn composite(gfx: &mut GfxDevice, a: AllocRef, store: &ResourceStore, renderer: &mut GfxRenderer,
+    views: &[RenderView], host: &mut MotionHost, scene: &graphics.Scene, surfaceTex: TextureHandle,
+    uiTex: TextureHandle) -> Result<Vec<u8>,GfxError> {
+  g := RenderGraph.make(a);
+  hdr := try graph<TargetId>(g.declareTransient(128,128,.Rgba16Float));
+  cubeSrgb := try graph<TargetId>(g.importExternal(surfaceTex,128,128,.Rgba8Unorm));
+  ui := try graph<TargetId>(g.importExternal(uiTex,512,256,.Rgba8Unorm));
+  p3d := try graph<usize>(g.addPass(pass(.Opaque3D,hdr,0,true)));
+  ptm := try graph<usize>(g.addPass(RenderPass.image(.ToneMapToPremulSrgb,hdr,cubeSrgb)));
+  enc := pass(.UiEncode,ui,0,true);
+  enc.rendererTag = 1;
+  enc.clearColor = Vec4.new(0.02,0.02,0.06,1.0);
+  pui := try graph<usize>(g.addPass(enc));
+  try graph<bool>(g.addEdge(p3d,ptm));
+  try graph<bool>(g.addEdge(ptm,pui));
+  uiPass := MotionUiPass.make(host,scene);
+  try renderer.executeGraph(gfx,store,&mut g,views,.Some(uiPass.context()));
+  if (uiPass.encoded != 1) return .Err(.ValidationFailed);
+  texture := try store.getTexture(gfx,uiTex);
+  return readbackRgba8(gfx,a,texture.texture,512,256);
+}
+
+// m2 gate 8: CPU oracle parity against the GPU composite at t=0.0 and 0.2.
+fn gateOracleParity(r: &mut Report, gfx: &mut GfxDevice, a: AllocRef, store: &mut ResourceStore,
+    renderer: &mut GfxRenderer) -> Result<bool,GfxError> {
+  surfaceTex := try store.createRenderTarget(gfx,"m2-cube-srgb",128,128,sys.WGPUTextureFormat_RGBA8Unorm);
+  uiTex := try store.createRenderTarget(gfx,"m2-ui-out",512,256,sys.WGPUTextureFormat_RGBA8Unorm);
+  cube := try store.createCubeMesh(gfx);
+  checker: [16]u8 = { 255,255,255,255, 240,140,60,255, 240,140,60,255, 255,255,255,255 };
+  cubeTex := try store.createRgba8Texture(gfx,"m2-cube-tex",2,2,checker);
+  views: [1]RenderView = { try cubeView(a,cube,cubeTex) };
+
+  options: graphics.AtlasOptions = { 64, 256, 4, 0 };
+  atlas := graphics.Atlas.new(a, options);
+  tile := match atlas.allocate(graphics.Kind.Monochrome, 16, 20) { .Ok(t) => t, .Err(_) => { return .Err(.OutOfMemory); } };
+  // A letter-like glyph: two stems joined by a bar.
+  coverage: [320]u8 = {};
+  for (i: usize = 0; i < 320; i++) {
+    x := i % 16;
+    y := i / 16;
+    coverage[i] = (x < 4 || x >= 12 || (y >= 8 && y < 12)) ? 255 : 0;
+  }
+  uploads: [1]sprites.Upload = { { tile, 0, 16 } };
+  scene := graphics.Scene.make(a);
+  tree: GridTree = { &mut scene, tile, {}, 1 };
+  tl := gfxMath.Timeline.make(a);
+  dy := tl.addTrack();
+  if (failed(tl.pushKey(dy,0.0,0.0,.Linear)) || failed(tl.pushKey(dy,0.2,24.0,.Linear))) return .Err(.OutOfMemory);
+  host := try gpu<MotionHost>(MotionHost.make(a,&mut gfx.device,sys.WGPUTextureFormat_RGBA8Unorm,"../../graphics/ui_renderer/shaders"));
+  host.setTextSettings(TextSettings.none());
+  surface := try store.getTexture(gfx,surfaceTex);
+  try gpu<bool>(host.bindView3D(1,surface.view));
+  none: Option<gfxMath.KeyframeTrack> = .None;
+  if (failed(host.clock.binder.registerNode(2,"Hello",1))) return .Err(.OutOfMemory);
+  if (failed(host.clock.binder.bindAllClusters(1,"Hello",1,none,.Some(dy),none))) return .Err(.OutOfMemory);
+  oracle := motion.CpuOracle.make(a);
+
+  // Pre-render the cube cell and mirror its pixels into the oracle.
+  cg := RenderGraph.make(a);
+  hdr := try graph<TargetId>(cg.declareTransient(128,128,.Rgba16Float));
+  srgb := try graph<TargetId>(cg.importExternal(surfaceTex,128,128,.Rgba8Unorm));
+  try graph<usize>(cg.addPass(pass(.Opaque3D,hdr,0,true)));
+  try graph<usize>(cg.addPass(RenderPass.image(.ToneMapToPremulSrgb,hdr,srgb)));
+  try renderer.executeGraph(gfx,store,&mut cg,views,.None);
+  cubePx := try readbackRgba8(gfx,a,surface.texture,128,128);
+  try oom<bool>(oracle.setSurface(1,128,128,cubePx.asSlice()));
+
+  clear: [4]f32 = { 0.02, 0.02, 0.06, 1.0 };
+  times: [2]f32 = { 0.0, 0.2 };
+  y0Gpu: f32 = 0; y0Cpu: f32 = 0;
+  gpuCrop0 := Vec<u8>.new(a);
+  cpuCrop0 := Vec<u8>.new(a);
+  for (step: usize = 0; step < 2; step++) {
+    empty: [0]sprites.Upload = {};
+    up := step == 0 ? uploads[..] : empty[..];
+    synced := try gpu<bool>(host.seekAndSyncWithOracle(&mut gfx.device,&mut tree,1,&tl,times[step],&atlas,up,coverage[..],&mut oracle));
+    r.expect(synced,"Gate 8 seek and sync produce a frame");
+    gpuPx := try composite(gfx,a,store,renderer,views,&mut host,&scene,surfaceTex,uiTex);
+    cpuPx := match oracle.render(&scene,512,256,clear[..]) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed); } };
+    diff := try export(compareRgba8(cpuPx.asSlice(),gpuPx.asSlice(),512,256,8));
+    r.expect(diff.differingPixels*1000 <= diff.totalPixels*15,
+      step == 0 ? "Gate 8 t=0.0 CPU oracle vs GPU composite within 1.5% tolerance 8"
+                : "Gate 8 t=0.2 CPU oracle vs GPU composite within 1.5% tolerance 8");
+    yg := centroidY(gpuPx.asSlice(),512,256,128,0,308,128);
+    yc := centroidY(cpuPx.asSlice(),512,256,128,0,308,128);
+    gc := try crop(a,gpuPx.asSlice(),512,256,308,0,488,128);
+    cc := try crop(a,cpuPx.asSlice(),512,256,308,0,488,128);
+    if (step == 0) {
+      y0Gpu = yg; y0Cpu = yc;
+      try oom<bool>(gpuCrop0.pushSlice(gc.asSlice()));
+      try oom<bool>(cpuCrop0.pushSlice(cc.asSlice()));
+    } else {
+      r.expect(yg > y0Gpu+15.0 && yc > y0Cpu+15.0,"Gate 8 caption #1 moves down on both GPU and CPU oracle");
+      r.expect(sameBytes(gc.asSlice(),gpuCrop0.asSlice()) && sameBytes(cc.asSlice(),cpuCrop0.asSlice()),
+        "Gate 8 twin caption #2 stays stationary on both GPU and CPU oracle");
+      // The cube cell shows through the canvas surface on both sides.
+      at: usize = (64*512+64)*4;
+      r.expect(gpuPx.asSlice()[at] > 80 && cpuPx.asSlice()[at] > 80,"Gate 8 3D canvas cell is composited");
+    }
+  }
+  io.println("PASS gate 8: 2D CPU oracle parity against UiRenderer GPU composite");
+  return .Ok(true);
+}
+
+// renderSolidClearBridgeFrame: tone map a cleared HDR target into the
+// bridge surface.
+fn solidFrame(bridge: &mut GfxCanvasBridge, a: AllocRef, store: &ResourceStore, rgba: Vec4) -> Result<bool,GfxError> {
+  w := bridge.width();
+  h := bridge.height();
+  g := RenderGraph.make(a);
+  hdr := try graph<TargetId>(g.declareTransient(w,h,.Rgba16Float));
+  surf := try graph<TargetId>(g.importSurface(w,h,bridge.graphFormat()));
+  tm := RenderPass.image(.ToneMapToPremulSrgb,hdr,surf);
+  tm.strength = 0.0;
+  tm.exposure = 1.0;
+  try graph<usize>(g.addPass(pass(.Opaque3D,hdr,0,true)));
+  try graph<usize>(g.addPass(tm));
+  views: [1]RenderView = { RenderView.make(a,w,h) };
+  views[0].clearColor = rgba;
+  return bridge.renderAndPresent(store,&mut g,views,.None,.None);
+}
+
+fn channel(px: u32, shift: u32) -> u32 { return (px >> shift) & 255; }
+
+// m3b2 gate 18: canvas bridge on its own device, canvas node attachment,
+// resize and the RGBA CPU fallback. Without platform shared images both
+// bridges take the CPU path, as Silk does off Metal.
+fn gateUiBridge(r: &mut Report, a: AllocRef) -> Result<bool,GfxError> {
+  bridge := try GfxCanvasBridge.create(a,DAWN,sys.WGPUBackendType_Vulkan,41,64,48,true);
+  bridge.setOpaque(true);
+  r.expect(!bridge.isZeroCopy(),"Gate 18 BGRA zeroCopy matches adapter capability");
+  r.expect(bridge.transport() == BridgeTransport.CpuReadbackCopy,"Gate 18 transport reports active path cleanly");
+  nodes: [2]silkui.Node = {};
+  rules: [1]event.KeyRule = {};
+  tree := silkui.Tree.make(nodes,rules[..0]);
+  tree.create(0,silkui.NodeKind.Box);
+  tree.create(1,silkui.NodeKind.Canvas);
+  token := match bridge.attachToCanvasNode(&tree,1) { .Some(v) => v, .None => { r.expect(false,"Gate 18 canvas node attaches"); return .Ok(false); } };
+  store := ResourceStore.make(a);
+  colors: [4]Vec4 = { Vec4.new(0.85,0.01,0.01,1.0),Vec4.new(0.01,0.85,0.01,1.0),Vec4.new(0.01,0.01,0.88,1.0),Vec4.new(0.88,0.72,0.01,1.0) };
+  for (n: usize = 0; n < 4; n++) {
+    before := bridge.presentedFrames();
+    try solidFrame(&mut bridge,a,&store,colors[n]);
+    r.expect(bridge.presentedFrames() == before+1,"Gate 18 presents one frame per submit");
+    img := match bridge.attachedImage(&tree,token) { .Some(v) => v, .None => { r.expect(false,"Gate 18 attached image"); return .Ok(false); } };
+    r.expect(img.pixels.len == 64*48,"Gate 18 readback byte length matches 64x48x4");
+    c := img.pixels[24*64+32];
+    red := channel(c,24); green := channel(c,16); blue := channel(c,8);
+    r.expect(channel(c,0) == 255,"Gate 18 opaque canvas alpha is 255");
+    if (n == 0) r.expect(red > 180 && green < 80,"Gate 18 frame 0 is red");
+    if (n == 1) r.expect(green > 180 && red < 80,"Gate 18 frame 1 is green");
+    if (n == 2) r.expect(blue > 180 && red < 80,"Gate 18 frame 2 is blue");
+    if (n == 3) r.expect(red > 180 && green > 140 && blue < 80,"Gate 18 frame 3 is gold");
+  }
+  try bridge.resize(96,64);
+  r.expect(bridge.width() == 96 && bridge.height() == 64,"Gate 18 resize updates bridge dims");
+  before := bridge.presentedFrames();
+  try solidFrame(&mut bridge,a,&store,Vec4.new(0.01,0.82,0.86,1.0));
+  r.expect(bridge.presentedFrames() == before+1,"Gate 18 resized frame presented");
+  img := match bridge.attachedImage(&tree,token) { .Some(v) => v, .None => { r.expect(false,"Gate 18 attached image after resize"); return .Ok(false); } };
+  r.expect(img.width == 96 && img.height == 64,"Gate 18 resized frame has 96x64 dimensions");
+  r.expect(img.pixels.len == 96*64,"Gate 18 resized readback length matches 96x64x4");
+  c := img.pixels[32*96+48];
+  r.expect(channel(c,24) < 80 && channel(c,16) > 170 && channel(c,8) > 170 && channel(c,0) == 255,
+    "Gate 18 resized cyan frame matches across devices");
+  try bridge.gfx.checkErrors();
+
+  cpu := try GfxCanvasBridge.create(a,DAWN,sys.WGPUBackendType_Vulkan,42,32,32,false);
+  cpu.setOpaque(true);
+  r.expect(!cpu.isZeroCopy() && cpu.transport() == BridgeTransport.CpuReadbackCopy,"Gate 18 RGBA selects CPU fallback");
+  try solidFrame(&mut cpu,a,&store,Vec4.new(0.75,0.01,0.85,1.0));
+  r.expect(cpu.presentedFrames() == 1,"Gate 18 CPU fallback frame presented");
+  px := cpu.image().pixels;
+  r.expect(px.len == 32*32,"Gate 18 CPU fallback pixels length is 32x32x4");
+  m := px[16*32+16];
+  r.expect(channel(m,24) > 140 && channel(m,16) < 90 && channel(m,8) > 170 && channel(m,0) == 255,
+    "Gate 18 CPU fallback magenta center pixel matches");
+  try cpu.gfx.checkErrors();
+  io.println("PASS gate 18: Cross-device gfx-ui-bridge GpuCanvas (CPU readback path + resize)");
+  return .Ok(true);
+}
+
+fn count(px: &[u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32, green: bool) -> u32 {
+  n: u32 = 0;
+  for (y: u32 = y0; y < y1; y++) {
+    for (x: u32 = x0; x < x1; x++) {
+      at := @cast<usize>((y*w+x)*4);
+      rr := px[at]; gg := px[at+1]; bb := px[at+2];
+      if (green ? (gg > 160 && rr < 100) : (rr > 180 && gg > 110 && bb < 90)) n++;
+    }
+  }
+  return n;
+}
+
+struct MadePlane { plane: motion.LayoutPlane3D, mesh: MeshHandle, uiTex: TextureHandle }
+
+fn makePlane(a: AllocRef, gfx: &mut GfxDevice, store: &mut ResourceStore, xf: Transform) -> Result<MadePlane,GfxError> {
+  planeGpu := StorePlaneGpu.make(a,gfx,store);
+  plane := match motion.LayoutPlane3D.create(&mut planeGpu,256,192,1.0,2.4,1.8,xf) {
+    .Some(p) => p, .None => { return .Err(.OutOfMemory); }
+  };
+  mesh := match planeGpu.mesh(plane.quadMesh) { .Some(m) => m, .None => { return .Err(.InvalidHandle); } };
+  uiTex := match planeGpu.texture(plane.uiTexture) { .Some(t) => t, .None => { return .Err(.InvalidHandle); } };
+  made: MadePlane = { plane, mesh, uiTex };
+  return .Ok(made);
+}
+
+// m3b2 gate 17 part B: a LayoutPlane3D on the store, its UI texture
+// encoded by the host, linearized, then drawn as a mesh in Opaque3D.
+fn gateLayoutPlane(r: &mut Report, gfx: &mut GfxDevice, a: AllocRef, store: &mut ResourceStore,
+    renderer: &mut GfxRenderer) -> Result<bool,GfxError> {
+  xf: Transform = { Vec3.zero(),Quat.fromAxisAngle(Vec3.new(0.0,1.0,0.0),0.35),Vec3.one() };
+  made := try makePlane(a,gfx,store,xf);
+  plane := made.plane;
+  mesh := made.mesh;
+  uiTex := made.uiTex;
+  outTex := try store.createRenderTarget(gfx,"m3b2-plane-out",256,192,sys.WGPUTextureFormat_RGBA8Unorm);
+
+  scene := graphics.Scene.make(a);
+  m := graphics.ContentMask.new(graphics.Bounds.rect(0,0,256,192));
+  if (failed(scene.submit(graphics.Primitive.quad(graphics.Bounds.rect(0,0,128,192),m,0x1fd959ffu32)))) return .Err(.OutOfMemory);
+  if (failed(scene.submit(graphics.Primitive.quad(graphics.Bounds.rect(128,0,256,192),m,0xf59e1affu32)))) return .Err(.OutOfMemory);
+  if (failed(scene.finish())) return .Err(.OutOfMemory);
+  host := try gpu<MotionHost>(MotionHost.make(a,&mut gfx.device,sys.WGPUTextureFormat_RGBA8Unorm,"../../graphics/ui_renderer/shaders"));
+  host.setTextSettings(TextSettings.none());
+
+  g := RenderGraph.make(a);
+  ui := try graph<TargetId>(g.importExternal(uiTex,256,192,.Rgba8Unorm));
+  lin := try graph<TargetId>(g.declareTransient(256,192,.Rgba16Float));
+  hdr := try graph<TargetId>(g.declareTransient(256,192,.Rgba16Float));
+  out := try graph<TargetId>(g.importExternal(outTex,256,192,.Rgba8Unorm));
+  enc := pass(.UiEncode,ui,0,true);
+  enc.rendererTag = 1;
+  enc.clearColor = Vec4.new(0.0,0.0,0.0,0.0);
+  pui := try graph<usize>(g.addPass(enc));
+  plin := try graph<usize>(g.addPass(RenderPass.image(.LinearizePremulSrgbUi,ui,lin)));
+  p3d := try graph<usize>(g.addPass(pass(.Opaque3D,hdr,0,true)));
+  tm := RenderPass.image(.ToneMapToPremulSrgb,hdr,out);
+  tm.strength = 0.0;
+  ptm := try graph<usize>(g.addPass(tm));
+  try graph<bool>(g.addEdge(pui,plin));
+  try graph<bool>(g.addEdge(plin,p3d));
+  try graph<bool>(g.addEdge(p3d,ptm));
+
+  views: [1]RenderView = { RenderView.make(a,256,192) };
+  views[0].clearColor = Vec4.new(0.05,0.06,0.10,1.0);
+  views[0].viewProj = mat4Mul(perspectiveRhZo(0.8,256.0/192.0,0.1,50.0),
+    lookAtRh(Vec3.new(0.0,0.0,3.0),Vec3.zero(),Vec3.new(0.0,1.0,0.0)));
+  try oom<bool>(views[0].meshes.push(planeMeshDraw(&plane,mesh,lin,Vec4.new(1.0,1.0,1.0,1.0))));
+  uiPass := MotionUiPass.make(&mut host,&scene);
+  try renderer.executeGraph(gfx,store,&mut g,views,.Some(uiPass.context()));
+  r.expect(uiPass.encoded == 1,"Gate 17 plane UI encoded once");
+  texture := try store.getTexture(gfx,outTex);
+  px := try readbackRgba8(gfx,a,texture.texture,256,192);
+  greenLeft := count(px.asSlice(),256,55,60,115,132,true);
+  amberRight := count(px.asSlice(),256,140,60,200,132,false);
+  r.expect(greenLeft > 500,"Gate 17 green UI half lands on the left of the plane");
+  r.expect(amberRight > 500,"Gate 17 amber UI half lands on the right of the plane");
+  io.println("PASS gate 17: layout plane mesh draws its UI texture in 3D");
+  return .Ok(true);
+}
+
+fn run(a: AllocRef, r: &mut Report) -> Result<bool,GfxError> {
+  gfx := try GfxDevice.create(a,DAWN,sys.WGPUBackendType_Vulkan);
+  store := ResourceStore.make(a);
+  renderer := try GfxRenderer.make(a,&mut gfx);
+  try gateOracleParity(r,&mut gfx,a,&mut store,&mut renderer);
+  try gateOfflineExport(r,&mut gfx,a,&mut store,&mut renderer);
+  try gateShutterGolden(r,&mut gfx,a,&mut store,&mut renderer);
+  try gateLayoutPlane(r,&mut gfx,a,&mut store,&mut renderer);
+  try gateUiBridge(r,a);
+  checks: m1.Checks = {};
+  try m1.gate1MultiRootUiIsolation(&mut checks,&mut gfx,a,&mut store);
+  r.failures += checks.failures;
+  if (checks.failures == 0) io.println("PASS M1 gate 1: Multi-root isolation, prefix commit, LiveSvg, teardown");
+  lru: m1.Checks = {};
+  try m1.gate2LayeredLru(&mut lru,&mut gfx,a,&mut store);
+  r.failures += lru.failures;
+  if (lru.failures == 0) io.println("PASS M1 gate 2 (layered LRU half): 5 surfaces on a 4-slot LRU with in-place rekey");
+  return .Ok(true);
+}
+
+fn main() -> i32 {
+  sysAlloc := makeSystemAllocator();
+  a := AllocRef.from(&mut sysAlloc);
+  report: Report = {};
+  match run(a,&mut report) {
+    .Ok(_) => {},
+    .Err(_) => { io.println("FAIL motion gates returned an error"); return 1; }
+  }
+  if (report.failures != 0) return 2;
+  io.println("motion gates passed");
+  return 0;
+}

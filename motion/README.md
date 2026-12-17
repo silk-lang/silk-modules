@@ -26,4 +26,33 @@ Call `trim(start, end, offset, &mut output)` for each frame with a reusable `Vec
 
 `mixOklchLinearRgba(a, b, t)` takes straight linear-sRGB `std.color.Rgba` values and interpolates using the shorter OKLCH hue arc.
 
-The upstream scene bindings, host and wire protocols, font registry, text extrusion and shaping layers, 3D layout planes, tessellation, offline export and renderer oracle are outside this module.
+`trimPath` and `measurePolylineLength` are one-shot helpers for callers that do not keep a `TrimPath`.
+
+## UI bridge
+
+`motion.wire` decodes the checked browser UI wire into a `Batch` of calls. `motion.isolate` applies a batch inside a `SurfaceNamespace`, so local node, resource, font family and keyframe IDs from several surfaces never collide in one shared tree. A failing call reports its wire index and the earlier calls stay applied.
+
+`UiHost` keeps one root and namespace per surface on top of any tree that implements `UiHostTree`. It handles surface create, resize, scale and destroy, logical resize events, root event rewriting to `FIRST_ROOT`, hit tests in local IDs and the four slot `LayeredLru` that decides which layered renderer bakes a surface. Baking into textures lives in `motion/gpu`.
+
+`StyledUiTree` implements `UiHostTree` on the real silkui `Tree`, `Styled` and `Shaping`, with one tree per surface root over node storage the caller provides. It hit tests through silkui and builds the hit mirror from the paint stack (z-index, pointer-events, rounded corners). `SurfaceBaker` in `motion/gpu` bakes a surface by painting it with silkui `ScenePainter`, rasterizing on the CPU with `graphics.scene_cpu` and uploading the pixels.
+
+Known gaps against Silk:
+
+- Compiled stylesheets, including the reserved keyframes sheet, are stored but do not style nodes, because `Styled` only takes sheet source text.
+- Live SVG ops are checked and counted but not drawn. silkui live SVG is only reachable through `Roots`.
+- Baking uses the CPU rasterizer, not a GPU `UiRenderer`, and ignores scale above 1.
+- The animated SvgHost half of M1 gate 2, the motion grid golden, Fixtures A to C, `settleImmediateStyleAndLoads` and the font registry base database are not ported yet.
+
+## Text, captions and planes
+
+`motion.registry` is the font registry. `buildTextOutlinePath` turns text in a variable font into a vector path at given axis settings, and `fillTextCoverage` and `strokeTextCoverage` rasterize it on the CPU. `CaptionBinder` maps caption tracks to text nodes by content hash and produces kinetic glyph offsets from a timeline. `MotionClock.seek` resyncs a `MotionTree` and applies those offsets. `LayoutPlane3D` maps a UI surface onto a plane in 3D and picks it with a ray.
+
+## CPU oracle
+
+`CpuOracle` mirrors the atlas pages and surface textures a GPU renderer sees and draws the same retained scene on the CPU. GPU tests compare against it with the frame tolerance.
+
+## GPU package
+
+`motion/gpu` (package `motion_gpu`) draws vector text into a `gpu_scene` and wraps a `UiRenderer`, atlas and `MotionClock` in `MotionHost`. Its tests in `motion/gpu/tests` need a WebGPU device. Set `VEL_GFX_CPU_ONLY=1` to run only the CPU parts.
+
+Offline export lives in `motion_export`. The canvas bridge into the full 3D renderer is not ported yet.
