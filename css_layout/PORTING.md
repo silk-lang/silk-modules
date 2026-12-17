@@ -233,6 +233,10 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
   `layout_cache_types`) when that module is ported.
 - A field that upstream keeps private but that the upper half reads must be `pub` in the base
   module. Mark it with the comment used in `geometry_base.vel`.
+- `/home/user/port/tools/pubgen.py <m>.vel` makes pub every private function and method that a
+  generic of the module reaches (the C0070 / V0014 at `1:1` of an instantiating module, see
+  section 14). `mono2.py <m>.vel` is `mono.py` that also replaces the `M: Measure` parameter by
+  `EmptyMeasure` (fixture_source.vel). `hoist_consts.py <m>.vel` moves the constants first.
 - `modules.json` can miss a type that the upper half reaches only through a `pub` field, and that
   type's fields: `FlexMemos.entries` is a `List<FlexMemo>` and core reads `entries[i].item`, so
   `FlexMemo` and `FlexMemo.item` are `pub` too. V0011 catches the type, not its fields.
