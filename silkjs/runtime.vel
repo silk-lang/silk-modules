@@ -357,6 +357,18 @@ pub owned struct VM {
   // address (0 not decided yet, 1 interpreted) and the deoptimizations so far.
   // The hook counts calls, compiles and grows the table; it returns the word.
   // jitState is a buffer of jitStateWords words a run returns or exits into.
+  // Collection during a turn (collectLive). An embedder that can name its own roots
+  // installs gcHook; loop back-edges call it once objects.len() reaches gcAt.
+  pub gcHook: *fn(*u8,&mut VM) -> bool,
+  pub gcContext: *u8,
+  pub gcAt: usize,
+  // Activations entered through execute (every call but the tier's lean calls) that
+  // are running now, and vm.scriptScope when the outermost one began. Native code
+  // between two such activations can hold values, so only one may be running.
+  heavy: u32,
+  rootScope: Value,
+  // The general loop's own values (completion, arguments) while it collects.
+  liveValues: [2]Value,
   pub jitHook: *fn(*u8,&mut VM,u32) -> u64,
   pub jitContext: *u8,
   pub jitEntries: *u64,
@@ -495,6 +507,7 @@ struct Provider<'a> {
 
 
 fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Result<Value, AllocError>;
+fn executeBody(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Result<Value, AllocError>;
 fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerBase: usize, resourceBase: usize) -> Result<Value, AllocError>;
 fn leanCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize) -> Result<Value, AllocError>;
 fn leanFrame(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value, args: usize, argc: usize, callee: Value, resume: *const u64) -> Result<Value, AllocError>;
@@ -715,7 +728,7 @@ impl VM {
       .atomics=atomics.Context.new(), .nativeLimit=128, .callLimit=128, .sources=Vec<DynamicSource>.new(a), .recursiveSites=Vec<SelfReturn>.new(a),
       .stores = Vec<Store>.new(a), .freeStores = Vec<u32>.new(a),
       .frames = Vec<Frame>.new(a), .shadows = Vec<Shadow>.new(a),
-      .stack = Vec<Value>.new(a), .temporalArgument = undefined(), .temporalIso = undefined(), .temporalIsoSweeps = ~0u64, .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .keyClasses = Vec<u8>.new(a), .nativeRoutes = Vec<u8>.new(a), .log = ByteBuf.new(a), .limit = 20000000,
+      .stack = Vec<Value>.new(a), .temporalArgument = undefined(), .temporalIso = undefined(), .temporalIsoSweeps = ~0u64, .generators = Vec<Activation>.new(a), .handlers = Vec<Handler>.new(a), .resources = Vec<Resource>.new(a), .locals = Vec<Value>.new(a), .keyClasses = Vec<u8>.new(a), .nativeRoutes = Vec<u8>.new(a), .log = ByteBuf.new(a), .limit = 20000000, .gcAt = ~0usize, .rootScope = undefined(),
       .templates = Vec<Value>.new(a),
       .heapLog=Vec<HeapRecorder>.new(a), .cpu=Vec<CpuRecorder>.new(a), .controls=Vec<DebugSession>.new(a), .moduleStates = Vec<ModuleState>.new(a), .moduleId = NO_NODE };
     return vm;
@@ -7413,6 +7426,20 @@ fn finishResources(vm: &mut VM, resourceBase: usize) -> Result<bool, AllocError>
 // enters plain script callees without the full invocation path. Any other
 // instruction, an exception handler, a budget check or instrumentation
 // resumes the general loop at the same instruction.
+// A loop back-edge with many new objects. Collect when no native code holds values:
+// one execute activation (the rest are lean calls, whose values are on vm.stack, in
+// frames or sites) and no compiled code running.
+fn turnCollect(vm: &mut VM) -> Result<bool, AllocError> {
+  if (vm.gcHook == nullptr) { vm.gcAt = ~0usize; return .Ok(false); }
+  if (vm.heavy != 1 || vm.jitBlockTop != 0 || vm.route != nullptr || vm.weakPending || vm.weakReady) {
+    vm.gcAt = vm.objects.len() + 4096;
+    return .Ok(false);
+  }
+  hook := vm.gcHook;
+  if (!hook(vm.gcContext, vm) && vm.gcAt <= vm.objects.len()) vm.gcAt = vm.objects.len() + 4096;
+  return .Ok(true);
+}
+
 inline fn tierLimit(vm: &VM) -> u64 {
   if (vm.instructionObserver != nullptr || vm.debugChecked || vm.profileMask != 0) return 0;
   checkAt := vm.limit;
@@ -7946,7 +7973,11 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
         if (vm.fault != .None) return .Ok(undefined());
         return .Ok(value);
       },
-      .Jump => { pc = x; continue; },
+      .Jump => {
+      if (x < pc && vm.objects.len() >= vm.gcAt) try turnCollect(vm);
+      pc = x;
+      continue;
+      },
       .Unary => {
       v := vm.pop();
       // Compare a type name with a string constant without creating it,
@@ -9217,6 +9248,11 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
         if (redirected) continue;
         if (vm.fault == .None) {
           if (op == Op.Return) return .Ok(value);
+          if (x < pc && vm.objects.len() >= vm.gcAt) {
+            vm.liveValues = { completion, arguments };
+            try turnCollect(vm);
+            vm.liveValues = { undefined(), undefined() };
+          }
           pc = x;
           continue;
         }
@@ -14227,6 +14263,14 @@ fn finishResources(vm: &mut VM, resourceBase: usize) -> Result<bool, AllocError>
 // The wrapper also runs on return and uncaught throw. Limit and internal
 // VM failures must not execute more script.
 fn execute(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Result<Value, AllocError> {
+  if (vm.heavy == 0) vm.rootScope = vm.scriptScope;
+  vm.heavy++;
+  result := executeBody(vm,f,frame,local);
+  vm.heavy--;
+  return result;
+}
+
+fn executeBody(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -> Result<Value, AllocError> {
   if (!vm.images.isEmpty()) vm.images.asMutSlice()[0].stack[vm.depth].active = (f.flags & img.NAMED) != 0;
   if(vm.traceLocations)vm.traceUnits[vm.depth]=f.moduleId;
   if (vm.depth != 0) vm.callNames[vm.depth-1] = f.name;
@@ -15249,6 +15293,9 @@ owned struct Trace {
   weak: Vec<u32>,
   markedSymbols: usize,
   registries: usize,
+  // A collection during a turn (collectLive): every frame, cell and handler is a root
+  // and weak containers hold their entries strongly.
+  live: bool,
 }
 
 impl Trace {
@@ -15267,7 +15314,7 @@ impl Trace {
     shadows:=try Vec<usize>.zeroed(a,vm.shadows.len());
     trace: Self = {
       objects, symbols, stores, strings, frames, locals, shadows,
-      Vec<u32>.new(a), Vec<u32>.new(a), 0, 0,
+      Vec<u32>.new(a), Vec<u32>.new(a), 0, 0, false,
     };
     return .Ok(trace);
   }
@@ -15393,6 +15440,29 @@ impl Trace {
     return .Ok(true);
   }
 
+  // The state of running code that a turn boundary does not have.
+  fn markLive(self: &mut Self, vm: &VM) -> Result<bool,AllocError> {
+    for (i: usize = 0; i < vm.locals.len(); i++) try self.cell(vm,i);
+    for (i: usize = 0; i < vm.frames.len(); i++) try self.frame(vm,i);
+    for (i: usize = 0; i < vm.handlers.len(); i++) {
+      h := vm.handlers.asSlice()[i];
+      try self.value(h.value);
+      try self.value(h.saved);
+    }
+    for (i: usize = 0; i < vm.resources.len(); i++) {
+      r := vm.resources.asSlice()[i];
+      try self.value(r.obj);
+      try self.value(r.dispose);
+    }
+    try self.value(vm.newTarget);
+    try self.value(vm.temporalArgument);
+    try self.value(vm.debugScope);
+    try self.value(vm.rootScope);
+    try self.value(vm.liveValues[0]);
+    try self.value(vm.liveValues[1]);
+    return .Ok(true);
+  }
+
   fn mark(self: &mut Self, vm: &VM, roots: &[Value]) -> Result<bool,AllocError> {
     cursor: usize=0;
     while (true) {
@@ -15458,6 +15528,7 @@ impl Trace {
       }
       cursor=state.next;
     }
+    if (self.live) try self.markLive(vm);
     while (true) {
       try self.drain(vm);
       if (self.weak.len() == 0) break;
@@ -15544,7 +15615,7 @@ impl Trace {
         else if (@cast<u8>(field.valueTag) >= @cast<u8>(Tag.String)) try self.value(field.data());
       }
       if (obj.elementSlot != 0) {
-        if (tag == .Object && obj.kind == REGISTRY_KIND) {
+        if (tag == .Object && obj.kind == REGISTRY_KIND && !self.live) {
           try self.weak.push(id);
           self.registries++;
           cells := vm.list(id).asSlice();
@@ -15556,7 +15627,7 @@ impl Trace {
           }
           continue;
         }
-        if (tag == .Object && (obj.kind == WEAK_REF || obj.kind == WEAK_SET || obj.kind == WEAK_MAP)) {
+        if (tag == .Object && (obj.kind == WEAK_REF || obj.kind == WEAK_SET || obj.kind == WEAK_MAP) && !self.live) {
           try self.weak.push(id);
           continue;
         }
@@ -15912,12 +15983,67 @@ impl VM {
   // borrowed by other subsystems. Never collect while executing script.
   // Object slots in use, for an embedder's collection policy.
   pub fn objectsInUse(self: &Self) -> usize { return self.objects.len()-self.freeObjects.len(); }
+  // Object slots including vacant ones (what gcAt is compared with).
+  pub fn objectCount(self: &Self) -> usize { return self.objects.len(); }
   pub unsafe fn collect(self: &mut Self, roots: &[Value]) -> Result<bool,AllocError> {
     return self.sweep(roots,false);
   }
   // Same root and turn-boundary contract as collect.
   pub unsafe fn collectYoung(self: &mut Self,roots: &[Value]) -> Result<bool,AllocError> {
     return self.sweep(roots,true);
+  }
+  // Collection while script runs, from turnCollect's hook: roots are the embedder's.
+  // Frees unreachable objects and byte stores only. Strings, frames and cells stay
+  // where they are (all of them are roots), so indices held by running code stay valid.
+  pub unsafe fn collectLive(self: &mut Self, roots: &[Value]) -> Result<bool,AllocError> {
+    if (self.weakPending || self.weakReady || self.route != nullptr || self.heavy != 1 || self.jitBlockTop != 0) return .Ok(false);
+    self.drainPending();
+    marks := try Trace.start(self);
+    marks.live = true;
+    try marks.mark(self,roots);
+    try self.freeObjects.reserve(self.objects.len()-self.freeObjects.len());
+    try self.freeLists.reserve(self.elementLists.len()-self.freeLists.len());
+    try self.freeStores.reserve(self.stores.len()-self.freeStores.len());
+    self.freeObjects.clear();
+    end := self.objects.len();
+    while (end > 0 && marks.objects.asSlice()[end-1] == 0) end--;
+    for (i := self.objects.len(); i > 0;) {
+      i--;
+      if (marks.objects.asSlice()[i] != 0) continue;
+      if (i < self.survivors.len()) self.survivors.asMutSlice()[i] = 0;
+      if (!self.heapLog.isEmpty()) self.heapLog.asMutSlice()[0].release(i,Type.sizeOf<Object>(),false);
+      row := self.objects.asSlice()[i].elementSlot;
+      if (row != 0) {
+        self.elementLists.asMutSlice()[row-1] = Vec<Value>.new(self.a);
+        try self.freeLists.push(row);
+      }
+      if (i >= end) continue;
+      empty: Object = { .fields = Vec<Field>.new(self.a) };
+      self.objects.asMutSlice()[i] = empty;
+      try self.freeObjects.push(@cast<u32>(i));
+    }
+    self.objects.truncate(end);
+    if (self.survivors.len() > end) self.survivors.truncate(end);
+    self.freeStores.clear();
+    end = self.stores.len();
+    while (end > 0 && marks.stores.asSlice()[end-1] == 0) end--;
+    if (!self.heapLog.isEmpty()) {
+      for (i: usize=0;i<self.stores.len();i++) {
+        if (marks.stores.asSlice()[i]==0) {
+          bytes:=self.stores.asSlice()[i].bytes.cap();
+          self.heapLog.asMutSlice()[0].release(i,bytes,true);
+        }
+      }
+    }
+    self.stores.truncate(end);
+    for (i := end; i>0;) {
+      i--;
+      if (marks.stores.asSlice()[i] != 0) continue;
+      empty: Store = { .bytes = ByteBuf.new(self.a), .lease = BufferLease.empty() };
+      self.stores.asMutSlice()[i] = empty;
+      try self.freeStores.push(@cast<u32>(i));
+    }
+    return .Ok(true);
   }
   fn sweep(self: &mut Self,roots: &[Value],young: bool) -> Result<bool,AllocError> {
     if (self.weakPending || self.weakReady || self.depth != 0 || self.host != nullptr || self.route != nullptr) return .Ok(false);
@@ -19762,7 +19888,10 @@ const TDUR_INVALID: i32 = 2;
 
 fn temporalDurationOf(vm: &VM, value: Value, out: &mut [10]f64) -> bool {
   if (!temporalHas(vm, value, 1u32 << TSLOT_YEARS)) return false;
-  for (i: usize = 0; i < 10; i++) out[i] = temporalGet(vm, value, TSLOT_YEARS + @cast<u32>(i)).number;
+  values := vm.list(value.id).asSlice();
+  base := @cast<usize>(TSLOT_YEARS);
+  if (values.len < base + 10) return false;
+  for (i: usize = 0; i < 10; i++) out[i] = values[base + i].number;
   return true;
 }
 
