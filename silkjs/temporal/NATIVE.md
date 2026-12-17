@@ -56,7 +56,29 @@ stays as the fallback, so Test262 must pass at every step.
 
 Add each type's handler as its own function, like `temporalPlainDate`, and add
 one line for its range in `temporalMethod`. That keeps merges between threads
-small.
+small. By convention the last ten ids of a range (190-199 for PlainDate) are
+static methods, installed on the constructor with `installNative(Class, ...)`.
+Their receiver is the constructor, so they get their own handler
+(`temporalPlainDateStatic`).
+
+Methods that create an object of another type, such as `PlainDate.prototype.until`
+returning a Duration, are installed at the end of `polyfill/temporal.mjs`, where
+every class exists, with that type's prototype as capture 1.
+
+## Shared helpers in runtime.vel
+
+- `temporalNewDate(vm, proto, y, m, d, calendar)`, `temporalNewDuration(vm, proto, &fields)`.
+- `temporalDurationFields`: reads a Duration or a duration-like bag in spec order.
+- `temporalDateArgument`: reads a PlainDate or a plain `YYYY-MM-DD` string
+  without running script (1 ISO, 2 other calendar, 0 not handled).
+- `temporalDateGetter`, `temporalWeekday`, `temporalIsoWeeks`: ISO calendar fields.
+- `temporalDate`, `temporalDigits`: ISO text formatting.
+
+## Done so far
+
+- PlainDate: every getter, `toString()`, `toJSON`, `add`/`subtract` with default
+  options, `equals`, `until`/`since` with default options, `compare`, and
+  `from` for PlainDate values and plain `YYYY-MM-DD` strings. ISO calendar only.
 
 ## Checks
 
