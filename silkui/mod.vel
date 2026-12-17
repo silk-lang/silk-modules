@@ -370,6 +370,8 @@ pub struct Node {
   layoutId: usize,
   // The node's element in the css_layout tree (silkui.css_frame), or NO_NODE.
   cssId: usize,
+  // Queued in Tree.cssPending: its css style or measurement is out of date.
+  cssDirty: bool,
   virtualCount: usize,
   rowIndex: usize,
   rowTop: f32,
@@ -516,6 +518,16 @@ pub struct Tree<'a> {
   // Bumped by every change of which nodes lay out where: css_layout's tree is
   // built again when it moves.
   structure: u64,
+  // Nodes whose css style or measurement changed since the last frame, so a
+  // frame restyles only these (upstream pushes each change to its
+  // LayoutTable as it happens). cssAll asks for every node instead.
+  cssPending: List<u32>,
+  cssAll: bool,
+  // What the last full sync saw: whether any node needs stacking, the
+  // laid-out node count, and Tree.inlineRuns.
+  cssStacked: bool,
+  cssCount: usize,
+  cssInlineRuns: bool,
 }
 
 pub const KEPT_TRACKS: usize = 256;
@@ -534,7 +546,7 @@ impl<'a> Tree<'a> {
     for (i: usize = 0; i < nodes.len; i++) nodes[i].live = false;
     t: Tree<'a> = { .nodes = nodes, .rules = rules, .rootId = NONE, .focusId = NONE,
       .pressId = NONE, .captureId = NONE, .activeId = NONE, .browseId = NONE, .dirtyScope = NONE, .dirty = true,
-      .css = List<CssFrame>.make() };
+      .css = List<CssFrame>.make(), .cssPending = List<u32>.make(), .cssAll = true };
     return t;
   }
 
@@ -827,7 +839,27 @@ impl<'a> Tree<'a> {
 
   pub fn invalidateRoot(self: &mut Self) {
     self.invalidate();
+    self.cssAll = true;
     self.pruneState();
+  }
+
+  // Queues a node whose css style or measurement must be brought up to date
+  // at the next frame.
+  fn touchCss(self: &mut Self, id: u32) {
+    if (self.cssAll || self.nodes[id].cssDirty) return;
+    match self.cssPending.append(cssFrame.allocator(), id) {
+      .Ok(_) => { self.nodes[id].cssDirty = true; },
+      .Err(_) => { self.cssAll = true; },
+    }
+  }
+
+  fn clearCssPending(self: &mut Self) {
+    pending := self.cssPending.asSlice();
+    for (i: usize = 0; i < pending.len; i++) {
+      if (pending[i] < self.nodes.len) self.nodes[pending[i]].cssDirty = false;
+    }
+    self.cssPending.clear();
+    self.cssAll = false;
   }
 
   // A static subtree inside a strictly contained box can be laid out
@@ -864,6 +896,10 @@ impl<'a> Tree<'a> {
     old := &self.nodes[id].style;
     if (old.contents != style.contents || old.skipsContents() != style.skipsContents()) self.structure++;
     self.nodes[id].style = style;
+    // The parent's inline-run display depends on its children's positions.
+    self.touchCss(id);
+    parent := self.nodes[id].parent;
+    if (parent != NONE) self.touchCss(parent);
     self.invalidateChild(id);
     if (style.display == Display.None || style.skipsContents()) self.pruneState();
     return Status.Ok;
@@ -936,6 +972,9 @@ impl<'a> Tree<'a> {
     if (self.nodes[id].appRegion==.Drag) self.hasDragRegion=true;
     self.nodes[id].behavior.userSelect = flags.select;
     self.nodes[id].noAnchor = flags.noAnchor;
+    // Inline boxes and white-space change how inline runs lay out (keepsLine
+    // reads ancestors), so they restyle every node.
+    if (self.nodes[id].inlineBox != flags.inlineBox || self.nodes[id].noWrap != flags.noWrap || self.nodes[id].wrapSet != flags.wrapSet) self.cssAll = true;
     self.nodes[id].inlineBox = flags.inlineBox;
     self.nodes[id].noWrap = flags.noWrap;
     self.nodes[id].wrapSet = flags.wrapSet;
@@ -970,6 +1009,7 @@ impl<'a> Tree<'a> {
   pub fn setMeasurement(self: &mut Self, id: u32, measurement: Measurement) -> Status {
     if (!self.contains(id)) return Status.UnknownNode;
     self.nodes[id].measurement = measurement;
+    self.touchCss(id);
     self.invalidateChild(id);
     return Status.Ok;
   }
@@ -1460,7 +1500,7 @@ impl<'a> Tree<'a> {
     if (root == NONE || scratch.len == 0) return false;
     origin: Rect = {};
     stacked := false;
-    synced := match self.syncCss(root, tracks, scratch.len, &mut stacked) { .Ok(v) => v, .Err(_) => false };
+    synced := match self.syncCss(root, tracks, retained, scratch.len, &mut stacked) { .Ok(v) => v, .Err(_) => false };
     if (!synced) return false;
     computed := match self.css.asMutSlice()[0].compute(width, height) { .Ok(_) => true, .Err(_) => false };
     if (!computed) {
@@ -1601,12 +1641,35 @@ impl<'a> Tree<'a> {
   // anew after a structural change, else restyled and remeasured in place,
   // which css_layout records as changes for its incremental relayout. Gives
   // each laid-out node a compact layoutId (root 0) for stacking in scratch.
-  fn syncCss(self: &mut Self, root: u32, tracks: &[layout.Track], capacity: usize, stacked: &mut bool) -> Result<bool, LayoutError> {
+  fn syncCss(self: &mut Self, root: u32, tracks: &[layout.Track], retained: bool, capacity: usize, stacked: &mut bool) -> Result<bool, LayoutError> {
     if (self.css.length() == 0) { try self.css.append(cssFrame.allocator(), try CssFrame.make()); }
     rebuild := false;
     {
       cf := &self.css.asSlice()[0];
       rebuild = !cf.built || cf.structure != self.structure || cf.root != root || cf.generation != self.nodes[root].generation;
+    }
+    // Tracks passed afresh may differ from the last frame's, and restacking
+    // reads every node's stacking flags.
+    full := rebuild || self.cssAll || self.restack || self.cssInlineRuns != self.inlineRuns || (tracks.len != 0 && !retained);
+    if (!full) {
+      if (self.cssCount > capacity) return .Ok(false);
+      *stacked = self.cssStacked;
+      for (i: usize = 0; i < self.cssPending.length(); i++) {
+        id := self.cssPending.asSlice()[i];
+        if (!self.within(id, root) || self.nodes[id].layoutId == NO_NODE || self.nodes[id].cssId == NO_NODE) continue;
+        style := self.frameStyle(id, root);
+        try self.css.asMutSlice()[0].setStyle(self.nodes[id].cssId, &style, tracks);
+        if (id != root && style.contents) continue;
+        if (id != root && (style.position != .Static || self.nodes[id].zIndex != stack.AUTO || self.nodes[id].isolated)) *stacked = true;
+        if (self.nodes[id].first == NONE && !style.skipsContents()) {
+          m := self.nodes[id].measurement;
+          natural := (self.nodes[id].kind == .Canvas || self.nodes[id].kind == .Image) && m.maxWidth > 0 && m.height > 0;
+          try self.css.asMutSlice()[0].measure(self.nodes[id].cssId, m, natural);
+        }
+      }
+      self.cssStacked = *stacked;
+      self.clearCssPending();
+      return .Ok(true);
     }
     if (rebuild) try self.css.asMutSlice()[0].reset();
     count: usize = 0;
@@ -1648,6 +1711,10 @@ impl<'a> Tree<'a> {
     cf.structure = self.structure;
     cf.root = root;
     cf.generation = self.nodes[root].generation;
+    self.cssCount = count;
+    self.cssStacked = *stacked;
+    self.cssInlineRuns = self.inlineRuns;
+    self.clearCssPending();
     return .Ok(true);
   }
 
@@ -2295,6 +2362,7 @@ impl<'a> Tree<'a> {
       id := items[i].id;
       top := list.prefix(items[i].index) - self.nodes[port].scroll.y;
       if (self.nodes[id].rowIndex != items[i].index || self.nodes[id].rowTop != top) self.invalidate();
+      if (self.nodes[id].rowIndex == ~0usize) self.touchCss(id);
       self.nodes[id].rowIndex = items[i].index;
       self.nodes[id].rowTop = top;
     }
@@ -2303,7 +2371,10 @@ impl<'a> Tree<'a> {
 
   pub fn clearList(self: &mut Self, port: u32) -> Status {
     if (!self.contains(port)) return Status.UnknownNode;
-    for (i := self.nodes[port].first; i != NONE; i = self.nodes[i].next) self.nodes[i].rowIndex = ~0usize;
+    for (i := self.nodes[port].first; i != NONE; i = self.nodes[i].next) {
+      if (self.nodes[i].rowIndex != ~0usize) self.touchCss(i);
+      self.nodes[i].rowIndex = ~0usize;
+    }
     if (self.nodes[port].virtualPort) {
       self.nodes[port].scroll.y = 0;
       self.nodes[port].scroll.maxY = 0;
