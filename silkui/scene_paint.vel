@@ -68,7 +68,7 @@ pub struct Port { pub node: u32, pub viewport: Bounds, pub position: ScrollPosit
 pub struct KineticGlyphOffset { pub nodeId: u32, pub logicalSourceCluster: u32, pub dx: f32, pub dy: f32, pub opacity: f32 }
 
 struct Open { node: u32, group: bool, layers: u8 }
-struct Text { node: u32, range: Range }
+struct Text { node: u32, range: Range, culled: bool }
 struct Placed { resource: u32, width: u32, height: u32, tile: AtlasTile }
 
 fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds { return Bounds.rect(x, y, w, h); }
@@ -206,6 +206,55 @@ fn maskIn(list: &[Open], tree: &Tree, id: u32, depth: usize, viewport: Bounds) -
   }
   return ContentMask.new(out);
 }
+
+// Whether a layer moves or spreads what it holds, so a cull taken outside
+// it says nothing about its content.
+fn spreads(styled: &Styled, id: u32) -> bool {
+  return match styled.computed(id) {
+    .Some(c)=>c.translateX != 0 || c.translateY != 0 || c.transform.present() || c.blur > 0 || c.filter.count > 0,
+    .None=>true,
+  };
+}
+
+fn unculled() -> Bounds { return Bounds{ .xMin = -1e30, .yMin = -1e30, .xMax = 1e30, .yMax = 1e30 }; }
+
+// What paint keeps for content inside the first `depth` entries of
+// `list`, in that content's coordinates, as paint.silk's openScroller
+// narrows its cull: the viewport, cut to each scroll group's port, moved
+// by the group's scroll and reaching `lead` past the port along the axes
+// it scrolls. A compositor that scrolls a group by less than the lead
+// shows only content the scene holds. Layers that move or spread their
+// content keep everything.
+fn cullIn(list: &[Open], tree: &Tree, styled: &Styled, depth: usize, viewport: Bounds) -> Bounds {
+  out := viewport;
+  lead := viewport.height();
+  shift: [2]f32 = {};
+  for (k: usize = 0; k < depth && k < list.len; k++) {
+    o := list[k];
+    if (!o.group) {
+      if (spreads(styled, o.node)) return unculled();
+      continue;
+    }
+    n := match tree.view(o.node) { .Some(v)=>v, .None=>{ return unculled(); } };
+    r := match tree.bounds(o.node) { .Some(v)=>v, .None=>{ return unculled(); } };
+    b := n.style.border;
+    port := rect(r.x + b.left.pixels + shift[0], r.y + b.top.pixels + shift[1],
+      r.width - b.left.pixels - b.right.pixels, r.height - b.top.pixels - b.bottom.pixels);
+    seen := out.intersect(port);
+    if (!seen.valid()) return Bounds.empty();
+    leadX: f32 = n.scroll.overflow.scrollX ? lead : 0;
+    leadY: f32 = n.scroll.overflow.scrollY ? lead : 0;
+    out = Bounds{ .xMin = seen.xMin + n.scroll.x - leadX, .yMin = seen.yMin + n.scroll.y - leadY,
+      .xMax = seen.xMax + n.scroll.x + leadX, .yMax = seen.yMax + n.scroll.y + leadY };
+    shift[0] += n.scroll.x;
+    shift[1] += n.scroll.y;
+  }
+  return out;
+}
+
+// How far glyph ink may reach past its text node's box. A node further
+// than this from the cull keeps none of its glyphs.
+const INK_REACH: f32 = 64;
 
 // Device pixels per CSS pixel. The painter works in CSS pixels and
 // converts each primitive, layer and scroll group as it reaches the
@@ -403,6 +452,11 @@ pub owned struct ScenePainter {
   thumbed: Vec<u32>,
   kinetic: Vec<KineticGlyphOffset>,
   pub ports: Vec<Port>,
+  // How far, in CSS pixels, the last paint kept content past each scroll
+  // group's port (cullIn): a compositor may move a group's position up
+  // to a pixel short of it from the painted one without painting again.
+  // Unbounded until the painter paints a tree.
+  pub lead: f32,
   // Device pixels per CSS pixel; see setScale.
   pub scale: f32,
   // Subtree replay state (paintReplaying).
@@ -440,7 +494,7 @@ impl ScenePainter {
     atlas := try Vec<u32>.zeroed(a, ATLAS * ATLAS);
     return .Ok({ .alloc = a, .cache = MaskCache.make(a), .tiles = Vec<AtlasTile>.new(a), .atlas = atlas,
       .images = Vec<u32>.new(a), .placed = Vec<Placed>.new(a),
-      .open = Vec<Open>.new(a), .chain = Vec<Open>.new(a), .texts = Vec<Text>.new(a), .thumbed = Vec<u32>.new(a), .kinetic = Vec<KineticGlyphOffset>.new(a), .ports = Vec<Port>.new(a), .scale = 1,
+      .open = Vec<Open>.new(a), .chain = Vec<Open>.new(a), .texts = Vec<Text>.new(a), .thumbed = Vec<u32>.new(a), .kinetic = Vec<KineticGlyphOffset>.new(a), .ports = Vec<Port>.new(a), .lead = 1e30, .scale = 1,
       .caches = Vec<Cache>.new(a), .aggs = Vec<Agg>.new(a), .posOf = Vec<usize>.new(a), .preorder = Vec<u32>.new(a),
       .pending = Vec<Pending>.new(a), .bytes = Vec<u8>.new(a),
       .paths = PathCache.make(a), .segments = Vec<Segment>.new(a), .vector = VectorPath.make(a),
@@ -1006,6 +1060,21 @@ impl ScenePainter {
     return self.paintFrame(scene, tree, styled, shaping, system, viewport, roots, bars, .None, previous, true);
   }
 
+  // Whether text node `id`, laid out at `r`, lies wholly outside what
+  // paint keeps (cullIn), so it places no glyphs. Kinetic glyphs and
+  // text shadows can move ink further and always place.
+  fn culledText(self: &mut Self, tree: &Tree, styled: &Styled, id: u32, r: LayoutRect, viewport: Bounds) -> Result<bool, AllocError> {
+    if (self.hasKinetic(id)) return .Ok(false);
+    n := match tree.view(id) { .Some(v)=>v, .None=>{ return .Ok(false); } };
+    if let .Some(c) = styled.computed(n.parent) { if (c.paint.shadows.count > 0) return .Ok(false); }
+    if (!try self.collect(tree, styled, id)) return .Ok(false);
+    cull := cullIn(self.chain.asSlice(), tree, styled, self.chain.len(), viewport);
+    shift: [2]f32 = {};
+    self.offset(tree, self.chain.len(), &mut shift);
+    b := rect(r.x + shift[0], r.y + shift[1], r.width, r.height).expanded(INK_REACH);
+    return .Ok(!b.overlaps(cull));
+  }
+
   fn paintFrame<'f, 'd>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
       system: &TextSystem<'f>, viewport: Bounds, roots: Option<&Roots>, bars: Option<&Bars>,
       selection: Option<Selection<'d>>, previous: Option<&Scene>, record: bool) -> Result<bool, AllocError> {
@@ -1016,6 +1085,7 @@ impl ScenePainter {
     self.thumbed.clear();
     self.ports.clear();
     self.texts.clear();
+    self.lead = viewport.height();
     for (attempt: u32 = 0; attempt < 2; attempt++) {
       // Place glyphs first: masks borrow the cache until painting ends.
       self.cache.beginFrame();
@@ -1025,8 +1095,12 @@ impl ScenePainter {
         if (n.kind != .Text || n.style.visibility != .Visible) continue;
         para := match shaping.paragraph(id) { .Some(v)=>v, .None=>{ continue; } };
         r := match tree.bounds(id) { .Some(v)=>v, .None=>{ continue; } };
+        if (try self.culledText(tree, styled, id, r, viewport)) {
+          try self.texts.push({ id, { self.cache.count(), 0 }, true });
+          continue;
+        }
         range := try checked(self.cache.append(system, para, r.x, r.y));
-        try self.texts.push({ id, range });
+        try self.texts.push({ id, range, false });
       }
       while (self.tiles.len() < self.cache.cached()) try self.tiles.push({});
       // Every glyph this frame must fit, or the atlas starts over once.
@@ -1288,8 +1362,9 @@ impl ScenePainter {
         continue;
       }
       while (text < self.texts.len() && self.texts.asSlice()[text].node != id) text++;
-      if (text >= self.texts.len()) continue;
+      if (text >= self.texts.len() || self.texts.asSlice()[text].culled) continue;
       range := self.texts.asSlice()[text].range;
+      cull := cullIn(self.chain.asSlice(), tree, styled, self.chain.len(), viewport);
       color: u32 = 0xff;
       caretColor: u32 = 0xff;
       selected := false;
@@ -1341,6 +1416,7 @@ impl ScenePainter {
         }
         dst := rect((@cast<f32>(glyph.x) / self.scale) + shift[0] + dx, (@cast<f32>(glyph.y) / self.scale) + shift[1] + dy,
           (@cast<f32>(glyph.width) / self.scale), (@cast<f32>(glyph.height) / self.scale));
+        if (!moving && !dst.overlaps(cull)) continue;
         if (selected && accent) {
           hit := Bounds.empty();
           if let .Some(covered) = pieces { hit = coveredBy(covered, b.xMin, b.yMin, dst); }
