@@ -38,6 +38,10 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `&array` lent as a slice | `array[..]` |
 | `&[a, b]` slice of temporaries | a typed local array, then `values[..]` |
 | `&[]` empty slice | `empty: &[T] = { .ptr = nullptr, .len = 0 };` |
+| `&[a, b]` as an argument | `[2]T{a, b}[..]` (a typed array temporary, sliced); `[0]T{}[..]` is empty |
+| `Pointer.borrow<T>(p)` | `unsafe { &*@cast<*const T>(p) }`; a slice from a raw pointer: `s: &mut [T] = { .ptr = p, .len = n };` |
+| `tuple Shaped(Rect, usize)` | `struct Shaped { _0: Rect, _1: usize };`, `x.0` is `x._0` (engine_tests) |
+| `"\u{5d0}"` | `"\u05d0"`, `"\U0001f600"` past U+FFFF (the translator); both are UTF-8 |
 | `type Size = Size2<f32>` | `type Size = Size2<f32>;` |
 | `enum(u8) Kind { .. }` | `enum Kind : u8 { .. }` |
 | `enum Kind { A, B }` whose size shows (a struct size a test asserts) | `enum Kind : u8 { .. }`: Silk lays out a field-less enum in one byte, Vel in four |
@@ -46,7 +50,7 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `x.length` on a slice | `x.len` |
 | `x.length` on a local array | `x[..].len` (an array has no `.len`) |
 | `list.length()` | `list.length()` (unchanged) |
-| `u32.toF32(x)`, `usize.toU64(x)` (exact) | `@cast<f32>(x)`, `@cast<u64>(x)` |
+| `u32.toF32(x)`, `usize.toU64(x)`, `f64.toF32(x)` (exact or never traps) | `@cast<f32>(x)`, `@cast<u64>(x)` |
 | `f32.toU32(x)`, `usize.toU32(x)` (can fail) | `f32ToU32(x)`, `usizeToU32(x)` from `num.vel` (they trap) |
 | `u64.wrappingMultiply(a, b)`, `u64.bitXor(a, b)` | `(a * b)`, `(a ^ b)` (unsigned arithmetic wraps in Vel) |
 | `u64.shiftRight(a, n)` | `(a >> n)` |
@@ -67,6 +71,12 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `Reflect.enumFromValue<E, u8>(v)` | trap unless `@cast<usize>(v) < Type.variantCount<E>()`, then `@cast<E>(v)` |
 | `@cold` | `[[gnu::cold]]` (the translator writes it) |
 | `Pointer.borrowMany(value, Pointer.fromRef(value), 1)` | `items: &[T] = { .ptr = @cast<*const T>(value), .len = 1 };` |
+| `*mut T` (type) | `*T`; Vel spells only `*T` and `*const T` (the translator rewrites it). In a generic body `*mut` fails only at instantiation, as parse errors at the caller |
+| `Pointer.fromRef(x)`, `Pointer.fromMutRef<T>(&mut x)` | `@cast<*const T>(x)`, `@cast<*T>(&mut x)` |
+| `Intrinsic.pointerReinterpret<*const A, *const u8>(p)` | `@cast<*const u8>(p)` |
+
+A slice header line `// pub import m { A, B }` is a re-export: write it as `pub import m { A, B }`
+and drop `A` and `B` from the plain import of `m`, or V0008 reports a duplicate binding.
 
 `import inline_text as TextFlow` with calls `TextFlow.length(..)` stays as it is: Vel has module
 aliases. With `--upstream` the translator copies the alias import into the slice.
@@ -118,6 +128,19 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 ## 5. Generics and interfaces
 
 - Bounds keep their Silk spelling: `fn f<M: Measure + TextMeasure>(m: &M)`.
+- Forward references between generics need no prototype. Vel resolves the names in a generic
+  body where the generic is instantiated, so a generic may call any function of its module,
+  generic or not, defined later. Only a non-generic caller needs its callee declared first.
+  The translator moves a generic above its first non-generic caller and nowhere else; `core`
+  (about 10,000 upstream lines of mutually recursive generics) keeps the upstream order and has
+  no prototypes for its generics.
+- A generic struct with bounds (`struct ParallelBatch<M: Measure + TextMeasure>`) whose impl
+  has a method with type parameters of its own fails at instantiation with V0039
+  (`bounded_struct_generic_method`). Drop the bounds from the struct and its impl; the methods
+  keep theirs.
+- An impl receiver named other than `self` (`provider: &mut Self`) becomes `self`, and an
+  impl of `Measure` or `TextMeasure` gets the default methods it leaves out written out. The
+  translator does both (`IMPL_DEFAULTS`).
 - Interfaces have no default methods. Every impl writes the method out. The translator turns a
   default body into a declaration and a comment; copy the body into each impl.
 - Interfaces cannot declare effect methods.
@@ -143,6 +166,17 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
   `match self.rects { .Some(value) => value[i], .None => .. }`.
 - `r := s.arrayField` through a shared reference gives a const local. Write the type:
   `r: [8]f32 = s.arrayField;` (compiler-bugs/inferred_local_keeps_const).
+- Silk `drop pass` ends the borrows a `LayoutPass` holds of `output`. In Vel put the pass in a
+  block `{ .. }`; what is used after it is declared before the block and assigned inside. A
+  relayout loop that returns after `drop pass` breaks out of the loop to the block's end instead
+  (engine `compute`, fragment_flow `computeFragmented`). `tools/scope_pass.py` writes the block
+  for the test form and lists the bindings that leak out of it.
+- A value with a lifetime returned by a function that takes `&mut output` keeps `output`
+  borrowed (V0071; same class as `pop_keeps_lifetime_receiver_borrowed`). Give the function an
+  out parameter instead: `takePreparedInto(alloc, output, id, &mut slot)`,
+  `normalizeInto(.., &mut out)` (inline_layout, inline_text).
+- Swapping what two `&mut` locals point at is V0084: swap their contents, `swap(a, b)`
+  (std.mem.ops), which has the same effect when the locals are not read through again.
 
 ## 7. Option, Result and match
 
@@ -155,6 +189,16 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
   statement `match` with `return` in the other arm, then the trap (`ContributionMemos.ensure`).
 - `if let .Some(v) = e { .. }` with no `else` becomes `match e { .Some(v) => { .. }, _ => {}, }`
   (the translator writes it). `opt.isNone()` does not exist: match on the option.
+  `opt.unwrapOr(d)` neither: `match opt { .Some(value) => value, .None => d }`
+  (`tools/unwrap_or.py`). Two such matches joined by `&&` go into locals first (see
+  `fmt_match_and_match` in section 14).
+- `match &x` and `match &x.cursor` on an enum with struct-like variants bind references.
+  Match by value: `match state.cursor { .Grid { row, .. } => .. }` (FlowCursor).
+- `Effect.result(f(..))` is the call itself: `f(..)` returns the `Result`. No `try`.
+- `return v;` of a plain value in a function that returns `Result` or `Option` compiles and the
+  caller gets a garbage `.Err` or `.None` (`return_plain_value_into_result`). Write
+  `return .Ok(v);`. `tools/retscan.py` lists the plain returns of such functions; a call or an
+  `Option` local is fine.
 - A `&mut` local cannot be pointed elsewhere (V0084): `let mut seen = &mut s.a; if c { seen = &mut s.b }`
   becomes `seen := c ? &mut s.b : &mut s.a;`.
 - `unsafe { @unreachable() }` cannot be an arm value (V0022). Return from the arm, or put the
@@ -164,6 +208,12 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
   rewrites `&a == &b` but not `a == b` on two reference parameters (`classify` in source.vel).
 
 ## 8. Numbers and floats
+
+- Silk binds `&`, `|`, `^` tighter than comparisons; Vel looser. The translator parenthesizes
+  the bitwise side. Before it was fixed, two lifetimes on one line (`<'a, 'b>`) read as a char
+  literal and hid every comparison after them, so `core` had 28 sites like
+  `inherited & 1 == 0` and `engine_base` one. `tools/fix_precedence.py <m>.vel` lists the
+  sites of a ported module, `--write` fixes them.
 
 - C rules apply to mixed arithmetic. `x + 1.0` with `x: f32` is computed in `f64`. Every
   `f32` literal needs the `f` suffix: `1.0f`, `0.5f`, `1.0e30f`. The translator adds it when the
@@ -230,10 +280,20 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
   `layout_cache_types`) when that module is ported.
 - A field that upstream keeps private but that the upper half reads must be `pub` in the base
   module. Mark it with the comment used in `geometry_base.vel`.
+- `/home/user/port/tools/pubgen.py <m>.vel` makes pub every private function and method that a
+  generic of the module reaches (the C0070 / V0014 at `1:1` of an instantiating module, see
+  section 14). `mono2.py <m>.vel` is `mono.py` that also replaces the `M: Measure` parameter by
+  `EmptyMeasure` (fixture_source.vel). `hoist_consts.py <m>.vel` moves the constants first.
 - `modules.json` can miss a type that the upper half reaches only through a `pub` field, and that
   type's fields: `FlexMemos.entries` is a `List<FlexMemo>` and core reads `entries[i].item`, so
   `FlexMemo` and `FlexMemo.item` are `pub` too. V0011 catches the type, not its fields.
 - File names are the upstream file names in snake case. Test files end in `_tests.vel`.
+- Merging upstream files into one module (`core`) makes names clash (C0071, V0008). Import the
+  lower module under an alias and call through it (`import grid_contributions as Contributions`,
+  `Contributions.probe(..)`), rename a member on import (`import flex_base { Item as FlexItem }`,
+  `import style { BoxSizing as BoxSizingKind }`), and rename a clashing function of the merged
+  module itself with a comment (`collect` of inline is `collectInline`, of grid_subgrid_sizing
+  `collectSubgrid`). Calls into a merged file through its old alias become local calls.
 
 ## 11. Tests
 
@@ -243,6 +303,11 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 - Each test file ends with `pub fn run<File>(runner: &mut Runner)` that calls
   `runner.check("name", name());` for every test. The translator writes it.
 - Add the runner to `tests.vel`.
+- Translate a test file with `--module-root css_layout` so that names moved to `_base` modules
+  import from there. Its package's effect functions that take no allocator are found in the
+  upstream directory, so `run tree.remove(c)` gets no `alloc`.
+- An untyped array binding needs its type: `pages: [2]Rect = { .. };`
+  (`tools/array_bindings.py` guesses it from the first element), and its length is `pages[..].len`.
 - A test that needs a module that is not ported yet is left out, and listed in the commit
   message. Do not stub it.
 - Until `tree` is ported, `fixture_tests.vel` runs and instantiates the `LayoutSource` generics
@@ -273,6 +338,14 @@ From `css_layout`:
 - What remains by hand, by frequency: `.length` fields of imported structs, slice literals of
   temporaries (`&[a, b]`, `&[]`), untyped array bindings, `Pointer` code, private helpers of
   public generics (V0029), and `Effect` pipelines other than map then catch.
+- Tools in `/home/user/port/tools`: `mono3.py` (mono2 that also fixes two-lifetime
+  `FixtureSource` parameters, local generic structs and prototypes, for modules like `core`),
+  `mono_check.py <m>.vel` (mono3, compile, errors at their lines in `<m>.vel`), `pubfields.py
+  <m>.vel Struct,.. [reader]` (fields `pub` with a split note), `scope_pass.py`, `unwrap_or.py`,
+  `array_bindings.py`, `fix_precedence.py`, `retscan.py`, `deref.py <m>.vel fn:a,b` (`&mut a`
+  to `a` for reference locals of one function).
+- After `match move x { .Some(value) => value, .. }` the translator can write the arm as
+  `{ value; }`; write `.Some(value) => value,` (positioned `absoluteBatched`).
 
 ## 14. Compiler surprises
 
@@ -286,8 +359,9 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
 - `f32 + 1.0` is an `f64` addition.
 - Items must be declared before use. Free functions need a prototype `fn f(..) -> T;` when used
   earlier; the translator adds them. A function with type parameters cannot have a prototype
-  (V0028 "generic declaration is not allowed in this context"); the translator moves its
-  definition above its first caller instead.
+  (V0028 "generic declaration is not allowed in this context"), except one with lifetime
+  parameters only. It needs none when its callers are generic too (section 5); the translator
+  moves it above its first non-generic caller.
 - `unsafe { a + b }` cannot hold a brace literal: `unsafe { { .ptr = p } }` does not parse.
   Bind the pointer first: `start := unsafe { p + n }; s: &[T] = { .ptr = start, .len = n };`.
 - A call cannot end with a trailing comma (V0099).
@@ -301,7 +375,80 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
 - A public generic that calls a private method of another type of its module (`ScopeState.make()`)
   compiles alone, and V0029 does not flag it, but its instantiation fails with V0014 "imported
   type cannot be used as a value expression" at the caller (`generic_private_method`). Make the
-  method `pub`.
+  method `pub`. The same holds for private methods of the generic's own type and for
+  private free functions it calls: the instantiation then fails with C0070 "use of undeclared
+  identifier" and C0110 at `<module>:1:1` of the instantiating module (LayoutPass.reuseKept,
+  frameSelectionIndex). Make every private function that a public generic reaches `pub`.
+- An interface method with `Self` inside a generic type (`Option<Self>`, `Result<Self, E>`)
+  cannot be implemented: every impl gets V0038 (`interface_self_type_argument`). `Self`,
+  `&mut Self` and `*Self` work. `Measure.forkForWorker` therefore takes `worker: *Self`
+  storage and returns `Result<bool, LayoutError>` (geometry.vel); its default is `.Ok(false)`.
+  A caller that upstream matches on the `Option<M>` gives the payload of an `Option<M>` local:
+  `unsafe { Type.initVariant(&mut forked, .Some); outcome := Measure.forkForWorker(measurer,
+  alloc, @cast<*M>(&mut Type.payload(&mut forked, .Some))); ... }`, and sets the tag back to
+  `.None` before anything can drop it when the result is `false` or `.Err`
+  (parallel_base `appendForkedChunk`).
+- Silk `static name: T` parameters (compile-time values) do not exist in Vel; they become
+  ordinary parameters (the translator drops `static`). A function that keeps one compiles
+  alone as a generic but fails at its first instantiation with errors at the caller.
+- A multi-line `return if c { a } else { b }` is left as it is by the translator; write
+  `return (c) ? a : b;`.
+- Constants the plan slice puts after their first use fail with C0070 once a generic that
+  reads them is instantiated (or in `mono.py` output). Move the `const` items above the
+  functions (engine_base keeps all its constants first).
+- A value whose type carries a lifetime parameter, popped or returned from a `&mut` method,
+  keeps the receiver borrowed while it lives: `last := list.pop(); list.length()` is V0071
+  when the element type is `PreparedInline<'source>` (`pop_keeps_lifetime_receiver_borrowed`).
+  For Silk's pop then `Intrinsic.replace(&mut list.asMutSlice()[i], last)` use
+  `list.popReplace(i)` (list.vel), which does both. `list.get(i)` has the same effect; read
+  `list.asSlice()[i]` instead (inline_layout analyzeAnchors).
+- An interface method called by its interface name takes the receiver first and the allocator
+  second: `TextMeasure.analyze(measurer, alloc, ..)`. The translator puts `alloc` first there,
+  and it adds `alloc` to some `run` calls whose callee takes none (`TextFlow.checked`,
+  `Fragmentainers.validate`); the instantiation reports V0099 at the caller.
 - Inside a generic function, a literal of a generic struct needs its type arguments:
   `BoxTree<'a, S> { .. }`. Without them the instantiation fails with errors that name no line
   of the module (V0017, V0024, V0084, C0067 at the caller) (`generic_struct_literal_infer`).
+- The direct backend at `-O1` and above miscompiles `Fragmentainers.get`: in horizontal-tb
+  `extent := rect.height; if (mode != HorizontalTb) { extent = rect.width; }` gives the width
+  (`direct_opt_enum_ne_select`). -O0 and llvm are right. fragmentation.vel writes the same choice
+  the other way round. To find such a function: compile `tests.vel` with `-c --out-dir` at -O0
+  and -O2, link mixed units with `cc` to find the unit, then weaken symbols with `objcopy -W`
+  to take single functions from either build.
+- The direct backend at `-O1` and above also miscompiles a flag assigned a comparison inside
+  a nested `if` and tested after it: `opened := false; if (..) { if (..) { opened = target ==
+  group; } } if (!opened) { .. }` runs the guarded block when the comparison held
+  (`direct_opt_bool_from_compare`). inline_layout `emitTextLine` writes
+  `if (target == group) { opened = true; }`. Found by the harness (css_layout/harness): a
+  direct -O1 build differed from Silk on 52 fixtures, -O0 and llvm on none. To find such a
+  site in the harness, `--out-dir` units do not help (the generic engine is one unit,
+  `main.o`, with calls resolved inside it); rewrite candidate sites on a scratch copy and
+  bisect over them (`/home/user/port/harness_tools/site_bisect.py`).
+- `vel fmt` turns `match a { .. } && match b { .. }` into `match a { .. } & &match b { .. }`,
+  which fails with C0112 (`fmt_match_and_match`). Bind each match to a local.
+- A public generic that calls a private method: see above (`generic_private_method`); positioned
+  `InsetAxis` and `RunBuilder` hit it from engine.
+
+## 15. Performance deviations
+
+These change the form of the translation, never its behaviour. The harness output stays
+byte-identical to Silk's. Measurement tools are in `/home/user/port/perf_tools` and the
+compiler repros in `/home/user/port/compiler-perf`.
+
+- Silk `return run f(..)` is `return f(..);`, not `return .Ok(try f(..));`. Both return the
+  callee's error or value unchanged, but both backends copy the payload twice for
+  `.Ok(try ..)` (a 240-byte `Result<Layout, LayoutError>` per call level), and return the
+  callee's `Result` in place for `return f(..)` (`try_result_copies`).
+  `perf_tools/ok_try.py --write <m>.vel` rewrites the form.
+- Build an optimized executable with `-flto=full` (`vel build --target <exe> --backend=llvm -O2
+  -flto=full`). Without LTO Vel compiles each module to its own unit and never inlines a call
+  into another module (`cross_module_inlining`): the generic engine is instantiated in the
+  caller's unit, and nearly every helper it calls lives elsewhere. On the 823 benchmark
+  fixtures that is most of the gap to Silk's release build (Silk inlines across files):
+  llvm -O2 is about 1.65x Silk's compute time, llvm -O2 -flto=full about 1.05-1.15x. The direct
+  backend has no LTO.
+- What remains under LTO is in the backend's code for aggregates: every temporary keeps its
+  own stack slot (no `llvm.lifetime` markers, `stack_slot_reuse`), so the recursive layout
+  functions have frames 2-3.5x Silk's, and `x := try f(..)` copies the payload twice
+  (`try_result_copies`). Rewriting those sites by hand (out parameters, matching on a
+  `Result` in place) would move the port away from upstream for a few percent; it is not done.
