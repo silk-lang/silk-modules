@@ -360,6 +360,32 @@ function processAnnotations(annotations) {
 }
 
 function ParseISODateTime(isoString) {
+  const fast = NativeZones.parseDateTime(isoString);
+  if (fast !== undefined) {
+    const year = fast[0];
+    const month = fast[1];
+    const day = fast[2];
+    if (year === 0 && isoString[0] === '-') throw new RangeErrorCtor(`invalid RFC 9557 string: ${isoString}`);
+    const annotations = fast[11];
+    const calendar = annotations === '' ? undefined : processAnnotations(annotations);
+    if (!IsValidISODate(year, month, day)) throw new RangeErrorCtor(`${isoString} is not a valid date`);
+    let time = 'start-of-day';
+    if (fast[3]) {
+      let second = fast[6];
+      if (second === 60) second = 59;
+      let millisecond = 0;
+      let microsecond = 0;
+      let nanosecond = 0;
+      if (fast[7] !== undefined) {
+        const fraction = fast[7] + '000000000';
+        millisecond = +Call(StringPrototypeSlice, fraction, [0, 3]);
+        microsecond = +Call(StringPrototypeSlice, fraction, [3, 6]);
+        nanosecond = +Call(StringPrototypeSlice, fraction, [6, 9]);
+      }
+      time = CreateTimeRecord(fast[4], fast[5], second, millisecond, microsecond, nanosecond);
+    }
+    return { year, month, day, time, tzAnnotation: fast[10], offset: fast[8], z: fast[9], calendar };
+  }
   // ZDT is the superset of fields for every other Temporal type
   const match = Call(RegExpPrototypeExec, PARSE.zoneddatetime, [isoString]);
   if (!match) throw new RangeErrorCtor(`invalid RFC 9557 string: ${isoString}`);
@@ -904,15 +930,23 @@ export function ToSecondsStringPrecisionRecord(smallestUnit, precision) {
 
 export const REQUIRED = SymbolCtor('~required~');
 
-export function GetTemporalUnitValuedOption(options, key, requiredOrUndefined = undefined) {
-  const allowedStrings = [];
-  for (let index = 0; index < TEMPORAL_UNITS.length; index++) {
-    const unitInfo = TEMPORAL_UNITS[index];
-    const plural = unitInfo[0];
-    const singular = unitInfo[1];
-    Call(ArrayPrototypePush, allowedStrings, [singular, plural]);
+let UNIT_OPTION_STRINGS;
+function unitOptionStrings() {
+  if (UNIT_OPTION_STRINGS === undefined) {
+    const allowedStrings = [];
+    for (let index = 0; index < TEMPORAL_UNITS.length; index++) {
+      const unitInfo = TEMPORAL_UNITS[index];
+      const plural = unitInfo[0];
+      const singular = unitInfo[1];
+      Call(ArrayPrototypePush, allowedStrings, [singular, plural]);
+    }
+    Call(ArrayPrototypePush, allowedStrings, ['auto']);
+    UNIT_OPTION_STRINGS = allowedStrings;
   }
-  Call(ArrayPrototypePush, allowedStrings, ['auto']);
+  return UNIT_OPTION_STRINGS;
+}
+
+export function GetTemporalUnitValuedOption(options, key, requiredOrUndefined = undefined) {
   const value = options[key];
   if (value === undefined) {
     if (requiredOrUndefined === REQUIRED) throw new RangeErrorCtor(`'${key}' option is required`);
@@ -920,7 +954,7 @@ export function GetTemporalUnitValuedOption(options, key, requiredOrUndefined = 
   }
   let retval = ToString(value);
   if (retval === 'auto') return 'auto';
-  validateStringValue(key, retval, allowedStrings);
+  validateStringValue(key, retval, unitOptionStrings());
   if (Call(MapPrototypeHas, SINGULAR_FOR, [retval])) retval = Call(MapPrototypeGet, SINGULAR_FOR, [retval]);
   return retval;
 }
@@ -1913,13 +1947,16 @@ export function FormatUTCOffsetNanoseconds(offsetNs) {
   return `${sign}${timeString}`;
 }
 
+function ISODateTimeFromParts(p) {
+  return {
+    isoDate: { year: p[0], month: p[1], day: p[2] },
+    time: { hour: p[3], minute: p[4], second: p[5], millisecond: p[6], microsecond: p[7], nanosecond: p[8], deltaDays: 0 }
+  };
+}
+
 export function GetISODateTimeFor(timeZone, epochNs) {
   const offsetNs = GetOffsetNanosecondsFor(timeZone, epochNs);
-  let {
-    isoDate: { year, month, day },
-    time: { hour, minute, second, millisecond, microsecond, nanosecond }
-  } = GetISOPartsFromEpoch(epochNs);
-  return BalanceISODateTime(year, month, day, hour, minute, second, millisecond, microsecond, nanosecond + offsetNs);
+  return ISODateTimeFromParts(NativeZones.isoParts(epochNs, offsetNs));
 }
 
 export function GetEpochNanosecondsFor(timeZone, isoDateTime, disambiguation) {
@@ -2031,6 +2068,7 @@ export function GetStartOfDay(timeZone, isoDate) {
 
 // Fast version of es-abstract ToZeroPaddedDecimalString without assertions
 function ToZeroPaddedDecimalString(n, minLength) {
+  if (minLength === 2 && n >= 0 && n < 100) return n < 10 ? '0' + n : '' + n;
   const s = StringCtor(n);
   return Call(StringPrototypePadStart, s, [minLength, '0']);
 }
@@ -2067,12 +2105,7 @@ export function FormatFractionalSeconds(subSecondNanoseconds, precision) {
 }
 
 export function FormatTimeString(hour, minute, second, subSecondNanoseconds, precision) {
-  let result = `${ISODateTimePartString(hour)}:${ISODateTimePartString(minute)}`;
-  if (precision === 'minute') return result;
-
-  result += `:${ISODateTimePartString(second)}`;
-  result += FormatFractionalSeconds(subSecondNanoseconds, precision);
-  return result;
+  return NativeZones.format(undefined, undefined, undefined, hour, minute, second, subSecondNanoseconds, precision);
 }
 
 export function TemporalInstantToString(instant, timeZone, precision) {
@@ -2142,10 +2175,7 @@ export function TemporalDurationToString(duration, precision) {
 }
 
 function ISODateToString({ year, month, day }) {
-  const yearString = ISOYearString(year);
-  const monthString = ISODateTimePartString(month);
-  const dayString = ISODateTimePartString(day);
-  return `${yearString}-${monthString}-${dayString}`;
+  return NativeZones.format(year, month, day);
 }
 
 export function TemporalDateToString(date, showCalendar = 'auto') {
@@ -2164,13 +2194,9 @@ export function ISODateTimeToString(isoDateTime, calendar, precision, showCalend
     isoDate: { year, month, day },
     time: { hour, minute, second, millisecond, microsecond, nanosecond }
   } = isoDateTime;
-  const yearString = ISOYearString(year);
-  const monthString = ISODateTimePartString(month);
-  const dayString = ISODateTimePartString(day);
   const subSecondNanoseconds = millisecond * 1e6 + microsecond * 1e3 + nanosecond;
-  const timeString = FormatTimeString(hour, minute, second, subSecondNanoseconds, precision);
-  const calendarString = FormatCalendarAnnotation(calendar, showCalendar);
-  return `${yearString}-${monthString}-${dayString}T${timeString}${calendarString}`;
+  const text = NativeZones.format(year, month, day, hour, minute, second, subSecondNanoseconds, precision);
+  return text + FormatCalendarAnnotation(calendar, showCalendar);
 }
 
 export function TemporalMonthDayToString(monthDay, showCalendar = 'auto') {
@@ -2313,50 +2339,17 @@ export function GetUTCEpochNanoseconds(isoDateTime) {
 }
 
 export function GetISOPartsFromEpoch(epochNanoseconds) {
-  const ns = bigInt(epochNanoseconds);
-  let epochMilliseconds = NumberCtor(ns / 1000000n);
-  let nanos = NumberCtor(ns % 1000000n);
-  if (nanos < 0) {
-    nanos += 1e6;
-    epochMilliseconds -= 1;
-  }
-  const microsecond = MathFloor(nanos / 1e3) % 1e3;
-  const nanosecond = nanos % 1e3;
-
-  // Civil date of the epoch day (H. Hinnant's algorithm) without Date, so
-  // the full Temporal range is covered.
-  const epochDays = MathFloor(epochMilliseconds / 86400000);
-  let msOfDay = epochMilliseconds - epochDays * 86400000;
-  const z = epochDays + 719468;
-  const era = MathFloor(z / 146097);
-  const doe = z - era * 146097;
-  const yoe = MathFloor((doe - MathFloor(doe / 1460) + MathFloor(doe / 36524) - MathFloor(doe / 146096)) / 365);
-  const doy = doe - (365 * yoe + MathFloor(yoe / 4) - MathFloor(yoe / 100));
-  const mp = MathFloor((5 * doy + 2) / 153);
-  const day = doy - MathFloor((153 * mp + 2) / 5) + 1;
-  const month = mp < 10 ? mp + 3 : mp - 9;
-  const year = yoe + era * 400 + (month <= 2 ? 1 : 0);
-  const hour = MathFloor(msOfDay / 3600000);
-  msOfDay -= hour * 3600000;
-  const minute = MathFloor(msOfDay / 60000);
-  msOfDay -= minute * 60000;
-  const second = MathFloor(msOfDay / 1000);
-  const millisecond = msOfDay - second * 1000;
-
+  const p = NativeZones.isoParts(bigInt(epochNanoseconds), 0);
   return {
-    epochMilliseconds,
-    isoDate: { year, month, day },
-    time: { hour, minute, second, millisecond, microsecond, nanosecond }
+    epochMilliseconds: p[9],
+    isoDate: { year: p[0], month: p[1], day: p[2] },
+    time: { hour: p[3], minute: p[4], second: p[5], millisecond: p[6], microsecond: p[7], nanosecond: p[8] }
   };
 }
 
 export function GetNamedTimeZoneDateTimeParts(id, epochNanoseconds) {
   const offsetNs = GetNamedTimeZoneOffsetNanoseconds(id, epochNanoseconds);
-  const {
-    isoDate: { year, month, day },
-    time: { hour, minute, second, millisecond, microsecond, nanosecond }
-  } = GetISOPartsFromEpoch(bigInt(epochNanoseconds) + BigIntCtor(offsetNs));
-  return BalanceISODateTime(year, month, day, hour, minute, second, millisecond, microsecond, nanosecond);
+  return ISODateTimeFromParts(NativeZones.isoParts(bigInt(epochNanoseconds), offsetNs));
 }
 
 export function GetNamedTimeZoneNextTransition(id, epochNanoseconds) {
@@ -2685,18 +2678,28 @@ function CreateTimeRecordInfallible(hour, minute, second, millisecond, microseco
 }
 
 function RejectDateRange(isoDate) {
-  // Noon avoids trouble at edges of DateTime range (excludes midnight)
-  const isoDateTime = { isoDate, time: NoonTimeRecord() };
-  const ns = GetUTCEpochNanoseconds(isoDateTime);
-  if (ns < DATETIME_NS_MIN || ns > DATETIME_NS_MAX) {
-    const dateString = ISODateToString(isoDateTime.isoDate);
+  // Noon avoids trouble at edges of DateTime range (excludes midnight), so
+  // only whole days need checking.
+  const days = ISODateToEpochDays(isoDate.year, isoDate.month, isoDate.day);
+  if (!(days >= -100000001 && days <= 100000000)) {
+    const dateString = ISODateToString(isoDate);
     throw new RangeErrorCtor(`${dateString} is outside of supported range`);
   }
 }
 
+// Whether GetUTCEpochNanoseconds(isoDateTime) lies within
+// DATETIME_NS_MIN..DATETIME_NS_MAX, without BigInt arithmetic.
+function ISODateTimeWithinLimits(isoDateTime) {
+  const { year, month, day } = isoDateTime.isoDate;
+  const days = ISODateToEpochDays(year, month, day);
+  if (days > -100000001 && days <= 100000000) return true;
+  if (days !== -100000001) return false;
+  const { hour, minute, second, millisecond, microsecond, nanosecond } = isoDateTime.time;
+  return hour + minute + second + millisecond + microsecond + nanosecond > 0;
+}
+
 export function RejectDateTimeRange(isoDateTime) {
-  const ns = GetUTCEpochNanoseconds(isoDateTime);
-  if (ns < DATETIME_NS_MIN || ns > DATETIME_NS_MAX) {
+  if (!ISODateTimeWithinLimits(isoDateTime)) {
     const dateTimeString = ISODateTimeToString(isoDateTime, 'iso8601', 'auto', 'never');
     throw new RangeErrorCtor(`${dateTimeString} is outside of supported range`);
   }
@@ -2704,9 +2707,8 @@ export function RejectDateTimeRange(isoDateTime) {
 
 // Same as above, but throws a different, non-user-facing error
 function AssertISODateTimeWithinLimits(isoDateTime) {
-  const ns = GetUTCEpochNanoseconds(isoDateTime);
   assert(
-    ns >= DATETIME_NS_MIN && ns <= DATETIME_NS_MAX,
+    ISODateTimeWithinLimits(isoDateTime),
     `${ISODateTimeToString(isoDateTime, 'iso8601', 'auto', 'never')} is outside the representable range`
   );
 }
@@ -4272,7 +4274,7 @@ export function GetOptionsObject(options) {
 export function CanonicalizeCalendar(id) {
   id = ASCIILowercase(id);
 
-  if (!Call(ArrayPrototypeIncludes, BUILTIN_CALENDAR_IDS, [ASCIILowercase(id)])) {
+  if (!Call(ArrayPrototypeIncludes, BUILTIN_CALENDAR_IDS, [id])) {
     throw new RangeErrorCtor(`invalid calendar identifier ${id}`);
   }
 
@@ -4298,16 +4300,7 @@ export function ASCIILowercase(str) {
   // values. For example, Turkish's "I" character was the source of a security
   // issue involving "file://" URLs. See
   // https://haacked.com/archive/2012/07/05/turkish-i-problem-and-why-you-should-care.aspx/.
-  let lowercase = '';
-  for (let ix = 0; ix < str.length; ix++) {
-    const code = Call(StringPrototypeCharCodeAt, str, [ix]);
-    if (code >= 0x41 && code <= 0x5a) {
-      lowercase += StringFromCharCode(code + 0x20);
-    } else {
-      lowercase += StringFromCharCode(code);
-    }
-  }
-  return lowercase;
+  return NativeZones.asciiLowercase(str);
 }
 
 // This function isn't in the spec, but we put it in the polyfill to avoid
