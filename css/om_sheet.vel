@@ -5,14 +5,15 @@ import css.syntax { Rule, Rules, StyleBlocks, Declarations }
 import css.frame_offsets { Offsets, validOffsets }
 import css.scan
 import css.om_selector { accepts }
-import css.om_selector_text { selectorTextWithNamespaces }
+import css.om_selector_text { selectorText, selectorTextWithNamespaces }
 import css.om_media { MediaList }
 import css.om_tokens { Scratch }
-import css.om_declaration { StyleDeclaration, Mode }
+import css.om_declaration { StyleDeclaration, Mode, Error as DeclarationError }
+import css.om_media { Error as MediaError }
 import css.om_serialization as serialize
 import css.supports as supports
 import css.namespaces { NamespaceBinding }
-import css_lexer { Limits }
+import css_lexer { Limits, TokenBuffer }
 import binary64 { writeShortest }
 import std.collections { Vec, ByteBuf }
 import std.mem { AllocRef }
@@ -32,8 +33,10 @@ pub struct Response<'a> {
   pub bytes: str<'a>, pub mediaType: str<'a>, pub protocolEncoding: Option<Encoding>,
   pub corsSameOrigin: bool, pub networkError: bool,
 }
+// The declarations of a rule. `decl` is the live block that CSSStyleRule.style
+// edits; `text` is its cssText, kept for rendering.
 pub owned struct Style {
-  owner: usize, pub text: ByteBuf, count: usize,
+  owner: usize, pub text: ByteBuf, count: usize, decl: StyleDeclaration,
 }
 impl Style {
   pub fn parentRule(self: &Self) -> usize { return self.owner; }
@@ -84,6 +87,16 @@ impl RuleList {
   }
 }
 
+// The page-margin boxes of cssom_stylesheet marginName.
+fn marginName(name: str) -> bool {
+  if (name.len < 7) return false;
+  names: [16]str = {"top-left-corner","top-left","top-center","top-right","top-right-corner",
+    "bottom-left-corner","bottom-left","bottom-center","bottom-right","bottom-right-corner",
+    "left-top","left-middle","left-bottom","right-top","right-middle","right-bottom"};
+  for (i: usize = 0; i < 16; i++) if (equal(name,names[i])) return true;
+  return false;
+}
+
 fn kind(r: Rule, parent: Kind) -> Kind {
   h := r.selectors;
   if (h.len == 0) return .NestedDeclarations;
@@ -95,7 +108,7 @@ fn kind(r: Rule, parent: Kind) -> Kind {
     if (equal(name,"namespace")) return .Namespace;
     return .Unknown;
   }
-  if (parent == .Page) return .Margin;
+  if (parent == .Page && marginName(name)) return .Margin;
   if (equal(name,"media")) return .Media;
   if (equal(name,"supports")) return .Supports;
   if (equal(name,"keyframes")) return .Keyframes;
@@ -189,6 +202,61 @@ fn keyframesHead(a: AllocRef, head: &mut ByteBuf, prelude: str) -> Result<bool,A
   if (reserved) try serialize.string(head,name);
   else try serialize.identifier(head,name);
   return .Ok(true);
+}
+
+// cssom_stylesheet pageSelectors: a comma list of page selectors, each an
+// optional page name then :left, :right, :first or :blank pseudo-classes.
+fn pageSelectors(b: &TokenBuffer, start: usize, end: usize) -> bool {
+  if (start == end) return true;
+  arm := false;
+  canName := true;
+  separated := false;
+  for (at := start; at < end; at++) {
+    t := b.tokens[at];
+    if (t.kind == .Whitespace) {
+      if (arm) separated = true;
+    } else if (t.kind == .Ident) {
+      name := b.text(t.text);
+      if (!canName || equal(name,"initial") || equal(name,"inherit") || equal(name,"unset") ||
+          equal(name,"revert") || equal(name,"revert-layer") || equal(name,"default") || equal(name,"auto")) return false;
+      canName = false;
+      arm = true;
+    } else if (t.kind == .Colon) {
+      if (separated) return false;
+      at++;
+      if (at >= end || b.tokens[at].kind != .Ident) return false;
+      pseudo := b.text(b.tokens[at].text);
+      if (!equal(pseudo,"left") && !equal(pseudo,"right") && !equal(pseudo,"first") && !equal(pseudo,"blank")) return false;
+      canName = false;
+      arm = true;
+    } else if (t.kind == .Comma) {
+      if (!arm) return false;
+      arm = false;
+      canName = true;
+      separated = false;
+    } else return false;
+  }
+  return arm;
+}
+
+// The head of the other rules the original keeps: the lowercased at-keyword,
+// then the prelude's components. @page needs page selectors, and @font-face
+// and the margin rules take no prelude. Returns false to drop the rule.
+fn atHead(a: AllocRef, head: &mut ByteBuf, k: Kind, prelude: str) -> Result<bool,AllocError> {
+  at := scan.nameEnd(prelude,1);
+  scratch := Scratch.make(a);
+  b := match scratch.lex(scan.trim(prelude[at..]),Limits.make()) { .Ok(v) => v, .Err(_) => { return .Ok(false); } };
+  end := b.all().end;
+  if (k == .Page && !pageSelectors(&b,0,end)) return .Ok(false);
+  if ((k == .FontFace || k == .Margin) && end != 0) return .Ok(false);
+  try head.push('@');
+  for (i: usize = 1; i < at; i++) {
+    c := prelude[i];
+    try head.push(c >= 'A' && c <= 'Z' ? c+32 : c);
+  }
+  if (end == 0) return .Ok(true);
+  try head.push(' ');
+  return serialize.components(head,&b,b.all());
 }
 
 // cssom_stylesheet cssText for @import and @namespace: the address as a
@@ -301,6 +369,7 @@ fn normalize(sheet: &mut StyleSheet, id: usize) -> Result<bool,AllocError> {
   rule.style.text.clear();
   try rule.style.text.pushStr(text.asStr());
   rule.style.count = parsed.length();
+  rule.style.decl = parsed;
   return .Ok(true);
 }
 
@@ -414,7 +483,7 @@ fn build(sheet: &mut StyleSheet, source: Rule, k: Kind, parent: usize, depth: us
   owner := parent == NONE ? sheet.id : sheet.arena.asSlice()[parent].parentStyleSheet;
   id := sheet.arena.len();
   entry: CssRule = {.kind = k, .parentRule = parent, .parentStyleSheet = owner,
-    .style = {id,ByteBuf.new(a),0}, .head = ByteBuf.new(a), .statement = source.statement,
+    .style = {id,ByteBuf.new(a),0,StyleDeclaration.make(a,mode(k))}, .head = ByteBuf.new(a), .statement = source.statement,
     .children = Vec<usize>.new(a), .layerName = ByteBuf.new(a), .supportsText = ByteBuf.new(a), .mediaText = ByteBuf.new(a)};
   if (k == .Import) try arguments(&mut entry,source.selectors);
   if (k == .Import || k == .Namespace) {
@@ -424,7 +493,9 @@ fn build(sheet: &mut StyleSheet, source: Rule, k: Kind, parent: usize, depth: us
   } else if (k == .Keyframe) try offsets(&mut entry.head,source.selectors);
   else if (k == .Style) try canonicalSelector(sheet,&mut entry.head,source.selectors);
   else if ((k == .Media || k == .Supports) && try conditionHead(sheet,&mut entry.head,k,source.selectors)) {}
-  else try entry.head.pushStr(source.selectors);
+  else if (k == .Page || k == .Margin || k == .FontFace || k == .LayerBlock || k == .LayerStatement) {
+    if (!try atHead(a,&mut entry.head,k,source.selectors)) return .Ok(NONE);
+  } else try entry.head.pushStr(source.selectors);
   if (!grouping(k)) try declarations(&mut entry,source.body);
   try sheet.arena.push(entry);
   if (grouping(k)) {
@@ -442,6 +513,9 @@ fn build(sheet: &mut StyleSheet, source: Rule, k: Kind, parent: usize, depth: us
         if ((k == .Media || k == .Supports || k == .LayerBlock) && !nested(sheet,id)) continue;
       }
       if (!nestedAllowed(k,childKind) || childKind == .Unknown) continue;
+      // Below a style rule, at any depth, these rules are not allowed.
+      if ((childKind == .FontFace || childKind == .Page || childKind == .Keyframes || childKind == .Margin ||
+          childKind == .LayerStatement) && nested(sheet,id)) continue;
       if (childKind == .Keyframe && !validOffsets(block.selectors)) continue;
       child := try build(sheet,block,childKind,id,depth+1);
       if (child == NONE) continue;
@@ -570,17 +644,23 @@ impl StyleSheet {
   fn insert(self: &mut Self, parent: usize, r: Rule, index: usize) -> Result<usize,Error> {
     parentKind := parent == NONE ? Kind.Unknown : self.arena.asSlice()[parent].kind;
     k := kind(r,parentKind);
+    if (k == .Unknown) return .Err(.Syntax);
     depth: usize = 0;
+    allowed := true;
     for (p := parent; p != NONE; p = self.arena.asSlice()[p].parentRule) {
-      if (!nestedAllowed(self.arena.asSlice()[p].kind,k)) return .Err(.HierarchyRequest);
+      if (!nestedAllowed(self.arena.asSlice()[p].kind,k)) allowed = false;
       depth++;
     }
-    if (parent == NONE) try placement(self,k,index);
+    // The original parses the rule before it checks where the rule may go.
     start := self.arena.len();
     id := match build(self,r,k,parent,depth) {
       .Ok(v) => v, .Err(e) => { self.arena.truncate(start); return .Err(problem(e)); },
     };
     if (id == NONE) { self.arena.truncate(start); return .Err(.Syntax); }
+    if (!allowed) { self.arena.truncate(start); return .Err(.HierarchyRequest); }
+    if (parent == NONE) {
+      if let .Err(e) = placement(self,k,index) { self.arena.truncate(start); return .Err(e); }
+    }
     result := parent == NONE ? self.roots.insert(index,id) : self.arena.asMutSlice()[parent].children.insert(index,id);
     if let .Err(_) = result { self.arena.truncate(start); return .Err(.OutOfMemory); }
     self.revision++;
@@ -593,6 +673,8 @@ impl StyleSheet {
     rule := match singleRule(source) { .Some(v) => v, .None => { return .Err(.Syntax); } };
     if (self.constructed && kind(rule,.Unknown) == .Import) return .Err(.Syntax);
     if (index > self.roots.len()) return .Err(.IndexSize);
+    // A qualified rule with an empty prelude has no valid selector.
+    if (rule.selectors.len == 0) return .Err(.Syntax);
     return self.insert(NONE,rule,index);
   }
 
@@ -601,9 +683,14 @@ impl StyleSheet {
     if (parent >= self.arena.len() || !grouping(self.arena.asSlice()[parent].kind)) return .Err(.HierarchyRequest);
     if (index > self.arena.asSlice()[parent].children.len()) return .Err(.IndexSize);
     if (source.len > self.maxInputBytes) return .Err(.Limit);
-    if let .Some(r) = singleRule(source) { return self.insert(parent,r,index); }
-    it := Declarations.parse(source);
-    if let .None = it.next() { return .Err(.Syntax); }
+    if let .Some(r) = singleRule(source) {
+      if (r.selectors.len == 0) return .Err(.Syntax);
+      return self.insert(parent,r,index);
+    }
+    // The original parses the text as a declaration block and needs one valid
+    // declaration in it.
+    block := match StyleDeclaration.parse(self.a,source,.Style) { .Ok(v) => v, .Err(_) => { return .Err(.Limit); } };
+    if (block.length() == 0) return .Err(.Syntax);
     nested: Rule = {"",source,false};
     return self.insert(parent,nested,index);
   }
@@ -680,10 +767,14 @@ impl StyleSheet {
     return .Ok(.Some(decoded.encoding));
   }
 
+  // Like the original this ignores rules other than style and page rules,
+  // and any text that does not parse.
   pub fn setSelectorText(self: &mut Self, id: usize, source: str) -> Result<bool,Error> {
-    try self.writable();
-    if (id >= self.arena.len() || self.arena.asSlice()[id].kind != .Style) return .Err(.InvalidState);
+    if (id >= self.arena.len()) return .Ok(false);
+    k := self.arena.asSlice()[id].kind;
+    if (k != .Style && k != .Page) return .Ok(false);
     if (source.len > self.maxInputBytes) return .Err(.Limit);
+    if (k == .Page) return self.setPageSelector(id,source);
     text := scan.trim(source);
     if (text.len == 0) return .Ok(false);
     nested := false;
@@ -717,6 +808,93 @@ impl StyleSheet {
 
   // Build the replacement off the arena. A failed parse, allocation or
   // validation must leave live rule identities and the revision intact.
+  fn setPageSelector(self: &mut Self, id: usize, source: str) -> Result<bool,Error> {
+    limits := Limits.make();
+    limits.maxDepth = self.maxDepth;
+    scratch := Scratch.make(self.a);
+    b := match scratch.lex(source,limits) { .Ok(v) => v, .Err(_) => { return .Err(.Limit); } };
+    end := b.all().end;
+    start: usize = 0;
+    while (start < end && b.tokens[start].kind == .Whitespace) start++;
+    while (end > start && b.tokens[end-1].kind == .Whitespace) end--;
+    if (!pageSelectors(&b,start,end)) return .Ok(false);
+    head := ByteBuf.new(self.a);
+    if let .Err(_) = head.pushStr("@page") { return .Err(.OutOfMemory); }
+    if (start != end) {
+      if let .Err(_) = head.push(' ') { return .Err(.OutOfMemory); }
+      if let .Err(e) = selectorText(&mut head,&b,b.all()) { return .Err(problem(e)); }
+    }
+    return .Ok(self.commitHead(id,head));
+  }
+
+  // CSSStyleRule.style and the style of other declaration rules.
+  pub fn style(self: &Self, id: usize) -> Option<&StyleDeclaration> {
+    if (id >= self.arena.len()) return .None;
+    return .Some(&self.arena.asSlice()[id].style.decl);
+  }
+  // Writes the rule's text again after its declarations changed.
+  fn restyle(self: &mut Self, id: usize) -> Result<bool,DeclarationError> {
+    style := &mut self.arena.asMutSlice()[id].style;
+    text := try style.decl.cssText();
+    style.text = text;
+    style.count = style.decl.length();
+    self.revision++;
+    return .Ok(true);
+  }
+  pub fn setProperty(self: &mut Self, id: usize, name: str, value: str, priority: str) -> Result<bool,DeclarationError> {
+    if (id >= self.arena.len()) return .Ok(false);
+    try self.arena.asMutSlice()[id].style.decl.setProperty(name,value,priority);
+    return self.restyle(id);
+  }
+  pub fn removeProperty(self: &mut Self, id: usize, name: str) -> Result<ByteBuf,DeclarationError> {
+    if (id >= self.arena.len()) return .Ok(ByteBuf.new(self.a));
+    old := try self.arena.asMutSlice()[id].style.decl.removeProperty(name);
+    try self.restyle(id);
+    return .Ok(old);
+  }
+  pub fn setStyleText(self: &mut Self, id: usize, source: str) -> Result<bool,DeclarationError> {
+    if (id >= self.arena.len()) return .Ok(false);
+    try self.arena.asMutSlice()[id].style.decl.setCssText(source);
+    return self.restyle(id);
+  }
+  // CSSMediaRule.media and CSSImportRule.media appendMedium and deleteMedium.
+  // Other rules hold an empty list that nothing renders.
+  pub fn appendMedium(self: &mut Self, id: usize, source: str) -> Result<bool,MediaError> {
+    return self.editMedia(id,source,true);
+  }
+  pub fn deleteMedium(self: &mut Self, id: usize, source: str) -> Result<bool,MediaError> {
+    return self.editMedia(id,source,false);
+  }
+  fn editMedia(self: &mut Self, id: usize, source: str, append: bool) -> Result<bool,MediaError> {
+    if (id >= self.arena.len()) return .Ok(false);
+    limits := Limits.make();
+    limits.maxDepth = self.maxDepth;
+    k := self.arena.asSlice()[id].kind;
+    list := MediaList.make(self.a);
+    if (k == .Media) list = try MediaList.parse(self.a,self.arena.asSlice()[id].conditionText(),limits);
+    if (k == .Import) list = try MediaList.parse(self.a,scan.trim(self.arena.asSlice()[id].mediaText.asStr()),limits);
+    old := list.mediaText().len;
+    changed := append ? try list.appendMedium(source,limits) : try list.deleteMedium(source,limits);
+    if ((k != .Media && k != .Import) || !changed) return .Ok(changed);
+    head := ByteBuf.new(self.a);
+    if (k == .Media) {
+      if let .Err(_) = head.pushStr("@media ") { return .Err(.OutOfMemory); }
+    } else {
+      // The @import head ends with its media list after one space.
+      h := self.arena.asSlice()[id].head.asStr();
+      if let .Err(_) = head.pushStr(h[..h.len - (old == 0 ? 0 : old+1)]) { return .Err(.OutOfMemory); }
+      if (list.length() != 0) {
+        if let .Err(_) = head.push(' ') { return .Err(.OutOfMemory); }
+      }
+      rule := &mut self.arena.asMutSlice()[id];
+      rule.mediaText.clear();
+      if let .Err(_) = rule.mediaText.pushStr(list.mediaText()) { return .Err(.OutOfMemory); }
+    }
+    if let .Err(_) = head.pushStr(list.mediaText()) { return .Err(.OutOfMemory); }
+    _ := self.commitHead(id,head);
+    return .Ok(true);
+  }
+
   fn commitHead(self: &mut Self, id: usize, head: ByteBuf) -> bool {
     if (self.arena.asSlice()[id].head.eqStr(head.asStr())) return false;
     self.arena.asMutSlice()[id].head = head;

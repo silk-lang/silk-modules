@@ -377,8 +377,112 @@ def main():
     counts["typed"] = write("typed", typed_lines)
     counts["unparsed"] = write("unparsed", unparsed_lines)
     counts["cascade"] = write("cascade", cascade_cases())
+    mutate_lines, style_lines = mutation_cases(pairs, lits)
+    counts["mutate"] = write("mutate", mutate_lines)
+    counts["style"] = write("style", style_lines)
     print(json.dumps(counts, indent=1))
     print("total", sum(counts.values()))
+
+
+MUTATE_SHEETS = [
+    "",
+    "a{color:red;margin:1px}b{top:0}",
+    "@media screen{a{top:0}b{left:1px}}c{color:blue}",
+    "@media screen and (min-width:100px), print{a{top:0}}",
+    "@supports (display:grid){a{color:red}}@supports not (x:y){b{top:0}}",
+    "@layer x{a{color:red}@layer y{b{top:0}}}@layer p, q;",
+    "@import url(a.css) screen;@namespace svg url(x);a{color:red}",
+    "@keyframes k{from{top:0}50%{top:2px}to{top:1px}}",
+    "@page :first{margin:1in;@top-left{content:'a'}}",
+    "@font-face{font-family:x;src:url(a);font-weight:100 400}",
+    "a{color:red;&:hover{color:blue}b{top:0}}",
+    "a{margin:1px 2px;border:1px solid red;font:12px serif;--x:1}",
+    "@media print{@supports (top:0){a{top:0;color:red}}}",
+]
+MUTATE_PATHS = ["0", "0", "1", "2", "0.0", "0.1", "1.0", "0.0.0", "", "9"]
+MUTATE_PROPS = ["color", "margin", "margin-top", "border", "border-top-color", "background",
+                "font", "font-size", "--x", "--y", "top", "width", "Color", "MARGIN", "x", "",
+                "src", "font-family", "font-weight", "content", "animation-name", "inset"]
+MUTATE_PRIORITIES = ["", "", "", "important", "IMPORTANT", "!important", "x", " important"]
+
+
+def mutation_cases(pairs, lits):
+    import random
+    rng = random.Random(7)
+    small = [l for l in lits if 0 < len(l) <= 200]
+    rules = [l for l in small if b"{" in l] + [x.encode() for x in (
+        "a{}", "b{top:1px}", "@media print{x{top:0}}", "@supports (top:0){y{left:0}}", "@layer z;",
+        "@import url(b.css);", "@namespace url(y);", "@keyframes q{to{top:0}}", "@font-face{src:url(x)}",
+        "@page{margin:0}", "@top-left{content:'x'}", "50%{top:0}", "top:0;left:1px", "color:red",
+        "&:focus{color:red}", "a{", "a{}b{}", "", "@layer y{a{top:0}}")]
+    decls = [l for l in small if b":" in l and b"{" not in l]
+    medias = [l for l in small if len(l) <= 80] + [x.encode() for x in (
+        "screen", "print", "all", "not all", "(min-width:100px)", "SCREEN AND (COLOR)", "", "a,b",
+        "speech", "screen and", "(max-width:5px), print")]
+    selectors = [l for l in small if len(l) <= 80 and b"{" not in l]
+    values = [(n, v) for n, v in pairs if len(v) <= 120]
+    keys = ["from", "to", "50%", "10%, 20%", "x", "", "0%", "TO"]
+
+    def pick(seq):
+        return rng.choice(seq)
+
+    def text(b):
+        return b.decode("utf-8", "surrogateescape") if isinstance(b, bytes) else b
+
+    def decl_step(prefix):
+        r = rng.random()
+        if r < 0.45:
+            if rng.random() < 0.6:
+                n, v = pick(values)
+            else:
+                n, v = pick(MUTATE_PROPS), pick(["1px", "red", "", "inherit", "1px solid", "var(--x)", "bold 12px a"])
+            return prefix + ["set", n, text(v), pick(MUTATE_PRIORITIES)]
+        if r < 0.65:
+            return prefix + ["rm", pick(MUTATE_PROPS) if rng.random() < 0.7 else pick(values)[0]]
+        if r < 0.85:
+            return prefix + ["get", pick(MUTATE_PROPS) if rng.random() < 0.7 else pick(values)[0]]
+        return prefix + ["css", text(pick(decls))]
+
+    mutate_lines = []
+    for n in range(3000):
+        constructed = "1" if rng.random() < 0.25 else "0"
+        initial = pick(MUTATE_SHEETS)
+        steps = []
+        for _ in range(rng.randint(1, 6)):
+            r = rng.random()
+            path = pick(MUTATE_PATHS)
+            if r < 0.35:
+                step = decl_step([])
+                steps.append([step[0], path] + step[1:])
+            elif r < 0.55:
+                parent = rng.choice(["", "", "0", "1", "0.0"])
+                steps.append(["ins", parent, str(rng.randint(0, 3)), text(pick(rules))])
+            elif r < 0.65:
+                parent = rng.choice(["", "", "0", "1"])
+                steps.append(["del", parent, str(rng.randint(0, 3))])
+            elif r < 0.72:
+                steps.append(["sel", path, text(pick(selectors))])
+            elif r < 0.79:
+                steps.append(["cond", path, text(pick(medias)) if rng.random() < 0.7 else pick(["(top:0)", "not (x:y)", "selector(a)", "((a))"])])
+            elif r < 0.88:
+                steps.append([pick(["mapp", "mdel"]), path, text(pick(medias))])
+            elif r < 0.93:
+                steps.append(["key", path, pick(keys)])
+            else:
+                steps.append(["replace", pick(MUTATE_SHEETS)])
+        mutate_lines.append(request("mutate", constructed, initial, "") + join_escape(steps))
+    style_lines = []
+    for n in range(2000):
+        initial = text(pick(decls)) if rng.random() < 0.7 else ""
+        steps = [decl_step([]) for _ in range(rng.randint(1, 6))]
+        style_lines.append(request("style", initial, "") + join_escape(steps))
+    return mutate_lines, style_lines
+
+
+def join_escape(steps):
+    """The script field: steps joined by 0x1e, their arguments by 0x1f."""
+    script = "\x1e".join("\x1f".join(step) for step in steps)
+    return escape(script.encode("utf-8", "surrogateescape"))
 
 
 def generated_sheets():
