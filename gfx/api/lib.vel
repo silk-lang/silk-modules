@@ -4,8 +4,10 @@
 // into a custom PBR mesh, sparse draws, and UI surfaces composited over the
 // frame as overlays.
 import engine
-import modules { gfx, motion, silkui }
+import modules { gfx, motion, silkui, svg, fonts, system }
 import modules { uiRuntime }
+import gfx_svg
+import std.collections.bytes { ByteBuf }
 import webgpu { GpuError, Device }
 import webgpu_sys as sys
 import std.collections.vec { Vec }
@@ -13,7 +15,7 @@ import std.mem { AllocRef }
 
 pub import engine { SparseDraw, CustomMeshHandle, AlbedoHandle, CustomError, Frame, PackedInstance }
 
-pub enum ApiError { Gpu(GpuError), Custom(CustomError), Ui(motion.UiHostError), OutOfMemory, Extrude, UnknownSurface, DeviceLost(u32) }
+pub enum ApiError { Gpu(GpuError), Custom(CustomError), Ui(motion.UiHostError), OutOfMemory, Extrude, UnknownSurface, DeviceLost(u32), SvgInvalid, NoFonts }
 
 pub struct EngineStats {
   pub width: u32, pub height: u32, pub customMeshCount: usize, pub albedoTextureCount: usize,
@@ -36,6 +38,39 @@ pub struct UiExtrudeResult {
   pub triangleCount: usize, pub glyphCount: usize, pub lineCount: usize,
 }
 
+// Silk's ShapedTextExtrudeOptions (gfx content.silk).
+pub struct ShapedTextExtrudeOptions<'t> {
+  pub text: str<'t>, pub family: str<'t>, pub fontSizePx: f32, pub maxWidthPx: f32, pub rtl: bool,
+  pub weight: f32, pub variations: &'t [fonts.Variation],
+  pub depth: f32, pub bevelSize: f32, pub bevelSegments: u32, pub scale: f32,
+}
+
+pub struct ShapedTextMeshResult {
+  pub mesh: CustomMeshHandle, pub triangleCount: usize, pub glyphCount: usize, pub lineCount: usize,
+}
+
+// Silk's SvgExtrudeOptions.
+pub struct SvgExtrudeOptions {
+  pub mode: gfx_svg.SvgSecurityMode, pub width: u32, pub height: u32, pub depth: f32, pub bevelSize: f32,
+  pub bevelSegments: u32, pub scale: f32, pub fallbackPlane: bool,
+}
+impl SvgExtrudeOptions {
+  pub fn defaults(width: u32, height: u32) -> Self {
+    o: SvgExtrudeOptions = { .mode = .SecureStatic, .width = width, .height = height, .depth = 0.24, .bevelSize = 0.02,
+      .bevelSegments = 2, .scale = 0.025, .fallbackPlane = false };
+    return o;
+  }
+}
+
+pub struct SvgExtrudeResult {
+  pub mesh: CustomMeshHandle, pub triangleCount: usize, pub fellBackToPlane: bool,
+}
+
+owned struct SvgSurface { id: u32, markup: ByteBuf }
+
+// SVG surfaces take ids above the UI host's range.
+const SVG_SURFACE_BASE: u32 = 0x40000000;
+
 struct SurfaceEntry { id: u32, width: u32, height: u32, texture: AlbedoHandle, hasTexture: bool }
 
 fn gpu<T>(r: Result<T,GpuError>) -> Result<T,ApiError> {
@@ -57,6 +92,13 @@ pub struct Engine<'a> {
   surfaces: Vec<SurfaceEntry>,
   overlays: Vec<u32>,
   fontEpoch: u32,
+  // Font collection given to headlessWithFonts, shared with no copies.
+  collection: Option<&'a system.Collection>,
+  collectionFonts: usize,
+  registry: motion.FontRegistry,
+  svgHost: Vec<gfx_svg.SvgHost>,
+  svgSurfaces: Vec<SvgSurface>,
+  nextSvg: u32,
 }
 
 impl<'a> Engine<'a> {
@@ -68,9 +110,130 @@ impl<'a> Engine<'a> {
     tree := match motion.StyledUiTree.make(a) { .Ok(t) => t, .Err(_) => { return .Err(.OutOfMemory); } };
     if let .Err(_) = tree.provide(nodes) { return .Err(.OutOfMemory); }
     e: Engine = { .a = a, .canvas = c, .host = motion.UiHost.makeEmpty(a,0), .tree = tree, .fonts = Vec<str<'a>>.new(a),
-      .surfaces = Vec<SurfaceEntry>.new(a), .overlays = Vec<u32>.new(a), .fontEpoch = 0 };
+      .surfaces = Vec<SurfaceEntry>.new(a), .overlays = Vec<u32>.new(a), .fontEpoch = 0,
+      .collection = .None, .collectionFonts = 0, .registry = motion.FontRegistry.make(a),
+      .svgHost = Vec<gfx_svg.SvgHost>.new(a), .svgSurfaces = Vec<SvgSurface>.new(a), .nextSvg = SVG_SURFACE_BASE };
     e.setDefaultFrame();
     return .Ok(e);
+  }
+
+  // Silk's Engine.headlessWithFonts: UI text, shaped text, SVG text and
+  // SVG extrusion resolve fonts from `fonts` with no registerFont call. The
+  // registry and the SVG host share its reference-counted sources.
+  pub fn headlessWithFonts(a: AllocRef, dawnPath: str, w: u32, h: u32, nodes: &'a mut [silkui.Node],
+      fonts: &'a system.Collection) -> Result<Self,ApiError> {
+    e := try Engine.headless(a,dawnPath,w,h,nodes);
+    e.registry = match motion.FontRegistry.fromCollection(a,fonts) { .Ok(r) => r, .Err(_) => { return .Err(.OutOfMemory); } };
+    e.collection = .Some(fonts);
+    // One view per loaded source for the UI text system. Cold sources stay unopened.
+    last: usize = 0xffffffffffffffff;
+    for (i: usize = 0; i < fonts.len(); i++) {
+      meta := match fonts.metadata(i) { .Some(m) => m, .None => { continue; } };
+      if (meta.file == last || !fonts.sourceReady(meta.file)) continue;
+      last = meta.file;
+      data := fonts.data(i);
+      if (data.len == 0) continue;
+      if let .Err(_) = e.fonts.push(data) { return .Err(.OutOfMemory); }
+    }
+    e.collectionFonts = e.fonts.len();
+    if (e.collectionFonts > 0) e.fontEpoch++;
+    return .Ok(e);
+  }
+
+  pub fn fontRegistry(self: &Self) -> &motion.FontRegistry { return &self.registry; }
+
+  // The SVG host's shared font collection, once an SVG surface exists.
+  pub fn svgFontDatabase(self: &Self) -> Option<&system.Collection> {
+    if (self.svgHost.len() == 0) return .None;
+    return self.svgHost.asSlice()[0].sourceDatabase();
+  }
+
+  // Every usable face: the shared collection's loaded faces, then registered fonts.
+  fn faces(self: &Self, out: &mut Vec<fonts.Font<'a>>) -> Result<bool,ApiError> {
+    if let .Some(col) = self.collection {
+      for (i: usize = 0; i < col.len(); i++) {
+        meta := match col.metadata(i) { .Some(m) => m, .None => { continue; } };
+        if (!col.sourceReady(meta.file)) continue;
+        if let .Some(f) = fonts.parse(col.data(i), meta.index) {
+          if let .Err(_) = out.push(f) { return .Err(.OutOfMemory); }
+        }
+      }
+    }
+    fs := self.fonts.asSlice();
+    for (i: usize = self.collectionFonts; i < fs.len; i++) {
+      for (k: usize = 0; k < 256; k++) {
+        f := match fonts.parse(fs[i],k) { .Some(v) => v, .None => { break; } };
+        if let .Err(_) = out.push(f) { return .Err(.OutOfMemory); }
+      }
+    }
+    return .Ok(true);
+  }
+
+  fn upload(self: &mut Self, mesh: &gfx.PrimitiveMesh) -> Result<CustomMeshHandle,ApiError> {
+    if (mesh.indices.len() == 0) return .Err(.Extrude);
+    return custom<CustomMeshHandle>(self.canvas.createCustomMesh(mesh.vertices.asSlice(),mesh.indices.asSlice()));
+  }
+
+  // Silk's Engine.extrudeShapedText.
+  pub fn extrudeShapedText(self: &mut Self, opts: &ShapedTextExtrudeOptions) -> Result<ShapedTextMeshResult,ApiError> {
+    faces := Vec<fonts.Font<'a>>.new(self.a);
+    try self.faces(&mut faces);
+    if (faces.len() == 0) return .Err(.NoFonts);
+    shaped: engine.ShapedTextOptions = { .text = opts.text, .family = opts.family, .fontSizePx = opts.fontSizePx,
+      .maxWidthPx = opts.maxWidthPx, .rtl = opts.rtl, .weight = opts.weight, .variations = opts.variations };
+    cfg := engine.ExtrudeConfig.defaults();
+    cfg.depth = opts.depth; cfg.bevelSize = opts.bevelSize; cfg.bevelSegments = opts.bevelSegments; cfg.scale = opts.scale;
+    r := match engine.extrudeShapedTextToPbrMesh(self.a,faces.asSlice(),&shaped,cfg) { .Ok(v) => v, .Err(_) => { return .Err(.Extrude); } };
+    mesh := try self.upload(&r.mesh);
+    out: ShapedTextMeshResult = { .mesh = mesh, .triangleCount = r.mesh.indices.len()/3, .glyphCount = r.glyphCount, .lineCount = r.lineCount };
+    return .Ok(out);
+  }
+
+  fn ensureSvgHost(self: &mut Self) -> Result<bool,ApiError> {
+    if (self.svgHost.len() != 0) return .Ok(true);
+    host := match self.collection {
+      .Some(col) => match gfx_svg.SvgHost.makeWithCollection(self.a,col) { .Ok(h) => h, .Err(_) => { return .Err(.OutOfMemory); } },
+      .None => gfx_svg.SvgHost.make(self.a),
+    };
+    if let .Err(_) = self.svgHost.push(host) { return .Err(.OutOfMemory); }
+    return .Ok(true);
+  }
+
+  // Silk's Engine.createSvgSurface: an SVG document usable as an overlay.
+  pub fn createSvgSurface(self: &mut Self, markup: &[u8], w: u32, h: u32) -> Result<u32,ApiError> {
+    if (markup.len == 0 || w == 0 || h == 0 || w > 8192 || h > 8192) return .Err(.SvgInvalid);
+    try self.ensureSvgHost();
+    id := self.nextSvg;
+    self.nextSvg++;
+    bytes := match ByteBuf.fromSlice(self.a,markup) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory); } };
+    if let .Err(_) = self.svgSurfaces.push({ .id = id, .markup = bytes }) { return .Err(.OutOfMemory); }
+    if let .Err(_) = self.surfaces.push({ .id = id, .width = w, .height = h, .texture = { 0,0 }, .hasTexture = false }) { return .Err(.OutOfMemory); }
+    return .Ok(id);
+  }
+
+  fn svgIndex(self: &Self, id: u32) -> Option<usize> {
+    s := self.svgSurfaces.asSlice();
+    for (i: usize = 0; i < s.len; i++) if (s[i].id == id) return .Some(i);
+    return .None;
+  }
+
+  // Silk's Engine.extrudeSvg: affine SVG geometry and text as one PBR mesh.
+  pub fn extrudeSvg(self: &mut Self, markup: &[u8], opts: SvgExtrudeOptions) -> Result<SvgExtrudeResult,ApiError> {
+    if (markup.len == 0) return .Err(.SvgInvalid);
+    try self.ensureSvgHost();
+    faces := Vec<fonts.Font<'a>>.new(self.a);
+    try self.faces(&mut faces);
+    cfg := engine.ExtrudeConfig.defaults();
+    cfg.depth = opts.depth; cfg.bevelSize = opts.bevelSize; cfg.bevelSegments = opts.bevelSegments; cfg.scale = opts.scale;
+    assets := gfx_svg.HostAssetStore.make(self.a);
+    text := @cast<str>(markup);
+    r := match gfx_svg.extrudeSvgToPbrMesh(&mut self.svgHost.asMutSlice()[0],text,opts.mode,opts.width,opts.height,
+        @cast<u64>(self.fontEpoch),faces.asSlice(),&assets,cfg,opts.fallbackPlane) {
+      .Ok(v) => v, .Err(_) => { return .Err(.SvgInvalid); }
+    };
+    mesh := try self.upload(&r.mesh);
+    out: SvgExtrudeResult = { .mesh = mesh, .triangleCount = r.mesh.indices.len()/3, .fellBackToPlane = r.fellBackToPlane };
+    return .Ok(out);
   }
 
   // Silk's defaultFrame: camera at (0, 1.5, 6) looking at the origin, one sun, no point lights.
@@ -213,12 +376,20 @@ impl<'a> Engine<'a> {
     for (i: usize = 0; i < self.overlays.len(); i++) {
       sid := self.overlays.asSlice()[i];
       at := try self.entry(sid);
-      root := try self.layout(sid,0);
       e := self.surfaces.asSlice()[at];
       n := @cast<usize>(e.width)*@cast<usize>(e.height);
       px := Vec<u32>.new(self.a);
       if let .Err(_) = px.pushRepeated(0,n) { return .Err(.OutOfMemory); }
-      if let .Err(_) = self.tree.rasterizeRoot(root,@cast<usize>(e.width),px.asMutSlice()) { return .Err(.OutOfMemory); }
+      if let .Some(si) = self.svgIndex(sid) {
+        faces := Vec<fonts.Font<'a>>.new(self.a);
+        try self.faces(&mut faces);
+        markup := self.svgSurfaces.asSlice()[si].markup.asStr();
+        if (!svg.renderWithFonts(self.a,markup,@cast<usize>(e.width),@cast<usize>(e.height),px.asMutSlice(),faces.asSlice()))
+          return .Err(.SvgInvalid);
+      } else {
+        root := try self.layout(sid,0);
+        if let .Err(_) = self.tree.rasterizeRoot(root,@cast<usize>(e.width),px.asMutSlice()) { return .Err(.OutOfMemory); }
+      }
       rgba := Vec<u8>.new(self.a);
       if let .Err(_) = rgba.reserve(n*4) { return .Err(.OutOfMemory); }
       p := px.asSlice();
@@ -247,7 +418,11 @@ impl<'a> Engine<'a> {
     e := self.surfaces.asSlice()[at];
     for (i: usize = 0; i < self.overlays.len(); i++) if (self.overlays.asSlice()[i] == id) return .Err(.UnknownSurface);
     if (e.hasTexture) { _d := try custom<bool>(self.canvas.destroyAlbedoTexture(e.texture)); }
-    _s := try ui<bool>(self.host.destroySurface(&mut self.tree,id));
+    if let .Some(si) = self.svgIndex(id) {
+      _x := self.svgSurfaces.remove(si);
+    } else {
+      _s := try ui<bool>(self.host.destroySurface(&mut self.tree,id));
+    }
     _r := self.surfaces.remove(at);
     return .Ok(true);
   }
