@@ -116,3 +116,11 @@ export function installNative(target, entries, prototype = undefined) {
     defineProperty(target, key, desc);
   }
 }
+
+// An engine function for method id that calls fallback whenever the engine
+// declines, such as the constructor fast paths (ids x99): they take the new
+// object and the constructor's arguments and return true once they filled
+// its slots.
+export function nativeFunction(id, fallback) {
+  return hook('native', id, fallback, undefined);
+}

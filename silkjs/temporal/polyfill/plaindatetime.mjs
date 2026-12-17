@@ -13,7 +13,9 @@ import { DateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 
 import { CALENDAR, GetSlot, ISO_DATE_TIME } from './slots.mjs';
-import { installNative } from '../native.mjs';
+import { installNative, nativeFunction } from '../native.mjs';
+
+const initDateTime = nativeFunction(399, () => false);
 
 export class PlainDateTime {
   constructor(
@@ -28,6 +30,7 @@ export class PlainDateTime {
     nanosecond = 0,
     calendar = 'iso8601'
   ) {
+    if (initDateTime(this, isoYear, isoMonth, isoDay, hour, minute, second, millisecond, microsecond, nanosecond, calendar)) return;
     const year = ES.SnapToInteger(isoYear, 'truncate', 'isoYear');
     const month = ES.SnapToInteger(isoMonth, 'truncate', 'isoMonth');
     const day = ES.SnapToInteger(isoDay, 'truncate', 'isoDay');
