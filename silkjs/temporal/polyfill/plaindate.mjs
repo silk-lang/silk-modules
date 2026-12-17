@@ -4,6 +4,7 @@ import * as ES from './ecmascript.mjs';
 import * as EngineIntl from '../engine_intl.mjs';
 import { CreateDateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
+import { installNative } from '../native.mjs';
 import { CALENDAR, GetSlot, ISO_DATE, TIME } from './slots.mjs';
 
 export class PlainDate {
@@ -225,3 +226,13 @@ export class PlainDate {
 }
 
 MakeIntrinsicClass(PlainDate, 'Temporal.PlainDate');
+installNative(
+  PlainDate.prototype,
+  {
+    year: 100, month: 101, day: 102, calendarId: 103, toString: 104, toJSON: 105, add: 106, subtract: 107, equals: 108,
+    monthCode: 109, dayOfWeek: 110, dayOfYear: 111, weekOfYear: 112, yearOfWeek: 113, daysInWeek: 114,
+    daysInMonth: 115, daysInYear: 116, monthsInYear: 117, inLeapYear: 118, era: 119, eraYear: 120
+  },
+  PlainDate.prototype
+);
+installNative(PlainDate, { compare: 190, from: 191 }, PlainDate.prototype);

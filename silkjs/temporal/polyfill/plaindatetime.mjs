@@ -13,6 +13,7 @@ import { DateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 
 import { CALENDAR, GetSlot, ISO_DATE_TIME } from './slots.mjs';
+import { installNative } from '../native.mjs';
 
 export class PlainDateTime {
   constructor(
@@ -299,3 +300,15 @@ export class PlainDateTime {
 }
 
 MakeIntrinsicClass(PlainDateTime, 'Temporal.PlainDateTime');
+installNative(
+  PlainDateTime.prototype,
+  {
+    year: 300, month: 301, day: 302, calendarId: 303, toString: 304, toJSON: 305, add: 306, subtract: 307, equals: 308,
+    monthCode: 309, dayOfWeek: 310, dayOfYear: 311, weekOfYear: 312, yearOfWeek: 313, daysInWeek: 314,
+    daysInMonth: 315, daysInYear: 316, monthsInYear: 317, inLeapYear: 318, era: 319, eraYear: 320,
+    hour: 330, minute: 331, second: 332, millisecond: 333, microsecond: 334, nanosecond: 335,
+    with: 336, withPlainTime: 337, round: 338
+  },
+  PlainDateTime.prototype
+);
+installNative(PlainDateTime, { compare: 390, from: 391 }, PlainDateTime.prototype);
