@@ -1,0 +1,19 @@
+---
+name: Vel compiler working notes
+description: Read before building, testing or debugging the vel compiler repo itself
+---
+Dec 16-17 (verify).
+
+- Gate for compiler changes: `tools/bootstrap-vel.sh build/stage0/bin/vel both` (stage 2 == stage 3 on Direct and LLVM), then per layer in semantic backend driver c lang: `vel test --stdlib stdlib --root compiler/src --cfg allocChecks --no-cache compiler/src/<layer>/mod.vel`, stdlib: `--root stdlib --include-stdlib-tests ... stdlib/tests.vel`, and `VEL_EXE=<vel> <vel> test ... --timeout 300 --filter ModuleCases compiler/src/lang/tests/runtime.vel`. Add `--backend=llvm -O2` for LLVM. ModuleCases need an install layout (bin/vel next to lib/vel/stdlib, plus `headers/` copied from a release). The vel repo has no PR CI, only release.yml on pushes to main.
+- RELEASE PITFALL: the Release workflow bootstraps with pinned stage-0 (release 381, tools/build-stage0.sh then tools/build-stage1.sh), which accepts less than the current compiler. Before merging, run `tools/build-stage1.sh build/stage0/bin/vel /tmp/s1` (4 s).
+- PITFALL: `--no-cache` does not isolate test runs. `<repo>/.vel-cache` is still read, and two compiler builds of the same source share cache keys. `rm -rf .vel-cache` whenever you switch compiler binaries. Global cache is ~/.silk/cache (delete it too; generic code can look stale). Build gate compilers with a fresh --cache-dir and HOME every time.
+- `--dump=ssa` (with `--test -o file` for test builds) prints per-function SSA; diffing two compilers' dumps finds miscompiles fast. Direct miscompile debugging: `SILK_SSA_SKIP=<pass>` bisects SSA passes; the x86 emitter's per-instruction caches (lastXmm0Val etc. in dispatch.vel) are a usual suspect. A line-based delta reducer that refuses to drop `return` lines gives well-formed repros.
+- Fast seed: `VEL_HOME=/tmp/x sh install.sh --latest`; full bootstrap both backends ~2.5 min on 4 cores.
+- Before a stricter check lands, build every vel-modules target with old+new compiler and diff (read targets from every tasks.vel addExe, `cd dir && vel build --target name`, 4 in parallel). Fix module code in a vel-modules PR first.
+- `vel build` caches in `<dir>/.vel-cache` and ~/.silk/cache. `vel build --target` ignores -o (output in .vel-cache/out/<name>). Module suites: `HOME=<fresh> xvfb-run -a vel task check <module> direct`.
+- History: PR 10 put `local-package-resolution` on main (release 685). PR 12 V0075 false positive fix (687). PR 17/18/19 forward type parsing (fields/params may use later types; `Self` in record bodies; unknown type names give C0070). Language is still declare-before-use for functions/statements and locals in bodies. `never` is not a real type yet. PR 22 (697) errors in imported generics point at the definition. PR 23 (698) closure/fn-pointer calls use the pointee fn type (f32 was promoted to f64). PR 24 (699) generic struct layout changes invalidate cached bodies. PR 29 match bindings of str payloads don't inherit loans. PR 30 rejects record values passed as another type (C0110). PR 31 'static-only borrow detection beyond 16 slots. PR 34 prelude Option is `{ None, Some(T) }` (zeroed = None); &T for slice param is C0110; private templates bind private free fns. PR 37 (711) x86 foldSelectCond fix, generic bound checks skip inference placeholders.
+- Diagnostics after PR 10: C0221 NotCallable, V0098 InterfaceCallArityMismatch, V0099 CallArityMismatch. Module interface version 20 (21 after PR 22).
+- PR 10 decisions: nested struct field moves of Drop values are accepted (array elements and derefs still V0080); a `'static`-only parameter keeps its borrow origin when its type has an invariant position.
+- main uses squash merges for small PRs.
+- The checkModule test harness skips generic instance bodies, so borrow-check tests need non-generic repros.
+- Not verified: macOS/Windows builds of the compiler itself (Windows target: vel-windows.md).
