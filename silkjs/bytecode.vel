@@ -82,6 +82,8 @@ inline fn classify(op: Op, mode: i16, y: u32) -> u8 {
 pub enum Follow : u8 {
   None, Local, Field, SetLocal, SetField, MaskLocal, MaskField, EqualLocal,
   EqualField, RelateLocal, RelateField, Pop, SetConstant, Set, Binary, Unary, Store, ShortCircuit, Return, Jump,
+  // A literal property: Define with a string key operand.
+  Define,
 }
 
 // <, >, <= and >= (the tokens or the character codes of < and >).
@@ -110,6 +112,7 @@ fn continuation(code: &[Instruction], i: usize) -> Follow {
     return load == 1 ? Follow.Local : Follow.Field;
   }
   if (next.op == .Pop) return .Pop;
+  if (next.op == .Define && next.x != 0 && next.y == 0 && next.mode == 0) return .Define;
   if (next.op == .Set && next.x != 0 && (next.mode & 4) == 0) {
     if (next.y == 0) return .Set;
     if ((next.mode & 1) == 0) return .SetConstant;
@@ -1869,6 +1872,20 @@ fn aggregate(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
         }
       }
       keyKind := e.tree[prop.firstChild].kind;
+      // A string key (identifier or string literal) rides in Define's x operand
+      // instead of a Constant on the stack: one dispatch less per property.
+      constKey: u32 = 0;
+      if (mode != PROTOTYPE_LITERAL && keyKind != Kind.Computed) {
+        last := e.bc.instructions.asSlice()[e.pc()-1];
+        if (last.op == .Constant && last.mode == 0) {
+          name := e.bc.constants()[last.x];
+          // Index-like keys ("1") keep the stack form: the runtime orders them.
+          if (name.tag == .String && e.bc.strings.arrayIndex(name.id) == 0xffffffffu32) {
+            constKey = name.id + 1;
+            e.bc.instructions.truncate(e.bc.instructions.len()-1);
+          }
+        }
+      }
       // A computed key is converted before its value is evaluated.
       if (keyKind == Kind.Computed && prop.kind != Kind.Spread) try e.write(.Unary, UNARY_PROPERTY_KEY, 0, 0);
       runtimeKey := keyKind == Kind.Computed || (keyKind == Kind.Literal &&
@@ -1881,11 +1898,35 @@ fn aggregate(e: &mut Builder, n: Node) -> Result<bool, AllocError> {
         try emit(e, value);
         if (runtimeKey && mode != PROTOTYPE_LITERAL && anonymousDefinition(e, value)) mode |= NAME_VALUE;
       }
-      try e.write(.Define, mode, 0, 0);
+      // Shorthand `{x}` defines like `{x: x}`.
+      if (prop.kind == Kind.Property && mode == @cast<i32>(ast.SHORTHAND)) mode = 0;
+      try e.write(.Define, mode, constKey, 0);
     }
     child = prop.nextSibling;
   }
   e.bc.instructions.asMutSlice()[at].x = count;
+  // [1, "a", null]: when every element compiled to a primitive Constant + Append
+  // pair, the Array op copies the constants itself (y = first constant + 1).
+  if (array && count != 0 && count <= 32 && e.pc() == at + 1 + 2*count) {
+    code := e.bc.instructions.asSlice();
+    plain := true;
+    for (i: u32 = 0; i < count && plain; i++) {
+      c := code[at+1+2*i];
+      a := code[at+2+2*i];
+      if (c.op != .Constant || c.mode != 0 || a.op != .Append) { plain = false; break; }
+      v := e.bc.constants()[c.x];
+      plain = v.tag == .Number || v.tag == .String || v.tag == .Boolean || v.tag == .Null || v.tag == .Undefined;
+    }
+    if (plain) {
+      first := @cast<u32>(e.bc.values.len());
+      for (i: u32 = 0; i < count; i++) {
+        v := e.bc.constants()[e.bc.instructions.asSlice()[at+1+2*i].x];
+        try e.bc.values.push(v);
+      }
+      e.bc.instructions.truncate(@cast<usize>(at+1));
+      e.bc.instructions.asMutSlice()[at].y = first + 1;
+    }
+  }
   return .Ok(true);
 }
 
@@ -1973,6 +2014,33 @@ fn classDefinition(e: &mut Builder, id: u32) -> Result<bool, AllocError> {
   }
   if (pending != 0) try e.write(.ClassMember,0,2,pending);
   if (name != NO_NODE && (n.flags & ast.DECLARATION) != 0) try e.simple(.Pop);
+  return .Ok(true);
+}
+
+// `a = 1` as a parameter: Arg stores the argument in a's frame slot and
+// DefaultArg mode 1 (x = slot, y = constant + 1) replaces undefined with the
+// constant. Only a literal with a primitive value qualifies; false leaves
+// nothing emitted.
+fn constantDefault(e: &mut Builder, param: u32, frame: u32, idx: u32) -> Result<bool, AllocError> {
+  target := e.tree[param].firstChild;
+  value := e.next(target);
+  if (target == NO_NODE || value == NO_NODE || e.tree[target].kind != Kind.Identifier || e.tree[value].kind != Kind.Literal) return .Ok(false);
+  binding := e.scopes.sites()[target].binding;
+  if (binding == NO_NODE || e.scopes.bindings()[binding].frame != frame) return .Ok(false);
+  slot := e.slots[binding];
+  start := e.bc.instructions.len();
+  try emit(e, value);
+  code := e.bc.instructions.asSlice();
+  ok := code.len == start + 1 && code[start].op == .Constant && code[start].mode == 0;
+  if (ok) {
+    v := e.bc.constants()[code[start].x];
+    ok = v.tag == .Number || v.tag == .String || v.tag == .Boolean || v.tag == .Null || v.tag == .Undefined;
+  }
+  c := ok ? code[start].x : 0;
+  e.bc.instructions.truncate(start);
+  if (!ok) return .Ok(false);
+  try e.write(.Arg, 0, idx, slot+1);
+  try e.write(.DefaultArg, 1, slot, c+1);
   return .Ok(true);
 }
 
@@ -2843,7 +2911,9 @@ fn routine(e: &mut Builder, frame: u32, stub: bool) -> Result<bool, AllocError> 
         try bind(e, arg.firstChild, true);
       } else {
         binding := e.scopes.sites()[param].binding;
-        if (arg.kind == Kind.Identifier && binding != NO_NODE && e.scopes.bindings()[binding].frame == frame) {
+        if (arg.kind == Kind.Assignment && (try constantDefault(e,param,frame,idx))) {
+          data.directArgs = false;
+        } else if (arg.kind == Kind.Identifier && binding != NO_NODE && e.scopes.bindings()[binding].frame == frame) {
           // A simple parameter needs neither a temporary stack value nor
           // an independent Init instruction. The slot is one-based.
           slot := e.slots[binding];
