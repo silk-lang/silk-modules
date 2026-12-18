@@ -43,7 +43,7 @@ Port every module in `silk-lang/modules` (pinned at `f87d615`) to Vel in this re
 
 ## Open PRs
 
-- [PR 299](https://github.com/silk-lang/vel-modules/pull/299): SilkJS faster object/array literals and constant default params. CI fully green and mergeable on Dec 18; merge it.
+- [PR 299](https://github.com/silk-lang/vel-modules/pull/299) (SilkJS faster object/array literals) was merged on Dec 18 (7207275).
 - [PR 129](https://github.com/silk-lang/vel-modules/pull/129): SilkJS spec Array paths for exotic arrays, Array.from/of with custom constructors. Merge latest main, re-measure Test262 built-ins, merge when green.
 - [PR 117](https://github.com/silk-lang/vel-modules/pull/117): SilkJS RegExp regex-side costs on the V8 regexp bench. Same: merge main, re-measure, merge when green.
 
