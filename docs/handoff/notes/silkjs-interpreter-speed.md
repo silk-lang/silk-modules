@@ -1,0 +1,18 @@
+---
+name: SilkJS interpreter speed
+description: Read before speeding up the SilkJS tier loop, calls, natives or property paths
+---
+From "Speed up SilkJS interpreter loop" (Dec 17). Verify before relying on it.
+
+- Noise-free metric: callgrind instruction totals of the React driver on `stream BUNDLE 100 60` (main f40c8bb: 2,611M; after PR 288: 2,416M; after PR 299: ~2,397M). Relink with symbols per silkjs-performance.md; CLI target needs `-l:libssl.so.3 -l:libcrypto.so.3` too. Helper scripts (react-sym, react-cg, cli-sym, gates.sh) were container-local; rewrite from these notes.
+- VM-floor microbenchmarks (container-local, rewrite): gen.py generating loops, run.sh printing Ir per iteration as (40k run - 20k run)/20000, per-function diff script. Targets: empty call, new C(x), ({}), [1,2], 'a'+i, Math.floor, getter, method call (original engine ~3-5x fewer).
+- PITFALL: results swing with string ids. assign's fast path uses a 64-bit names mask (key.id&63); a collision with "constructor" or an Object.prototype table name sent every `this.x=` to assignSlow (+640 Ir per new). Even the callgrind out-file name changed ids. Fixed by verifying collisions (lacksOwn). Intern new strings lazily so startup ids stay stable.
+- Instruction-level profile: callgrind `--dump-instr=yes`, then parse (fn= and cfn= lines; skip the cost line after calls=) and objdump hot addresses.
+- Profile facts: tier ~80 machine instrs per bytecode op (Silk ~28); dispatch head ~30. Startup parse+compile ~15% of a 100x60 run.
+- nativeCall routes natives by string label through ~300 eq() calls; nativeRoute (per-label u8 cache) sends Array methods to nativeTail and Math.* to mathCall first. In the hosted runtime Math has a materialized property table, so reads go through readSlow's nativeTables cache.
+- Gates: `vel task check silkjs both`; silkjs_jit_front/check `vel run`; Test262 corpus diff; engine scripts diff (319 scripts) against a GC_MINIMUM=512 stress build; runtime sweep (99 runtime tests).
+- tier codegen is fragile: fusions or extra state in tier locals can make React WORSE (register pressure). Keep rare state in VM fields and cold helpers. Pass structs with byte fields by reference.
+- Merged: 257, 264, 278 (fast paths, collections natives), 283 (in-turn GC at back-edge Jumps; gate vm.heavy==1, jitBlockTop==0, 4x live), 287 (Completion op in tier: vm.completions/completionAt/completionStart, tierCompletion cold helper; top-level script loops stay in tier), 288 (1bc258d: general loop hands back to tier at a back-edge when the frame is plain: vm.toTier/fromTier/tierRounds; prototypeName(vm) interns "prototype" once), 293 (Math read/table caches vm.mathReads/nativeTables, NATIVE_MATH route, lacksOwn mask check), 295 (invokeAs construct fast path + ownPrototype, Strings.adopt for concat, readSlow calls getters directly), 297 (NATIVE_BIGINT route + big.fromNumber safe-integer path).
+- PR 299 (open at handoff, merge when CI green): Define x = string key id+1 (Follow.Define fused Load+Define -> defineLiteral), constant-element arrays (Array y = first const+1), constant default params (Arg + DefaultArg mode 1 x=slot y=const+1), GC buffer recycling. Calling defineLiteral from the tier Define arm cost React +1.8% (register pressure); only the follow path uses it. React 2,407M -> 2,397M.
+- Next ideas: Constant->Define follow for `{a:1}` (objc 2,091); invokeAs prologue ~150 instrs of spills (split cold paths out).
+- Remaining floors after 288 (Ir/iter): new 2.8K (invokeAs 400 + frameCall 215 + readGeneral of "prototype" 210), concat 2.3K (Strings.canonical + HashMap insert), obj2 1.8K, arr 1.4K, getter 2.0K, method 1.6K.
