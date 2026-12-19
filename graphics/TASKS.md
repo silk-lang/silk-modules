@@ -13,7 +13,7 @@ argument. For example, run `vel task graphics vector llvm`.
 
 | Command after `vel task graphics` | Coverage |
 | --- | --- |
-| `check` | Verify embedded GPU scene shaders, run vector tests and six exact Silk image checks, exercise the gfx example and Metal fallback |
+| `check` | Verify embedded GPU scene shaders, run vector, meshopt and rounded box tests and six exact Silk image checks, exercise the gfx example and Metal fallback |
 | `vector` | Vector tests and per-scene timing with the same six image checks |
 | `jpeg` | Generate four independent JPEGs with Pillow, check baseline and progressive agreement, write per-sample timings to `build/jpeg/{direct,llvm}.json` |
 | `native` | Run all four Dawn suites below |
@@ -51,7 +51,7 @@ build settings on an idle host when comparing timings.
   runner](../gpu/task_browser/runner.cjs) closes Chromium on completion,
   crash, error or timeout. Window, renderer and scene suites each serve an
   explicit set of local resources through Playwright interception.
-* `vel task graphics wasm` rebuilds all four [gfx WebAssembly profiles](../gfx/wasm/README.md)
+* `vel task graphics wasm` runs the [WebGL host tests](../gfx/webgl/README.md), then rebuilds all four [gfx WebAssembly profiles](../gfx/wasm/README.md)
   with both compilers and compares readbacks. First run
   `npm ci --prefix gfx/wasm --ignore-scripts` using Node 24.
 * `vel task graphics shaders` checks the generated [GPU scene shaders](gpu_scene/shaders).
