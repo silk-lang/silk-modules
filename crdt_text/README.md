@@ -65,6 +65,8 @@ Import `RichText`, `Expand` and `EMBED` from [crdt_text.rich](rich.vel). Use the
 
 `RichText.make(alloc, object)` accepts the same local `insert`, `extend`, `delete` and remote `apply` operations as `Text`. Read the underlying text with `text()`. Use `mark(id, offset, length, key, value, expand)` or `unmark(id, offset, length, key, expand)` to change a nonempty byte range. Send the returned tag-3 packet to other replicas. A mark with expansion `.Start`, `.End` or `.Both` covers new text typed at those edges. With `.None` neither edge expands. Mark a newline to store block attributes.
 
+Mark keys and `Attr.key` are unsigned `u64` values. The tag-3 packet and snapshot formats use the same variable-length integer encoding for all keys, including existing 32-bit keys. `EMBED` remains `0xffffffff`.
+
 `insertEmbed(id, markId, offset, data)` inserts U+FFFC with a nonexpanding `EMBED` mark. Send its `insert` and `mark` packets in order. Use fresh, increasing Lamport times.
 
 `spans()` sweeps the visible anchor positions and emits maximal runs. Each run has a byte start and length and a vector of attributes sorted by key. The highest mark ID per key wins, including removals. For an attribute `attr`, read its bytes with `value(attr.mark)`. A renderer can reuse its runs until `revision()` changes. Use `encodeVersion` and `RichText.decode` for Silk rich-text snapshot payloads. Revision counters are replica-local and reset when decoding.
