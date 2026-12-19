@@ -66,6 +66,8 @@ fn main() -> i32 {
 
 Only the bare dependency alias belongs in an import. Access the exported namespaces through that alias. Direct-file examples in each library use the checkout as their import root, except `window` and `silkjs`, which use their own directories. Direct-file compilation with `--root` bypasses manifests.
 
+For text editing without a UI host or native terminal dependencies, use `modules = { path = "../vel-modules/silkui_edit" }` instead of the root package. The [standalone example](silkui_edit/example/main.vel) uses `import modules { edit }` and the same `edit.Editor` as the root facade.
+
 ## Optional hosts
 
 The [native build guide](silkjs_native/) lists the pinned dependencies for
