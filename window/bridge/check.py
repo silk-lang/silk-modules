@@ -120,6 +120,7 @@ def macos(hardware):
         run('xcrun','clang','-fobjc-arc','-fblocks','-O2','-mmacosx-version-min=14.0',
             NATIVE/'macos/bridge.m',HERE/'ax_test.m',*sorted((OUT/'host.o.units').glob('*.o')),
             '-framework','Cocoa','-framework','QuartzCore','-framework','IOSurface',
+            '-framework','CoreFoundation','-framework','CoreGraphics',
             '-framework','UniformTypeIdentifiers','-framework','Carbon',
             '-framework','UserNotifications','-o',OUT/'appkit')
         run(OUT/'appkit',timeout=30)

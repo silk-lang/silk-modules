@@ -1,5 +1,7 @@
 # Gfx math and retained scenes
 
+The [WebGL 2 backend](webgl/README.md) renders indexed meshes and fullscreen passes from Vel WebAssembly. The [meshopt decoder](meshopt/README.md) unpacks compressed vertex and triangle streams into caller-provided buffers.
+
 The CPU math layer from [Silk gfx/math](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/gfx/modules/math/src), using [graphics.math](../graphics/math.vel) for square roots and angles. The timeline lives in [motion](../motion). Math uses value types and stack storage. Scenes and views reuse growable buffers backed by a caller-supplied allocator.
 
 The [standalone math package](../gfx_math/) includes these CPU types and the owned keyframe timeline. The [scene](../gfx_scene/) and [render](../gfx_render/) packages share these types. Existing `gfx` imports stay available.

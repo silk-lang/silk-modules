@@ -8,6 +8,8 @@ The [graph](graph.vel) validates dependencies and reuses scheduling storage. See
 
 `ResourceStore.make(alloc)` or `makeForEngine(alloc, id)` owns meshes and textures. Handles carry the store's engine ID and the device generation. Another store rejects them with `InvalidHandle`, and a recreated device rejects them with `StaleDeviceResource`. Destroying a foreign handle does nothing. The store creates unlit and PBR meshes (cube, sphere, plane, fullscreen quad, or your own vertices), RGBA8 and RGBA16F textures with mip chains, and render targets. `createMipLevelView` returns a view of one level.
 
+`store.createPbrRoundedBoxMesh(gfx, width, height, depth, radius, segments)` creates a centered box with full, positive dimensions and planar UVs per face. The XY corner radius clamps to half the smaller of width and height. The Z bevel also clamps to half the depth, so a thin panel keeps its rounded outline. Nonpositive radii give sharp edges. Nonfinite inputs or nonpositive dimensions return `ValidationFailed`. Rounded edges use 2–64 segments per quarter turn, rounding odd counts up to an even count. Start with 8 for a large shell or 4 for small controls.
+
 ## Rendering a graph
 
 Create a `GfxRenderer` with `make` or, where the host cannot block, `GfxRendererInit.start`, then `poll` until it reports true and `finish`. Call `executeGraph(gfx, store, &mut graph, views, ui)` each frame. Use `executeGraphWithSurface` when a pass writes the surface target, and `executeGraphWithPasses` to supply both a `UiEncodeContext` and a `GpuSceneEncodeContext`. Both wrap a `PassEncoder`, which records its own render passes into the open command encoder for its graph pass. Anything it keeps across frames must exist before the frame starts.
@@ -16,7 +18,7 @@ The renderer validates the graph, resolves imported, transient and surface targe
 
 ## Verification
 
-Prepare Dawn with `sh gpu/prepare.sh` from the repository root, then run the gates from [tests](tests/main.vel). Set `VK_DRIVER_FILES` to select a Vulkan driver, such as SwiftShader or `/opt/lavapipe/lvp_icd.json`.
+Run `vel test` from [tests](tests/main.vel) to check the rounded box geometry without a GPU. For the rendering gates, prepare Dawn with `sh gpu/prepare.sh` from the repository root. Set `VK_DRIVER_FILES` to select a Vulkan driver, such as SwiftShader or `/opt/lavapipe/lvp_icd.json`.
 
 ```sh
 cd gfx_render/tests
