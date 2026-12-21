@@ -238,7 +238,7 @@ def vel_string(js):
             continue
         esc = line.replace('\\', '\\\\').replace('"', '\\"')
         out.append('  "' + esc + '\\n"')
-    out.append('  "})\\n";')
+    out.append('  "})\\n"')
     return '\n'.join(out) + '\n'
 
 

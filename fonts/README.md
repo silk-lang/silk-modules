@@ -75,21 +75,21 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { makeSystemAllocator }
 
 fn main() -> i32 {
-  sys := makeSystemAllocator();
-  a := AllocRef.from(&mut sys);
+  sys := makeSystemAllocator()
+  a := AllocRef.from(&mut sys)
   bytes := match fs.readFile(a, "fonts/fixtures/NotoSerif-Regular.subset.ttf") {
-    .Ok(b) => b, .Err(_) => { return 1; },
-  };
+    .Ok(b) => b, .Err(_) => { return 1 },
+  }
   face := match fonts.parse(bytes.asStr(), 0) {
-    .Some(f) => f, .None => { return 2; },
-  };
-  glyphs: [32]fonts.Glyph = {};
+    .Some(f) => f, .None => { return 2 },
+  }
+  glyphs: [32]fonts.Glyph = {}
   shaped := match fonts.shape(&face, "office AVATAR", glyphs[..]) {
-    .Ok(r) => r, .Err(_) => { return 3; },
-  };
-  if (shaped.len != 11 || shaped.advance != 6645) return 4;
-  if (glyphs[1].id != 112 || glyphs[1].cluster != 1) return 5;
-  return 0;
+    .Ok(r) => r, .Err(_) => { return 3 },
+  }
+  if (shaped.len != 11 || shaped.advance != 6645) return 4
+  if (glyphs[1].id != 112 || glyphs[1].cluster != 1) return 5
+  return 0
 }
 ```
 

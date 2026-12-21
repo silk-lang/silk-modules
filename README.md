@@ -4,10 +4,10 @@ Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87
 
 ## Quick start
 
-Use Vel release [716-c6d82654c2d9](https://releases.silklang.org/releases.json) or newer. It is the first release whose standard library builds the freestanding Wasm guests. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use Vel release [748-fe1f2dd1db28](https://releases.silklang.org/releases.json) or newer. Vel statements end at line breaks. Keep both semicolons in classic `for` headers. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
-curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 716-c6d82654c2d9
+curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 748-fe1f2dd1db28
 export PATH="$HOME/.vel/bin:$PATH"
 vel task example > build-example.html
 vel task render svg
@@ -20,8 +20,6 @@ vel task check all both
 ## Local packages
 
 Vel’s [local package system](https://github.com/silk-lang/vel/blob/45dbae8/docs/package-build-plan.md) resolves dependencies from `vel.toml` and exposes each package through `lib.vel`. The [root facade](lib.vel) exports namespaces for the main libraries. Applications can also depend directly on the packages listed in the [root manifest](vel.toml), [gfx textures](gfx/textures/), [frame DAG](gfx/frame_dag/) and [shader graph](gfx/shader_graph/). The CRDT core, text, persistent tree, sync and storage packages share types. An in-memory editor can omit SQLite and its native link flags.
-
-The patch to the self-hosted compiler adds manifest resolution, scoped imports and replayable package plans. The unmodified 363 seed can bootstrap the compiler. Use the resulting compiler for package commands.
 
 ```sh
 vel run --target preview
@@ -55,12 +53,12 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
 
 fn main() -> i32 {
-  sys := SystemAllocator.new();
-  html := ui.loom.Html.make(AllocRef.from(&mut sys));
-  ui.components.paragraph(&mut html, "Hello from Vel");
-  if (!html.finish()) return 1;
-  io.println(html.markup());
-  return 0;
+  sys := SystemAllocator.new()
+  html := ui.loom.Html.make(AllocRef.from(&mut sys))
+  ui.components.paragraph(&mut html, "Hello from Vel")
+  if (!html.finish()) return 1
+  io.println(html.markup())
+  return 0
 }
 ```
 

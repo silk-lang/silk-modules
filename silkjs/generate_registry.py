@@ -103,7 +103,7 @@ lines = [
     'pub enum Family : u8 {',
     *['  ' + ', '.join(fam[i:i+6]) + ',' for i in range(0, len(fam), 6)],
     '}',
-    f'pub const COUNT: u32={len(fam)};',
+    f'pub const COUNT: u32={len(fam)}',
     'pub fn methods(family: Family,table: u32) -> str<\'static> {',
     '  match family {',
 ]
@@ -111,9 +111,9 @@ for f, family in enumerate(fam):
     lines.append(f'    .{family}=>{{')
     for (ff, table), values in tables.items():
         if f == ff:
-            lines.append(f'      if (table=={table}) return {literal(values)};')
+            lines.append(f'      if (table=={table}) return {literal(values)}')
     lines.append('    }')
-lines += ['  }', '  return "";', '}', '', '// Each nonzero little-endian slot is a one-based byte offset in RECORDS.',
+lines += ['  }', '  return ""', '}', '', '// Each nonzero little-endian slot is a one-based byte offset in RECORDS.',
           'pub fn offsets(family: Family) -> str<\'static> {', '  return match family {']
 records = bytearray()
 for f, family in enumerate(fam):
@@ -128,9 +128,8 @@ for f, family in enumerate(fam):
         records.extend(pack('<BBBBhB',atom,flags,kind,length,magic,len(key)))
         records.extend(key)
     lines.append(f'    .{family}=>{literal(offsets)},')
-lines += ['  };', '}', '', 'pub const RECORDS: str =']
+lines += ['  }', '}', '', 'pub const RECORDS: str =']
 lines.extend('  '+literal(records[i:i+32]) for i in range(0,len(records),32))
-lines[-1] += ';'
 generated = "\n".join(lines) + "\n"
 if args.check:
     if out.read_text() != generated:

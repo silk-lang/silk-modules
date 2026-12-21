@@ -43,5 +43,5 @@ with path.open("w") as out:
     for name, items in [("NAMES", names), ("COMMANDS", commands), ("TOOLS", raw)]:
         print(f"pub const {name}: [{len(items)}]str = " + "{", file=out)
         print(",\n".join("  " + quoted(item) for item in items), file=out)
-        print("};", file=out)
-    print("pub const INFO: str = " + quoted(info) + ";", file=out)
+        print("}", file=out)
+    print("pub const INFO: str = " + quoted(info), file=out)

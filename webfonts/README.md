@@ -14,23 +14,23 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { makeSystemAllocator }
 
 fn main() -> i32 {
-  sys := makeSystemAllocator();
-  a := AllocRef.from(&mut sys);
+  sys := makeSystemAllocator()
+  a := AllocRef.from(&mut sys)
   input := match fs.readFile(a, "webfonts/fixtures/noto.woff") {
-    .Ok(b) => b, .Err(_) => { return 1; },
-  };
+    .Ok(b) => b, .Err(_) => { return 1 },
+  }
   bytes := match webfonts.decode(a, input.asBytes()) {
-    .Ok(b) => b, .Err(_) => { return 2; },
-  };
+    .Ok(b) => b, .Err(_) => { return 2 },
+  }
   face := match fonts.parse(bytes.asStr(), 0) {
-    .Some(f) => f, .None => { return 3; },
-  };
-  glyphs: [32]fonts.Glyph = {};
+    .Some(f) => f, .None => { return 3 },
+  }
+  glyphs: [32]fonts.Glyph = {}
   result := match fonts.shape(&face, "Hello Wörld!", glyphs[..]) {
-    .Ok(r) => r, .Err(_) => { return 4; },
-  };
-  if (result.len != 12 || result.advance != 5756) return 5;
-  return 0;
+    .Ok(r) => r, .Err(_) => { return 4 },
+  }
+  if (result.len != 12 || result.advance != 5756) return 5
+  return 0
 }
 ```
 
@@ -52,11 +52,11 @@ import webfonts
 import std.text { eq }
 
 fn main() -> i32 {
-  sheet := webfonts.parseStylesheet("@font-face { font-family: Demo; src: local(Demo), url(demo.woff) format(woff); unicode-range: U+4??; }");
-  face := match sheet.next() { .Some(r) => r, .None => { return 1; }, };
-  url := match face.url() { .Some(s) => s, .None => { return 2; }, };
-  if (!eq(url, "demo.woff") || !face.covers(0x410)) return 3;
-  return 0;
+  sheet := webfonts.parseStylesheet("@font-face { font-family: Demo; src: local(Demo), url(demo.woff) format(woff); unicode-range: U+4??; }")
+  face := match sheet.next() { .Some(r) => r, .None => { return 1 }, }
+  url := match face.url() { .Some(s) => s, .None => { return 2 }, }
+  if (!eq(url, "demo.woff") || !face.covers(0x410)) return 3
+  return 0
 }
 ```
 
@@ -83,11 +83,11 @@ import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 
 fn inter(a: AllocRef) -> Result<ByteBuf, fetch.FetchError> {
-  client := try tls.fromEnvironment(a);
-  sheet := try fetch.stylesheet(a, &mut client, "https://fonts.googleapis.com/css2?family=Inter");
-  rules := sheet.rules();
-  rule := match rules.next() { .Some(r) => r, .None => { return .Err(.Font(.UnsupportedFormat)); } };
-  return fetch.face(a, &mut client, &rule, sheet.finalUrl.asStr());
+  client := try tls.fromEnvironment(a)
+  sheet := try fetch.stylesheet(a, &mut client, "https://fonts.googleapis.com/css2?family=Inter")
+  rules := sheet.rules()
+  rule := match rules.next() { .Some(r) => r, .None => { return .Err(.Font(.UnsupportedFormat)) } }
+  return fetch.face(a, &mut client, &rule, sheet.finalUrl.asStr())
 }
 ```
 

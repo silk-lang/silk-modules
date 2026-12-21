@@ -8,9 +8,9 @@ platform codecs or dynamic allocations are needed.
 import web_encoding as enc
 
 fn main() -> i32 {
-  buffer: [128]u8 = {};
-  result := enc.decodeStylesheet("\x82\xa0", enc.label("sjis"), .None, buffer);
-  return match result { .Ok(sheet) => sheet.bytes.len == 3 ? 0 : 1, _ => 2 };
+  buffer: [128]u8 = {}
+  result := enc.decodeStylesheet("\x82\xa0", enc.label("sjis"), .None, buffer)
+  return match result { .Ok(sheet) => sheet.bytes.len == 3 ? 0 : 1, _ => 2 }
 }
 ```
 

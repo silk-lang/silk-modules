@@ -24,15 +24,15 @@ import std.fs
 import std.mem.allocator { AllocRef }
 
 fn writeSheet(a: AllocRef) -> bool {
-  out := ByteBuf.new(a);
-  classes: str = "flex flex-col gap-3 md:flex-row px-4 text-slate-900 dark:text-white";
+  out := ByteBuf.new(a)
+  classes: str = "flex flex-col gap-3 md:flex-row px-4 text-slate-900 dark:text-white"
   match writeCSS(&mut out, classes) {
     .Ok(_) => {},
-    .Err(_) => { return false; },
-  };
+    .Err(_) => { return false },
+  }
   return match fs.writeFileAtomic(a, "app.css", out.asBytes()) {
     .Ok(_) => true, .Err(_) => false,
-  };
+  }
 }
 ```
 
@@ -50,11 +50,11 @@ Use `import tailwind { Tailwind }` in a Vel task. Install `tailwindcss` and `@ta
 ```
 
 ```vel
-processor := Tailwind.make("input.css", "app.css").within("web");
+processor := Tailwind.make("input.css", "app.css").within("web")
 match processor.build(ctx.alloc) {
   .Ok(_) => {},
-  .Err(_) => { return 1; },
-};
+  .Err(_) => { return 1 },
+}
 ```
 
 The runner prefers the project's `node_modules/.bin/tailwindcss` with `--input`, `--output` and `--minify`. It passes arguments directly. Input and output paths resolve within the project directory.

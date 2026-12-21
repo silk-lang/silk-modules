@@ -50,11 +50,11 @@ def convert(source: str) -> str:
             continue
         m = re.match(r'pub const (\w+): (\w+) = (\d+)$', line)
         if m:
-            out.append('pub const %s: %s = %s;' % (m[1], TYPES[m[2]], m[3]))
+            out.append('pub const %s: %s = %s' % (m[1], TYPES[m[2]], m[3]))
             continue
         m = re.match(r'pub const (\w+): \[(\w+); (\d+)\] = \[(.*)\]$', line)
         if m:
-            out.append('pub const %s: [%s]%s = { %s };' % (m[1], m[3], TYPES[m[2]], m[4]))
+            out.append('pub const %s: [%s]%s = { %s }' % (m[1], m[3], TYPES[m[2]], m[4]))
             continue
         m = re.match(r"pub fn (\w+)\(\) -> &'static \[u8\] \{$", line)
         if m:
@@ -67,7 +67,7 @@ def convert(source: str) -> str:
             data = unescape(b[1])
             parts = list(chunks(data)) or ['']
             out.append("pub fn %s() -> str<'static> {" % m[1])
-            out.append('  return ' + '\n    '.join('"%s"' % p for p in parts) + ';')
+            out.append('  return ' + '\n    '.join('"%s"' % p for p in parts))
             out.append('}')
             continue
         raise ValueError('unexpected line %d: %s' % (i, line[:80]))

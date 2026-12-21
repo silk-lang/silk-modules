@@ -13,23 +13,23 @@ import std.mem.layout { AllocError }
 import std.mem.system { SystemAllocator }
 
 fn edit(a: AllocRef) -> Result<bool, AllocError> {
-  x := Text.make(a, 7);
-  y := Text.make(a, 7);
+  x := Text.make(a, 7)
+  y := Text.make(a, 7)
   packet := match try x.insert(DeltaId.make(1, 42), 0, "hello") {
-    .Some(b) => b, .None => { return .Ok(false); },
-  };
-  if ((try y.apply(packet.asStr())) != Apply.Added) return .Ok(false);
+    .Some(b) => b, .None => { return .Ok(false) },
+  }
+  if ((try y.apply(packet.asStr())) != Apply.Added) return .Ok(false)
   cut := match try y.delete(1, 3) {
-    .Some(b) => b, .None => { return .Ok(false); },
-  };
-  try x.apply(cut.asStr());
-  visible := try x.read();
-  return .Ok(visible.eqStr("ho"));
+    .Some(b) => b, .None => { return .Ok(false) },
+  }
+  try x.apply(cut.asStr())
+  visible := try x.read()
+  return .Ok(visible.eqStr("ho"))
 }
 
 fn main() -> i32 {
-  sys := SystemAllocator.new();
-  return match edit(AllocRef.from(&mut sys)) { .Ok(b) => b ? 0 : 1, .Err(_) => 2 };
+  sys := SystemAllocator.new()
+  return match edit(AllocRef.from(&mut sys)) { .Ok(b) => b ? 0 : 1, .Err(_) => 2 }
 }
 ```
 

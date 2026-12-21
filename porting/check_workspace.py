@@ -30,11 +30,11 @@ with tempfile.TemporaryDirectory() as work:
     (root / "tasks.vel").write_text("""import std.build
 import workspace { ciPlan, formatWorkspace }
 fn configure(b: &mut build.Build) -> i32 {
-  _ := b.task("ci-plan","ci",ciPlan);
-  _ := b.task("format","format",formatWorkspace);
-  return 0;
+  _ := b.task("ci-plan","ci",ciPlan)
+  _ := b.task("format","format",formatWorkspace)
+  return 0
 }
-fn main(argc: i32, argv: **u8) -> i32 { return build.runMain(argc, argv, configure); }
+fn main(argc: i32, argv: **u8) -> i32 { return build.runMain(argc, argv, configure) }
 """)
     for pkg, dep in [("css", None), ("graphics", "css"), ("silkjs_runtime", "graphics"),
                      ("loom", None), ("docs", None)]:
@@ -43,11 +43,11 @@ fn main(argc: i32, argv: **u8) -> i32 { return build.runMain(argc, argv, configu
         (path / "vel.toml").write_text(f'[package]\nname = "{pkg}"\nsource = "."\n'
              + (f'[dependencies]\nother = {{ path = "../{dep}" }}\n' if dep else ""))
     sample = root / "css/sample file.vel"
-    sample.write_text("fn a()->i32{return 0;}\n")
+    sample.write_text("fn a()->i32{return 0}\n")
     commit()
     assert len(selection()) == 9
     assert selection("--base", "HEAD") == set()
-    sample.write_text("fn a()->i32{return 1;}\n")
+    sample.write_text("fn a()->i32{return 1}\n")
     commit()
     base = ("--base", "HEAD^")
     assert selection(*base) == {"core", "macos", "gpu", "browser", "silkjs"}
@@ -57,7 +57,7 @@ fn main(argc: i32, argv: **u8) -> i32 { return build.runMain(argc, argv, configu
     for pkg in ("css_numeric", "web_encoding", "css_lexer", "css_geometry", "css_scan", "css_syntax", "css_properties", "layout_style"):
         path = root / pkg
         path.mkdir()
-        (path / "mod.vel").write_text("pub const N: usize = 1;\n")
+        (path / "mod.vel").write_text("pub const N: usize = 1\n")
         commit()
         assert selection(*base) == {"core", "macos"}
     output = root / "outputs"
@@ -67,5 +67,5 @@ fn main(argc: i32, argv: **u8) -> i32 { return build.runMain(argc, argv, configu
     invoke(vel, "task", "format", "--check", expected=1)
     invoke(vel, "task", "format")
     invoke(vel, "task", "format", "--check")
-    assert "return 1;" in (root / "docs/example.vel").read_text()
+    assert "return 1" in (root / "docs/example.vel").read_text()
 print("CI job selection, reverse dependencies, rename, output and format checks passed")

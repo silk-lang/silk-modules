@@ -16,11 +16,11 @@ From the repository root, run `vel task render svg` to turn [illustration.svg](i
 import svg
 
 fn main() -> i32 {
-  pixels: [4096]u32 = {};
-  doc: str = "<svg viewBox='0 0 16 16'><circle cx='8' cy='8' r='7' fill='#236bc8'/></svg>";
-  if (!svg.render(doc, 64, 64, pixels[..])) return 1;
-  if (pixels[32*64+32] != 0x236bc8ff) return 2;
-  return 0;
+  pixels: [4096]u32 = {}
+  doc: str = "<svg viewBox='0 0 16 16'><circle cx='8' cy='8' r='7' fill='#236bc8'/></svg>"
+  if (!svg.render(doc, 64, 64, pixels[..])) return 1
+  if (pixels[32*64+32] != 0x236bc8ff) return 2
+  return 0
 }
 ```
 
@@ -89,11 +89,11 @@ import std.mem.allocator { AllocRef }
 
 fn label(a: AllocRef, bytes: str, pixels: &mut [u32]) -> bool {
   font := match fonts.parse(bytes, 0) {
-    .Some(f) => f, .None => { return false; },
-  };
-  faces: [1]fonts.Font = { font };
-  source: str = "<svg><text x='64' y='32' font-size='24' text-anchor='middle'>AVA</text></svg>";
-  return svg.renderWithFonts(a, source, 128, 48, pixels, faces[..]);
+    .Some(f) => f, .None => { return false },
+  }
+  faces: [1]fonts.Font = { font }
+  source: str = "<svg><text x='64' y='32' font-size='24' text-anchor='middle'>AVA</text></svg>"
+  return svg.renderWithFonts(a, source, 128, 48, pixels, faces[..])
 }
 ```
 

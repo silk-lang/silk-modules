@@ -14,14 +14,14 @@ import codec.icc
 import graphics.png
 
 fn main() -> i32 {
-  src: [2]u32 = { 0xff0000ffU, 0x40201080U };
-  data: [90]u8 = {};
-  dst: [2]u32 = {};
-  scratch: [9]u8 = {};
-  if (!png.encodePixels(2, 1, src, data)) return 1;
-  if (!icc.decodeSrgb(data, dst, scratch)) return 2;
-  if (dst[0] != src[0] || dst[1] != src[1]) return 3;
-  return 0;
+  src: [2]u32 = { 0xff0000ffU, 0x40201080U }
+  data: [90]u8 = {}
+  dst: [2]u32 = {}
+  scratch: [9]u8 = {}
+  if (!png.encodePixels(2, 1, src, data)) return 1
+  if (!icc.decodeSrgb(data, dst, scratch)) return 2
+  if (dst[0] != src[0] || dst[1] != src[1]) return 3
+  return 0
 }
 ```
 
@@ -38,10 +38,10 @@ import codec.jpeg_decode
 
 fn display(data: &[u8], pixels: &mut [u32], scratch: &mut [i32],
            profile: &mut [u8], frame: &mut [u32]) -> bool {
-  h := match jpeg.inspect(data) { .Some(v) => v, .None => { return false; }, };
-  words := match jpeg_decode.scratchWords(data) { .Some(v) => v, .None => { return false; }, };
-  if (pixels.len != h.width * h.height || scratch.len < words) return false;
-  return icc.decodeJpegSrgb(data, pixels, scratch, profile, frame);
+  h := match jpeg.inspect(data) { .Some(v) => v, .None => { return false }, }
+  words := match jpeg_decode.scratchWords(data) { .Some(v) => v, .None => { return false }, }
+  if (pixels.len != h.width * h.height || scratch.len < words) return false
+  return icc.decodeJpegSrgb(data, pixels, scratch, profile, frame)
 }
 ```
 

@@ -777,6 +777,12 @@ class TextEncoder{
   const written=native('b:write',target,String(source),0,target.length,'utf8');
   return {read:native('b:decode',target,'utf8',0,written).length,written}
  }
+ [Symbol.for('nodejs.util.inspect.custom')](depth,opts,inspect){
+  if(typeof depth==='number'&&depth<0)return this;
+  const obj={__proto__:{constructor:this.constructor||TextEncoder}};
+  obj.encoding=this.encoding;
+  return inspect(obj,opts)
+ }
 }
 class TextDecoder{
  constructor(enc='utf-8',options={}){
@@ -808,6 +814,13 @@ class TextDecoder{
   const s=native('b:decode',view,this.encoding),bom=!this.seen&&!this.ignoreBOM&&s.charCodeAt(0)===65279;
   this.seen=!!opts.stream&&(this.seen||s.length>0);
   return bom?s.slice(1):s
+ }
+ [Symbol.for('nodejs.util.inspect.custom')](depth,opts,inspect){
+  if(typeof depth==='number'&&depth<0)return this;
+  const constructor=this.constructor||TextDecoder;
+  const obj={__proto__:{constructor}};
+  obj.encoding=this.encoding;obj.fatal=this.fatal;obj.ignoreBOM=this.ignoreBOM;
+  return constructor.name+' '+inspect(obj)
  }
 }
 Object.defineProperty(globalThis,'ArrayBuffer',{value:ArrayBuffer,writable:true,configurable:true});

@@ -24,14 +24,14 @@ The [length benchmark](path_metric_bench.vel) verifies each batch against a know
 import graphics as g { Region }
 
 fn main() -> i32 {
-  pixels: [256]u32 = {};
-  scratch: [16]u32 = {};
-  box: Region = { 3, 3, 13, 13 };
-  if (!g.flood(16, pixels, box, 0x2878ffffU, 255)) return 1;
-  if (!g.gaussianBlur(16, pixels, scratch, 1.0, 1.0)) return 2;
-  png: [1121]u8 = {};
-  if (!g.encodePixels(16, 16, pixels, png)) return 3;
-  return 0;
+  pixels: [256]u32 = {}
+  scratch: [16]u32 = {}
+  box: Region = { 3, 3, 13, 13 }
+  if (!g.flood(16, pixels, box, 0x2878ffffU, 255)) return 1
+  if (!g.gaussianBlur(16, pixels, scratch, 1.0, 1.0)) return 2
+  png: [1121]u8 = {}
+  if (!g.encodePixels(16, 16, pixels, png)) return 3
+  return 0
 }
 ```
 

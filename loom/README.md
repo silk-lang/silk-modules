@@ -29,25 +29,25 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
 
 fn view(h: &mut Html, name: str) {
-  h.open("main");
-  h.className("loom-container");
-  h.heading(1, "title", name);
-  ui.card(h);
-  ui.paragraph(h, "Build once and serve the HTML.");
-  h.link("#title", "Back to top");
-  h.close();
-  h.close();
+  h.open("main")
+  h.className("loom-container")
+  h.heading(1, "title", name)
+  ui.card(h)
+  ui.paragraph(h, "Build once and serve the HTML.")
+  h.link("#title", "Back to top")
+  h.close()
+  h.close()
 }
 
 fn main() -> i32 {
-  system := SystemAllocator.new();
-  h := Html.make(AllocRef.from(&mut system));
-  h.useTheme();
-  h.beginPage("First page", "A static Loom page", "");
-  view(&mut h, "Vel & Loom");
-  if (!h.finish()) return 1;
-  io.println(h.markup());
-  return 0;
+  system := SystemAllocator.new()
+  h := Html.make(AllocRef.from(&mut system))
+  h.useTheme()
+  h.beginPage("First page", "A static Loom page", "")
+  view(&mut h, "Vel & Loom")
+  if (!h.finish()) return 1
+  io.println(h.markup())
+  return 0
 }
 ```
 
@@ -115,7 +115,7 @@ LOOM_X11_TEST=1 vel run --target loom-host-tests --backend=direct
 fn view(m: &Counter, h: &View<Msg>) -> Node<Msg> {
   return h.column().padding(8).gap(4)
     .child(h.number(@cast<i64>(m.count)))
-    .child(h.button("Add").width(80).hover("background-color:#eef").disabled(m.count >= 10).onClick(Msg.Add));
+    .child(h.button("Add").width(80).hover("background-color:#eef").disabled(m.count >= 10).onClick(Msg.Add))
 }
 ```
 
@@ -256,12 +256,12 @@ Use `Services<Row>` for cloneable singleton handles such as clocks, pools and sh
 ```vel
 owned struct Handles { pub clock: Option<HostClock> }
 
-row: Handles = { Option<HostClock>.None };
-root := Services<Handles>.make(row);
-root.provideService(HostClock.system());
-layers: [1]&Services<Handles> = { &root };
-scope := ServiceScope<Handles>.over(layers);
-clock := scope.get<HostClock>();
+row: Handles = { Option<HostClock>.None }
+root := Services<Handles>.make(row)
+root.provideService(HostClock.system())
+layers: [1]&Services<Handles> = { &root }
+scope := ServiceScope<Handles>.over(layers)
+clock := scope.get<HostClock>()
 ```
 
 Pass borrowed provider tables nearest first. An empty field falls back to the next ancestor. Use `tryGet<T>()` for an optional capability. A missing required `get<T>()` traps with the type name. `provideService` returns false if the row has no matching field. Vel resolves field selection at compile time. Hosts can resolve the required handles before mounting a child.
@@ -563,13 +563,13 @@ Use [`Registry<Parent>`](registry.vel) for a single sibling order containing dif
 Bind each component once and retain its registration in the parent. For example, a parent with two counters and a label can build a batch like this. The mappers return the same parent message type.
 
 ```vel
-items := Registry<Action>.make(a);
-counters := try items.bind(counterComponent);
-labels := try items.bind(labelComponent);
-try items.child(counters, .Some(1), firstProps, onCount);
-try items.child(labels, .None, labelProps, onLabel);
-try items.child(counters, .Some(2), secondProps, onCount);
-try items.reconcile();
+items := Registry<Action>.make(a)
+counters := try items.bind(counterComponent)
+labels := try items.bind(labelComponent)
+try items.child(counters, .Some(1), firstProps, onCount)
+try items.child(labels, .None, labelProps, onLabel)
+try items.child(counters, .Some(2), secondProps, onCount)
+try items.reconcile()
 ```
 
 Pass `.Some(key)` for a keyed child or `.None` for unkeyed ordinal matching. Each successful `reconcile()` starts an empty pending batch. Call `begin()` to discard an unfinished batch or restart after a failed initialization. Previous models and mappers remain available on failure. Props, messages and outputs may own buffers. Keep any borrowed resources in props or models valid throughout their mounted lifetime.
@@ -583,7 +583,7 @@ Use `registry.listen(registration, on, lift)` to attach a typed event callback t
 After reconciliation, use `try registry.own(handle, node)` for each physical event node in the child's subtree. This returns false for a stale handle or the missing-node sentinel. Release a removed node with `releaseNode(node)` or rebuild the mapping with `clearOwners()` when host IDs change. In the parent's event callback, forward each step before handling its own nodes.
 
 ```vel
-if let .Some(reply) = root.children.route(ev, step, capture) { return reply; }
+if let .Some(reply) = root.children.route(ev, step, capture) { return reply }
 ```
 
 Nested components repeat this step in their own registry. The host's physical path determines capture, target and bubble order, including overlays. All handlers see the same model snapshot. Stopping propagation or preventing the default works even without a message. The [tests](propagation_tests.vel) reproduce the upstream three-level event order and check that 200 warmed clicks allocate nothing.
@@ -600,12 +600,12 @@ Register `registry.subscribe(registration, collect, handle, lift)` once. The chi
 
 ```vel
 fn subscriptions(root: &Root, subs: &mut Subscriptions) {
-  root.children.subscriptions(subs);
+  root.children.subscriptions(subs)
 }
 
 fn handle(root: &Root, token: u64, ev: &Event) -> Option<Action> {
-  if (ev.route.len != 0) return root.children.deliver(token, ev);
-  return .None;
+  if (ev.route.len != 0) return root.children.deliver(token, ev)
+  return .None
 }
 ```
 

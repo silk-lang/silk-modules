@@ -26,19 +26,20 @@ import std.mem.allocator { AllocRef }
 fn inspect(a: AllocRef, source: str) -> bool {
   p := match js.parse(a, source, LexicalContext.moduleSource()) {
     .Ok(v) => v,
-    .Err(e) => { io.eprintln(e.message()); return false; },
-  };
-  tree := p.tree();
-  root := tree[tree.len - 1];
-  id := root.firstChild;
+    .Err(e) => { io.eprintln(e.message())
+      return false },
+  }
+  tree := p.tree()
+  root := tree[tree.len - 1]
+  id := root.firstChild
   while (id != js.NO_NODE) {
-    io.println(p.span(id));
-    id = tree[id].nextSibling;
+    io.println(p.span(id))
+    id = tree[id].nextSibling
   }
   info := match ScopeInfo.build(a, tree) {
-    .Ok(v) => v, .Err(_) => { return false; },
-  };
-  return info.sites().len == tree.len;
+    .Ok(v) => v, .Err(_) => { return false },
+  }
+  return info.sites().len == tree.len
 }
 ```
 

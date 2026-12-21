@@ -20,5 +20,5 @@ with (root / "scripts.vel").open("w") as out:
             data = "(" + data.replace("export function " + factories[symbol], "function " + factories[symbol], 1) + ")"
         print(f"pub fn {symbol}() -> str<'static> {{", file=out)
         print("  return " + "\n    ".join(json.dumps(line, ensure_ascii=False)
-                                       for line in data.splitlines(keepends=True)) + ";", file=out)
+                                       for line in data.splitlines(keepends=True)), file=out)
         print("}", file=out)

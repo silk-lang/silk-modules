@@ -9,5 +9,5 @@ for index, sample in enumerate(manifest["samples"]):
     assert sample["index"] == index
     path = here.parent / "shaders" / (sample["name"] + ".wgsl")
     source.append("  " + json.dumps(path.read_text()) + ",")
-source.append("};")
+source.append("}")
 (here / "shaders.vel").write_text("\n".join(source) + "\n")
