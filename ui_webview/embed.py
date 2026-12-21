@@ -8,5 +8,5 @@ with (root / "script.vel").open("w") as out:
     print("// Generated from agent/agent.js with python3 embed.py", file=out)
     print("pub fn agentScript() -> str<'static> {", file=out)
     print("  return " + "\n    ".join(json.dumps(line, ensure_ascii=False)
-                                   for line in js.splitlines(keepends=True)) + ";", file=out)
+                                   for line in js.splitlines(keepends=True)), file=out)
     print("}", file=out)

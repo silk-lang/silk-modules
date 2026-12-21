@@ -29,23 +29,23 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 
 | Silk | Vel |
 | --- | --- |
-| `let x = e` / `let mut x = e` | `x := e;` |
-| `let x: T = e` | `x: T = e;` |
-| statements end at a newline | every statement ends with `;` |
+| `let x = e` / `let mut x = e` | `x := e` |
+| `let x: T = e` | `x: T = e` |
+| statements end at a newline | end a complete statement at a newline, before `}` or at EOF. Keep both separators in classic `for` headers |
 | `if c { }` / `while c { }` | `if (c) { }` / `while (c) { }` |
 | `if c { a } else { b }` as a value | `(c) ? a : b` |
 | `T { a: x, b: y }` | `T { .a = x, .b = y }` |
 | `[f32; 8]` (type) | `[8]f32` |
 | `[0.0; 8]` (value) | `{0.0f, 0.0f, ...}` written out |
-| `[a, b]` (array value) | `{a, b}`, with a typed binding: `v: [2]f32 = {a, b};` |
+| `[a, b]` (array value) | `{a, b}`, with a typed binding: `v: [2]f32 = {a, b}` |
 | `&array` lent as a slice | `array[..]` |
 | `&[a, b]` slice of temporaries | a typed local array, then `values[..]` |
-| `&[]` empty slice | `empty: &[T] = { .ptr = nullptr, .len = 0 };` |
+| `&[]` empty slice | `empty: &[T] = { .ptr = nullptr, .len = 0 }` |
 | `&[a, b]` as an argument | `[2]T{a, b}[..]` (a typed array temporary, sliced); `[0]T{}[..]` is empty |
-| `Pointer.borrow<T>(p)` | `unsafe { &*@cast<*const T>(p) }`; a slice from a raw pointer: `s: &mut [T] = { .ptr = p, .len = n };` |
-| `tuple Shaped(Rect, usize)` | `struct Shaped { _0: Rect, _1: usize };`, `x.0` is `x._0` (engine_tests) |
+| `Pointer.borrow<T>(p)` | `unsafe { &*@cast<*const T>(p) }`; a slice from a raw pointer: `s: &mut [T] = { .ptr = p, .len = n }` |
+| `tuple Shaped(Rect, usize)` | `struct Shaped { _0: Rect, _1: usize }`, `x.0` is `x._0` (engine_tests) |
 | `"\u{5d0}"` | `"\u05d0"`, `"\U0001f600"` past U+FFFF (the translator); both are UTF-8 |
-| `type Size = Size2<f32>` | `type Size = Size2<f32>;` |
+| `type Size = Size2<f32>` | `type Size = Size2<f32>` |
 | `enum(u8) Kind { .. }` | `enum Kind : u8 { .. }` |
 | `enum Kind { A, B }` whose size shows (a struct size a test asserts) | `enum Kind : u8 { .. }`: Silk lays out a field-less enum in one byte, Vel in four |
 | `union U { A { x: T }, B }` | `enum U { A { x: T }, B }` |
@@ -59,11 +59,11 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `u64.shiftRight(a, n)` | `(a >> n)` |
 | `f32.max(a, b)`, `f32.floor(x)` | `f32Max(a, b)`, `f32Floor(x)` from `num.vel` |
 | `usize.MAX`, `f32.INFINITY` | `USIZE_MAX`, `f32Infinity()` from `num.vel` |
-| `drop x` | `_ := x;` |
-| `x.* = v` | `*x = v;` |
+| `drop x` | `_ := x` |
+| `x.* = v` | `*x = v` |
 | `@inlineAlways` / `@inlineNever` | `[[gnu::always_inline]]` / `[[gnu::noinline]]` |
 | `@optimizeSize` | a comment; Vel has no equivalent (`[[gnu::minsize]]` parses and is ignored) |
-| `@inline` (a hint) | `inline fn` (`pub inline fn`); a prototype stays a plain `fn f(..);` |
+| `@inline` (a hint) | `inline fn` (`pub inline fn`); a prototype stays a plain `fn f(..)` |
 | `string<'static>` | `str<'static>` |
 | `Intrinsic.replace(place, v)` | `replace(&mut place, v)` from `std.mem.ops` |
 | `Slice.view(s, offset, n)` | `sliceView(s, offset, n)` from `support.vel` (traps like Silk) |
@@ -73,7 +73,7 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `Kind.value(x)` (enum discriminant) | `@cast<u32>(x)`, at the width the caller converts to |
 | `Reflect.enumFromValue<E, u8>(v)` | trap unless `@cast<usize>(v) < Type.variantCount<E>()`, then `@cast<E>(v)` |
 | `@cold` | `[[gnu::cold]]` (the translator writes it) |
-| `Pointer.borrowMany(value, Pointer.fromRef(value), 1)` | `items: &[T] = { .ptr = @cast<*const T>(value), .len = 1 };` |
+| `Pointer.borrowMany(value, Pointer.fromRef(value), 1)` | `items: &[T] = { .ptr = @cast<*const T>(value), .len = 1 }` |
 | `*mut T` (type) | `*T`; Vel spells only `*T` and `*const T` (the translator rewrites it). In a generic body `*mut` fails only at instantiation, as parse errors at the caller |
 | `Pointer.fromRef(x)`, `Pointer.fromMutRef<T>(&mut x)` | `@cast<*const T>(x)`, `@cast<*T>(&mut x)` |
 | `Intrinsic.pointerReinterpret<*const A, *const u8>(p)` | `@cast<*const u8>(p)` |
@@ -97,10 +97,10 @@ struct: `OutOfMemory`, `Text(TextError)`, `Fragmentation(FragmentationError)`, `
 - The structs live in `errors.vel`. A module that declared one upstream re-exports it:
   `pub import errors { TextError }`.
 - `fail FragmentationError { frame: 0, message: "..." }` becomes
-  `return .Err(LayoutError.Fragmentation(FragmentationError { .frame = 0, .message = "..." }));`.
+  `return .Err(LayoutError.Fragmentation(FragmentationError { .frame = 0, .message = "..." }))`.
 - A std `AllocError` result converts with `oom()` from `errors.vel`.
 - `Effect.catch<E>` of one error becomes a `match` that handles that variant and returns every
-  other one with `return .Err(failure);`. The translator writes this for the common test form.
+  other one with `return .Err(failure)`. The translator writes this for the common test form.
 - To add an error struct: add the struct, a variant and a `Debug` arm to `errors.vel`.
 
 ## 4. Allocator scheme
@@ -110,10 +110,10 @@ Silk passes the allocator as a hidden effect. Vel passes it as an explicit `allo
 - `effect fn f(a: A) -> T ! E ? &mut Allocator` becomes
   `fn f(alloc: AllocRef, a: A) -> Result<T, LayoutError>`.
 - For a method, `alloc` comes right after the receiver: `fn add(self: &mut Self, alloc: AllocRef, ..)`.
-- `run g(x)` becomes `try g(alloc, x)`. `drop run g(x)` becomes `_ := try g(alloc, x);`.
+- `run g(x)` becomes `try g(alloc, x)`. `drop run g(x)` becomes `_ := try g(alloc, x)`.
   In a chain the effect call is the last one: `run t.changes().log(x)` becomes
   `try t.changes().log(alloc, x)`.
-- A function that returned `()` returns `Result<Unit, LayoutError>` and ends with `return .Ok({});`.
+- A function that returned `()` returns `Result<Unit, LayoutError>` and ends with `return .Ok({})`.
 - An effect function that does not allocate but can fail keeps no `alloc` and returns `Result`.
 - `List<T>` (`list.vel`) is a port of the Silk list. Growing methods take `alloc`
   (`append`, `reserve`, `reserveExact`, `appendSlice`, `insert`, ...). The list remembers the
@@ -122,7 +122,7 @@ Silk passes the allocator as a hidden effect. Vel passes it as an explicit `allo
 - `RawBuffer<T>` (`raw_buffer.vel`) replaces the Silk intrinsic raw buffer. It frees its storage on drop.
 - Assigning a new value to an owned field drops the old one, as in Silk.
 - A test makes its own allocator:
-  `allocator := makeSystemAllocator(); alloc := AllocRef.from(&mut allocator);`.
+  `allocator := makeSystemAllocator()` followed by `alloc := AllocRef.from(&mut allocator)`.
   `Effect.provideMut<Allocator>(&mut x)` pipes disappear.
 
 The scheme is tested in `scheme_tests.vel`: a generic bounded by two interfaces, a struct that
@@ -162,13 +162,13 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
   `BoxTree<S>` instead of `BoxTree<'_, S>` (the translator does both).
 - Named lifetimes keep their Silk form: `struct Pass<'pass, 'source>`.
 - `f(self, self.x)` is a two-phase borrow, which Vel rejects (V0071). Read the value first:
-  `x := self.x; f(self, x);`. The same holds for `self.list.grow(alloc, self.next())`.
+  `x := self.x` followed by `f(self, x)`. The same holds for `self.list.grow(alloc, self.next())`.
 - A reference parameter is lent again as itself. Silk `g(&input)` with `input: &Input` becomes
   `g(input)`. Silk `&mut out` with `out: &mut T` becomes `out`.
 - `match &self.opt` binds a reference in Vel. For an `Option<&T>` field, match by value:
   `match self.rects { .Some(value) => value[i], .None => .. }`.
 - `r := s.arrayField` through a shared reference gives a const local. Write the type:
-  `r: [8]f32 = s.arrayField;` (compiler-bugs/inferred_local_keeps_const).
+  `r: [8]f32 = s.arrayField` (compiler-bugs/inferred_local_keeps_const).
 - Silk `drop pass` ends the borrows a `LayoutPass` holds of `output`. In Vel put the pass in a
   block `{ .. }`; what is used after it is declared before the block and assigned inside. A
   relayout loop that returns after `drop pass` breaks out of the loop to the block's end instead
@@ -186,8 +186,8 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 - `Option<T>.Some { value: x }` is `.Some(x)`; `Option<T>.None` is `.None`.
 - `Result` constructors are `.Ok(x)` and `.Err(e)`. The unit value is `{}`: `.Ok({})`.
 - Match arms end with `,`: `.Some(v) => v, .None => 0,`.
-- A block arm yields its last expression when that expression has no `;`.
-- Silk `return Intrinsic.trap(msg)` (a `never` value) becomes `trap(msg); unsafe { @unreachable(); }`;
+- A block arm yields its final expression. Use `_ := expr` to discard the value of a final call.
+- Silk `return Intrinsic.trap(msg)` (a `never` value) becomes `trap(msg)` followed on the next line by `unsafe { @unreachable() }`;
   the translator writes it. An arm `None => Intrinsic.trap(..)` that yields a reference becomes a
   statement `match` with `return` in the other arm, then the trap (`ContributionMemos.ensure`).
 - `if let .Some(v) = e { .. }` with no `else` becomes `match e { .Some(v) => { .. }, _ => {}, }`
@@ -198,12 +198,12 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 - `match &x` and `match &x.cursor` on an enum with struct-like variants bind references.
   Match by value: `match state.cursor { .Grid { row, .. } => .. }` (FlowCursor).
 - `Effect.result(f(..))` is the call itself: `f(..)` returns the `Result`. No `try`.
-- `return v;` of a plain value in a function that returns `Result` or `Option` compiles and the
+- `return v` of a plain value in a function that returns `Result` or `Option` compiles and the
   caller gets a garbage `.Err` or `.None` (`return_plain_value_into_result`). Write
-  `return .Ok(v);`. `tools/retscan.py` lists the plain returns of such functions; a call or an
+  `return .Ok(v)`. `tools/retscan.py` lists the plain returns of such functions; a call or an
   `Option` local is fine.
 - A `&mut` local cannot be pointed elsewhere (V0084): `let mut seen = &mut s.a; if c { seen = &mut s.b }`
-  becomes `seen := c ? &mut s.b : &mut s.a;`.
+  becomes `seen := c ? &mut s.b : &mut s.a`.
 - `unsafe { @unreachable() }` cannot be an arm value (V0022). Return from the arm, or put the
   `match` in statement form and call `trap` after it.
 - There is no `()` type; use `Unit`.
@@ -301,15 +301,15 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 ## 11. Tests
 
 - A Silk `test effect fn name()` becomes `fn name() -> Result<Unit, LayoutError>` that ends with
-  `return .Ok({});`.
-- `run Testing.expect(c, "msg")` becomes `try expect(c, "msg");`.
+  `return .Ok({})`.
+- `run Testing.expect(c, "msg")` becomes `try expect(c, "msg")`.
 - Each test file ends with `pub fn run<File>(runner: &mut Runner)` that calls
-  `runner.check("name", name());` for every test. The translator writes it.
+  `runner.check("name", name())` for every test. The translator writes it.
 - Add the runner to `tests.vel`.
 - Translate a test file with `--module-root css_layout` so that names moved to `_base` modules
   import from there. Its package's effect functions that take no allocator are found in the
   upstream directory, so `run tree.remove(c)` gets no `alloc`.
-- An untyped array binding needs its type: `pages: [2]Rect = { .. };`
+- An untyped array binding needs its type: `pages: [2]Rect = { .. }`
   (`tools/array_bindings.py` guesses it from the first element), and its length is `pages[..].len`.
 - A test that needs a module that is not ported yet is left out, and listed in the commit
   message. Do not stub it.
@@ -350,7 +350,7 @@ From the repository root (`css_layout/mod.vel` is the package surface, `import c
   `array_bindings.py`, `fix_precedence.py`, `retscan.py`, `deref.py <m>.vel fn:a,b` (`&mut a`
   to `a` for reference locals of one function).
 - After `match move x { .Some(value) => value, .. }` the translator can write the arm as
-  `{ value; }`; write `.Some(value) => value,` (positioned `absoluteBatched`).
+  `{ value }`; write `.Some(value) => value,` (positioned `absoluteBatched`).
 
 ## 14. Compiler surprises
 
@@ -362,13 +362,13 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   fields do not (`inferred_local_keeps_const`).
 - Bitwise operators bind looser than `==` with no warning: `f & 1 != 0` is `f & (1 != 0)`.
 - `f32 + 1.0` is an `f64` addition.
-- Items must be declared before use. Free functions need a prototype `fn f(..) -> T;` when used
+- Items must be declared before use. Free functions need a prototype `fn f(..) -> T` when used
   earlier; the translator adds them. A function with type parameters cannot have a prototype
   (V0028 "generic declaration is not allowed in this context"), except one with lifetime
   parameters only. It needs none when its callers are generic too (section 5); the translator
   moves it above its first non-generic caller.
 - `unsafe { a + b }` cannot hold a brace literal: `unsafe { { .ptr = p } }` does not parse.
-  Bind the pointer first: `start := unsafe { p + n }; s: &[T] = { .ptr = start, .len = n };`.
+  Bind the pointer first: `start := unsafe { p + n }` followed by `s: &[T] = { .ptr = start, .len = n }`.
 - A call cannot end with a trailing comma (V0099).
 - Interfaces have no default methods and no effect methods. Generic impls cannot have bounds.
 - `x := e` copies an array; it does not alias it, even when the type is not written.
@@ -397,12 +397,12 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   ordinary parameters (the translator drops `static`). A function that keeps one compiles
   alone as a generic but fails at its first instantiation with errors at the caller.
 - A multi-line `return if c { a } else { b }` is left as it is by the translator; write
-  `return (c) ? a : b;`.
+  `return (c) ? a : b`.
 - Constants the plan slice puts after their first use fail with C0070 once a generic that
   reads them is instantiated (or in `mono.py` output). Move the `const` items above the
   functions (engine_base keeps all its constants first).
 - A value whose type carries a lifetime parameter, popped or returned from a `&mut` method,
-  keeps the receiver borrowed while it lives: `last := list.pop(); list.length()` is V0071
+  keeps the receiver borrowed while it lives: `last := list.pop()` followed by `list.length()` is V0071
   when the element type is `PreparedInline<'source>` (`pop_keeps_lifetime_receiver_borrowed`).
   For Silk's pop then `Intrinsic.replace(&mut list.asMutSlice()[i], last)` use
   `list.popReplace(i)` (list.vel), which does both. `list.get(i)` has the same effect; read
@@ -415,7 +415,7 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   `BoxTree<'a, S> { .. }`. Without them the instantiation fails with errors that name no line
   of the module (V0017, V0024, V0084, C0067 at the caller) (`generic_struct_literal_infer`).
 - The direct backend at `-O1` and above miscompiles `Fragmentainers.get`: in horizontal-tb
-  `extent := rect.height; if (mode != HorizontalTb) { extent = rect.width; }` gives the width
+  `extent := rect.height` followed by `if (mode != HorizontalTb) { extent = rect.width }` gives the width
   (`direct_opt_enum_ne_select`). -O0 and llvm are right. fragmentation.vel writes the same choice
   the other way round. To find such a function: compile `tests.vel` with `-c --out-dir` at -O0
   and -O2, link mixed units with `cc` to find the unit, then weaken symbols with `objcopy -W`
@@ -424,7 +424,7 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   a nested `if` and tested after it: `opened := false; if (..) { if (..) { opened = target ==
   group; } } if (!opened) { .. }` runs the guarded block when the comparison held
   (`direct_opt_bool_from_compare`). inline_layout `emitTextLine` writes
-  `if (target == group) { opened = true; }`. Found by the harness (css_layout/harness): a
+  `if (target == group) { opened = true }`. Found by the harness (css_layout/harness): a
   direct -O1 build differed from Silk on 52 fixtures, -O0 and llvm on none. To find such a
   site in the harness, `--out-dir` units do not help (the generic engine is one unit,
   `main.o`, with calls resolved inside it); rewrite candidate sites on a scratch copy and
@@ -440,7 +440,7 @@ These change the form of the translation, never its behaviour. The harness outpu
 byte-identical to Silk's. Measurement tools are in `/home/user/port/perf_tools` and the
 compiler repros in `/mnt/project-files/migration/css-layout/compiler-perf`.
 
-- Silk `return run f(..)` is `return f(..);`, not `return .Ok(try f(..));`. Both return the
+- Silk `return run f(..)` is `return f(..)`, not `return .Ok(try f(..))`. Both return the
   callee's error or value unchanged, but both backends copy the payload twice for
   `.Ok(try ..)` (a 240-byte `Result<Layout, LayoutError>` per call level), and return the
   callee's `Result` in place for `return f(..)` (`try_result_copies`).
@@ -458,7 +458,7 @@ compiler repros in `/mnt/project-files/migration/css-layout/compiler-perf`.
   frame, the recursion touches far fewer cache lines (3% of compute time on its own).
 - `ResumeStore.set` takes the state by reference (`&ResumeState`, 400 bytes). Passed by value
   each call site kept its own copy in the caller's frame.
-- Callers build cache keys in place, `key := *input; normalizeKey(shape, &mut key, free);`,
+- Callers build cache keys in place, `key := *input` followed by `normalizeKey(shape, &mut key, free)`,
   instead of `key := cacheKey(shape, input, free)`: the cross-module call returned the
   192-byte key through a second copy (`compiler-perf/nrvo_cross_module`).
 - `FragmentInput.continuous()` builds its break kinds and boundary from literals instead of
@@ -467,7 +467,7 @@ compiler repros in `/mnt/project-files/migration/css-layout/compiler-perf`.
   on the request-caching path. `continuous()` returns a large aggregate and was not inlined.
   The calls it and `stored_input.continuous` made were one level beyond what is imported, so
   they also stayed calls (`compiler-perf/cross_module_limits`).
-- The pass ends with the block around it instead of `_ := boxes;`, which copied the
+- The pass ends with the block around it instead of `_ := boxes`, which copied the
   2.4 KB `LayoutPass` before dropping it.
 - What remains is mostly the backend's code for aggregates: call-result and struct-literal
   temporaries still get no `llvm.lifetime` markers (`literal_temporaries`; the named-local

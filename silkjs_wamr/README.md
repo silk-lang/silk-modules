@@ -26,8 +26,8 @@ For a combined host use `Runtime.buildWithBuiltins` and include `{ "", "", silkj
 slots: [2]Extension = {
   { silkjs_wamr.HOST, &mut realm },
   { "__http", &mut http }
-};
-stage := try runtime.turnWithExtensions(16,slots[..]);
+}
+stage := try runtime.turnWithExtensions(16,slots[..])
 ```
 
 ## Implemented behavior

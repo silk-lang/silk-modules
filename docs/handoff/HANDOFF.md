@@ -8,7 +8,7 @@ Port every module in `silk-lang/modules` (pinned at `f87d615`) to Vel in this re
 
 ## Standing rules
 
-- Work from the latest `main` of this repository and the latest Vel release (`https://releases.silklang.org/releases.json`, key `latest`; 730-283ac979ed48 on Dec 18). CI pins `VEL_RELEASE` in `.github/workflows/ci.yml` (716-c6d82654c2d9 now); bumping it to the latest release is a pending task.
+- Work from the latest `main` of this repository and the latest Vel release (`https://releases.silklang.org/releases.json`, key `latest`). The CI and benchmark workflows pin Vel `748-fe1f2dd1db28` for newline-terminated statements. Update their archive checksums together with the release ID.
 - Merge PRs once **every** CI check run is green (not only the Linux ones; an early merge with red Loom jobs broke main for everyone).
 - Pick technical approaches yourself. The owner wants results (parity plus speed), not approach questions.
 - Faithful ports beat redesigns where the gap is large: `css_layout/`, `silkjs_pm/` and the embedded Node library were all fixed by translating the original file by file and treating it as the spec.

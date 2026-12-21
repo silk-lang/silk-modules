@@ -30,15 +30,15 @@ guest.paint();
 import gl
 
 export fn init() {
-  gl.program(1, "screen.vert", "screen.frag");
+  gl.program(1, "screen.vert", "screen.frag")
 }
 
 export fn paint() {
-  gl.begin(0);
-  gl.state(false, false, false, false);
-  gl.use(1);
-  gl.f3("color", 0.1, 0.6, 0.9);
-  gl.fullscreen();
+  gl.begin(0)
+  gl.state(false, false, false, false)
+  gl.use(1)
+  gl.f3("color", 0.1, 0.6, 0.9)
+  gl.fullscreen()
 }
 ```
 

@@ -7,7 +7,7 @@ import image_codec
 import std.mem.allocator { AllocRef }
 
 fn show(a: AllocRef, file: &[u8]) -> Result<image_codec.Image, image_codec.DecodeError> {
-  return image_codec.decodeOwnedSrgb(a, file);
+  return image_codec.decodeOwnedSrgb(a, file)
 }
 ```
 

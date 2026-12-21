@@ -8,18 +8,18 @@ import webgpu_sys as sys
 import std.mem.allocator { AllocRef }
 
 fn clear(a: AllocRef, library: str) -> Result<bool, GpuError> {
-  gpu := try Device.open(a,library,sys.WGPUBackendType_Vulkan);
-  gpu.pushValidation();
+  gpu := try Device.open(a,library,sys.WGPUBackendType_Vulkan)
+  gpu.pushValidation()
   image := try gpu.texture(64,64,sys.WGPUTextureFormat_RGBA8Unorm,1,
-    sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc);
-  view := try gpu.textureView(image);
-  pass: Pass = { .color = view, .clear = { 0.25,0.5,0.75,1 } };
-  empty: [1]Draw = {};
-  try gpu.begin();
-  try gpu.render(pass,empty[..0]);
-  try gpu.submit();
-  try gpu.popValidation();
-  return gpu.finishWork();
+    sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc)
+  view := try gpu.textureView(image)
+  pass: Pass = { .color = view, .clear = { 0.25,0.5,0.75,1 } }
+  empty: [1]Draw = {}
+  try gpu.begin()
+  try gpu.render(pass,empty[..0])
+  try gpu.submit()
+  try gpu.popValidation()
+  return gpu.finishWork()
 }
 ```
 
@@ -28,13 +28,13 @@ fn clear(a: AllocRef, library: str) -> Result<bool, GpuError> {
 `Device.open` and `Device.openConfigured` wait for the requested device. To do other work during selection, start a `DeviceRequest`. Adapter options include the backend, power preference, fallback requirement and feature level. The default level is Core.
 
 ```vel
-request := try DeviceRequest.start(a,library,{ .backendType=sys.WGPUBackendType_Vulkan });
-try request.wait();
-features: [1]u32 = { sys.WGPUFeatureName_DepthClipControl };
-count: usize = request.hasFeature(features[0]) ? 1 : 0;
-try request.startDevice(features[..count],"");
-try request.wait();
-gpu := try request.finish();
+request := try DeviceRequest.start(a,library,{ .backendType=sys.WGPUBackendType_Vulkan })
+try request.wait()
+features: [1]u32 = { sys.WGPUFeatureName_DepthClipControl }
+count: usize = request.hasFeature(features[0]) ? 1 : 0
+try request.startDevice(features[..count],"")
+try request.wait()
+gpu := try request.finish()
 ```
 
 Replace each `wait()` with `poll()` in an event loop. A false result means the current phase is pending. When `state()` reaches `.AdapterReady`, inspect `adapterInfo()`, `adapterLimits()` and `adapterFeatures()` before calling `startDevice`. When the state reaches `.Ready`, acquire the device once with `finish()`. Dropping an outstanding request drains its callback before releasing host memory.

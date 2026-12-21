@@ -50,14 +50,14 @@ def layout(work):
     fields = re.findall(r'offsetof\([^)]+\) == (\d+), "(\w+)\.(\w+) offset"',header)
     code = ['import types']
     for value, name, what in re.findall(r'== (\d+), "(\w+) (size|alignment)"',header):
-        op = 'sizeof' if what == 'size' else 'alignof'
-        code.append(f'static assert({op}(types.{name}) == {value});')
+        op = 'sizeOf' if what == 'size' else 'alignOf'
+        code.append(f'static assert(Type.{op}<types.{name}>() == {value})')
     code += ['fn main() -> i32 {','  unsafe {']
     for cls in sorted(set(name for _, name, _ in fields)):
-        code.append(f'    x{cls}: types.{cls} = {{}};')
+        code.append(f'    x{cls}: types.{cls} = {{}}')
     for i, (offset, name, field) in enumerate(fields):
-        code.append(f'    if ((usize)(*const u8)&x{name}.{field} - (usize)(*const u8)&x{name} != {offset}) return {i+1};')
-    code += ['  }','  return 0;', '}']
+        code.append(f'    if (@cast<usize>(@cast<*const u8>(&x{name}.{field})) - @cast<usize>(@cast<*const u8>(&x{name})) != {offset}) return {i+1}')
+    code += ['  }','  return 0', '}']
     (work / 'layout.vel').write_text('\n'.join(code)+'\n')
     assert len(set(name for _, name, _ in fields)) == 21
     for backend in ('direct','llvm'):

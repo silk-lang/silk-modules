@@ -26,6 +26,6 @@ with open(out, 'w') as f:
     f.write('// Source: the original Silk internal/options_table.js, ' + header.split('from ')[-1].rstrip(':do not edit.').strip() + '\n')
     f.write('// One option per line: a digit (1 allowed in NODE_OPTIONS, 2 takes a value), then the name.\n')
     f.write('pub const OPTIONS: str =\n')
-    for i, line in enumerate(lines):
-        f.write('  "' + line + '\\n"' + (';\n' if i == len(lines) - 1 else '\n'))
+    for line in lines:
+        f.write('  "' + line + '\\n"\n')
 print(len(lines), 'options ->', os.path.relpath(out))

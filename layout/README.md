@@ -10,22 +10,22 @@ The upstream sidebar example uses a 300 px flex row with a fixed 100 px sidebar 
 import layout { Node, Tree, Style, Display, Dimension, NO_NODE }
 
 fn main() -> i32 {
-  nodes: [3]Node = {};
-  row := Style.sized(300, 200);
-  row.display = Display.Flex;
-  t := Tree.make(nodes[..], row);
+  nodes: [3]Node = {}
+  row := Style.sized(300, 200)
+  row.display = Display.Flex
+  t := Tree.make(nodes[..], row)
 
-  side := Style.make();
-  side.width = Dimension.px(100);
-  if (t.append(0, side) == NO_NODE) return 1;
+  side := Style.make()
+  side.width = Dimension.px(100)
+  if (t.append(0, side) == NO_NODE) return 1
 
-  mainArea := Style.make();
-  mainArea.flexGrow = 1;
-  content := t.append(0, mainArea);
-  if (content == NO_NODE || !t.compute(800, 600)) return 2;
-  box := t.sourceBounds(content);
-  if (box.x != 100 || box.width != 200 || box.height != 200) return 3;
-  return 0;
+  mainArea := Style.make()
+  mainArea.flexGrow = 1
+  content := t.append(0, mainArea)
+  if (content == NO_NODE || !t.compute(800, 600)) return 2
+  box := t.sourceBounds(content)
+  if (box.x != 100 || box.width != 200 || box.height != 200) return 3
+  return 0
 }
 ```
 
