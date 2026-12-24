@@ -1,5 +1,5 @@
 /**
- * `@silkui/gfx` — Plain TypeScript WebGPU 3D graphics engine powered by Silk WASM.
+ * `@silkui/gfx` — Plain TypeScript WebGPU 3D graphics engine powered by the original Silk WASM.
  *
  * Zero runtime dependency on `effect` or `@effect/ui`. For Effect v4 services and layers use
  * `@silkui/gfx/effect`; for `@effect/ui` 3D components use `@silkui/gfx/effect-ui`; for dedicated

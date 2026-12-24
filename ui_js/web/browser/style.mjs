@@ -1,4 +1,4 @@
-// Capture native constructors before the optional Vel core shim installs its
+// Capture native constructors before the optional Silk core shim installs its
 // globals. No app-provided element is attached to the document.
 const nativeCss = globalThis.CSS;
 const NativeSheet = globalThis.CSSStyleSheet;

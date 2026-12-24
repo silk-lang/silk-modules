@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-vel=${VEL:-vel}
+silk=${SILK:-silk}
 backend=${1:-direct}
 out=build/wasm/$backend
 src=loom/wasm
@@ -13,14 +13,14 @@ guest=$out/$name.wasm
 mkdir -p "$out"
 case "$backend" in
   direct)
-    "$vel" --root . --backend=direct --target wasm32-unknown-unknown --cfg wasmHostImports \
-      -O3 -o "$guest" "$src/$entry.vel"
+    "$silk" --root . --backend=direct --target wasm32-unknown-unknown --cfg wasmHostImports \
+      -O3 -o "$guest" "$src/$entry.silk"
     ;;
   llvm)
     dir=$(mktemp -d "$out/loom-dom.XXXXXX")
     trap 'rm -rf "$dir"' EXIT
-    "$vel" --root . --backend=llvm --no-cache --target wasm32-unknown-unknown -O3 -c \
-      -o "$dir/entry.o" "$src/$entry.vel"
+    "$silk" --root . --backend=llvm --no-cache --target wasm32-unknown-unknown -O3 -c \
+      -o "$dir/entry.o" "$src/$entry.silk"
     printf 'apply\nmeasure\nnavigate\n' >"$dir/imports.txt"
     "${WASM_LD:-wasm-ld}" --no-entry --export=silk_ui_open --export=silk_ui_call \
       --export=silk_ui_close --export=silk_ui_heap --allow-undefined-file="$dir/imports.txt" \

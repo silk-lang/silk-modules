@@ -17,7 +17,7 @@ async function run() {
   return withPage({webgpu:true, timeoutMs:300000}, async page => {
     await page.route('**/*', route => {
       const path = new URL(route.request().url()).pathname;
-      if (path === '/') return route.fulfill({contentType:'text/html', body:'<!DOCTYPE html><title>Vel gpu_scene</title>'});
+      if (path === '/') return route.fulfill({contentType:'text/html', body:'<!DOCTYPE html><title>Silk gpu_scene</title>'});
       if (path === '/scene.wasm') return route.fulfill({contentType:'application/wasm', body:wasm});
       if (path === '/reference.zlib') return route.fulfill({contentType:'application/octet-stream', body:reference});
       if (!modules[path]) return route.abort();

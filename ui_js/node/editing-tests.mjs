@@ -18,7 +18,7 @@ const known = JSON.parse(readFileSync(resolve(dir,"wpt-editing/known-failures.js
 const css = cssHost({});
 globalThis.innerWidth = 1024;
 globalThis.innerHeight = 768;
-globalThis.__velUI = (op,...args) => {
+globalThis.__silkUI = (op,...args) => {
   if (op === 112) return computed(args[0],args[1]);
   if (op === 106) return args[1].startsWith("[") ? args[0].hasAttribute(args[1].slice(1,-1)) : args[0].localName === args[1];
   return css(op,...args);

@@ -24,7 +24,7 @@ function pageCase(test) {
 }
 async function run() {
   const cases=execFileSync(process.argv[2],[],{encoding:'utf8'}).trim().split('\n').map(line=>pageCase(JSON.parse(line)));
-  if (cases.length!==7) throw new Error('incomplete Vel fixture output');
+  if (cases.length!==7) throw new Error('incomplete Silk fixture output');
   const source=readFileSync(__dirname+'/parity.js','utf8');
   const browser=await chromium.launch({executablePath:process.env.CHROMIUM || '/usr/bin/chromium'});
   try {

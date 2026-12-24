@@ -1,52 +1,52 @@
-# Vel modules
+# Silk modules
 
-Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7) for [Vel](https://github.com/silk-lang/vel). Start with [Loom](loom/) for static HTML, [layout](layout/) for geometry or the [package example](examples/packages/) for a separate application. The [port inventory](porting/) maps every upstream Silk and npm manifest and lists the remaining work. These ports are partial.
+Ports of [the original Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7) for [Silk](https://github.com/silk-lang/silk). Start with [Loom](loom/) for static HTML, [layout](layout/) for geometry or the [package example](examples/packages/) for a separate application. The [port inventory](porting/) maps every upstream Silk and npm manifest and lists the remaining work. These ports are partial.
 
 ## Quick start
 
-Use Vel release [867-cb2d44d5b252](https://releases.silklang.org/releases.json) or newer. Vel statements end at line breaks. Keep both semicolons in classic `for` headers. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use Silk release [11668-5e403891cd5b](https://releases.silklang.org/releases.json) or newer. Silk statements end at line breaks. Keep both semicolons in classic `for` headers. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/silk-lang/vel/f89417835/install.sh | sh -s -- --release 867-cb2d44d5b252
-export PATH="$HOME/.vel/bin:$PATH"
-vel task example > build-example.html
-vel task render svg
-vel task render fonts
-vel task check all both
+curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh -s -- --release 11668-5e403891cd5b
+export PATH="$HOME/.silk/bin:$PATH"
+silk task example > build-example.html
+silk task render svg
+silk task render fonts
+silk task check all both
 ```
 
-[The Loom example](loom/example.vel) produces a self-contained HTML page. The render tasks write `build/illustration.png` and `build/type.png`.
+[The Loom example](loom/example.silk) produces a self-contained HTML page. The render tasks write `build/illustration.png` and `build/type.png`.
 
 ## Local packages
 
-Vel’s [local package system](https://github.com/silk-lang/vel/blob/45dbae8/docs/package-build-plan.md) resolves dependencies from `vel.toml` and exposes each package through `lib.vel`. The [root facade](lib.vel) exports namespaces for the main libraries. Applications can also depend directly on the packages listed in the [root manifest](vel.toml), [gfx textures](gfx/textures/), [frame DAG](gfx/frame_dag/) and [shader graph](gfx/shader_graph/). The CRDT core, text, persistent tree, sync and storage packages share types. An in-memory editor can omit SQLite and its native link flags.
+Silk’s [local package system](https://github.com/silk-lang/silk/blob/45dbae8/docs/package-build-plan.md) resolves dependencies from `silk.toml` and exposes each package through `lib.silk`. The [root facade](lib.silk) exports namespaces for the main libraries. Applications can also depend directly on the packages listed in the [root manifest](silk.toml), [gfx textures](gfx/textures/), [frame DAG](gfx/frame_dag/) and [shader graph](gfx/shader_graph/). The CRDT core, text, persistent tree, sync and storage packages share types. An in-memory editor can omit SQLite and its native link flags.
 
 ```sh
-vel run --target preview
-vel task packages
-vel run --target loom-host-tests
-vel run --target ui-host-tests
-vel run --target ui-access-tests
-vel run --target ui-text-tests
-vel build --target ui-inspect-cli
-vel build --target ui-inspect-mcp
-vel plan --target site > site.json
-vel compile site.json
+silk run --target preview
+silk task packages
+silk run --target loom-host-tests
+silk run --target ui-host-tests
+silk run --target ui-access-tests
+silk run --target ui-text-tests
+silk build --target ui-inspect-cli
+silk build --target ui-inspect-mcp
+silk plan --target site > site.json
+silk compile site.json
 ```
 
-The [preview](integration/preview.vel) coalesces window events into a layout pass. The [external application](examples/packages/src/main.vel) imports the root facade as `ui`, shares window types across packages, renders Markdown through Loom, round-trips gzip, decodes a PNG, parses a CSS declaration and saves and reloads a CRDT document. Its [manifest](examples/packages/vel.toml) uses relative paths. For a project next to this checkout, use the following `vel.toml`.
+The [preview](integration/preview.silk) coalesces window events into a layout pass. The [external application](examples/packages/src/main.silk) imports the root facade as `ui`, shares window types across packages, renders Markdown through Loom, round-trips gzip, decodes a PNG, parses a CSS declaration and saves and reloads a CRDT document. Its [manifest](examples/packages/silk.toml) uses relative paths. For a project next to this checkout, use the following `silk.toml`.
 
 ```toml
 [package]
 name = "my_app"
 
 [dependencies]
-ui = { path = "../vel-modules" }
+ui = { path = "../silk-modules" }
 ```
 
-Create `src/main.vel` and run `vel run` from the application directory.
+Create `src/main.silk` and run `silk run` from the application directory.
 
-```vel
+```silk
 import ui
 import std.io
 import std.mem.allocator { AllocRef }
@@ -55,7 +55,7 @@ import std.mem.system { SystemAllocator }
 fn main() -> i32 {
   var sys = SystemAllocator.new()
   var html = ui.loom.Html.make(AllocRef.from(&mut sys))
-  ui.components.paragraph(&mut html, "Hello from Vel")
+  ui.components.paragraph(&mut html, "Hello from Silk")
   if (!html.finish()) return 1
   io.println(html.markup())
   return 0
@@ -64,14 +64,14 @@ fn main() -> i32 {
 
 Only the bare dependency alias belongs in an import. Access the exported namespaces through that alias. Direct-file examples in each library use the checkout as their import root, except `window` and `silkjs`, which use their own directories. Direct-file compilation with `--root` bypasses manifests.
 
-For text editing without a UI host or native terminal dependencies, use `modules = { path = "../vel-modules/silkui_edit" }` instead of the root package. The [standalone example](silkui_edit/example/main.vel) uses `import modules { edit }` and the same `edit.Editor` as the root facade.
+For text editing without a UI host or native terminal dependencies, use `modules = { path = "../silk-modules/silkui_edit" }` instead of the root package. The [standalone example](silkui_edit/example/main.silk) uses `import modules { edit }` and the same `edit.Editor` as the root facade.
 
 ## Optional hosts
 
 The [native build guide](silkjs_native/) lists the pinned dependencies for
 the combined JavaScript CLI. The [terminal demo](ghostty/demo/) requires
 the Ghostty bridge. X11, Node, Dawn and browser integration suites have
-their own prerequisites. Run `vel task ui-packages ../modules` for the
+their own prerequisites. Run `silk task ui-packages ../modules` for the
 [upstream npm workspace checks](ui_js/packages/). The [application guide](ui_js/app/) covers the starter projects and watch mode. These optional tests
 are separate from the offline suite.
 
@@ -127,21 +127,21 @@ are separate from the offline suite.
 | [silkjs_sqlite](silkjs_sqlite/) | Optional SQLite runtime for SilkJS |
 | [silkjs_pm](silkjs_pm/) | Manifest parsing, SemVer, registry cache, peer resolution, lockfiles, integrity and staged installation |
 
-The [integration test](integration/tests.vel) connects CSS, font shaping and flex layout. A viewport change wraps the same shaped run without reshaping.
+The [integration test](integration/tests.silk) connects CSS, font shaping and flex layout. A viewport change wraps the same shaped run without reshaping.
 
 ## Tests and performance
 
 See [verification results](porting/VERIFICATION.md) for the test matrix, browser differences and remaining performance gaps.
 
 ```sh
-vel task --list
-vel task inventory ../modules > sources.csv
-vel task check all both
-vel task optimized all both
-vel task bench fonts both
-vel task timings svg both > timings.csv
+silk task --list
+silk task inventory ../modules > sources.csv
+silk task check all both
+silk task optimized all both
+silk task bench fonts both
+silk task timings svg both > timings.csv
 ```
 
-`check` uses `-O0` and `optimized` uses `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. Use `vel task packages` separately to run seventeen package projects on both backends. The [X11 tests](window/X11.md), [native WebGPU](gpu/), [streaming and background compression](native_compression/), [D-Bus daemon example](dbus/), [HTTPS adapter](silkjs_pm/network/) and [JavaScript differential tests](silkjs/differential.sh) have additional requirements. The base suite does not download Dawn or require a display.
+`check` uses `-O0` and `optimized` uses `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. Use `silk task packages` separately to run seventeen package projects on both backends. The [X11 tests](window/X11.md), [native WebGPU](gpu/), [streaming and background compression](native_compression/), [D-Bus daemon example](dbus/), [HTTPS adapter](silkjs_pm/network/) and [JavaScript differential tests](silkjs/differential.sh) have additional requirements. The base suite does not download Dawn or require a display.
 
 `bench` runs optimized benchmarks. `timings` measures fresh and unchanged builds. Workloads include `layout`, `fonts`, `svg`, `loom`, `graphics`, `css`, `webfonts`, `crdt_text`, `crdt_sync`, `sqlite_store`, `silkui` and `silkjs`. See [results and methodology](benchmarks/) and the [JPEG comparison](codec/JPEG.md). The [differential suite](benchmarks/differential/) measures every subsystem against the Silk originals; its [results table](benchmarks/differential/RESULTS.md) is the performance half of the parity goal.

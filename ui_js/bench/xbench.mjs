@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Run the unmodified React xbench driver with a Vel X11 host, a Vel
+// Run the unmodified React xbench driver with a Silk X11 host, a Silk
 // headless host or Electron. Preserve the upstream XB lines for the runner.
 import {spawn} from 'node:child_process';
 import {dirname,join,resolve} from 'node:path';
@@ -12,14 +12,14 @@ const here=dirname(fileURLToPath(import.meta.url));
 const root=resolve(here,'../..');
 const apps=join(root,'build/js-bench/xbench/apps');
 const windowDir=join(root,'ui_js/node/window');
-const [host='vel',scene='feed-12']=process.argv.slice(2);
-if (!['vel','headless','electron'].includes(host) || !/^(feed|wall|stream|churn|canvas|chat|input)(-[1-9][0-9]*)?$/.test(scene))
-  throw Error('Expected [vel|headless|electron] [scene]');
+const [host='silk',scene='feed-12']=process.argv.slice(2);
+if (!['silk','headless','electron'].includes(host) || !/^(feed|wall|stream|churn|canvas|chat|input)(-[1-9][0-9]*)?$/.test(scene))
+  throw Error('Expected [silk|headless|electron] [scene]');
 const electron=host==='electron';
 const headless=host==='headless';
 const dist=process.env.ELECTRON_DIST ? resolve(process.env.ELECTRON_DIST) : join(apps,'electron/node_modules/electron/dist');
 const command=electron ? join(dist,'electron') : headless ?
-  join(here,'.vel-cache/out/ui-js-bench-frames') : join(windowDir,'.vel-cache/out/window');
+  join(here,'.silk-cache/out/ui-js-bench-frames') : join(windowDir,'.silk-cache/out/window');
 const bundle=join(apps,'react/web/dist-silk',scene,'app.js');
 const args=electron ? [join(apps,'electron')] : headless ? [bundle,'--xbench'] : [bundle];
 if (!existsSync(command)) throw Error('Missing '+command);
@@ -50,11 +50,11 @@ try {
       }
       if (line==='XB done') {
         done=true;
-        if (host==='vel') stop();
+        if (host==='silk') stop();
       }
     });
   }
   const status=await new Promise((ok,fail)=>{ child.on('close',ok); child.on('error',fail); }).finally(()=>clearTimeout(timer));
-  if (error || !paint || !done || !drives || current || (host!=='vel' && status!==0))
+  if (error || !paint || !done || !drives || current || (host!=='silk' && status!==0))
     throw Error(error || 'Incomplete '+host+' trial, status '+status);
 } finally {display?.kill();}

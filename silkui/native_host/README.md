@@ -12,7 +12,7 @@ backend, not only X11.
 
 ## Frame copies
 
-A host can read presented frames back from the GPU, as Silk's window host
+A host can read presented frames back from the GPU, as the original Silk's window host
 does for the inspector's `liveFrames`. Call `allowCopies` before the first
 frame, then `requestCopy(window)` (or `ANY_WINDOW`) before a frame. That
 frame is copied into a mappable buffer before it is presented and read
@@ -24,13 +24,13 @@ go through a texture of their own. Frames without a request cost the
 same as before: no extra texture, buffer, copy or wait.
 
 `gpuReadyAt` is the `Instant` time, in nanoseconds, when the first
-window's WebGPU device was ready. Hosts report it as Silk's `gpuMs`.
+window's WebGPU device was ready. Hosts report it as the original Silk's `gpuMs`.
 
 ## Checking
 
 ```sh
-python3 window/bridge/check.py linux   # builds build/window/native/libvelwindow.so
-vel task graphics prepare              # downloads build/gpu/libvel_dawn.so
+python3 window/bridge/check.py linux   # builds build/window/native/libsilkwindow.so
+silk task graphics prepare              # downloads build/gpu/libsilk_dawn.so
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json python3 silkui/native_host/check.py
 ```
 

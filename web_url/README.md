@@ -1,6 +1,6 @@
 # Web URLs
 
-This package shares the WHATWG parser between [SVG](../svg/url.vel) and
+This package shares the WHATWG parser between [SVG](../svg/url.silk) and
 [SilkJS](../silkjs_url/). It has no JavaScript, network or filesystem
 dependency. The owned URL and resource operations follow
 [the SVG implementation](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/svg/modules/src/url.silk).
@@ -25,7 +25,7 @@ The standard library also limits each label to 4,096 scalars and the
 mapped domain to 16,384 bytes. A limit error can therefore occur sooner
 than in the original SVG code on unusually long labels.
 
-Run `vel task optimized svg both` from the repository root for the
-[URL](../svg/url_tests.vel) and [IDNA](../svg/url_idna_tests.vel) vectors.
+Run `silk task optimized svg both` from the repository root for the
+[URL](../svg/url_tests.silk) and [IDNA](../svg/url_idna_tests.silk) vectors.
 The [SilkJS tests](../silkjs_url/README.md#verification) exercise the shared
 parser through its JavaScript API.

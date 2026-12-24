@@ -1,4 +1,4 @@
-// Browser adapter for the Vel canvas guest. Vel owns layout, style
+// Browser adapter for the Silk canvas guest. Silk owns layout, style
 // selection, focus and pointer capture. The host paints in CSS pixels.
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

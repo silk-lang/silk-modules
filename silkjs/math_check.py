@@ -1,4 +1,4 @@
-"""Exercise the Silk Math and exponentiation corpora on Direct and LLVM.
+"""Exercise the original Silk Math and exponentiation corpora on Direct and LLVM.
 
 The power digest covers the little-endian words from the independent pinned
 OpenLibm e_pow.c oracle in verify_number_power.py, including its ECMAScript
@@ -121,9 +121,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         for backend in ("direct", "llvm"):
             exe = Path(tmp) / backend
-            subprocess.run([os.environ.get("VEL", "vel"), "--root", str(root),
+            subprocess.run([os.environ.get("SILK", "silk"), "--root", str(root),
                             f"--backend={backend}", "-O3", "-o", str(exe),
-                            str(root / "math_check.vel")], check=True)
+                            str(root / "math_check.silk")], check=True)
             check(exe)
 
 

@@ -2,7 +2,7 @@
 // name order. They port the pinned SilkJS engine (js_intl_*.silk and
 // intl_*.silk), which in turn pins QuickJS intl/*.c (7d1c13c5), so the
 // behavior, including the reference's simplifications, matches the original
-// engine. CLDR tables come from the hidden `__intl` hook (intl_native.vel).
+// engine. CLDR tables come from the hidden `__intl` hook (intl_native.silk).
 //
 // This file holds the shared operations: option reading, language tag
 // validation and canonicalization (intl.c:381-1285), locale lists and the

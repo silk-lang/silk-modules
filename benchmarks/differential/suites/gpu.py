@@ -29,15 +29,15 @@ def driver():
                "or set VK_DRIVER_FILES")
 
 
-def silk_bench(ctx):
-    src = ctx.silk_copy("lib/native")
+def original_bench(ctx):
+    src = ctx.original_copy("lib/native")
     archive = ROOT / "build/gpu/dawn.tar.gz"
     saved = os.environ.get("SILK_ARCHIVE_MIRROR")
     if saved is None and archive.exists():
         # Reuse the archive gpu/prepare.sh already verified instead of downloading it again.
         os.environ["SILK_ARCHIVE_MIRROR"] = f"{DAWN}=file://{archive}"
     try:
-        return ctx.silk_build(src / "lib/native/modules/gpu/webgpu/bench", "gpu-webgpu-bench")
+        return ctx.original_build(src / "lib/native/modules/gpu/webgpu/bench", "gpu-webgpu-bench")
     finally:
         if saved is None:
             os.environ.pop("SILK_ARCHIVE_MIRROR", None)
@@ -57,12 +57,12 @@ def parser(workload, count, frames):
 
 
 def cases(ctx):
-    if not (ROOT / "build/gpu/libvel_dawn.so").exists():
-        raise Skip("build/gpu/libvel_dawn.so is missing; run sh gpu/prepare.sh from the repository root")
+    if not (ROOT / "build/gpu/libsilk_dawn.so").exists():
+        raise Skip("build/gpu/libsilk_dawn.so is missing; run sh gpu/prepare.sh from the repository root")
     icd = driver()
-    exes = {"silk": silk_bench(ctx)}
+    exes = {"original": original_bench(ctx)}
     for backend in ctx.backends:
-        exes[backend] = ctx.vel_target("gpu/bench", None, backend, out_name="webgpu_bench")
+        exes[backend] = ctx.silk_target("gpu/bench", None, backend, out_name="webgpu_bench")
     frames = 5 if ctx.quick else 10
     count = 10000
     for index, workload in enumerate(WORKLOADS):

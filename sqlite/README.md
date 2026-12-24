@@ -1,10 +1,10 @@
 # SQLite
 
-Port of `lib/sqlite/src/{sqlite,sys}.silk`. By default this uses the platform SQLite 3.37+ shared library. The Vel tasks pass `-l:libsqlite3.so.0` on Linux and `-lsqlite3` on macOS. Add the same flag when compiling a consumer directly. No amalgamation or header files are required.
+Port of `lib/sqlite/src/{sqlite,sys}.silk`. By default this uses the platform SQLite 3.37+ shared library. The Silk tasks pass `-l:libsqlite3.so.0` on Linux and `-lsqlite3` on macOS. Add the same flag when compiling a consumer directly. No amalgamation or header files are required.
 
-For local package builds, add `sqlite = { path = "../vel-modules/sqlite" }` under `[dependencies]` in a neighboring project. The [package facade](lib.vel) exports all wrapper types and the raw `sys` namespace. Use `import sqlite { sys }` in a package or `import sqlite.sys` when building directly from the repository root. See the [package example](../sqlite_store/example/) for the target's native link flags.
+For local package builds, add `sqlite = { path = "../silk-modules/sqlite" }` under `[dependencies]` in a neighboring project. The [package facade](lib.silk) exports all wrapper types and the raw `sys` namespace. Use `import sqlite { sys }` in a package or `import sqlite.sys` when building directly from the repository root. See the [package example](../sqlite_store/example/) for the target's native link flags.
 
-```vel
+```silk
 import sqlite { Connection, SqliteError }
 import std.mem.allocator { AllocRef }
 
@@ -30,8 +30,8 @@ Parameters are one-based and columns zero-based. Text and blob bindings are copi
 
 `version()` returns SQLite's version string. `Statement.sql()` exposes the original SQL. `SqliteError` owns the diagnostic captured when SQLite failed, including the extended result code. `message()` borrows that diagnostic or falls back to the generic description for wrapper errors or allocation failures. `Connection.errorMessage()` copies the connection's current diagnostic.
 
-The [raw API](sys.vel) includes SQL functions and window functions, authorizers, tracing, result callbacks, sessions and changesets, backups, serialization, column metadata, limits and extension loading. Use `Connection.handle()` and `Statement.handle()` only in unsafe code. SQLite retains ownership of borrowed handles. Keep callback data alive until SQLite releases it. Availability of optional symbols and compile flags depends on the system SQLite. The seven `sys.silk_sqlite_*` entry points require the [pinned archive](pinned/README.md), including the bulk reader `silk_sqlite_row`. The archive build supports Linux, macOS and x64 Windows. The [platform runner](pinned/platform.vel) also exercises the wrapper and optional SQLite APIs using LLVM cross-target builds.
+The [raw API](sys.silk) includes SQL functions and window functions, authorizers, tracing, result callbacks, sessions and changesets, backups, serialization, column metadata, limits and extension loading. Use `Connection.handle()` and `Statement.handle()` only in unsafe code. SQLite retains ownership of borrowed handles. Keep callback data alive until SQLite releases it. Availability of optional symbols and compile flags depends on the system SQLite. The seven `sys.silk_sqlite_*` entry points require the [pinned archive](pinned/README.md), including the bulk reader `silk_sqlite_row`. The archive build supports Linux, macOS and x64 Windows. The [platform runner](pinned/platform.silk) also exercises the wrapper and optional SQLite APIs using LLVM cross-target builds.
 
-[Tests](tests.vel) cover typed row transfer, embedded zeros, statement reuse and ownership, transaction modes, WAL readers, read-only files, SQLite errors, a database backup and a registered scalar function. Run `vel task check sqlite both` and `vel task optimized sqlite both`.
+[Tests](tests.silk) cover typed row transfer, embedded zeros, statement reuse and ownership, transaction modes, WAL readers, read-only files, SQLite errors, a database backup and a registered scalar function. Run `silk task check sqlite both` and `silk task optimized sqlite both`.
 
-The [pinned checks](pinned/main.vel) cover the upstream SQLite 3.54.1 version and feature requirements. The [raw API tests](pinned/sys_tests.vel) use the same archive so their optional symbols are available regardless of the host SQLite build.
+The [pinned checks](pinned/main.silk) cover the upstream SQLite 3.54.1 version and feature requirements. The [raw API tests](pinned/sys_tests.silk) use the same archive so their optional symbols are available regardless of the host SQLite build.

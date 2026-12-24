@@ -1,4 +1,4 @@
-// Adapt already parsed fixture metrics to the Vel TrueType writer. Convert
+// Adapt already parsed fixture metrics to the Silk TrueType writer. Convert
 // the canonical decimal spelling of each JS number to a reduced fraction
 // before scaling, so unrepresentable designs never silently round.
 import {spawnSync} from 'node:child_process';

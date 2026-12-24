@@ -24,8 +24,8 @@ def main():
     # ui-bench-chat in modules at f87d615, using the bundled fonts.
     expected = dict(checksum="0x69a01e8ce1e1779f", glyphs="750901", text_fragments="258443")
     for backend in backends:
-        subprocess.run([os.environ.get("VEL", "vel"), "build", "--backend=" + backend, "-O3"], check=True)
-        binary = Path(".vel-cache/out/ui-bench-chat")
+        subprocess.run([os.environ.get("SILK", "silk"), "build", "--backend=" + backend, "-O3"], check=True)
+        binary = Path(".silk-cache/out/ui-bench-chat")
         cached = run(binary, "--paint", "--runs", "3")
         fresh = run(binary, "--no-timing", "--fresh", "--fonts", "fonts")
         assert int(cached["line_cache_hits"]) > 0

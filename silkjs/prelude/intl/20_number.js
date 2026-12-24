@@ -616,7 +616,7 @@ function partitionNumber(r,x){
       exponent=exponentFor(r,loc,magnitude);
       let res=formatDigits(r,c,e-exponent,neg);
       // Compact notation keeps the scale picked before rounding, as the
-      // Silk engine does (999.7M formats as 1000M).
+      // the original Silk engine does (999.7M formats as 1000M).
       if(r.notation!==3&&res.c!==BIG0&&mvMagnitude(res.c,res.e)!==magnitude-exponent){
         exponent=exponentFor(r,loc,magnitude+1);
         res=formatDigits(r,c,e-exponent,neg);
@@ -804,7 +804,7 @@ function numberFormatCreate(locales,options){
   }
   return initNumberFormat(newNumberRecord(),locales,options);
 }
-// The native fast path (intl_native_number.vel) for finite Numbers in
+// The native fast path (intl_native_number.silk) for finite Numbers in
 // standard notation with Latin digits: the spec holds the rounding options,
 // symbols and the text around the number for each sign, built once.
 function nfDigitSpec(r){
@@ -1109,7 +1109,7 @@ function pluralIndex(r,n){
   return pluralChoose(id,res.m,c);
 }
 // The category of the rounded text m with compact exponent c, by the CLDR
-// rules of rule set id (intl_native_plural.vel).
+// rules of rule set id (intl_native_plural.silk).
 function pluralChoose(id,m,c){
   if(id===undefined)return 5;
   return native('plural','#'+id,m,c);

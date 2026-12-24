@@ -1,7 +1,7 @@
-// Adapted from @silkui/core. DOM objects retain identity while the Vel
+// Adapted from @silkui/core. DOM objects retain identity while the Silk
 // bridge consumes mutations addressed by numeric node keys.
 const host = globalThis.__ui;
-const native = globalThis.__velUI;
+const native = globalThis.__silkUI;
 const nodes = [];
 const registrations = {};
 let nextId = 0;
@@ -766,7 +766,7 @@ host.dispatch = function(kind, target, x, y, extra, cancelable) {
   const node = nodes[target];
   const type = kinds[kind];
   if (!node) return false;
-  // Native Vel supplies a structured record. The package host sends packed
+  // Native Silk supplies a structured record. The package host sends packed
   // modifiers followed by the kind-specific numbers and strings.
   const event = new CoreEvent(type,node);
   event.isTrusted = true;
@@ -939,7 +939,7 @@ export class CSSStyleDeclaration {
     }
     this._text = text;
     if (!host.nodeObjects && host.fontFamily) {
-      // The package ABI accumulates declarations. Vel hosts consume the
+      // The package ABI accumulates declarations. Silk hosts consume the
       // complete block directly and avoid this extra serialization.
       const next=Object.create(null);
       const length=this.length;
@@ -1865,7 +1865,7 @@ export class Input extends Node {
     this._selectionEnd=end;
     this._direction=direction==="backward" ? direction : "forward";
     if (!host.select) return;
-    // Vel's native editor converts UTF-16 units itself. The package ABI
+    // Silk's native editor converts UTF-16 units itself. The package ABI
     // receives anchor and focus in UTF-8 bytes.
     if (!host.nodeObjects) {
       start=utf8Offset(text,start);
@@ -2839,7 +2839,7 @@ export function createNode(kind) {
   return createElement(kind);
 }
 // Hosts accepting SVG mutation records keep shape IDs separate from the
-// node table. Vel retains the actual nodes and renders them in Markup.
+// node table. Silk retains the actual nodes and renders them in Markup.
 function wireSvg() {
   const NO_CHILDREN = [];
   // Inline SVG markup as icon resources: identical markup shares one, freed when no `<svg>`
@@ -4396,7 +4396,7 @@ export class IntersectionObserverEntry {
 export class ResizeObserverEntry {
   constructor(init) { Object.assign(this,init); }
 }
-// The browser and Node adapters expose rectangles directly. In the Vel
+// The browser and Node adapters expose rectangles directly. In the Silk
 // host the same tests run in silkui.observers over the live layout cache.
 function resizeEntry(t) {
   const node = t.node;

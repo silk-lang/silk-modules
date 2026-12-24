@@ -37,14 +37,14 @@ static void mapped(WGPUMapAsyncStatus status, WGPUStringView msg, void *out, voi
 }
 
 // Loaded on the first async pipeline request. These are separate from
-// velInitCallbacks so older bridges can still run synchronous code.
-void velRenderPipelineReady(WGPUCreatePipelineAsyncStatus status, WGPURenderPipeline p,
+// silkInitCallbacks so older bridges can still run synchronous code.
+void silkRenderPipelineReady(WGPUCreatePipelineAsyncStatus status, WGPURenderPipeline p,
                             WGPUStringView msg, void *out, void *unused) {
     (void)unused;
     complete(out, p, status, 0, msg);
 }
 
-void velComputePipelineReady(WGPUCreatePipelineAsyncStatus status, WGPUComputePipeline p,
+void silkComputePipelineReady(WGPUCreatePipelineAsyncStatus status, WGPUComputePipeline p,
                              WGPUStringView msg, void *out, void *unused) {
     (void)unused;
     complete(out, p, status, 0, msg);
@@ -60,8 +60,8 @@ static void done(WGPUQueueWorkDoneStatus status, WGPUStringView msg, void *out, 
     complete(out, NULL, status, 0, msg);
 }
 
-// The calling Vel frame owns the result and waits for this specific future.
-void velInitCallbacks(WGPURequestAdapterCallbackInfo *a, WGPURequestDeviceCallbackInfo *d,
+// The calling Silk frame owns the result and waits for this specific future.
+void silkInitCallbacks(WGPURequestAdapterCallbackInfo *a, WGPURequestDeviceCallbackInfo *d,
                       WGPUBufferMapCallbackInfo *m, WGPUPopErrorScopeCallbackInfo *p,
                       WGPUQueueWorkDoneCallbackInfo *q) {
     a->callback = adapter;
@@ -102,12 +102,12 @@ typedef struct {
 } DeviceMailbox;
 
 // Installed before requesting a device. Native callbacks can run on driver
-// threads. The observer remains allocated until velCloseMailbox returns.
-void velObserveMailbox(DeviceMailbox *m, _Atomic size_t *failures) {
+// threads. The observer remains allocated until silkCloseMailbox returns.
+void silkObserveMailbox(DeviceMailbox *m, _Atomic size_t *failures) {
     m->failures = failures;
 }
 
-uint32_t velPeekDeviceLost(DeviceMailbox *m) {
+uint32_t silkPeekDeviceLost(DeviceMailbox *m) {
     lockEnter(&m->lock);
     uint32_t reason = m->lost;
     lockLeave(&m->lock);
@@ -149,12 +149,12 @@ static void lost(WGPUDevice const *d, WGPUDeviceLostReason reason, WGPUStringVie
     recordLoss(data, reason, msg, 1);
 }
 
-void velSimulateLoss(DeviceMailbox *m, uint32_t reason, const char *text, size_t length) {
+void silkSimulateLoss(DeviceMailbox *m, uint32_t reason, const char *text, size_t length) {
     WGPUStringView msg = { text, length };
     recordLoss(m, reason, msg, 0);
 }
 
-void *velInitMailbox(WGPUDeviceDescriptor *descriptor) {
+void *silkInitMailbox(WGPUDeviceDescriptor *descriptor) {
     DeviceMailbox *m = calloc(1, sizeof(*m));
     if (!m) return NULL;
     if (lockInit(&m->lock) != 0) {
@@ -169,7 +169,7 @@ void *velInitMailbox(WGPUDeviceDescriptor *descriptor) {
     return m;
 }
 
-uint32_t velTakeFailure(DeviceMailbox *m, Completion *out) {
+uint32_t silkTakeFailure(DeviceMailbox *m, Completion *out) {
     lockEnter(&m->lock);
     uint32_t status = m->lost ? 2 : m->failure.error ? 1 : 0;
     if (status) {
@@ -182,7 +182,7 @@ uint32_t velTakeFailure(DeviceMailbox *m, Completion *out) {
 
 // The device, its last queue reference and any command buffers must already
 // be released. A failed request may deliver loss without a nonzero future.
-void velCloseMailbox(DeviceMailbox *m, WGPUInstance instance, uint64_t future) {
+void silkCloseMailbox(DeviceMailbox *m, WGPUInstance instance, uint64_t future) {
     for (;;) {
         lockEnter(&m->lock);
         int delivered = m->delivered != 0;

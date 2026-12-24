@@ -1,6 +1,6 @@
 # Ghostty for Loom
 
-These independent Vel packages port the terminal component, PTY demo and
+These independent Silk packages port the terminal component, PTY demo and
 browser demo model from `loom/modules/ghostty`. Applications using Loom
 without its optional terminal adapter need no Ghostty library.
 
@@ -12,16 +12,16 @@ from the repository root on Linux/glibc.
 ```sh
 python3 ghostty_vt/scripts/prepare
 sh ghostty/demo/prepare
-(cd ghostty && vel run)
-(cd ghostty/demo && vel run)
-(cd ghostty/web && vel run)
-vel run --target loom-ghostty-tests
-vel run --target loom-ghostty -- --check
+(cd ghostty && silk run)
+(cd ghostty/demo && silk run)
+(cd ghostty/web && silk run)
+silk run --target loom-ghostty-tests
+silk run --target loom-ghostty -- --check
 ```
 
 The final command needs X11. It opens a window, runs a fixed child command,
 sends text and Enter, verifies the title, terminal response and child exit
-code, then checks an actual window pixel. Run `vel run --target loom-ghostty`
+code, then checks an actual window pixel. Run `silk run --target loom-ghostty`
 to open an interactive shell. The demo package tests also exercise a real
 PTY, resize, terminal queries and interruption.
 
@@ -37,9 +37,9 @@ PTY, resize, terminal queries and interruption.
   across writes and bounds retained announcements.
 - `ghostty_demo` owns the PTY and connects outgoing bytes, resize, clipboard
   and title changes to the host. A poll batches up to eight 16 KiB reads into
-  a single snapshot. See [the X11 app](../loom/ghostty_app.vel) for timing,
+  a single snapshot. See [the X11 app](../loom/ghostty_app.silk) for timing,
   clipboard, cursor, selection and IME placement.
-- [loom/ghostty_paint.vel](../loom/ghostty_paint.vel) draws a screen into a
+- [loom/ghostty_paint.silk](../loom/ghostty_paint.silk) draws a screen into a
   pixel canvas. Geist Mono covers ASCII and draws bold through its weight
   axis. Other graphemes fall back to the bundled Noto Sans and then to the
   system's fonts for their script, shrunk to fit their cells. Italics are a
@@ -64,12 +64,12 @@ The PTY and window targets were run on Linux x86_64 only. The macOS
 (Git Bash or MSYS2 with Clang and llvm-ar on Windows), and the task files pick
 each platform's libraries, but neither has been run on a real machine yet.
 Their C sources compile with `-Werror` for arm64 and x86_64 macOS and Windows,
-and the Vel packages compile for both. There is no cross-platform performance
-comparison with the Silk implementation yet.
+and the Silk packages compile for both. There is no cross-platform performance
+comparison with the original Silk implementation yet.
 
 ## Timing
 
-Run `(cd ghostty/bench && vel run --backend=direct -O3)` and repeat with
+Run `(cd ghostty/bench && silk run --backend=direct -O3)` and repeat with
 `--backend=llvm`. The benchmark warms the screen buffers, measures the median
 of nine batches of 100 styled 120×40 screen rebuilds and checks the total run
 count. It excludes terminal parsing, snapshot creation and window drawing.

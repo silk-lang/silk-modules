@@ -6,7 +6,7 @@ for a version 4 UUID. Resolution creates a fresh Blob backed by the same
 immutable data. Revoking the URL leaves existing Blobs usable. Each runtime
 keeps its own URL registry.
 
-The Vel storage layer copies incoming buffers and views at their exact byte
+The Silk storage layer copies incoming buffers and views at their exact byte
 offsets. Composition and slicing share immutable ranges. `bytes()` and
 `arrayBuffer()` return independent copies. The stream reads one memory part
 at a time, preserving the boundaries used by Node 24. `textStream()` maintains
@@ -33,8 +33,8 @@ From this directory, use Node 24.22.3 and build each runtime separately.
 
 ```sh
 for backend in direct llvm; do
-  (cd ../silkjs_runtime && vel build --target silkjs --backend="$backend" -O3 --cfg allocChecks)
-  python3 check.py ../silkjs_runtime/.vel-cache/out/silkjs --upstream --modules ../../modules
+  (cd ../silkjs_runtime && silk build --target silkjs --backend="$backend" -O3 --cfg allocChecks)
+  python3 check.py ../silkjs_runtime/.silk-cache/out/silkjs --upstream --modules ../../modules
 done
 ```
 
@@ -77,4 +77,4 @@ on BYOB reads, worker transport, Fetch and native
 inspection formatting remain open. File reads are synchronous within each
 pull. The VM's ordinary buffer limit applies when materializing an entire
 Blob. Rebuild both [runtime images](../silkjs_runtime/README.md#startup-and-measurements)
-after changes to `bootstrap.vel`.
+after changes to `bootstrap.silk`.

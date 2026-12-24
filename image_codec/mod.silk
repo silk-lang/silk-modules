@@ -1,0 +1,608 @@
+// Adapted from the original Silk graphics/codec/src/{icc,decode}.silk. All tag offsets
+// are verified against the declared profile and tag sizes before evaluation.
+import png_codec as codec { Chromaticities, PngError }
+import jpeg
+import rgba_image { premultiply, unpremultiply, Image, orient, oriented }
+import std.mem.allocator { AllocRef }
+import std.encoding.endian { writeU32Be }
+import std.encoding.endian { readU16Be as read16, readU32Be as read32 }
+import std.math
+
+const D50_X: f64 = 0.964202880859375
+const D50_Z: f64 = 0.8249053955078125
+
+pub struct RGB { pub r: f64, pub g: f64, pub b: f64 }
+struct Matrix { v: [9]f64 }
+
+fn dot(m: &Matrix, i: usize, x: f64, y: f64, z: f64) -> f64 {
+  return m.v[i] * x + m.v[i + 1] * y + m.v[i + 2] * z
+}
+
+fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
+  var result: Matrix = {}
+  for (var i: usize = 0; i < 9; i += 3) {
+    for (var j: usize = 0; j < 3; j++) result.v[i + j] = dot(a, i, b.v[j], b.v[3 + j], b.v[6 + j])
+  }
+  return result
+}
+
+fn inverse(m: &[f64]) -> Option<Matrix> {
+  var x = m[4] * m[8] - m[5] * m[7]
+  var y = m[5] * m[6] - m[3] * m[8]
+  var z = m[3] * m[7] - m[4] * m[6]
+  var d = m[0] * x + m[1] * y + m[2] * z
+  if (d == 0) return .None
+  var out: Matrix = { {
+    x / d, (m[2] * m[7] - m[1] * m[8]) / d, (m[1] * m[5] - m[2] * m[4]) / d,
+    y / d, (m[0] * m[8] - m[2] * m[6]) / d, (m[2] * m[3] - m[0] * m[5]) / d,
+    z / d, (m[1] * m[6] - m[0] * m[7]) / d, (m[0] * m[4] - m[1] * m[3]) / d,
+  } }
+  return .Some(out)
+}
+
+fn fromPcs() -> Matrix {
+  // D50-adapted sRGB colorants, ICC.1:2022 Annex F.
+  var rgb: [9]f64 = { 0.4360747, 0.3850649, 0.1430804, 0.2225045, 0.7168786,
+    0.0606169, 0.0139322, 0.0971045, 0.7141733 }
+  var zero: Matrix = {}
+  return match inverse(rgb) { .Some(m) => m, .None => zero, }
+}
+
+fn clamp(v: f64) -> f64 {
+  if (!(v > 0)) return 0
+  return v >= 1 ? 1.0 : v
+}
+
+fn power(x: f64, g: f64) -> f64 {
+  return x <= 0 ? 0.0 : math.pow(x, g)
+}
+
+pub fn srgbDecode(x: f64) -> f64 {
+  return x <= 0.04045 ? x / 12.92 : math.pow((x + 0.055) / 1.055, 2.4)
+}
+
+fn encode(x: f64) -> f64 {
+  var v = clamp(x)
+  return v <= 0.0031308 ? 12.92 * v : 1.055 * math.pow(v, 1.0 / 2.4) - 0.055
+}
+
+fn toRgb(m: &Matrix, x: f64, y: f64, z: f64) -> RGB {
+  var out: RGB = { encode(dot(m, 0, x, y, z)), encode(dot(m, 3, x, y, z)), encode(dot(m, 6, x, y, z)) }
+  return out
+}
+
+fn fixed(data: &[u8], at: usize) -> f64 {
+  return @cast<f64>(@cast<i32>(read32(data, at))) / 65536.0
+}
+
+fn signature(data: &[u8], at: usize, name: str) -> bool {
+  return data[at] == name[0] && data[at + 1] == name[1] && data[at + 2] == name[2] && data[at + 3] == name[3]
+}
+
+struct Tag { at: usize, end: usize }
+
+fn tag(data: &[u8], name: str) -> Option<Tag> {
+  var count = @cast<usize>(read32(data, 128))
+  if (count > (data.len - 132) / 12) return .None
+  for (var i: usize = 0; i < count; i++) {
+    var off = 132 + i * 12
+    if (!signature(data, off, name)) continue
+    var at = @cast<usize>(read32(data, off + 4))
+    var size = @cast<usize>(read32(data, off + 8))
+    if (at >= data.len || size > data.len - at || size < 8) return .None
+    var t: Tag = { at, at + size }
+    return .Some(t)
+  }
+  return .None
+}
+
+fn sample(data: &[u8], at: usize, width: usize) -> f64 {
+  return width == 2 ? @cast<f64>(read16(data, at)) / 65535.0 : @cast<f64>(data[at]) / 255.0
+}
+
+fn table(data: &[u8], at: usize, count: usize, width: usize, x: f64) -> f64 {
+  var v = clamp(x) * @cast<f64>(count - 1)
+  var i = @cast<usize>(v)
+  if (i == count - 1) i--
+  var lo = sample(data, at + i * width, width)
+  var hi = sample(data, at + (i + 1) * width, width)
+  return lo + (hi - lo) * (v - @cast<f64>(i))
+}
+
+struct Curve {
+  count: usize,
+  at: usize,
+  kind: usize,
+  params: [7]f64,
+}
+
+// ICC.1:2022 §§10.6 and 10.18. Returns the unpadded length or zero on error.
+fn curve(data: &[u8], at: usize, end: usize, out: &mut Curve) -> usize {
+  if (at > end || end - at < 12) return 0
+  var size = end - at - 12
+  if (signature(data, at, "curv")) {
+    var n = @cast<usize>(read32(data, at + 8))
+    if (n > size / 2) return 0
+    out.count = n
+    out.at = at + 12
+    if (n == 1) out.params[0] = @cast<f64>(read16(data, out.at)) / 256.0
+    return 12 + n * 2
+  }
+  if (!signature(data, at, "para")) return 0
+  var kind = @cast<usize>(read16(data, at + 8))
+  var counts: [5]usize = { 1, 3, 4, 5, 7 }
+  if (kind > 4 || counts[kind] > size / 4) return 0
+  out.kind = kind
+  out.count = 1
+  for (var i: usize = 0; i < counts[kind]; i++) out.params[i] = fixed(data, at + 12 + i * 4)
+  if ((kind == 1 || kind == 2) && out.params[1] == 0) return 0
+  return 12 + counts[kind] * 4
+}
+
+fn evaluate(data: &[u8], c: &Curve, x: f64) -> f64 {
+  if (c.count == 0) return x
+  if (c.count > 1) return table(data, c.at, c.count, 2, x)
+  var p = c.params[..]
+  if (c.kind == 0) return clamp(power(x, p[0]))
+  if (c.kind <= 2) return clamp((x >= -p[2] / p[1] ? power(p[1] * x + p[2], p[0]) : 0.0) + p[3])
+  return clamp(x >= p[4] ? power(p[1] * x + p[2], p[0]) + p[5] : p[3] * x + p[6])
+}
+
+struct Lut {
+  kind: usize,
+  lab: bool,
+  inputs: usize,
+  width: usize,
+  inputAt: usize, inputCount: usize,
+  outputAt: usize, outputCount: usize,
+  grid: [8]usize, stride: [8]usize, clut: usize,
+  a: [8]Curve, m: [3]Curve, b: [3]Curve,
+  matrix: usize,
+}
+
+fn curves(data: &[u8], t: Tag, rel: usize, out: &mut [Curve]) -> bool {
+  if (rel == 0) return true
+  if (rel < 32 || rel > t.end - t.at) return false
+  var at = t.at + rel
+  for (var i: usize = 0; i < out.len; i++) {
+    var n = curve(data, at, t.end, &mut out[i])
+    if (n == 0) return false
+    at += (n + 3) & ~3usize
+  }
+  return true
+}
+
+fn gridBytes(l: &mut Lut) -> usize {
+  var bytes = 3 * l.width
+  for (var i = l.inputs; i > 0; i--) {
+    var n = l.grid[i - 1]
+    if (n < 2 || bytes > 16777216 / n) return 0
+    l.stride[i - 1] = bytes
+    bytes *= n
+  }
+  return bytes
+}
+
+fn lutTag(data: &[u8], name: str, lab: bool) -> Option<Lut> {
+  var t = match tag(data, name) { .Some(v) => v, .None => { return .None }, }
+  var at = t.at
+  var size = t.end - at
+  if (size < 32 || data[at + 9] != 3) return .None
+  var n = @cast<usize>(data[at + 8])
+  if (n == 0 || n > 8) return .None
+  var l: Lut = { .lab = lab, .inputs = n }
+  var wide = signature(data, at, "mft2")
+  if (wide || signature(data, at, "mft1")) {
+    if (size < (wide ? 52 : 48)) return .None
+    l.width = wide ? 2 : 1
+    l.kind = l.width
+    l.inputAt = at + (wide ? 52 : 48)
+    l.inputCount = wide ? @cast<usize>(read16(data, at + 48)) : 256usize
+    l.outputCount = wide ? @cast<usize>(read16(data, at + 50)) : 256usize
+    if (l.inputCount < 2 || l.inputCount > 4096 || l.outputCount < 2 || l.outputCount > 4096) return .None
+    for (var i: usize = 0; i < n; i++) l.grid[i] = @cast<usize>(data[at + 10])
+    var bytes = gridBytes(&mut l)
+    if (bytes == 0) return .None
+    l.clut = l.inputAt + n * l.inputCount * l.width
+    l.outputAt = l.clut + bytes
+    if (l.outputAt + 3 * l.outputCount * l.width > t.end) return .None
+    return .Some(l)
+  }
+  if (!signature(data, at, "mAB ")) return .None
+  l.kind = 3
+  var b = @cast<usize>(read32(data, at + 12))
+  var matrix = @cast<usize>(read32(data, at + 16))
+  var m = @cast<usize>(read32(data, at + 20))
+  var grid = @cast<usize>(read32(data, at + 24))
+  var a = @cast<usize>(read32(data, at + 28))
+  if (b == 0 || !curves(data, t, b, &mut l.b) || !curves(data, t, m, &mut l.m)
+      || !curves(data, t, a, l.a[..n])) return .None
+  if (matrix != 0) {
+    if (matrix < 32 || matrix > size || size - matrix < 48) return .None
+    l.matrix = at + matrix
+  }
+  if (grid != 0) {
+    if (grid < 32 || grid > size || size - grid < 20) return .None
+    l.width = @cast<usize>(data[at + grid + 16])
+    if (l.width != 1 && l.width != 2) return .None
+    for (var i: usize = 0; i < n; i++) l.grid[i] = @cast<usize>(data[at + grid + i])
+    var bytes = gridBytes(&mut l)
+    if (bytes == 0 || bytes > size - grid - 20) return .None
+    l.clut = at + grid + 20
+  } else if (n != 3) return .None
+  return .Some(l)
+}
+
+fn interpolate(data: &[u8], l: &Lut, input: &[f64], out: &mut [f64]) {
+  var base = l.clut
+  var frac: [8]f64 = {}
+  for (var d: usize = 0; d < l.inputs; d++) {
+    var position = clamp(input[d]) * @cast<f64>(l.grid[d] - 1)
+    var i = @cast<usize>(position)
+    if (i == l.grid[d] - 1) i--
+    base += i * l.stride[d]
+    frac[d] = position - @cast<f64>(i)
+  }
+  for (var corner: usize = 0; corner < (1usize << l.inputs); corner++) {
+    var at = base
+    var weight: f64 = 1
+    for (var k: usize = 0; k < l.inputs; k++) {
+      if (((corner >> (l.inputs - 1 - k)) & 1) != 0) {
+        weight *= frac[k]
+        at += l.stride[k]
+      } else weight *= 1 - frac[k]
+    }
+    if (weight == 0) continue
+    for (var j: usize = 0; j < 3; j++) out[j] += weight * sample(data, at + l.width * j, l.width)
+  }
+}
+
+fn labInverse(x: f64) -> f64 {
+  return x > 6.0 / 29.0 ? x * x * x : (x - 4.0 / 29.0) * 108.0 / 841.0
+}
+
+fn lutRgb(data: &[u8], l: &Lut, m: &Matrix, input: &[f64]) -> RGB {
+  var v: [8]f64 = {}
+  var pcs: [3]f64 = {}
+  for (var d: usize = 0; d < l.inputs; d++) {
+    v[d] = l.kind == 3 ? evaluate(data, &l.a[d], clamp(input[d])) :
+      table(data, l.inputAt + d * l.width * l.inputCount, l.inputCount, l.width, input[d])
+  }
+  if (l.width != 0) interpolate(data, l, v, pcs)
+  else for (var j: usize = 0; j < 3; j++) pcs[j] = v[j]
+  if (l.kind == 3) {
+    for (var j: usize = 0; j < 3; j++) v[j] = evaluate(data, &l.m[j], clamp(pcs[j]))
+    for (var j: usize = 0; j < 3; j++) {
+      var x = v[j]
+      if (l.matrix != 0) {
+        var at = l.matrix + 12 * j
+        x = fixed(data, at) * v[0] + fixed(data, at + 4) * v[1] + fixed(data, at + 8) * v[2]
+          + fixed(data, l.matrix + 36 + 4 * j)
+      }
+      pcs[j] = evaluate(data, &l.b[j], clamp(x))
+    }
+  } else {
+    for (var j: usize = 0; j < 3; j++) pcs[j] = table(data, l.outputAt + j * l.width * l.outputCount, l.outputCount, l.width, pcs[j])
+  }
+  if (!l.lab) {
+    var scale = 65535.0 / 32768.0
+    return toRgb(m, pcs[0] * scale, pcs[1] * scale, pcs[2] * scale)
+  }
+  var legacy = l.kind == 2 ? 65535.0 / 65280.0 : 1.0
+  var y = (pcs[0] * legacy * 100 + 16) / 116
+  var x = y + (pcs[1] * legacy * 255 - 128) / 500
+  var z = y - (pcs[2] * legacy * 255 - 128) / 200
+  return toRgb(m, D50_X * labInverse(x), labInverse(y), D50_Z * labInverse(z))
+}
+
+struct Model {
+  channels: usize,
+  curves: [3]Curve,
+  matrix: Matrix,
+  lut: Lut,
+}
+
+fn profile(data: &[u8], intent: u32) -> Option<Model> {
+  if (data.len < 132 || !signature(data, 36, "acsp")) return .None
+  // As in the original Silk, the header size only has to fit the buffer. Tags are bounded
+  // by the bytes actually present.
+  if (@cast<usize>(read32(data, 0)) > data.len) return .None
+  var bytes = data
+  var lab = signature(bytes, 20, "Lab ")
+  if (!lab && !signature(bytes, 20, "XYZ ")) return .None
+  var pcs = fromPcs()
+  var out: Model = { .matrix = pcs }
+  // Absolute colorimetric uses the colorimetric table. Perceptual is the
+  // fallback for an absent or unsupported preferred table.
+  if (intent != 0) {
+    match lutTag(bytes, intent == 2 ? "A2B2" : "A2B1", lab) {
+      .Some(v) => { out.lut = v
+        out.channels = v.inputs
+        return .Some(out) },
+      .None => {},
+    }
+  }
+  match lutTag(bytes, "A2B0", lab) {
+    .Some(v) => { out.lut = v
+      out.channels = v.inputs
+      return .Some(out) },
+    .None => {},
+  }
+  if (lab) return .None
+  if (signature(bytes, 16, "GRAY")) {
+    var t = match tag(bytes, "kTRC") { .Some(v) => v, .None => { return .None }, }
+    if (curve(bytes, t.at, t.end, &mut out.curves[0]) == 0) return .None
+    var gray: Matrix = {}
+    for (var i: usize = 0; i < 3; i++) {
+      gray.v[i * 4] = dot(&pcs, i * 3, D50_X, 1, D50_Z)
+      out.curves[i] = out.curves[0]
+    }
+    out.matrix = gray
+    out.channels = 1
+    return .Some(out)
+  }
+  if (!signature(bytes, 16, "RGB ")) return .None
+  var colors: [3]str = { "rXYZ", "gXYZ", "bXYZ" }
+  var trc: [3]str = { "rTRC", "gTRC", "bTRC" }
+  var source: Matrix = {}
+  for (var i: usize = 0; i < 3; i++) {
+    var xyz = match tag(bytes, colors[i]) { .Some(v) => v, .None => { return .None }, }
+    if (xyz.end - xyz.at < 20 || !signature(bytes, xyz.at, "XYZ ")) return .None
+    for (var j: usize = 0; j < 3; j++) source.v[3 * j + i] = fixed(bytes, xyz.at + 8 + j * 4)
+    var t = match tag(bytes, trc[i]) { .Some(v) => v, .None => { return .None }, }
+    if (curve(bytes, t.at, t.end, &mut out.curves[i]) == 0) return .None
+  }
+  out.matrix = multiply(&pcs, &source)
+  out.channels = 3
+  return .Some(out)
+}
+
+pub fn headerIntent(data: &[u8]) -> u32 {
+  if (data.len < 68) return 0
+  var intent = read32(data, 64)
+  return intent <= 3 ? intent : 0
+}
+
+// Device values and sRGB components are normalized to [0,1]. No RGBA8
+// quantization is performed here. LUT profiles may have 1–8 inputs.
+pub fn deviceColor(data: &[u8], intent: u32, components: &[f64]) -> Option<RGB> {
+  var p = match profile(data, intent) { .Some(v) => v, .None => { return .None }, }
+  if (components.len != p.channels) return .None
+  if (p.lut.kind != 0) return .Some(lutRgb(data, &p.lut, &p.matrix, components))
+  var linear: [3]f64 = {}
+  for (var i: usize = 0; i < 3; i++) {
+    var v = components[p.channels == 1 ? 0 : i]
+    linear[i] = evaluate(data, &p.curves[i], clamp(v))
+  }
+  return .Some(toRgb(&p.matrix, linear[0], linear[1], linear[2]))
+}
+
+// The transform borrows the profile's immutable tables. Matrix and gray
+// curves are sampled once for each possible 8-bit source channel.
+pub struct Transform<'a> {
+  data: &'a [u8],
+  matrix: Matrix,
+  decode: [768]f64,
+  lut: Lut,
+}
+
+pub fn fromProfileWith<'a>(data: &'a [u8], intent: u32) -> Option<Transform<'a>> {
+  var p = match profile(data, intent) { .Some(v) => v, .None => { return .None }, }
+  if (p.channels != 1 && p.channels != 3) return .None
+  var t: Transform<'a> = { .data = data, .matrix = p.matrix, .lut = p.lut }
+  if (p.lut.kind == 0) {
+    for (var i: usize = 0; i < 256; i++) {
+      var x = @cast<f64>(i) / 255.0
+      for (var j: usize = 0; j < 3; j++) t.decode[j * 256 + i] = evaluate(data, &p.curves[j], x)
+    }
+  }
+  return .Some(t)
+}
+
+pub fn fromProfile<'a>(data: &'a [u8]) -> Option<Transform<'a>> {
+  return fromProfileWith(data, headerIntent(data))
+}
+
+// Solve the RGB primaries for their white point, then adapt it to D50
+// in Bradford cone space (ICC.1:2022 Annex E).
+fn chromaticities(c: Chromaticities) -> Option<Matrix> {
+  var xs: [4]u32 = { c.redX, c.greenX, c.blueX, c.whiteX }
+  var ys: [4]u32 = { c.redY, c.greenY, c.blueY, c.whiteY }
+  var x: [4]f64 = {}
+  var z: [4]f64 = {}
+  for (var i: usize = 0; i < 4; i++) {
+    // Wide-gamut primaries may lie outside the spectral locus and
+    // produce a negative Z. Only the denominator must be nonzero.
+    if (ys[i] == 0) return .None
+    x[i] = @cast<f64>(xs[i]) / @cast<f64>(ys[i])
+    z[i] = (100000.0 - @cast<f64>(xs[i]) - @cast<f64>(ys[i])) / @cast<f64>(ys[i])
+  }
+  var primary: Matrix = { { x[0], x[1], x[2], 1, 1, 1, z[0], z[1], z[2] } }
+  var solved = match inverse(primary.v) { .Some(v) => v, .None => { return .None }, }
+  var cone: Matrix = { { 0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296 } }
+  var inv = match inverse(cone.v) { .Some(v) => v, .None => { return .None }, }
+  var scale: Matrix = {}
+  for (var i: usize = 0; i < 3; i++) {
+    var luminance = dot(&solved, 3 * i, x[3], 1, z[3])
+    for (var j: usize = 0; j < 3; j++) primary.v[3 * j + i] *= luminance
+    var src = dot(&cone, 3 * i, x[3], 1, z[3])
+    if (src == 0) return .None
+    scale.v[4 * i] = dot(&cone, 3 * i, D50_X, 1, D50_Z) / src
+  }
+  var scaled = multiply(&scale, &cone)
+  var adaptation = multiply(&inv, &scaled)
+  var adapted = multiply(&adaptation, &primary)
+  var pcs = fromPcs()
+  return .Some(multiply(&pcs, &adapted))
+}
+
+pub fn fromPng(gamma: Option<u32>, primaries: Option<Chromaticities>) -> Option<Transform<'static>> {
+  var t: Transform<'static> = { .data = "", .matrix = { { 1, 0, 0, 0, 1, 0, 0, 0, 1 } } }
+  var exponent: f64 = 0
+  match gamma {
+    .Some(g) => {
+      if (g == 0) return .None
+      exponent = 100000.0 / @cast<f64>(g)
+    },
+    .None => {},
+  }
+  match primaries {
+    .Some(c) => {
+      t.matrix = match chromaticities(c) { .Some(v) => v, .None => { return .None }, }
+    },
+    .None => { if (exponent == 0) return .None },
+  }
+  for (var i: usize = 0; i < 256; i++) {
+    var v = @cast<f64>(i) / 255.0
+    var x = exponent == 0 ? srgbDecode(v) : power(v, exponent)
+    t.decode[i] = x
+    t.decode[256 + i] = x
+    t.decode[512 + i] = x
+  }
+  return .Some(t)
+}
+
+fn byte(x: f64) -> u32 { return @cast<u32>(x * 255.0 + 0.5) }
+
+fn pixel(t: &Transform, r: usize, g: usize, b: usize) -> u32 {
+  var rgb: RGB = {}
+  if (t.lut.kind != 0) {
+    var input: [3]f64 = { @cast<f64>(r) / 255.0, @cast<f64>(g) / 255.0, @cast<f64>(b) / 255.0 }
+    rgb = lutRgb(t.data, &t.lut, &t.matrix, input)
+  } else rgb = toRgb(&t.matrix, t.decode[r], t.decode[256 + g], t.decode[512 + b])
+  return (byte(rgb.r) << 24) | (byte(rgb.g) << 16) | (byte(rgb.b) << 8)
+}
+
+// Check all single-channel and gray ramps in RGBA8 precision.
+pub fn isIdentity(t: &Transform) -> bool {
+  for (var i: usize = 0; i < 256; i++) {
+    var v = @cast<u32>(i)
+    if (pixel(t, i, 0, 0) != (v << 24) || pixel(t, 0, i, 0) != (v << 16)
+        || pixel(t, 0, 0, i) != (v << 8) || pixel(t, i, i, i) != v * 0x01010100u32) return false
+  }
+  return true
+}
+
+fn convert<T>(t: &Transform, pixels: &mut [T]) {
+  for (var i: usize = 0; i < pixels.len; i += 4 / Type.sizeOf<T>()) {
+    var p: u32 = 0
+    static if (Type.sizeOf<T>() == 1) { p = read32(pixels, i) }
+    else { p = pixels[i] }
+    var alpha = p & 255
+    if (alpha == 0) continue
+    if (alpha != 255) p = unpremultiply(p)
+    var out = pixel(t, @cast<usize>(p >> 24), @cast<usize>((p >> 16) & 255), @cast<usize>((p >> 8) & 255)) | alpha
+    var value = alpha == 255 ? out : premultiply(out)
+    static if (Type.sizeOf<T>() == 1) { writeU32Be(pixels, i, value) }
+    else { pixels[i] = value }
+  }
+}
+
+pub fn apply(t: &Transform, pixels: &mut [u32]) {
+  convert<u32>(t, pixels)
+}
+
+pub fn applyImage(t: &Transform, image: &mut Image) {
+  if (!isIdentity(t)) convert<u8>(t, image.dataMut())
+}
+
+fn applyProfile(data: &[u8], pixels: &mut [u32]) {
+  match fromProfile(data) {
+    .Some(t) => {
+      // The original Silk skips any transform whose channel and gray ramps are unchanged,
+      // which also keeps translucent samples exact for sRGB profiles.
+      if (!isIdentity(&t)) apply(&t, pixels)
+    },
+    .None => {},
+  }
+}
+
+// PNG-3 §12.2 precedence. The raw decoder already validates the compressed
+// profile. Unsupported profile semantics leave the decoded samples intact.
+pub fn decodeSrgb(data: &[u8], pixels: &mut [u32], scratch: &mut [u8]) -> bool {
+  var info: codec.Info = {}
+  var n = match codec.decodeWithMetadata(data, pixels, scratch, &mut info) {
+    .Some(size) => size, .None => { return false },
+  }
+  if (info.hasProfile) {
+    applyProfile(scratch[..n], pixels)
+    return true
+  }
+  match info.srgbIntent { .Some(_) => { return true }, .None => {}, }
+  match fromPng(info.gamma, info.chromaticities) {
+    .Some(t) => { if (!isIdentity(&t)) apply(&t, pixels) },
+    .None => {},
+  }
+  return true
+}
+
+// JPEG color conversion precedes the lossless EXIF transform. With a normal
+// orientation, decode directly into the destination and omit the extra frame.
+pub fn decodeJpegSrgb(data: &[u8], pixels: &mut [u32], scratch: &mut [i32],
+                      profileBytes: &mut [u8], frame: &mut [u32]) -> bool {
+  var h = match jpeg.inspect(data) { .Some(v) => v, .None => { return false }, }
+  if (pixels.len != h.width * h.height || (h.orientation != 1 && frame.len < pixels.len)) return false
+  var n = match jpeg.readProfile(data, profileBytes) { .Some(v) => v, .None => { return false }, }
+  if (h.orientation == 1) {
+    if (!jpeg.decode(data, pixels, scratch)) return false
+    if (n != 0) applyProfile(profileBytes[..n], pixels)
+    return true
+  }
+  if (!jpeg.decode(data, frame[..pixels.len], scratch)) return false
+  if (n != 0) applyProfile(profileBytes[..n], frame[..pixels.len])
+  return orient(h.width, h.height, h.orientation, frame[..pixels.len], pixels)
+}
+
+pub enum DecodeError { InvalidData, Unsupported, TooLarge, OutOfMemory }
+
+pub fn pngTransform<'a>(metadata: &'a codec.Metadata) -> Option<Transform<'a>> {
+  if (metadata.profile().len != 0) return fromProfile(metadata.profile())
+  if (match metadata.srgbIntent { .Some(_) => true, .None => false }) return .None
+  return fromPng(metadata.gamma, metadata.chromaticities)
+}
+
+pub fn jpegTransform<'a>(metadata: &'a jpeg.Metadata) -> Option<Transform<'a>> {
+  if (metadata.profile().len == 0) return .None
+  return fromProfile(metadata.profile())
+}
+
+// Display-ready samples. Conversion happens in place. Allocate another image
+// only when an EXIF permutation changes the encoded row order.
+pub fn decodeOwnedSrgb(a: AllocRef, data: &[u8]) -> Result<Image, DecodeError> {
+  var format = codec.sniff(data)
+  if (format == codec.Format.Png) {
+    var decoded = match codec.decodeOwnedWithMetadata(a, data) {
+      .Ok(v) => v,
+      .Err(e) => {
+        if (e == PngError.OutOfMemory) return .Err(.OutOfMemory)
+        if (e == PngError.TooLarge) return .Err(.TooLarge)
+        if (e == PngError.Unsupported) return .Err(.Unsupported)
+        return .Err(.InvalidData)
+      },
+    }
+    match pngTransform(&decoded.metadata) {
+      .Some(t) => { applyImage(&t, &mut decoded.image) },
+      .None => {},
+    }
+    return .Ok(decoded.image)
+  }
+  if (format != codec.Format.Jpeg) return .Err(.Unsupported)
+  var decoded = match jpeg.decodeWithMetadata(a, data) {
+    .Ok(v) => v,
+    .Err(e) => {
+      if (e == jpeg.JpegError.OutOfMemory) return .Err(.OutOfMemory)
+      if (e == jpeg.JpegError.TooLarge) return .Err(.TooLarge)
+      if (e == jpeg.JpegError.Unsupported) return .Err(.Unsupported)
+      return .Err(.InvalidData)
+    },
+  }
+  match jpegTransform(&decoded.metadata) {
+    .Some(t) => { applyImage(&t, &mut decoded.image) },
+    .None => {},
+  }
+  var orientation = decoded.metadata.orientation
+  if (orientation <= 1 || orientation > 8) return .Ok(decoded.image)
+  return match oriented(a, &decoded.image, orientation) {
+    .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory),
+  }
+}

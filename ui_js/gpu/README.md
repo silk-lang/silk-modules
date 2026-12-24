@@ -1,37 +1,37 @@
 # JavaScript WebGPU service
 
-This optional package ports the [Silk UI GPU command protocol](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/js/gpu) to Vel. [The window host](../window/) exposes the JS adapter only when given a Dawn library. Building and running the default tests requires neither a display nor a GPU driver.
+This optional package ports the [Silk UI GPU command protocol](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/js/gpu) to Silk. [The window host](../window/) exposes the JS adapter only when given a Dawn library. Building and running the default tests requires neither a display nor a GPU driver.
 
 ## Validation
 
 From this directory, run the offline suite.
 
 ```sh
-vel run --target tests --backend=direct --cfg allocChecks -O3
-vel run --target tests --backend=llvm --cfg allocChecks -O3
+silk run --target tests --backend=direct --cfg allocChecks -O3
+silk run --target tests --backend=llvm --cfg allocChecks -O3
 ```
 
 For native execution prepare [the pinned Dawn library](../../gpu/README.md) once. Run the following in this directory. The environment variable selects Chromium's software Vulkan driver where installed. Omit that line for the host Vulkan driver.
 
 ```sh
 export VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json
-vel run --target native --backend=direct --cfg allocChecks -O3
-vel run --target native --backend=llvm --cfg allocChecks -O3
+silk run --target native --backend=direct --cfg allocChecks -O3
+silk run --target native --backend=llvm --cfg allocChecks -O3
 cd ../window
-vel run --target gpu --backend=direct --cfg allocChecks -O3
-vel run --target gpu --backend=llvm --cfg allocChecks -O3
-VEL_GPU_LIBRARY=../../build/gpu/libvel_dawn.so xvfb-run -a vel run --target window -O3 -- gpu.js
+silk run --target gpu --backend=direct --cfg allocChecks -O3
+silk run --target gpu --backend=llvm --cfg allocChecks -O3
+SILK_GPU_LIBRARY=../../build/gpu/libsilk_dawn.so xvfb-run -a silk run --target window -O3 -- gpu.js
 ```
 
-[The offline checks](main.vel) exercise field conversion, signed words, size sentinels, embedded zero bytes, invalid sizes, all truncation points in a frame and recovery at the next command. [Native checks](native_tests.vel) execute the existing compute WGSL and verify all 4,096 outputs. They check padded BGRA readback, consumed command buffers, error recovery, mapped writes, partial clearing, invalid WGSL diagnostics, unconfiguration and device reset. [The window test](../window/gpu_tests.vel) executes JavaScript and verifies the clear, draw and background pixels in a composited UI frame.
+[The offline checks](main.silk) exercise field conversion, signed words, size sentinels, embedded zero bytes, invalid sizes, all truncation points in a frame and recovery at the next command. [Native checks](native_tests.silk) execute the existing compute WGSL and verify all 4,096 outputs. They check padded BGRA readback, consumed command buffers, error recovery, mapped writes, partial clearing, invalid WGSL diagnostics, unconfiguration and device reset. [The window test](../window/gpu_tests.silk) executes JavaScript and verifies the clear, draw and background pixels in a composited UI frame.
 
 ## Wire interface
 
-Use `GpuService.open(allocator, libraryPath, backend)` on the device's owning thread. The service uses [Vel WebGPU](../../gpu/webgpu/) and opens a native device up front. It exposes one logical device at a time.
+Use `GpuService.open(allocator, libraryPath, backend)` on the device's owning thread. The service uses [Silk WebGPU](../../gpu/webgpu/) and opens a native device up front. It exposes one logical device at a time.
 
-- [Reader and Writer](wire.vel) implement four-byte little-endian lengths, opcodes, words, floating-point fields, UTF-8 bytes and length-prefixed binary data. Use `begin(op)` and `finish()` to frame each command. A reader overrun sets `truncated()`. A malformed command cannot consume bytes from the next complete frame.
-- [serve](service.vel) accepts a byte slice containing any number of commands. `replies()` and `updates()` refer to the current batch until the next serve or reset. Successful promises have status zero. Token zero identifies an unsolicited device event. The service preserves the token on command errors. Allocation failures propagate to the caller.
-- [The encoder](encode.vel) saves command bytes until submission and records a batch in one native encoder. A command buffer is single-use. Keep all referenced resource IDs valid through submission. Drop removes the logical handle. Native resources remain under device ownership until reset or teardown.
+- [Reader and Writer](wire.silk) implement four-byte little-endian lengths, opcodes, words, floating-point fields, UTF-8 bytes and length-prefixed binary data. Use `begin(op)` and `finish()` to frame each command. A reader overrun sets `truncated()`. A malformed command cannot consume bytes from the next complete frame.
+- [serve](service.silk) accepts a byte slice containing any number of commands. `replies()` and `updates()` refer to the current batch until the next serve or reset. Successful promises have status zero. Token zero identifies an unsolicited device event. The service preserves the token on command errors. Allocation failures propagate to the caller.
+- [The encoder](encode.silk) saves command bytes until submission and records a batch in one native encoder. A command buffer is single-use. Keep all referenced resource IDs valid through submission. Drop removes the logical handle. Native resources remain under device ownership until reset or teardown.
 - Call `present()` before painting. Each changed canvas is copied once to a reusable staging buffer with 256-byte row alignment and converted to premultiplied RGBA channel order for SilkUI. A second call without changes skips readback. `canvases()` borrows the resulting surfaces. Do not retain those slices across configuration changes. The upstream sentinel `0xffffffff` denotes an inactive surface.
 - Call `reset()` between realms. This releases the command history, logical objects, canvas storage, validation scopes and native handles while keeping the underlying device.
 

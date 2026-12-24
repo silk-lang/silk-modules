@@ -1,7 +1,7 @@
 'use strict';
 
 // The imported iterable transforms use Node's bare-handle writeState contract.
-// Adapt it to Silk's bounded native codec operations, retaining input in the
+// Adapt it to the original Silk's bounded native codec operations, retaining input in the
 // native provider between output-buffer turns rather than copying its suffix.
 const { Buffer } = require('buffer');
 // The binding loads with the first codec call: a runtime without compression loads this module too.

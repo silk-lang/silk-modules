@@ -4,7 +4,7 @@ globalThis.__ui = __ui;
 __ui.nodeObjects = true;
 globalThis.window = globalThis;
 if (typeof globalThis.encodeURIComponent !== "function") {
-  globalThis.encodeURIComponent = value => globalThis.__velUI(118, String(value));
+  globalThis.encodeURIComponent = value => globalThis.__silkUI(118, String(value));
 }
 __ui.clock = 0;
 __ui.framePending = false;

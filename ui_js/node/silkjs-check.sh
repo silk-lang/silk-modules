@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run the npm example apps and the host fixtures on the SilkJS runtime in
 # place of Node, as upstream ui-js-node does. Build silkjs-native first
-# (silkjs_runtime/README.md) and the examples with `vel task ui-packages`.
+# (silkjs_runtime/README.md) and the examples with `silk task ui-packages`.
 #   sh ui_js/node/silkjs-check.sh /abs/path/silkjs-native [direct|llvm]
 set -eu
 runtime=${1:?usage: silkjs-check.sh /abs/path/silkjs-native [direct|llvm]}
@@ -10,8 +10,8 @@ cd "$(dirname "$0")"
 revision=f87d6157f4d38a09894a14c2003acfd984765eb7
 work=../../build/ui-packages/$revision
 examples=$work/js/examples
-"${VEL:-vel}" build --target node --backend="$backend" -O3 --cfg allocChecks
-host=.vel-cache/out/node
+"${SILK:-silk}" build --target node --backend="$backend" -O3 --cfg allocChecks
+host=.silk-cache/out/node
 export SILK_UI_JS_RUNTIME="$runtime"
 scripts=$(mktemp -d)
 trap 'rm -rf "$scripts"' EXIT
@@ -59,5 +59,11 @@ done
 echo "fixtures/net.js ($backend, SilkJS) passed"
 exec 3>&-
 wait "$server" || true
-# Not yet on SilkJS: the dev server (AsyncFunction constructor) and
-# --image (V8 code caches).
+# The launcher's watch mode, and the @silkui/vite dev server (hot replacement
+# and a full reload). Vite itself runs on Node; the app realms run on SilkJS.
+(cd ../app && "${SILK:-silk}" build --target app --backend="$backend" -O3 --cfg allocChecks)
+node ../app/watch-test.mjs ../app/.silk-cache/out/app
+echo "watch mode ($backend, SilkJS) passed"
+node ../app/dev-test.mjs ../app/.silk-cache/out/app "$work/js"
+echo "dev server ($backend, SilkJS) passed"
+# Not yet on SilkJS: --image (V8 code caches).

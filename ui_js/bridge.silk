@@ -1,0 +1,732 @@
+import web_host { Web }
+import intrinsic
+import observations { Watcher }
+import scroll
+import text_geometry
+// The bridge records VM string indices, never pointers into growable pools.
+// The tree borrows strings only after the script has finished execution.
+import silkjs as js { Value, VM, NativeHost, NativeCall, RuntimeError }
+import modules { uiText, fonts, silkui, css, event, layout, uiAria, uiAccess, uiRuntime, uiCssomView }
+import scripts
+import std.uri.percent
+import style
+import calls { roleOf, nodeKind, isNamedAttribute }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+
+enum Operation {
+  Create, Append, InsertBefore, Root, SetText, Listen, Attribute, Style, ClearStyle,
+  Capture, Focus, Remove, Destroy, ScrollTo, Blur, Restyle, LocalStyle, Select,
+}
+
+const METHODS: [18]str = {
+  "create", "append", "insertBefore", "root", "setText", "listen", "attribute",
+  "style", "clearStyle", "capture", "focus", "remove", "destroy", "scrollTo", "blur", "restyle", "localStyle", "select",
+}
+
+struct Record {
+  op: Operation,
+  id: u32,
+  x: Value,
+  y: Value,
+}
+
+pub fn prelude(a: AllocRef) -> Result<ByteBuf, AllocError> {
+  var out = ByteBuf.new(a)
+  // ECMA-402 Intl, as the engine's other hosts install it.
+  try out.pushStr(js.intlSource)
+  try out.pushStr("\nconst __ui={")
+  var names = METHODS[..]
+  for (var i: usize = 0; i < names.len; i++) {
+    if (i > 0) try out.push(',')
+    try out.pushStr(names[i])
+    try out.pushStr(":(id,x,y)=>globalThis.__silkUI(")
+    try out.pushU64(@cast<u64>(i))
+    try out.pushStr(",id,x,y)")
+  }
+  try out.pushStr(",nativeGeometry:true};\n")
+  try out.pushStr(scripts.prelude())
+  return .Ok(out)
+}
+
+fn index(v: Value) -> u32 {
+  if (v.tag != .Number || !(v.number >= 0.0 && v.number < 4294967295.0)) return silkui.NONE
+  return @cast<u32>(v.number)
+}
+
+// Convert a DOM UTF-16 offset to a UTF-8 byte boundary. A caret inside
+// a surrogate pair snaps to the beginning of that code point.
+fn byteOffset(value: str, units: u32) -> usize {
+  var count:u32=0
+  for (var i:usize=0; i<value.len; i++) {
+    var c=value[i]
+    if (c>=128 && c<192) continue
+    if (count>=units || (c>=240 && count+1==units)) return i
+    count+=c>=240 ? 2 : 1
+  }
+  return value.len
+}
+
+fn truthy(v: Value) -> bool {
+  if (v.tag == .String) return true
+  if (v.tag == .Boolean) return v.id != 0
+  return v.tag == .Number && v.number != 0.0
+}
+
+fn canonical<'a>(name: str<'a>) -> str<'a> {
+  if (name == "className") return "class"
+  if (name == "colSpan") return "colspan"
+  if (name == "rowSpan") return "rowspan"
+  return name
+}
+
+fn booleanAttr(name: str) -> bool {
+  return name == "disabled" || name == "focusTrap" || name == "inert" || name == "checked"
+    || name == "expanded" || name == "selected" || name == "aria-hidden" || name == "aria-required"
+}
+
+fn attribute(vm: &VM, name: str, val: Value, b: &mut silkui.Behavior) {
+  var s = vm.asText(val)
+  if (name == "role") b.setRole(match roleOf(s) { .Some(r) => r, .None => .None })
+  else if (name == "element") b.setElement(s)
+  else if (name == "contenteditable") {
+    if (val.tag == .Null || val.tag == .Undefined) b.editable = .Inherit
+    else b.setEditable(s)
+  }
+  else if (name == "aria-level") {
+    b.level = match css.parseNumber(s) { .Some(n) => n>=1 && n<=255 ? @cast<u8>(n) : 0u8, .None => 0u8 }
+  }
+  else if (name == "aria-checked" || name == "aria-pressed" || name == "aria-selected" || name == "aria-expanded") {
+    var state = s == "mixed" ? silkui.TriState.Mixed :
+      (s == "true" ? silkui.TriState.True : (s == "false" ? silkui.TriState.False : silkui.TriState.Unset))
+    if (name == "aria-checked") b.checked = state
+    else if (name == "aria-pressed") b.pressed = state
+    else if (name == "aria-selected") b.selected = state
+    else b.expanded = state
+  }
+  else if (name == "aria-live") {
+    if (s == "polite") b.setLive(.Polite)
+    else if (s == "assertive") b.setLive(.Assertive)
+    else b.setLive(.Off)
+  }
+  else if (name == "label" || name == "aria-label") b.label = s
+  else if (name == "aria-description") b.description = s
+  else if (name == "tabIndex" && (val.tag == .Undefined || val.tag == .Null)) b.tabIndex = silkui.NOT_FOCUSABLE
+  else if (name == "tabIndex" && val.number >= -2147483648.0 && val.number < 2147483648.0) b.tabIndex = @cast<i32>(val.number)
+  else if (name == "focusTrap") b.focusTrap = truthy(val)
+  else if (name == "disabled") b.disabled = truthy(val)
+  else if (name == "readonly") b.inputReadOnly=truthy(val) ? silkui.TriState.True : silkui.TriState.False
+  else if (name == "inert") b.inert = truthy(val)
+  else if (name == "aria-hidden") b.ariaHidden = s == "true"
+  else if (name == "aria-required") b.required = s == "true"
+  else {
+    var state = truthy(val) ? silkui.TriState.True : silkui.TriState.False
+    if (name == "checked") b.checked = state
+    if (name == "expanded") b.expanded = state
+    if (name == "selected") b.selected = state
+  }
+}
+
+fn applyOne<'a>(tree: &mut silkui.Tree<'a>, vm: &'a VM, rec: Record, styles: &mut [silkui.InlineStyles],
+  metrics: &css.Metrics) -> silkui.Status {
+  var id = rec.id
+  var x = rec.x
+  var y = rec.y
+  if (rec.op == .Restyle || rec.op == .Select) return .Ok
+  if (rec.op == .Create) {
+    var kind = nodeKind(index(x))
+    if (y.tag == .Object && vm.asText(vm.getField(y,"localName")) == "svg") kind = .Icon
+    var status = tree.create(id, kind)
+    if (status == .Ok && @cast<usize>(id) < styles.len) styles[id] = silkui.InlineStyles {}
+    return status
+  }
+  // SVG descendants belong to the vector document. Only the outer icon
+  // participates in box layout, with its own source and intrinsic size.
+  if (rec.op == .Append || rec.op == .InsertBefore) {
+    if let .Some(n) = tree.view(id) {
+      if (n.kind == .Icon) return .Ok
+    }
+  }
+  if (rec.op == .Append) return tree.append(id, index(x))
+  if (rec.op == .InsertBefore) return tree.insertBefore(id, index(x), index(y))
+  if (rec.op == .Root) return tree.setRoot(id)
+  if (rec.op == .SetText) return tree.setText(id, vm.asText(x))
+  if (rec.op == .Remove) return tree.remove(id)
+  if (rec.op == .Destroy) return tree.destroy(id)
+  if (rec.op == .ScrollTo) return tree.scrollTo(id, @cast<f32>(x.number), @cast<f32>(y.number))
+  if (rec.op == .Capture) return tree.setPointerCapture(id == 0 ? silkui.NONE : id) ? silkui.Status.Ok : silkui.Status.UnknownNode
+  if (rec.op == .Blur) return tree.focus(silkui.NONE)
+  if (rec.op == .Focus) return tree.focus(id)
+  if (rec.op == .Style || rec.op == .LocalStyle || rec.op == .ClearStyle) {
+    if (@cast<usize>(id) >= styles.len) return .OutOfRange
+    var state = rec.op == .ClearStyle ? index(x) : index(y)
+    var s = rec.op == .ClearStyle ? "" : vm.asText(x)
+    if (state == 1) styles[id].hover = s
+    else if (state == 2) styles[id].active = s
+    else if (state == 3) styles[id].focus = s
+    else if (state == 4) styles[id].focusVisible = s
+    else styles[id].base = s
+    var entries: [128]css.Entry = {}
+    var cascade = css.Cascade.make(&mut entries)
+    return tree.applyCss(id, silkui.NONE, &mut cascade, &styles[id], metrics)
+  }
+  var b = match tree.view(id) { .Some(n) => n.behavior, .None => { return .UnknownNode }, }
+  if (rec.op == .Listen) {
+    b.listeners = index(x)
+    b.passiveListeners = y.tag == .Number ? index(y) & b.listeners : 0
+  }
+  else if (vm.asText(x) == "type") {
+    if let .Some(n) = tree.view(id) {
+      if (n.kind == .Input) b.setInputType(vm.asText(y))
+    }
+  }
+  else attribute(vm, vm.asText(x), y, &mut b)
+  return tree.setBehavior(id, b)
+}
+
+// Absolute and fixed roots have the viewport as their containing block.
+// Preserve percentage insets so resizing reuses the same style.
+fn sizeRoot(tree: &mut silkui.Tree) {
+  var id = tree.root()
+  var box = match tree.view(id) { .Some(n) => n.style, .None => { return } }
+  if (box.position != .Absolute && box.position != .Fixed) return
+  var inset = box.inset
+  var changed = false
+  if (box.width.kind == .Auto && inset.left.kind != .Auto && inset.right.kind != .Auto) {
+    box.width = layout.Dimension.calc(-inset.left.pixels-inset.right.pixels,
+      1-inset.left.fraction-inset.right.fraction)
+    changed = true
+  }
+  if (box.height.kind == .Auto && inset.top.kind != .Auto && inset.bottom.kind != .Auto) {
+    box.height = layout.Dimension.calc(-inset.top.pixels-inset.bottom.pixels,
+      1-inset.top.fraction-inset.bottom.fraction)
+    changed = true
+  }
+  if (changed) { _ = tree.setStyle(id,box) }
+}
+
+pub owned struct Bridge {
+  a: AllocRef,
+  records: Vec<Record>,
+  nodes: Vec<Value>,
+  styled: bool,
+  pub stylesheetCompiler: bool,
+  lastSelection: usize,
+  pub web: Web,
+  face: ByteBuf,
+  observer:Watcher,
+}
+
+impl Bridge {
+  pub fn new(a: AllocRef) -> Self {
+    var host: Self = { a, Vec<Record>.new(a), Vec<Value>.new(a), false, false, 0, Web.new(a), ByteBuf.new(a), Watcher.make(a) }
+    return host
+  }
+
+  // Release roots and detached nodes before the application's VM is
+  // replaced. Destroying a root also retires its attached descendants.
+  pub fn unload(self: &mut Self,tree: &mut silkui.Tree,styles: &mut [silkui.InlineStyles]) -> silkui.Status {
+    var records = self.records.asSlice()
+    for (var i:usize=0; i<records.len; i++) {
+      if (records[i].op != .Create) continue
+      var id = records[i].id
+      if let .Some(_) = tree.view(id) {
+        var result = tree.destroy(id)
+        if (result != .Ok) return result
+      }
+      if (id < styles.len) styles[id] = {}
+    }
+    self.observer.clear()
+    self.records.clear()
+    self.lastSelection=0
+    self.nodes.clear()
+    self.styled = false
+    return .Ok
+  }
+
+  pub fn run (self: &mut Self, vm: &mut VM) -> Result<Value, RuntimeError> {
+    self.observer.clear()
+    self.records.clear()
+    self.lastSelection=0
+    self.nodes.clear()
+    self.styled = false
+    var value = try vm.runWith("__silkUI", self)
+    var ui = match vm.globalValue("__ui") { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) }, }
+    if (vm.getField(ui, "pending").id != 0) {
+      var callback = vm.getField(ui, "flush")
+      var args: [1]Value = {}
+      _ = try vm.callbackWith("__silkUI", self, callback, args[..0])
+    }
+    return .Ok(value)
+  }
+
+  pub fn len(self: &Self) -> usize { return self.records.len() }
+
+  // The replay log and live nodes hold VM references outside script reach.
+  // Call between turns only. Include every additional host value in extra,
+  // including values whose strings are borrowed by an external subsystem.
+  pub unsafe fn collect(self: &Self, vm: &mut VM, extra: &[Value]) -> Result<bool,AllocError> {
+    var roots = Vec<Value>.new(self.a)
+    try roots.reserve(self.nodes.len() + self.records.len()*2 + extra.len)
+    try roots.pushSlice(self.nodes.asSlice())
+    try roots.pushSlice(extra)
+    for (var i: usize = 0; i < self.records.len(); i++) {
+      var r = self.records.asSlice()[i]
+      try roots.push(r.x)
+      try roots.push(r.y)
+    }
+    return vm.collect(roots.asSlice())
+  }
+
+  // Consult recorded attributes on demand without building a second index.
+  pub fn node(self: &Self, id: u32) -> Value {
+    return id < self.nodes.len() ? self.nodes.asSlice()[id] : js.undefined()
+  }
+
+  pub fn attributeValue<'a>(self: &Self, vm: &'a VM, id: u32, name: str) -> Option<str<'a>> {
+    var records = self.records.asSlice()
+    var i = records.len
+    while (i > 0) {
+      i--
+      var record = records[i]
+      if (record.id != id) continue
+      if (record.op == .Create || record.op == .Destroy) return .None
+      if (record.op == .Attribute && canonical(vm.asText(record.x)) == canonical(name)) {
+        if (record.y.tag == .Null || record.y.tag == .Undefined) return .None
+        return .Some(vm.asText(record.y))
+      }
+    }
+    return .None
+  }
+
+  // Most UI nodes need no accessibility relation storage. Resolve optional
+  // numeric attributes from the current generation only when requested.
+  pub fn relations<'a>(self: &Self, vm: &'a VM, tree: &silkui.Tree, id: u32) -> uiAccess.Relations<'a> {
+    var out = uiAccess.Relations.make(tree,id)
+    var numbers: uiAria.Numbers = { .minimum=.Missing,.maximum=.Missing,.value=.Missing,.tabIndex=.None }
+    if let .Some(s) = self.attributeValue(vm,id,"aria-valuemin") { numbers.minimum=.Literal(s) }
+    if let .Some(s) = self.attributeValue(vm,id,"aria-valuemax") { numbers.maximum=.Literal(s) }
+    if let .Some(s) = self.attributeValue(vm,id,"aria-valuenow") { numbers.value=.Literal(s) }
+    numbers.publish(&mut out)
+    if let .Some(s) = self.attributeValue(vm,id,"id") { out.elementId=s }
+    if let .Some(s) = self.attributeValue(vm,id,"aria-labelledby") { out.labelledBy=.Names(s) }
+    if let .Some(s) = self.attributeValue(vm,id,"aria-describedby") { out.describedBy=.Names(s) }
+    if let .Some(s) = self.attributeValue(vm,id,"aria-controls") { out.controls=.Names(s) }
+    return out
+  }
+
+  pub fn applySelections(self: &Self, tree: &silkui.Tree, runtime: &mut uiRuntime.Runtime, start: usize) -> Result<bool, AllocError> {
+    if (start>=self.lastSelection) return .Ok(false)
+    for (var i=start; i<self.lastSelection; i++) {
+      var r=self.records.asSlice()[i]
+      if (r.op != .Select) continue
+      if let .Some(editor) = try runtime.editorMut(tree,r.id) {
+        var anchor=byteOffset(editor.text(),index(r.x))
+        var focus=byteOffset(editor.text(),index(r.y))
+        _=try editor.setSelection(anchor,focus)
+      }
+    }
+    return .Ok(true)
+  }
+
+  pub fn apply<'a>(self: &Self, vm: &'a VM, tree: &mut silkui.Tree<'a>, styles: &mut [silkui.InlineStyles],
+    metrics: &css.Metrics) -> Option<silkui.Failure> {
+    return self.applyFrom(vm, tree, styles, metrics, 0)
+  }
+
+  pub fn applyFrom<'a>(self: &Self, vm: &'a VM, tree: &mut silkui.Tree<'a>, styles: &mut [silkui.InlineStyles],
+    metrics: &css.Metrics, start: usize) -> Option<silkui.Failure> {
+    var empty: [1]u64 = {}
+    return self.applyFromTracked(vm,tree,styles,metrics,start,silkui.NONE,empty[..0])
+  }
+
+  // Optional per-node hashes include matched stylesheet and inline
+  // declarations, including interaction state. Empty storage disables
+  // hashing on ordinary application calls.
+  pub fn password(self: &Self, vm: &VM, id: u32) -> bool {
+    if (id >= self.nodes.len()) return false
+    var attrs = vm.getField(self.nodes.asSlice()[id],"_attrs")
+    return vm.asText(vm.getField(attrs,"type")) == "password"
+  }
+
+  // With no sibling, child or relational selectors, setting hidden on
+  // separate subtrees cannot affect an ancestor or an unrelated sibling.
+  pub fn hiding(self: &Self,vm: &VM,start: usize) -> bool {
+    if (start >= self.records.len() || !self.styled) return false
+    for (var i = start; i < self.records.len(); i++) {
+      var r = self.records.asSlice()[i]
+      if (r.op != .Attribute || r.id >= self.nodes.len() || vm.asText(r.x) != "hidden" || r.y.tag != .String) return false
+      var node = self.nodes.asSlice()[r.id]
+      if (node.tag != .Object) return false
+      var depth: usize = 0
+      while (node.tag == .Object) {
+        if (depth++ > 64 || style.needsPeers(vm,node)) return false
+        node = vm.getField(node,"parentNode")
+      }
+    }
+    return true
+  }
+
+  fn replay<'a>(self:&Self,vm:&'a VM,tree:&mut silkui.Tree<'a>,styles:&mut [silkui.InlineStyles],
+    metrics:&css.Metrics,start:usize) -> Option<silkui.Failure> {
+    var records = self.records.asSlice()
+    for (var i = start; i < records.len; i++) {
+      var reason = applyOne(tree, vm, records[i], styles, metrics)
+      if (reason != .Ok) {
+        var failure: silkui.Failure = { i, reason }
+        return .Some(failure)
+      }
+    }
+    return .None
+  }
+
+  pub fn applyFromTracked<'a>(self: &Self, vm: &'a VM, tree: &mut silkui.Tree<'a>, styles: &mut [silkui.InlineStyles],
+    metrics: &css.Metrics, start: usize, hover: u32, trace: &mut [u64]) -> Option<silkui.Failure> {
+    if let .Some(e)=self.replay(vm,tree,styles,metrics,start) {return .Some(e)}
+    var records = self.records.asSlice()
+    if (!self.styled) { sizeRoot(tree)
+      return .None }
+    if (start >= records.len) return .None
+    if (self.hiding(vm,start)) {
+      var entries: [512]css.Entry = {}
+      var cascade = css.Cascade.make(&mut entries)
+      var batch: style.Batch = {}
+      var index: [1]css.IndexedSheet = {}
+      for (var i = start; i < records.len; i++) {
+        var id = records[i].id
+        if (id >= styles.len) return .Some({i,silkui.Status.OutOfRange})
+        var target = self.nodes.asSlice()[id]
+        var reason = style.updateBatch(vm,target,id,tree,&styles[id],metrics,hover,&mut cascade,&mut batch,trace,index)
+        if (reason != .Ok) return .Some({i,reason})
+        if (match tree.view(id) { .Some(n)=>n.style.display != .None,.None=>true }) {
+          return self.restyleTracked(vm,tree,styles,metrics,hover,trace)
+        }
+      }
+      return .None
+    }
+    // Scroll offsets and text updates do not change selector inputs.
+    // Text metrics are invalidated separately by the text renderer.
+    // A single inline change affects its subtree, including descendants
+    // whose font metrics can inherit.
+    var target = silkui.NONE
+    for (var i = start; i < records.len; i++) {
+      var r = records[i]
+      if (r.op == .ScrollTo || r.op == .SetText) continue
+      if ((r.op != .Style && r.op != .ClearStyle) || (target != silkui.NONE && target != r.id))
+        return self.restyleTracked(vm,tree,styles,metrics,hover,trace)
+      target = r.id
+    }
+    if (target == silkui.NONE) return .None
+    var entries: [512]css.Entry = {}
+    var cascade = css.Cascade.make(&mut entries)
+    var batch: style.Batch = {}
+    var index: &mut [css.IndexedSheet] = {}
+    for (var id = target; id != silkui.NONE; id = tree.nextInTree(id)) {
+      if (id != target && !tree.within(id,target)) break
+      if (@cast<usize>(id) >= styles.len) {
+        var failure: silkui.Failure = { @cast<usize>(id), silkui.Status.OutOfRange }
+        return .Some(failure)
+      }
+      var reason = silkui.Status.Ok
+      if (id < self.nodes.len() && self.nodes.asSlice()[id].tag == .Object) {
+        reason = style.updateBatch(vm,self.nodes.asSlice()[id],id,tree,&styles[id],metrics,hover,&mut cascade,&mut batch,trace,index)
+        if (id == tree.root() && reason == .Ok) sizeRoot(tree)
+      } else {
+        batch = style.Batch {}
+        cascade.clear()
+        reason = self.cascade(vm,tree,id,hover,&mut cascade,&styles[id],metrics)
+      }
+      if (reason != .Ok) {
+        var failure: silkui.Failure = { @cast<usize>(id), reason }
+        return .Some(failure)
+      }
+    }
+    return .None
+  }
+
+  // Scrolling only translates already-published bounds. A prepared scene
+  // can reuse its declarations and text runs and repaint at the new origin.
+  pub fn scrollOnly(self: &Self, start: usize) -> bool {
+    if (start >= self.records.len()) return false
+    for (var i=start; i<self.records.len(); i++) {
+      if (self.records.asSlice()[i].op != .ScrollTo) return false
+    }
+    return true
+  }
+
+  pub fn hasSheets(self: &Self) -> bool { return self.styled }
+
+  pub fn localStyle(self: &Self,index: usize) -> bool {
+    return index < self.records.len() && self.records.asSlice()[index].op == .LocalStyle
+  }
+
+  pub fn touched(self: &Self, index: usize) -> u32 {
+    return index < self.records.len() ? self.records.asSlice()[index].id : silkui.NONE
+  }
+
+  pub fn cascade(self: &Self, vm: &VM, tree: &mut silkui.Tree, id: u32, hover: u32, c: &mut css.Cascade,
+                 rules: &silkui.InlineStyles, metrics: &css.Metrics) -> silkui.Status {
+    var reason: silkui.Status = self.styled && id < self.nodes.len() && self.nodes.asSlice()[id].tag == .Object
+      ? style.update(vm, self.nodes.asSlice()[id], id, tree, rules, metrics, hover, c)
+      : tree.applyCss(id, hover, c, rules, metrics)
+    if (id == tree.root() && reason == silkui.Status.Ok) sizeRoot(tree)
+    return reason
+  }
+
+  pub fn restyle(self: &Self, vm: &VM, tree: &mut silkui.Tree, styles: &[silkui.InlineStyles],
+    metrics: &css.Metrics, hover: u32) -> Option<silkui.Failure> {
+    var empty: [1]u64 = {}
+    return self.restyleTracked(vm,tree,styles,metrics,hover,empty[..0])
+  }
+
+  pub fn restyleTracked(self: &Self, vm: &VM, tree: &mut silkui.Tree, styles: &[silkui.InlineStyles],
+    metrics: &css.Metrics, hover: u32, trace: &mut [u64]) -> Option<silkui.Failure> {
+    var flags:&mut [u8]={}
+    return self.restylePass(vm,tree,styles,metrics,hover,trace,flags)
+  }
+
+  fn restylePass(self:&Self,vm:&VM,tree:&mut silkui.Tree,styles:&[silkui.InlineStyles],
+    metrics:&css.Metrics,hover:u32,trace:&mut [u64],flags:&mut [u8]) -> Option<silkui.Failure> {
+    var entries: [512]css.Entry = {}
+    var cascade = css.Cascade.make(&mut entries)
+    var batch: style.Batch = {}
+    var textEntries: [512]css.Entry = {}
+    var textCascade = css.Cascade.make(&mut textEntries)
+    var textBatch: style.Batch = {}
+    var index: [1]css.IndexedSheet = {}
+    var textIndex: [1]css.IndexedSheet = {}
+    for (var i: usize = 0; i < styles.len; i++) {
+      var id = @cast<u32>(i)
+      if (!tree.contains(id)) continue
+      var reason = silkui.Status.Ok
+      if (self.styled && i < self.nodes.len() && self.nodes.asSlice()[i].tag == .Object) {
+        var text = match tree.view(id) { .Some(node) => node.kind == .Text, .None => false }
+        if (text) {
+          reason = style.updateBatch(vm,self.nodes.asSlice()[i],id,tree,&styles[i],metrics,hover,&mut textCascade,&mut textBatch,trace,&mut textIndex)
+        } else {
+          reason = style.updateBatch(vm,self.nodes.asSlice()[i],id,tree,&styles[i],metrics,hover,&mut cascade,&mut batch,trace,&mut index)
+          if (i<flags.len && style.projects(&cascade)) flags[i]=1
+        }
+      } else {
+        batch = style.Batch {}
+        cascade.clear()
+        reason = tree.applyCss(id,hover,&mut cascade,&styles[i],metrics)
+      }
+      if (reason != .Ok) {
+        var failure: silkui.Failure = { i, reason }
+        return .Some(failure)
+      }
+    }
+    sizeRoot(tree)
+    return .None
+  }
+}
+
+fn invalid(vm: &mut VM, msg: str) -> Result<Value, AllocError> {
+  var error = try vm.object(2)
+  var kind = try vm.string("TypeError")
+  var message = try vm.string(msg)
+  try vm.setField(error, "name", kind)
+  try vm.setField(error, "message", message)
+  return .Ok(vm.raise(error))
+}
+
+impl Bridge {
+  pub fn native(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+    if (args.arg(vm,0).tag == .String) return intrinsic.call(self.a,vm,args)
+    var code = index(args.arg(vm, 0))
+    if (code>=200 && code<=212) return self.web.native(vm,args,code)
+    if (code == 119) {
+      if (!self.stylesheetCompiler && args.arg(vm,2).id == 0) return .Ok(js.undefined())
+      return style.compileSheet(self.a,vm,args)
+    }
+    if (code == 118) {
+      var text = vm.asText(args.arg(vm,1))
+      var out = try ByteBuf.withCapacity(self.a,text.len)
+      for (var i: usize = 0; i < text.len; i++) {
+        var c = text[i]
+        if (percent.unreserved(c) || c == 33 || c == 39 || c == 40 || c == 41 || c == 42) try out.push(c)
+        else try percent.appendEscape(&mut out,c)
+      }
+      return vm.string(out.asStr())
+    }
+    if (code==129) {
+      var x=args.arg(vm,1).number
+      var y=args.arg(vm,2).number
+      var first=args.arg(vm,3).number==1
+      return self.observer.hits.query(vm,x,y,first)
+    }
+    if (code==127 || code==128) return self.observer.text.read(vm,self.nodes.asSlice(),args,code==128)
+    if (code>=120 && code<=123) return self.observer.command(vm,args,code)
+    if (code==124) {
+      var w=args.arg(vm,1).number
+      var h=args.arg(vm,2).number
+      var scale=args.arg(vm,3).number
+      if (self.observer.cached(self.records.len(),w,h)) return self.observer.update(vm,scale)
+      return self.geometry(vm,w,h,code,args)
+    }
+    if (code==115 || code==125 || code==126) {
+      var width = args.arg(vm, 1).number
+      var height = args.arg(vm, 2).number
+      return self.geometry(vm,width,height,code,args)
+    }
+    if (code == 116) return .Ok(js.number(@cast<f64>(self.records.len())))
+    if (code >= 100 && code < 200) return style.call(vm, args, code)
+    var id = index(args.arg(vm, 1))
+    if (code >= METHODS[..].len || id == silkui.NONE) return invalid(vm, "Invalid UI operation or node")
+    var x = args.arg(vm, 2)
+    var y = args.arg(vm, 3)
+    var op = @cast<Operation>(code)
+    var answer = js.undefined()
+    if (op == .Restyle) self.styled = true
+    if (op == .Create && y.tag == .Object) {
+      if (id > 1048576) return invalid(vm, "node registry too large")
+      if (id >= self.nodes.len()) try self.nodes.pushRepeated(js.undefined(), @cast<usize>(id) + 1 - self.nodes.len())
+      self.nodes.asMutSlice()[id] = y
+    }
+    if (op == .Destroy && id < self.nodes.len()) self.nodes.asMutSlice()[id] = js.undefined()
+    if (op == .Attribute) {
+      var key = vm.asText(x)
+      if (key == "role") {
+        var s = vm.asText(y)
+        var known = match roleOf(s) { .Some(_) => true, .None => s.len == 0 }
+        answer = js.boolean(known)
+      } else if (isNamedAttribute(canonical(key))) {
+        answer = js.boolean(true)
+      } else if (!booleanAttr(key) && key != "label" && key != "tabIndex" && key != "cursor" && key != "testId" && key != "href" && key != "placeholder" && key != "viewBox" && key != "src" && key != "element") {
+        var node = self.node(id)
+        if (node.tag != .Object || (vm.getField(node,"_svg").id == 0 && vm.asText(vm.getField(node,"localName")) != "svg")) {
+          var message=try ByteBuf.fromStr(self.a,"the tree has no attribute '")
+          try message.pushStr(key)
+          try message.pushStr("'")
+          return invalid(vm,message.asStr())
+        }
+        answer = js.boolean(true)
+      }
+    }
+    var record: Record = { op, id, x, y }
+    try self.records.push(record)
+    if (op==.Select) self.lastSelection=self.records.len()
+    return .Ok(answer)
+  }
+}
+
+impl NativeHost for Bridge {
+  fn call(self: &mut Self, vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+    return self.native(vm, args)
+  }
+}
+
+
+// Layout reads share one snapshot in the JS layer until the next mutation.
+// Replaying the log here keeps the client tree free of reentrant mutation.
+impl Bridge {
+  pub fn setLayoutFont(self:&mut Self,data:ByteBuf) -> bool {
+    if (data.len()!=0 && match fonts.parse(data.asStr(),0) { .Some(_)=>false,.None=>true }) return false
+    self.face=data
+    return true
+  }
+  pub fn measureText(self:&Self,vm:&VM,tree:&mut silkui.Tree,styles:&[silkui.InlineStyles],m:&css.Metrics) -> bool {
+    var ignored=text_geometry.Cache.make(self.a)
+    return Self.shape(self.a,self.face.asStr(),vm,self.nodes.asSlice(),tree,styles,m,&mut ignored)
+  }
+
+  fn shape(a:AllocRef,source:str,vm:&VM,nodes:&[Value],tree:&mut silkui.Tree,styles:&[silkui.InlineStyles],
+      m:&css.Metrics,cache:&mut text_geometry.Cache) -> bool {
+    if (source.len==0) return true
+    var faces:[1]fonts.Font={match fonts.parse(source,0) { .Some(v)=>v,.None=>{return false} }}
+    var set=uiText.TextSystem.make(a,faces)
+    return style.textLayout(vm,nodes,tree,styles,m,&mut set,cache)
+  }
+  pub fn observersPending(self:&Self) -> bool { return self.observer.pending() }
+
+  fn geometry(self:&mut Self,vm:&mut VM,width:f64,height:f64,code:u32,args:NativeCall) -> Result<Value, AllocError> {
+    var count = self.nodes.len()
+    if (count == 0) return vm.array(0)
+    var nodes = Vec<silkui.Node>.new(self.a)
+    var styles = Vec<silkui.InlineStyles>.new(self.a)
+    var scratch = Vec<layout.Node>.new(self.a)
+    var node: silkui.Node = {}
+    var inlineStyles: silkui.InlineStyles = {}
+    var boxNode: layout.Node = {}
+    try nodes.pushRepeated(node, count)
+    try styles.pushRepeated(inlineStyles, count)
+    try scratch.pushRepeated(boxNode, count)
+    var rules: [1]event.KeyRule = {}
+    var tree = silkui.Tree.make(nodes.asMutSlice(), rules[..0])
+    var metrics = css.Metrics.viewport(width, height)
+    if let .Some(_) = self.replay(vm,&mut tree,styles.asMutSlice(),&metrics,0) {
+      return invalid(vm, "invalid mutation before geometry read")
+    }
+    var projectedSheets=Vec<u8>.new(self.a)
+    if (self.styled) {
+      if (code<125) try projectedSheets.pushRepeated(0,count)
+      var blank:&mut [u64]={}
+      if let .Some(_)=self.restylePass(vm,&mut tree,styles.asSlice(),&metrics,silkui.NONE,blank,projectedSheets.asMutSlice()) {
+        return invalid(vm,"invalid style before geometry read")
+      }
+    } else sizeRoot(&mut tree)
+    if (code==125 || code==126) {
+      if (!self.measureText(vm,&mut tree,styles.asSlice(),&metrics)) return invalid(vm,"Text layout failed")
+    } else {
+      _=try self.observer.text.prepare(self.face.len()==0 ? 0 : count)
+      if (!Self.shape(self.a,self.face.asStr(),vm,self.nodes.asSlice(),&mut tree,styles.asSlice(),
+          &metrics,&mut self.observer.text)) return invalid(vm,"Text layout failed")
+    }
+    // A scroll request is clamped only after overflow has been measured.
+    if (!tree.frame(scratch.asMutSlice(), @cast<f32>(width), @cast<f32>(height))) return vm.array(0)
+    for (var i: usize = 0; i < self.records.len(); i++) {
+      var rec = self.records.asSlice()[i]
+      if (rec.op == .ScrollTo) {
+        _ = tree.scrollTo(rec.id, @cast<f32>(rec.x.number), @cast<f32>(rec.y.number))
+      }
+    }
+    if (code==125 || code==126) {
+      return scroll.plan(self.a,vm,args,self.nodes.asSlice(),styles.asSlice(),self.styled,&mut tree,&metrics)
+    }
+    var hit=code==115 && args.arg(vm,4).number==1
+    var projected=try self.observer.capture(self.records.len(),vm,self.nodes.asSlice(),&tree,styles.asSlice(),&metrics,projectedSheets.asSlice(),hit)
+    if (code==124) {
+      var scale=args.arg(vm,3).number
+      return self.observer.update(vm,scale)
+    }
+    var details=args.arg(vm,3).number==1
+    var out = try vm.array(count)
+    for (var i: usize = 0; i < count; i++) {
+      var rect = match tree.bounds(@cast<u32>(i)) { .Some(v) => v, .None => { try vm.push(out, js.undefined())
+        continue }, }
+      var original=rect
+      if (projected) rect=self.observer.get(i).bounds
+      var row = try vm.array(details ? 18 : (projected ? 10 : 8))
+      try vm.push(row, js.number(@cast<f64>(rect.x)))
+      try vm.push(row, js.number(@cast<f64>(rect.y)))
+      try vm.push(row, js.number(@cast<f64>(rect.width)))
+      try vm.push(row, js.number(@cast<f64>(rect.height)))
+      if let .Some(current) = tree.view(@cast<u32>(i)) {
+        try vm.push(row, js.number(@cast<f64>(current.scroll.x)))
+        try vm.push(row, js.number(@cast<f64>(current.scroll.y)))
+        try vm.push(row, js.number(@cast<f64>(current.scroll.maxX)))
+        try vm.push(row, js.number(@cast<f64>(current.scroll.maxY)))
+      }
+      if (projected || details) {
+        try vm.push(row,js.number(original.width))
+        try vm.push(row,js.number(original.height))
+      }
+      if (details) {
+        var box=uiCssomView.metrics(&tree,@cast<u32>(i))
+        try vm.push(row,js.number(@cast<f64>(box.offsetParent)))
+        try vm.push(row,js.number(box.offsetLeft))
+        try vm.push(row,js.number(box.offsetTop))
+        try vm.push(row,js.number(box.clientLeft))
+        try vm.push(row,js.number(box.clientTop))
+        try vm.push(row,js.number(box.clientWidth))
+        try vm.push(row,js.number(box.clientHeight))
+        try vm.push(row,js.number(@cast<f64>(uiCssomView.scrollParent(&tree,@cast<u32>(i)))))
+      }
+      try vm.push(out, row)
+    }
+    return .Ok(out)
+  }
+}

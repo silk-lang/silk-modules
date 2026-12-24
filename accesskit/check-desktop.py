@@ -9,17 +9,17 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT.parent / "build" / "accesskit"
-VEL = Path(shutil.which(os.environ.get("VEL", "vel")) or ROOT.parent / "build/selfhost/bin/vel").resolve()
+SILK = Path(shutil.which(os.environ.get("SILK", "silk")) or ROOT.parent / "build/selfhost/bin/silk").resolve()
 
 
 def objects(directory, cache, target):
-    # The Vel object target emits one translation unit per module. Use an
+    # The Silk object target emits one translation unit per module. Use an
     # empty cache so that a previous build cannot leave duplicate definitions.
-    subprocess.run([VEL, "build", "--target", target, "--cache-dir", cache, "-O2"],
+    subprocess.run([SILK, "build", "--target", target, "--cache-dir", cache, "-O2"],
                    cwd=directory, check=True)
     units = sorted((cache / "compiler" / "llvm-obj").glob("*.o"))
     if not units:
-        raise RuntimeError(f"No Vel object files produced in {cache}")
+        raise RuntimeError(f"No Silk object files produced in {cache}")
     return units
 
 
@@ -49,7 +49,7 @@ def macos(run):
     for arch, target in [("arm64", "native"), ("x86_64", "native-intel")]:
         with TemporaryDirectory(dir=OUT) as temp:
             units = objects(directory, Path(temp), target)
-            print(f"Compiled {len(units)} Vel objects for macOS {arch}")
+            print(f"Compiled {len(units)} Silk objects for macOS {arch}")
             if platform.system() == "Darwin":
                 exe = OUT / f"accesskit-macos-{arch}"
                 subprocess.run(["xcrun", "clang", "-arch", arch, "-mmacosx-version-min=11.0",

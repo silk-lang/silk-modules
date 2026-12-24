@@ -1,0 +1,289 @@
+// Adapted from the original Silk font-web's WOFF2 transform decoder (sections 5.1–5.4).
+// The seven input streams advance independently. Reuse point storage across
+// glyphs, saving deltas so they need not be recomputed for the two axes.
+import webfonts.sfnt { Error, MAX_FONT_BYTES }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.encoding.endian { readU16Be, readU32Be, writeU16Be, writeU32Be }
+
+pub struct Stream {
+  pub at: usize,
+  pub end: usize,
+}
+
+impl Stream {
+  pub fn take(self: &mut Self, size: usize) -> Result<usize, Error> {
+    if (size > self.end - self.at) return .Err(.Truncated)
+    var pos = self.at
+    self.at += size
+    return .Ok(pos)
+  }
+
+  pub fn byte(self: &mut Self, data: &[u8]) -> Result<usize, Error> {
+    var pos = try self.take(1)
+    return .Ok(@cast<usize>(data[pos]))
+  }
+
+  pub fn word(self: &mut Self, data: &[u8]) -> Result<usize, Error> {
+    var pos = try self.take(2)
+    return .Ok(@cast<usize>(readU16Be(data, pos)))
+  }
+
+  pub fn uint255(self: &mut Self, data: &[u8]) -> Result<usize, Error> {
+    var code = try self.byte(data)
+    if (code == 253) return self.word(data)
+    if (code < 253) return .Ok(code)
+    var value = try self.byte(data)
+    return .Ok(value + (code == 255 ? 253 : 506))
+  }
+}
+
+pub fn append(out: &mut ByteBuf, bytes: &[u8]) -> Result<bool, Error> {
+  if (bytes.len > MAX_FONT_BYTES - out.len()) return .Err(.TooLarge)
+  return match out.pushBytes(bytes) { .Ok(_) => .Ok(true), .Err(_) => .Err(.OutOfMemory), }
+}
+
+fn put(out: &mut ByteBuf, value: u8) -> Result<bool, Error> {
+  if (out.len() >= MAX_FONT_BYTES) return .Err(.TooLarge)
+  return match out.push(value) { .Ok(_) => .Ok(true), .Err(_) => .Err(.OutOfMemory), }
+}
+
+fn put16(out: &mut ByteBuf, value: u16) -> Result<bool, Error> {
+  var bytes: [2]u8 = { @cast<u8>(value >> 8), @cast<u8>(value) }
+  return append(out, bytes[..])
+}
+
+pub fn pad(out: &mut ByteBuf) -> Result<bool, Error> {
+  while (out.len() % 4 != 0) try put(out, 0)
+  return .Ok(true)
+}
+
+struct Point {
+  dx: i32,
+  dy: i32,
+  flag: u8,
+}
+
+fn withSign(flag: i32, value: i32) -> i32 {
+  return (flag & 1) != 0 ? value : -value
+}
+
+fn coordFlag(d: i32) -> u8 {
+  if (d == 0) return 16
+  if (d <= -256 || d >= 256) return 0
+  return d > 0 ? 18 : 2
+}
+
+fn triplet(data: &[u8], s: &mut Stream, raw: u8) -> Result<Point, Error> {
+  var f = @cast<i32>(raw & 127)
+  var need: usize = f < 84 ? 1 : (f < 120 ? 2 : (f < 124 ? 3 : 4))
+  var i = try s.take(need)
+  var b = @cast<i32>(data[i])
+  var dx: i32 = 0
+  var dy: i32 = 0
+  if (f < 10) dy = withSign(f, (f & 14) * 128 + b)
+  else if (f < 20) dx = withSign(f, ((f - 10) & 14) * 128 + b)
+  else if (f < 84) {
+    dx = withSign(f, 1 + ((f - 20) & 48) + (b >> 4))
+    dy = withSign(f >> 1, 1 + ((f - 20) & 12) * 4 + (b & 15))
+  } else if (f < 120) {
+    dx = withSign(f, 1 + (f - 84) / 12 * 256 + b)
+    dy = withSign(f >> 1, 1 + (f - 84) % 12 / 4 * 256 + @cast<i32>(data[i + 1]))
+  } else if (f < 124) {
+    var middle = @cast<i32>(data[i + 1])
+    dx = withSign(f, b * 16 + (middle >> 4))
+    dy = withSign(f >> 1, (middle & 15) * 256 + @cast<i32>(data[i + 2]))
+  } else {
+    dx = withSign(f, @cast<i32>(readU16Be(data, i)))
+    dy = withSign(f >> 1, @cast<i32>(readU16Be(data, i + 2)))
+  }
+  var on: u8 = raw < 128 ? 1 : 0
+  var point: Point = { dx, dy, on | coordFlag(dx) | (coordFlag(dy) << 1) }
+  return .Ok(point)
+}
+
+fn writePoints(out: &mut ByteBuf, points: &[Point]) -> Result<bool, Error> {
+  var i: usize = 0
+  while (i < points.len) {
+    var start = i
+    var flag = points[i].flag
+    i++
+    while (i < points.len && points[i].flag == flag && i - start < 256) i++
+    if (i - start > 1) {
+      try put(out, flag | 8)
+      try put(out, @cast<u8>(i - start - 1))
+    } else try put(out, flag)
+  }
+  for (var axis: usize = 0; axis < 2; axis++) {
+    for (var j: usize = 0; j < points.len; j++) {
+      var d = axis == 0 ? points[j].dx : points[j].dy
+      if (d == 0) continue
+      if (d > -256 && d < 256) try put(out, @cast<u8>(d < 0 ? -d : d))
+      else try put16(out, @cast<u16>(d))
+    }
+  }
+  return .Ok(true)
+}
+
+fn instructions(data: &[u8], streams: &mut [Stream], out: &mut ByteBuf) -> Result<bool, Error> {
+  var n = try streams[3].uint255(data)
+  var pos = try streams[6].take(n)
+  try put16(out, @cast<u16>(n))
+  return append(out, data[pos..pos + n])
+}
+
+fn composite(data: &[u8], streams: &mut [Stream], out: &mut ByteBuf) -> Result<bool, Error> {
+  var at = try streams[5].take(8)
+  try append(out, data[at..at + 8])
+  var start = streams[4].at
+  var instructed = false
+  while (true) {
+    var flag = try streams[4].word(data)
+    var skip: usize = (flag & 1) != 0 ? 6 : 4
+    if ((flag & 8) != 0) skip += 2
+    else if ((flag & 64) != 0) skip += 4
+    else if ((flag & 128) != 0) skip += 8
+    try streams[4].take(skip)
+    if ((flag & 256) != 0) instructed = true
+    if ((flag & 32) == 0) break
+  }
+  try append(out, data[start..streams[4].at])
+  if (instructed) try instructions(data, streams, out)
+  return .Ok(true)
+}
+
+fn simple(data: &[u8], streams: &mut [Stream], contours: usize, hasBox: bool, overlap: bool,
+  points: &mut Vec<Point>, out: &mut ByteBuf) -> Result<bool, Error> {
+  var box = out.len()
+  if (hasBox) {
+    var pos = try streams[5].take(8)
+    try append(out, data[pos..pos + 8])
+  } else {
+    var zeros: [8]u8 = {}
+    try append(out, zeros[..])
+  }
+  var count: usize = 0
+  for (var i: usize = 0; i < contours; i++) {
+    var n = try streams[1].uint255(data)
+    count += n
+    if (n == 0 || count > 65535) return .Err(.Malformed)
+    try put16(out, @cast<u16>(count - 1))
+  }
+  var flags = try streams[2].take(count)
+  points.clear()
+  match points.reserve(count) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory) }, }
+  var x: i32 = 0
+  var y: i32 = 0
+  var xMin: i32 = 32767
+  var yMin: i32 = 32767
+  var xMax: i32 = -32768
+  var yMax: i32 = -32768
+  for (var i: usize = 0; i < count; i++) {
+    var p = try triplet(data, &mut streams[3], data[flags + i])
+    if (i == 0 && overlap) p.flag |= 64
+    x += p.dx
+    y += p.dy
+    if (x < -32768 || x > 32767 || y < -32768 || y > 32767) return .Err(.Malformed)
+    if (x < xMin) xMin = x
+    if (x > xMax) xMax = x
+    if (y < yMin) yMin = y
+    if (y > yMax) yMax = y
+    match points.push(p) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory) }, }
+  }
+  if (!hasBox) {
+    var bytes = out.asMutBytes()
+    writeU16Be(bytes, box, @cast<u16>(xMin))
+    writeU16Be(bytes, box + 2, @cast<u16>(yMin))
+    writeU16Be(bytes, box + 4, @cast<u16>(xMax))
+    writeU16Be(bytes, box + 6, @cast<u16>(yMax))
+  }
+  try instructions(data, streams, out)
+  return writePoints(out, points.asSlice())
+}
+
+fn bit(data: &[u8], at: usize, id: usize) -> bool {
+  return (data[at + id / 8] & (128u8 >> (id % 8))) != 0
+}
+
+// Reserve loca before glyf so offsets can go straight to their final slots.
+// The returned offset separates the two rebuilt tables.
+pub fn rebuild(a: AllocRef, data: &[u8], out: &mut ByteBuf) -> Result<usize, Error> {
+  if (data.len < 36) return .Err(.Truncated)
+  var options = readU16Be(data, 2)
+  var count = @cast<usize>(readU16Be(data, 4))
+  var format = readU16Be(data, 6)
+  if (readU16Be(data, 0) != 0 || options > 1 || format > 1) return .Err(.Malformed)
+  var cursor: Stream = { 36, data.len }
+  var streams: [7]Stream = {}
+  for (var i: usize = 0; i < 7; i++) {
+    streams[i].at = try cursor.take(@cast<usize>(readU32Be(data, 8 + 4 * i)))
+    streams[i].end = cursor.at
+  }
+  var boxes = try streams[5].take((count + 31) / 32 * 4)
+  var overlaps = cursor.at
+  if (options == 1) try cursor.take((count + 7) / 8)
+  if (cursor.at != cursor.end) return .Err(.Malformed)
+  var loca = out.len()
+  var width: usize = format == 0 ? 2 : 4
+  var zeros: [4]u8 = {}
+  for (var i: usize = 0; i <= count; i++) try append(out, zeros[..width])
+  try pad(out)
+  var start = out.len()
+  var points = Vec<Point>.new(a)
+  for (var i: usize = 0; i <= count; i++) {
+    var offset = out.len() - start
+    if (format == 0) {
+      if (offset > 131070) return .Err(.Malformed)
+      writeU16Be(out.asMutBytes(), loca + i * 2, @cast<u16>(offset / 2))
+    } else writeU32Be(out.asMutBytes(), loca + i * 4, @cast<u32>(offset))
+    if (i == count) break
+    var contours = try streams[0].word(data)
+    var hasBox = bit(data, boxes, i)
+    if (contours == 0) {
+      if (hasBox) return .Err(.Malformed)
+      continue
+    }
+    try put16(out, @cast<u16>(contours))
+    if (contours == 65535 && hasBox) try composite(data, streams[..], out)
+    else if (contours < 32768) {
+      var overlap = options == 1 && bit(data, overlaps, i)
+      try simple(data, streams[..], contours, hasBox, overlap, &mut points, out)
+    } else return .Err(.Malformed)
+    try pad(out)
+  }
+  for (var i: usize = 0; i < 7; i++) {
+    if (streams[i].at != streams[i].end) return .Err(.Malformed)
+  }
+  return .Ok(start)
+}
+
+fn offset(data: &[u8], at: usize, wide: bool) -> usize {
+  if (wide) return @cast<usize>(readU32Be(data, at))
+  return @cast<usize>(readU16Be(data, at)) * 2
+}
+
+pub fn metrics(data: &[u8], metricsCount: usize, glyphs: usize, wide: bool, loca: usize,
+  glyf: usize, out: &mut ByteBuf) -> Result<bool, Error> {
+  if (data.len < 1 || data[0] == 0 || data[0] > 3 || metricsCount == 0 || metricsCount > glyphs) return .Err(.Malformed)
+  var stream: Stream = { 1, data.len }
+  var advances = try stream.take(metricsCount * 2)
+  for (var i: usize = 0; i < glyphs; i++) {
+    if (i < metricsCount) try put16(out, readU16Be(data, advances + 2 * i))
+    var mask: u8 = i < metricsCount ? 1 : 2
+    var lsb: u16 = 0
+    if ((data[0] & mask) == 0) {
+      var value = try stream.word(data)
+      lsb = @cast<u16>(value)
+    } else {
+      var width: usize = wide ? 4 : 2
+      var buf = out.asBytes()
+      var at = offset(buf, loca + i * width, wide)
+      var end = offset(buf, loca + (i + 1) * width, wide)
+      if (at < end) lsb = readU16Be(buf, glyf + at + 2)
+    }
+    try put16(out, lsb)
+  }
+  if (stream.at != stream.end) return .Err(.Malformed)
+  return .Ok(true)
+}

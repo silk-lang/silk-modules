@@ -10,12 +10,12 @@ def cases(ctx):
            "modules/js/demo/app.js and on ui_js/examples/demo.js; the scripts both sides do run "
            "(counter.js, markdown.js, passive.js) make no mutations, so they measure nothing")
     yield ("computed: getComputedStyle and layout reads",
-           "Vel's ui-js-bench-computed stops with \"Invalid benchmark UI mutation\" (index=1 "
+           "Silk's ui-js-bench-computed stops with \"Invalid benchmark UI mutation\" (index=1 "
            "reason=5) and the Node bridge reports the host closed its pipe, on Node 22 and 24")
     yield ("restyle: T3 Code New thread page inputs",
-           "ui_js/bench target ui-restyle-bench does not compile with Vel 687: feed.vel:23 "
+           "ui_js/bench target ui-restyle-bench does not compile with Silk 687: feed.silk:23 "
            "error V0075 (reference lifetime does not satisfy required lifetime bound)")
     yield ("headless: React counter through Node",
-           "needs the pinned npm workspace (vel task ui-packages) and the vite bundles from "
-           "ui_js/bench/build.mjs on the Vel side and modules/js/bench's vite build on the Silk side; "
+           "needs the pinned npm workspace (silk task ui-packages) and the vite bundles from "
+           "ui_js/bench/build.mjs on the Silk side and modules/js/bench's vite build on the original Silk side; "
            "not provisioned by this suite")

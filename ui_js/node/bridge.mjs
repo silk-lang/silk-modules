@@ -1,29 +1,22 @@
 // Commands use a four-byte little-endian length and one response per batch.
-// Keep application logs on stderr. Node and Vel own opposite ends of two
+// Keep application logs on stderr. Node and Silk own opposite ends of two
 // blocking pipes. The protocol never depends on libuv's private handles.
 import { readFileSync, readSync, writeSync } from 'node:fs';
 import { attachCanvas,release,installImages } from './images.mjs';
-import * as nodeConsole from 'node:console';
-import { format } from 'node:util';
+import { Console } from 'node:console';
 import { createRequire } from 'node:module';
 import { createFormSupport } from '../web/browser/forms.mjs';
 
 const load = createRequire(import.meta.url);
 
-// stdout carries the framed pipe. Runtimes without node:console's Console
-// class (SilkJS) get the same routing through util.format.
-globalThis.console = nodeConsole.Console ? new nodeConsole.Console(process.stderr, process.stderr) : (() => {
-  const write = (...args) => { process.stderr.write(format(...args) + '\n'); };
-  const c = Object.create(globalThis.console ?? null);
-  for (const name of ['log','info','debug','warn','error','trace']) c[name] = write;
-  return c;
-})();
+// stdout carries the framed pipe.
+globalThis.console = new Console(process.stderr, process.stderr);
 globalThis.print = console.log;
 const limit = 16 * 1024 * 1024;
 function read(buffer) {
   for (let at=0; at<buffer.length;) {
     const n = readSync(0, buffer, at, buffer.length-at);
-    if (!n) throw new Error("Vel UI host closed its response pipe");
+    if (!n) throw new Error("Silk UI host closed its response pipe");
     at += n;
   }
 }
@@ -120,7 +113,7 @@ class Wire {
 
 const methods = ['create','append','insertBefore','root','setText','listen','attribute','style','clearStyle','capture','focus','remove','destroy','scrollTo','blur','restyle'];
 const wire = new Wire();
-// The npm core interns font lists above 0xffff. Vel's inline CSS parser
+// The npm core interns font lists above 0xffff. Silk's inline CSS parser
 // takes the original names, just like the unbundled core module.
 const families = new Map(), icons = new Map(), iconNodes = new Set();
 const contexts = new WeakMap(), parents = new Map(), nodes = new Map(), testIds = new Map(), dirty = new Set(), cache = new Map();
@@ -130,7 +123,7 @@ let styled = false, rootId;
 // Preserve the validated byte block while the constructed sheet is alive.
 const compiledSheets = new WeakMap();
 
-const legacyPrefixes = [Buffer.from('SILKCSS\0'), Buffer.from('VELCSS\0\0')];
+const legacyPrefixes = [Buffer.from('SILKCSS\0'), Buffer.from('SILKSHT\0')];
 function legacySheet(data) {
   return legacyPrefixes.some(prefix=>data.length>=8 && data.subarray(0,8).equals(prefix));
 }
@@ -142,7 +135,7 @@ function sheet(action,id,encoded) {
     // Sheets from the original @silkui/vite plugin convert once to VCS1.
     if (legacySheet(data)) data = Buffer.from(imageRequest(155,data));
     const flags = data.length && imageRequest(152,data)[0];
-    if (!flags) throw new SyntaxError('Invalid Vel stylesheet');
+    if (!flags) throw new SyntaxError('Invalid Silk stylesheet');
     if (action===0) return {_compiled:data,_needsPeers:flags===2};
     if (action!==1 && action!==2) throw new RangeError('Invalid stylesheet action');
     imported.set(id,{_compiled:data,_needsPeers:flags===2});
@@ -157,7 +150,7 @@ function mirror(id,kind) {
     localName:['box','#text','input','img','svg','canvas'][kind]??'box',
     nodeType:kind===1?3:1, style:{_text:''}, parentNode:null, childNodes:[], _sheets:[]};
 }
-// Look.set in the npm core submits only changed declarations. The Vel
+// Look.set in the npm core submits only changed declarations. The Silk
 // tree takes a complete declaration block per state. Keep one current
 // value per name even during long animations, including quoted URLs.
 function patchStyle(node,state,delta) {
@@ -347,7 +340,7 @@ function selectorQuery(mode,id,selector) {
 let scheduled;
 export function install({manual = false, threaded = false, open, native=(id,...args)=>invoke(122,id,...args), gpu} = {}) {
   globalThis.window = globalThis;
-  globalThis.__velUI = invoke;
+  globalThis.__silkUI = invoke;
   const host = globalThis.__ui = {
     nodeObjects:true,
     createFormSupport,
@@ -510,7 +503,7 @@ export function testId(name) {
 }
 
 // Source and V8 cachedData stay opaque binary for this round trip. Only
-// the Vel launcher chooses where an application may store an image.
+// the Silk launcher chooses where an application may store an image.
 export function imageRequest(code,data) {
   if (data.length>=limit) throw new RangeError('UI payload exceeds 16 MiB');
   if (((code>=130 && code<150) || code===154) && styled) syncNodes();

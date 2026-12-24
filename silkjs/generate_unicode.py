@@ -1,4 +1,4 @@
-"""Repack SilkJS's pinned Unicode 17.0 tables as static Vel data."""
+"""Repack SilkJS's pinned Unicode 17.0 tables as static Silk data."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -49,4 +49,4 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', nargs='?', default=SOURCE, type=Path)
     args = parser.parse_args()
-    (HERE / 'unicode_data.vel').write_text('\n'.join(generate(args.source)))
+    (HERE / 'unicode_data.silk').write_text('\n'.join(generate(args.source)))

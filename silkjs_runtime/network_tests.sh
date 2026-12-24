@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-cli=${1:-.vel-cache/out/silkjs-native}
+cli=${1:-.silk-cache/out/silkjs-native}
 actual=$("$cli" builtins/sockets.cjs)
 test "$actual" = 'Socket fairness, shutdown and zero-length UDP passed'
 echo "$actual"
@@ -42,7 +42,7 @@ if [ "$#" -ge 2 ]; then
   expected=$(node "$2/$script")
   actual=$("$cli" "$2/$script")
   if [ "$expected" != "$actual" ]; then
-    printf 'Node %s\nVel  %s\n' "$expected" "$actual" >&2
+    printf 'Node %s\nSilk  %s\n' "$expected" "$actual" >&2
     exit 1
   fi
   echo "$script matched Node"

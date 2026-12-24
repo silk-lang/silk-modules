@@ -1,14 +1,14 @@
-# AccessKit for Vel
+# AccessKit for Silk
 
-An independent package adapted from [Silk AccessKit](https://github.com/silk-lang/modules/tree/f87d615/silk-ui/modules/accesskit), based on AccessKit 0.25. See [AUTHORS](AUTHORS), [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE.chromium](LICENSE.chromium).
+An independent package adapted from [the original Silk AccessKit](https://github.com/silk-lang/modules/tree/f87d615/silk-ui/modules/accesskit), based on AccessKit 0.25. See [AUTHORS](AUTHORS), [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE) and [LICENSE.chromium](LICENSE.chromium).
 
 Add `accesskit = { path = "../accesskit" }` under `[dependencies]` in a neighboring package. Import the public types from `accesskit`.
 
 ## Publishing a tree
 
-* Use `Node.make(allocator, role)` and the generated property accessors in [schema.vel](schema.vel). The node owns strings, custom actions, relationships and text metrics. The schema covers 182 roles, 22 actions, 18 flags, typed optional attributes, text selections, transforms, colors and geometry. IDs are unsigned 64-bit integers. Use `ActionRequest.make(action, id)` for a request without data.
+* Use `Node.make(allocator, role)` and the generated property accessors in [schema.silk](schema.silk). The node owns strings, custom actions, relationships and text metrics. The schema covers 182 roles, 22 actions, 18 flags, typed optional attributes, text selections, transforms, colors and geometry. IDs are unsigned 64-bit integers. Use `ActionRequest.make(action, id)` for a request without data.
 * Start with `TreeUpdate.make(allocator, focusId)`. Supply `update.tree = .Some({ .root = rootId })` for the first update. Push the nodes in any order. For further updates push every changed node in full and omit unchanged nodes. Remove a branch by replacing its parent's children. The update borrows toolkit strings until applied. The consumer copies them. Action value strings are borrowed for the call.
-* `encode(&update, &mut buffer)` appends the browser mirror's JSON representation. It uses decimal strings for IDs and rounds geometry to hundredths. The mirror exposes the same subset of fields as Silk's encoder. Nonfinite coordinates and magnitudes too large for the fixed-point representation encode as zero.
+* `encode(&update, &mut buffer)` appends the browser mirror's JSON representation. It uses decimal strings for IDs and rounds geometry to hundredths. The mirror exposes the same subset of fields as the original Silk's encoder. Nonfinite coordinates and magnitudes too large for the fixed-point representation encode as zero.
 
 ## Consuming an update
 
@@ -20,7 +20,7 @@ Updates are incremental. The consumer finds the smallest subtree whose structure
 
 ## Upstream API
 
-[node.vel](node.vel) and [text.vel](text.vel) port the node and text API of Silk AccessKit's consumer, and through it of AccessKit's `accesskit_consumer`.
+[node.silk](node.silk) and [text.silk](text.silk) port the node and text API of the original Silk AccessKit's consumer, and through it of AccessKit's `accesskit_consumer`.
 
 * `NodeRef.make(&tree, index)` wraps an index. It has the upstream node methods: navigation, filtered navigation and `FilteredCursor`, transforms and bounds, hit testing, focus, names, values, roles, actions, relations and inherited text attributes.
 * `CommonFilter`, `CommonFilterWithRootException` and `TextRunFilter` follow upstream, including the clipping heuristic that keeps the first filtered sibling of a clipped node.
@@ -28,7 +28,7 @@ Updates are incremental. The consumer finds the smallest subtree whose structure
 * `Position`, `Range` and `WeakRange` move by character, word, line, paragraph, page, document and format, and report text, bounding boxes and text attributes as `RangeValue`. Node text methods are free functions because modules cannot import each other: `documentRange(node)`, `textSelection(node)`, `textPositionAtPoint(node, point)`, `lineRangeFromIndex(node, line)` and the global index conversions.
 * Subtree grafts work as upstream. A node with a `treeId` hosts the subtree whose updates carry that tree ID. Subtree IDs are rewritten into the high 16 bits of the node ID. Focus on a graft node follows the subtree's focus.
 
-The older `TextDocument` API in [text_ranges.vel](text_ranges.vel) stays for the Linux adapter.
+The older `TextDocument` API in [text_ranges.silk](text_ranges.silk) stays for the Linux adapter.
 
 ### Differences from upstream
 
@@ -44,17 +44,17 @@ The consumer resolves active descendants, supports host focus changes, inherited
 
 ## Performance
 
-`vel run --target bench --backend=llvm -O3` builds a tree of 100,101 nodes: a window with 100 groups of 1000 leaves. It then applies 1000 updates that each change one leaf's label, and 1000 updates that each add or remove one leaf of a group. The same program, written in Silk against Silk AccessKit's consumer and built with `--release`, gave the Silk numbers. Times are per update, on one machine. Silk and Vel are medians of five runs, and full rebuilds come from one run. Single runs vary by about 20%.
+`silk run --target bench --backend=llvm -O3` builds a tree of 100,101 nodes: a window with 100 groups of 1000 leaves. It then applies 1000 updates that each change one leaf's label, and 1000 updates that each add or remove one leaf of a group. The same program, written in the original Silk against the original Silk AccessKit's consumer and built with `--release`, gave the original Silk numbers. Times are per update, on one machine. The original Silk and Silk are medians of five runs, and full rebuilds come from one run. Single runs vary by about 20%.
 
-| | Silk | Vel | Vel, full rebuilds |
+| | Original Silk | Silk | Silk, full rebuilds |
 | --- | --- | --- | --- |
 | First update | 139 ms | 160 ms | 200 ms |
 | Label change | 2.4 us | 2.2 us | 40 ms |
 | Leaf added | 252 us | 178 us | 44 ms |
 | Leaf removed | 249 us | 174 us | 42 ms |
 
-A label change costs the same in both. A structural change costs less in Vel. Both walk the children of the changed group. Silk keeps no preorder. Vel finds the old index of each kept child by following the old children in preorder, without a hash lookup. It then moves the preorder records after the group as one block of 16 bytes per node, so that step is still linear in the size of the tree but small.
+A label change costs the same in both. A structural change costs less in Silk. Both walk the children of the changed group. The original Silk keeps no preorder. Silk finds the old index of each kept child by following the old children in preorder, without a hash lookup. It then moves the preorder records after the group as one block of 16 bytes per node, so that step is still linear in the size of the tree but small.
 
 ## Verification
 
-Run `vel run --target tests --backend=direct` here, then repeat with `--backend=llvm` and with `--backend=llvm -O3 --cfg allocChecks`. [Tests](tests.vel) adapt all seven upstream schema tests, including the exact JSON fixture, and exercise consumer navigation, focus, names, masking, transforms, update deltas and rejection of cycles. [upstream_tests.vel](upstream_tests.vel) ports all 14 consumer tests of Silk AccessKit's `tests.silk`. [incremental_tests.vel](incremental_tests.vel) sends 6000 random updates to an incremental tree and to a rebuilding tree and checks that their nodes, filtering, deltas and focus agree.
+Run `silk run --target tests --backend=direct` here, then repeat with `--backend=llvm` and with `--backend=llvm -O3 --cfg allocChecks`. [Tests](tests.silk) adapt all seven upstream schema tests, including the exact JSON fixture, and exercise consumer navigation, focus, names, masking, transforms, update deltas and rejection of cycles. [upstream_tests.silk](upstream_tests.silk) ports all 14 consumer tests of the original Silk AccessKit's `tests.silk`. [incremental_tests.silk](incremental_tests.silk) sends 6000 random updates to an incremental tree and to a rebuilding tree and checks that their nodes, filtering, deltas and focus agree.

@@ -1,9 +1,9 @@
-// The C ABI between modules/platform/window's Silk code (src/bridge.silk) and the Windows, Linux and
+// The C ABI between modules/platform/window's original Silk code (src/bridge.silk) and the Windows, Linux and
 // browser backends. The macOS backend has its own ABI (native/macos/bridge.h) with the same
 // event record.
 //
 // Every function must be called on the thread that called silk_window_start. Strings are
-// UTF-8 with a length and no terminator. Nothing here calls back into Silk. The browser
+// UTF-8 with a length and no terminator. Nothing here calls back into the original Silk. The browser
 // backend implements the same functions in JavaScript (browser/window-host.js), imported by
 // the wasm module under the "window" module name.
 #pragma once

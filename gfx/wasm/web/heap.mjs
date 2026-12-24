@@ -1,6 +1,6 @@
 // Freestanding persistent heap, using the same ABI as fonts/wasm/runtime.mjs.
 // Staging and retained fonts must survive between calls. Scratch allocations
-// are owned and freed by Vel at the end of the enclosing scope.
+// are owned and freed by Silk at the end of the enclosing scope.
 export function heap(host) {
   let memory, top
   const live = host.allocations

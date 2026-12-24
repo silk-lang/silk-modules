@@ -5,7 +5,7 @@ lookups-20000.ttf: ccmp lists 20000 distinct lookups. Lookup j turns glyph
 only when every step runs in order.
 
 steps-65536.ttf: ccmp lists 65535 sorted references to lookups 0 to 600, and
-liga then lists 601 and 602. Silk keeps at most 65536 steps per table, so
+liga then lists 601 and 602. The original Silk keeps at most 65536 steps per table, so
 only lookup 601 of liga runs: C becomes glyph 604, not 605.
 """
 from struct import pack

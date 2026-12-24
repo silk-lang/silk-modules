@@ -14,4 +14,4 @@ python3 check.py --backend direct --opt 0
 python3 check.py
 ~~~
 
-The full command runs Direct and LLVM at optimization levels 0 and 3 with allocation checks. Set `VEL` to an absolute compiler path when it is outside PATH. The visible transcript follows the Silk embedding test. The Vel host uses the runtime's bytecode prelude and bundled module resolution. It does not relocate a serialized guest heap.
+The full command runs Direct and LLVM at optimization levels 0 and 3 with allocation checks. Set `SILK` to an absolute compiler path when it is outside PATH. The visible transcript follows the original Silk embedding test. The Silk host uses the runtime's bytecode prelude and bundled module resolution. It does not relocate a serialized guest heap.

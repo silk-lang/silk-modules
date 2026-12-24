@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check model APIs on the original Fontations fixture bytes via the pinned Silk source."""
+"""Check model APIs on the original Fontations fixture bytes via the pinned original Silk source."""
 import argparse
 import os
 from pathlib import Path
@@ -135,7 +135,7 @@ def fixtures(source):
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path, help='Silk lib/fonts directory')
-    parser.add_argument('--vel', default=os.environ.get('VEL', 'vel'))
+    parser.add_argument('--silk', default=os.environ.get('SILK', 'silk'))
     parser.add_argument('--backend', choices=['direct', 'llvm', 'both'], default='both')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='font-model-') as folder:
@@ -147,8 +147,8 @@ def run():
             inputs.append((name,path))
         for backend in ('direct', 'llvm') if args.backend == 'both' else (args.backend,):
             exe = work / backend
-            subprocess.run([args.vel, '--root', '.', f'--backend={backend}', '-O3', '--cfg', 'allocChecks',
-                            '-o', exe, 'fonts/parse_harness/model_tests.vel'], check=True, cwd=ROOT)
+            subprocess.run([args.silk, '--root', '.', f'--backend={backend}', '-O3', '--cfg', 'allocChecks',
+                            '-o', exe, 'fonts/parse_harness/model_tests.silk'], check=True, cwd=ROOT)
             for name, path in inputs:
                 subprocess.run([exe, name, path], check=True)
             print(f'{backend} passed {len(inputs)} model fixtures')

@@ -1,4 +1,4 @@
-"""Generate independent fixtures and aggregate Vel jpeg_bench protocol 1."""
+"""Generate independent fixtures and aggregate Silk jpeg_bench protocol 1."""
 import argparse
 import json
 import os
@@ -53,8 +53,8 @@ def main():
     out = root/'build/jpeg'
     out.mkdir(exist_ok=True, parents=True)
     exe = out/f'bench-{args.backend}'
-    sp.run([os.environ.get('VEL', 'vel'), '--root', root, '--backend='+args.backend,
-            '-O3', '-o', exe, root/'codec/jpeg_bench.vel'], check=True, cwd=root)
+    sp.run([os.environ.get('SILK', 'silk'), '--root', root, '--backend='+args.backend,
+            '-O3', '-o', exe, root/'codec/jpeg_bench.silk'], check=True, cwd=root)
     paths = args.inputs or list(fixtures(out/'fixtures'))
     rows = [benchmark(exe, p, args) for p in paths]
     if not args.inputs:

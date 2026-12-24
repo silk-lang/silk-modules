@@ -120,7 +120,7 @@ def measure(binary, scripts, waves):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--silk", type=Path, default=os.environ.get("CRDT_SILK_SERVER"))
+    parser.add_argument("--original", type=Path, default=os.environ.get("CRDT_ORIGINAL_SERVER"))
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--count", type=int, default=128)
     parser.add_argument("--shared", action="store_true",
@@ -130,8 +130,8 @@ def main():
         parser.error("rounds and count must be positive")
     servers = {name: ROOT / "build" / "crdt" / name / "crdt-server"
                for name in ("direct", "llvm")}
-    if args.silk:
-        servers["silk"] = args.silk.resolve()
+    if args.original:
+        servers["original"] = args.original.resolve()
     scripts = [requests(actor, args.count) for actor in range(20, 24)]
     waves = contested(args.count) if args.shared else None
     samples = {name: [] for name in servers}

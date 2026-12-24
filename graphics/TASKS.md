@@ -1,19 +1,19 @@
 # Graphics, native and gfx tasks
 
-Run `vel task graphics help` at the repository root. [The dispatcher](tasks.vel)
+Run `silk task graphics help` at the repository root. [The dispatcher](tasks.silk)
 passes the invoking compiler to child builds and stops on the first failure.
-With no arguments it runs `check both`. The default check only needs Vel
+With no arguments it runs `check both`. The default check only needs Silk
 and Python 3 on Linux. Optional commands keep browsers, SDKs and drivers
 out of ordinary package checks.
 
 ## Selecting a backend
 
 The following commands accept `direct`, `llvm` or `both` as the last
-argument. For example, run `vel task graphics vector llvm`.
+argument. For example, run `silk task graphics vector llvm`.
 
-| Command after `vel task graphics` | Coverage |
+| Command after `silk task graphics` | Coverage |
 | --- | --- |
-| `check` | Verify embedded GPU scene shaders, run vector, meshopt and rounded box tests and six exact Silk image checks, exercise the gfx example and Metal fallback |
+| `check` | Verify embedded GPU scene shaders, run vector, meshopt and rounded box tests and six exact original Silk image checks, exercise the gfx example and Metal fallback |
 | `vector` | Vector tests and per-scene timing with the same six image checks |
 | `jpeg` | Generate four independent JPEGs with Pillow, check baseline and progressive agreement, write per-sample timings to `build/jpeg/{direct,llvm}.json` |
 | `native` | Run all four Dawn suites below |
@@ -32,44 +32,44 @@ For custom inputs run
 `python3 graphics/bench/jpeg.py llvm input.jpg --samples 5 --iterations 10 --warmup 2 --output report.json`.
 Pillow is only required for generation. The [codec notes](../codec/JPEG.md)
 explain timing boundaries and reference comparisons. The [vector benchmark](vector/bench)
-also supports a sibling Silk executable. Use the same CPU affinity, inputs and
+also supports a sibling original Silk executable. Use the same CPU affinity, inputs and
 build settings on an idle host when comparing timings.
 
 ## Preparing optional tools
 
-* `vel task graphics prepare` downloads and verifies the pinned x86-64 Linux
+* `silk task graphics prepare` downloads and verifies the pinned x86-64 Linux
   Dawn release and builds the local C bridge using curl, sha256sum, tar,
   cc and c++. Run once before native, X11 or demo checks. Use a Vulkan
   driver or point `VK_DRIVER_FILES` at a SwiftShader ICD manifest.
 * X11 checks use `libX11.so.6`, a C compiler and ar. Set `XVFB`, `CC`
   or `AR` to choose other programs. [The display runner](../gpu/task_x11/check.py)
   allocates a private display with TCP disabled and a temporary Xauthority
-  file. [The owned wrapper](../gpu/task_x11/lib.vel) uses the upstream
+  file. [The owned wrapper](../gpu/task_x11/lib.silk) uses the upstream
   task-x11 C source to read the test window through a second connection.
 * Browser checks need Node, Playwright, Chromium with JSPI and WebGPU, and
   wasm-ld for LLVM. Set `CHROMIUM` or `WASM_LD` as needed. [The shared
   runner](../gpu/task_browser/runner.cjs) closes Chromium on completion,
   crash, error or timeout. Window, renderer and scene suites each serve an
   explicit set of local resources through Playwright interception.
-* `vel task graphics wasm` runs the [WebGL host tests](../gfx/webgl/README.md), then rebuilds all four [gfx WebAssembly profiles](../gfx/wasm/README.md)
+* `silk task graphics wasm` runs the [WebGL host tests](../gfx/webgl/README.md), then rebuilds all four [gfx WebAssembly profiles](../gfx/wasm/README.md)
   with both compilers and compares readbacks. First run
   `npm ci --prefix gfx/wasm --ignore-scripts` using Node 24.
-* `vel task graphics shaders` checks the generated [GPU scene shaders](gpu_scene/shaders).
-  Run `vel task graphics embed` after editing their WGSL.
-* `vel task graphics metal` checks [Metal](../gpu/metal/README.md) declarations,
+* `silk task graphics shaders` checks the generated [GPU scene shaders](gpu_scene/shaders).
+  Run `silk task graphics embed` after editing their WGSL.
+* `silk task graphics metal` checks [Metal](../gpu/metal/README.md) declarations,
   layouts, objects and fallback packages. On macOS use
   `python3 gpu/metal/check.py --hardware` for the SDK and device tests.
 * For [native platform windows](../window/bridge/README.md) select `window`
   for Linux with X11 and Wayland development libraries, `windows` for
   Win32, `apple-objects` for Darwin object generation or `appkit` on macOS.
   Cross-compilation does not exercise hardware or the desktop runtime.
-* `vel task graphics demo hybrid` starts the [Loom 3D launcher](../gfx/loom/README.md)
+* `silk task graphics demo hybrid` starts the [Loom 3D launcher](../gfx/loom/README.md)
   on the current X11 display.
 
 ## Remaining automation
 
-These task groups cover the local Vel artifacts. CI toolchain provisioning,
+These task groups cover the local Silk artifacts. CI toolchain provisioning,
 DXC and GLFW installation, Windows runtime deployment, artifact discovery,
-the Silk browser CDP transport, all codec metadata and PNG fixture writers,
+the original Silk browser CDP transport, all codec metadata and PNG fixture writers,
 Callgrind reports, additional WGSL generators and automatic baseline
 replacement remain outside this dispatcher.

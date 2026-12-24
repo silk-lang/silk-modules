@@ -10,7 +10,7 @@ are not timed (the app's clock is fake). Not a suite: the harness skips files st
 import os, re, subprocess, sys, time
 
 binary, scene = sys.argv[1], sys.argv[2]
-env = dict(os.environ, SILK_UI_BENCH="1000000", SILK_UI_HEADLESS="1")
+env = dict(os.environ, ORIGINAL_UI_BENCH="1000000", ORIGINAL_UI_HEADLESS="1")
 start = time.monotonic()
 child = subprocess.Popen([binary, scene], cwd=os.path.dirname(os.path.abspath(binary)), env=env,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,

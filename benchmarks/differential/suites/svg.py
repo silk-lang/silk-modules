@@ -9,11 +9,11 @@ import urllib.request
 from harness import ROOT, Case, Program, Skip, run_checked
 
 TITLE = "SVG"
-ABOUT = ("Silk's `svg-render-test-harness` against the Vel port in "
+ABOUT = ("Silk's `svg-render-test-harness` against the Silk port in "
          "[svg/render_harness](../../svg/render_harness/), both rendering the same file to a PNG with the "
          "fonts in `fonts/fixtures`. The documents are the deterministic workloads of "
          "`modules/lib/svg/modules/bench/workloads.json`, written by "
-         "[svg_workloads.vel](suites/svg_workloads.vel) from the Vel port of the generator, plus the "
+         "[svg_workloads.silk](suites/svg_workloads.silk) from the Silk port of the generator, plus the "
          "pinned Ghostscript Tiger when it can be downloaded. Time is the renderer's process CPU from "
          "`wait4`, so it includes startup, file I/O and PNG encoding. The two rasterizers do not "
          "produce identical edge pixels. A workload counts as equivalent when both images have the same "
@@ -28,16 +28,16 @@ OUTLIER_LIMIT = 0.02
 HELPER = Path(__file__).with_name("_svg_render.py")
 
 
-def silk_cli(ctx):
-    src = ctx.silk_copy("lib/svg", "lib/graphics", "lib/fonts", "lib/css")
-    return ctx.silk_build(src / "lib/svg/svg-render-test-harness", "svg-render-test-harness")
+def original_cli(ctx):
+    src = ctx.original_copy("lib/svg", "lib/graphics", "lib/fonts", "lib/css")
+    return ctx.original_build(src / "lib/svg/svg-render-test-harness", "svg-render-test-harness")
 
 
 def workloads(ctx):
     directory = ctx.work / "workloads"
     if not (directory / "filters.svg").exists():
         directory.mkdir(parents=True, exist_ok=True)
-        generator = ctx.vel_file("benchmarks/differential/suites/svg_workloads.vel", "direct", flags=("-O1",))
+        generator = ctx.silk_file("benchmarks/differential/suites/svg_workloads.silk", "direct", flags=("-O1",))
         run_checked([generator, directory], what="svg workload generator")
     manifest = json.loads((ctx.modules / "lib/svg/modules/bench/workloads.json").read_text())
     return directory, manifest["workloads"]
@@ -89,9 +89,9 @@ def cases(ctx):
         from PIL import Image  # noqa: F401
     except ImportError:
         raise Skip("the pixel comparison needs the Python packages numpy and Pillow")
-    exes = {"silk": silk_cli(ctx)}
+    exes = {"original": original_cli(ctx)}
     for backend in ctx.backends:
-        exes[backend] = ctx.vel_file("svg/render_harness/main.vel", backend)
+        exes[backend] = ctx.silk_file("svg/render_harness/main.silk", backend)
     directory, manifest = workloads(ctx)
     out = ctx.work / "png"
     out.mkdir(exist_ok=True)
@@ -112,10 +112,10 @@ def cases(ctx):
                 problem = f"{label} renderer exited {job.returncode}"
                 break
             digests[label] = hashlib.sha256(png.read_bytes()).hexdigest()
-            if label != "silk":
+            if label != "original":
                 problem = difference(out / f"{name}-silk.png", png)
                 if problem:
-                    problem = f"Vel {label} output is not equivalent to Silk: {problem}"
+                    problem = f"Silk {label} output is not equivalent to the original Silk: {problem}"
                     break
             programs[label] = Program(["python3", HELPER, digests[label], *args])
         size = manifest.get(name, {}).get("config", {}).get("size", 900)
@@ -124,8 +124,8 @@ def cases(ctx):
             yield (title, problem)
             continue
         yield Case(title, programs, parse, expect="ok", primary="render_cpu_ms", unit="ms")
-    yield ("iconset, 128 icons at 32 × 32 (svg/bench.vel)",
+    yield ("iconset, 128 icons at 32 × 32 (svg/bench.silk)",
            "Silk measures this through the svg_bench protocol (parse, render, end-to-end with an "
-           "in-process timer), which Vel has no program for; one icon per process would only time startup")
-    yield ("image workloads (svg/bench_images.vel)",
-           "needs the svg_bench protocol on the Vel side and cjpeg for the JPEG inputs")
+           "in-process timer), which Silk has no program for; one icon per process would only time startup")
+    yield ("image workloads (svg/bench_images.silk)",
+           "needs the svg_bench protocol on the Silk side and cjpeg for the JPEG inputs")

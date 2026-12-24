@@ -1,5 +1,5 @@
 // The guide's window examples on WebGPU canvases (window.html running
-// native/web.vel): each opens in Chromium at the size of its picture, gets
+// native/web.silk): each opens in Chromium at the size of its picture, gets
 // the same input the shots give it, and the frame read back from the canvas
 // texture is compared with the picture upstream's docs/shots draws
 // (native/expected). Headless Chromium loses its WebGPU instance once a

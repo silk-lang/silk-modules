@@ -1,5 +1,5 @@
 // Browser services for the SilkUI guide examples. All model changes,
-// including file/worker completions, go through the Vel guest. `mount`
+// including file/worker completions, go through the Silk guest. `mount`
 // runs one example in `shell`, which stands for the page body: the whole
 // page for guide.mjs, or a shadow root inside a guide page.
 const apps = ["album", "pad", "dice", "search", "swatches", "hello",

@@ -1,17 +1,17 @@
-"""Time the Vel SVG renderer against the original Silk renderer on the same files.
+"""Time the Silk SVG renderer against the original Silk renderer on the same files.
 
 Both sides run a stage timer with the same protocol
 (`BIN parse|render|end-to-end FILE ITERATIONS WARMUP`, one JSON line):
-lib/svg/modules/bench in a modules checkout for Silk and
-svg/render_harness/bench.vel for Vel. The workload SVG files are written once
+lib/svg/modules/bench in a modules checkout for the original Silk and
+svg/render_harness/bench.silk for Silk. The workload SVG files are written once
 by `svg-bench prepare` from the original workloads.json, so every engine reads
 identical bytes and renders the same output size. Stage time is taken inside
 the process around one whole document (no file reading, PNG encoding or
 checksum), on one thread.
 
   silk build --manifest-path lib/svg/modules/bench/silk.toml --release   # in the modules checkout
-  vel --root . --backend=direct -O3 -o build/svg-bench-direct svg/render_harness/bench.vel
-  vel --root . --backend=llvm -O3 -o build/svg-bench-llvm svg/render_harness/bench.vel
+  silk --root . --backend=direct -O3 -o build/svg-bench-direct svg/render_harness/bench.silk
+  silk --root . --backend=llvm -O3 -o build/svg-bench-llvm svg/render_harness/bench.silk
   python3 svg/render_harness/bench_compare.py --fetch --callgrind
 
 With --cli the same files are instead rendered end to end by the command-line
@@ -29,7 +29,7 @@ the spread is the minimum and maximum sample. With --callgrind the table also
 has instructions per document, measured as Ir(2 iterations) - Ir(1 iteration)
 so that startup, setup and file reading cancel. Instruction counts do not
 depend on machine load. A checksum (FNV-1a over premultiplied RGBA bytes)
-equal to Silk's means identical pixels; a different one only means that some
+equal to the original Silk's means identical pixels; a different one only means that some
 pixel differs, for example by antialiasing.
 """
 import argparse
@@ -50,7 +50,7 @@ ORDER = ['iconset', 'tiger', 'largemap', 'mixedcurves', 'stylesheets', 'instance
 def run(binary, mode, path, iterations, warmup, timeout):
     """Returns the JSON result, or None when the engine fails on this file."""
     try:
-        # The Silk timer accepts only a path relative to its working directory.
+        # The original Silk timer accepts only a path relative to its working directory.
         p = subprocess.run([binary, mode, path.name, str(iterations), str(warmup)], capture_output=True,
                            timeout=timeout, cwd=path.parent)
     except subprocess.TimeoutExpired:
@@ -148,9 +148,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--checkout', type=Path, default=None,
                         help='original modules checkout (default: ../modules, else /home/user/modules)')
-    parser.add_argument('--silk', type=Path, help='Silk svg-bench binary (default: release build below --checkout)')
-    parser.add_argument('--vel', action='append', metavar='NAME=PATH',
-                        help='Vel svg-bench binary, repeatable (default: direct and llvm builds in build/)')
+    parser.add_argument('--original', type=Path, help='Silk svg-bench binary (default: release build below --checkout)')
+    parser.add_argument('--silk', action='append', metavar='NAME=PATH',
+                        help='Silk svg-bench binary, repeatable (default: direct and llvm builds in build/)')
     parser.add_argument('--cache', type=Path, default=ROOT / 'build/svg-bench-workloads')
     parser.add_argument('--fetch', action='store_true', help='download the pinned tiger asset when it is not cached')
     parser.add_argument('--mode', default='end-to-end', choices=['parse', 'render', 'end-to-end'])
@@ -161,18 +161,18 @@ def main():
     parser.add_argument('--callgrind', action='store_true', help='also count instructions per document with valgrind')
     parser.add_argument('--cli', action='store_true',
                         help='time the command-line renderers end to end in CPU time instead of the stage timers')
-    parser.add_argument('--silk-cli', type=Path, help='original CLI (default: release build below --checkout)')
-    parser.add_argument('--vel-cli', action='append', metavar='NAME=PATH',
-                        help='Vel CLI, repeatable (default: direct and llvm harness builds in build/)')
+    parser.add_argument('--original-cli', type=Path, help='original CLI (default: release build below --checkout)')
+    parser.add_argument('--silk-cli', action='append', metavar='NAME=PATH',
+                        help='Silk CLI, repeatable (default: direct and llvm harness builds in build/)')
     parser.add_argument('--report', type=Path, help='write all numbers as JSON')
     parser.add_argument('workloads', nargs='*', help='workload names (default: all)')
     args = parser.parse_args()
     if args.checkout is None:
         near = ROOT.parent / 'modules'
         args.checkout = near if near.is_dir() else Path('/home/user/modules')
-    silk = args.silk or args.checkout / 'build/x86_64-unknown-linux-gnu/release/svg-bench'
-    engines = [('silk', silk.resolve())]
-    for item in args.vel or [f'vel-direct={ROOT}/build/svg-bench-direct', f'vel-llvm={ROOT}/build/svg-bench-llvm']:
+    original = args.original or args.checkout / 'build/x86_64-unknown-linux-gnu/release/svg-bench'
+    engines = [('original', original.resolve())]
+    for item in args.silk or [f'silk-direct={ROOT}/build/svg-bench-direct', f'silk-llvm={ROOT}/build/svg-bench-llvm']:
         name, _, path = item.partition('=')
         engines.append((name, Path(path).resolve()))
     for name, path in engines:
@@ -196,10 +196,10 @@ def main():
     if args.cli:
         if args.callgrind:
             raise SystemExit('--callgrind measures the stage timers; leave out --cli')
-        engines = [('silk', (args.silk_cli or args.checkout /
+        engines = [('original', (args.original_cli or args.checkout /
                              'build/x86_64-unknown-linux-gnu/release/svg-render-test-harness').resolve())]
-        for item in args.vel_cli or [f'vel-direct={ROOT}/build/svg-render-test-harness-direct',
-                                     f'vel-llvm={ROOT}/build/svg-render-test-harness-llvm']:
+        for item in args.silk_cli or [f'silk-direct={ROOT}/build/svg-render-test-harness-direct',
+                                     f'silk-llvm={ROOT}/build/svg-render-test-harness-llvm']:
             name, _, path = item.partition('=')
             engines.append((name, Path(path).resolve()))
         for name, path in engines:
@@ -209,9 +209,9 @@ def main():
 
     report = {}
     unit = 'CPU ms' if args.cli else 'ms'
-    head = ['workload', 'docs'] + [f'{n} {unit} (min-max)' for n, _ in engines] + [f'{n}/silk' for n, _ in engines[1:]]
+    head = ['workload', 'docs'] + [f'{n} {unit} (min-max)' for n, _ in engines] + [f'{n}/original' for n, _ in engines[1:]]
     if args.callgrind:
-        head += [f'{n} Mi' for n, _ in engines] + [f'{n}/silk Ir' for n, _ in engines[1:]]
+        head += [f'{n} Mi' for n, _ in engines] + [f'{n}/original Ir' for n, _ in engines[1:]]
     head += ['png bytes' if args.cli else 'pixels']
     print('| ' + ' | '.join(head) + ' |')
     print('|' + '---|' * len(head))
@@ -221,7 +221,7 @@ def main():
         else:
             row = {n: measure(path, args.mode, sorted(files[name]), args) for n, path in engines}
         report[name] = row
-        base = row['silk']
+        base = row['original']
         cells = [name, str(len(files[name]))]
         for n, _ in engines:
             r = row[n]

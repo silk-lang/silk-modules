@@ -1,23 +1,23 @@
 # SilkJS SQLite runtime
 
-This optional package connects the [SilkJS VM](../silkjs/) to the [SQLite binding](../sqlite/). It ports part of [Silk's SQLite capability](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/sqlite) and the [node:sqlite wrapper](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/ext/node/internal/sqlite). The ordinary engine has no SQLite link dependency.
+This optional package connects the [SilkJS VM](../silkjs/) to the [SQLite binding](../sqlite/). It ports part of [the original Silk's SQLite capability](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/sqlite) and the [node:sqlite wrapper](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/ext/node/internal/sqlite). The ordinary engine has no SQLite link dependency.
 
 ## Running
 
-Use a Vel compiler with cross-module private-field Drop support and a system SQLite library with column metadata, window functions, serialization and session support. Linux builds link `libsqlite3.so.0` and macOS builds request `-lsqlite3`. Availability of optional symbols depends on the system build. From this directory run the following commands.
+Use a Silk compiler with cross-module private-field Drop support and a system SQLite library with column metadata, window functions, serialization and session support. Linux builds link `libsqlite3.so.0` and macOS builds request `-lsqlite3`. Availability of optional symbols depends on the system build. From this directory run the following commands.
 
 ```sh
-vel run --backend=direct
-vel run --backend=llvm
-vel run --backend=direct -O3
-vel run --backend=llvm -O3
+silk run --backend=direct
+silk run --backend=llvm
+silk run --backend=direct -O3
+silk run --backend=llvm -O3
 ```
 
-[main.vel](main.vel) builds and executes ES modules using fixtures adapted from [sqlite-smoke.mjs](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/sqlite-smoke.mjs). It uses in-memory databases except for a temporary directory removed after the file backup test. Both backends passed these checks at the default optimization level and at `-O3` on Linux x86-64. The direct build also passed with `--cfg allocChecks`.
+[main.silk](main.silk) builds and executes ES modules using fixtures adapted from [sqlite-smoke.mjs](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/sqlite-smoke.mjs). It uses in-memory databases except for a temporary directory removed after the file backup test. Both backends passed these checks at the default optimization level and at `-O3` on Linux x86-64. The direct build also passed with `--cfg allocChecks`.
 
 ## Embedding
 
-Add local dependencies on `silkjs` and `silkjs_sqlite` in your application's manifest. Include the native link flags from [tasks.vel](tasks.vel). Use the same `silkjs` package for the VM and the provider.
+Add local dependencies on `silkjs` and `silkjs_sqlite` in your application's manifest. Include the native link flags from [tasks.silk](tasks.silk). Use the same `silkjs` package for the VM and the provider.
 
 1. Parse your entry module in `LexicalContext.moduleSource()` and register it first in a `Bytecode.bundle(alloc)`.
 2. Call `silkjs_sqlite.addModule(alloc, &mut bundle)` to register the JS wrapper under `node:sqlite`. Check the returned boolean and propagate allocation failures.
@@ -37,7 +37,7 @@ db.close()
 
 [The runtime CLI](../silkjs_runtime/) composes this provider with its event loop. Its host calls `callScoped` with one VM until `close()`. Callback registrations use a stable slot whose VM pointer is valid only during each native call. This lets the owning runtime move between turns. Standalone clients should use `host.run`.
 
-By default only `:memory:` may be opened. The provider denies additional attachments and backups to files. `SqliteDatabase.withFiles(alloc)` allows native paths accessible to the process. Use trusted applications and input databases. This implementation uses SQLite's platform VFS. It has no Silk capability-backed virtual filesystem, process isolation, SQL time budget or separate quota for VM result objects.
+By default only `:memory:` may be opened. The provider denies additional attachments and backups to files. `SqliteDatabase.withFiles(alloc)` allows native paths accessible to the process. Use trusted applications and input databases. This implementation uses SQLite's platform VFS. It has no original Silk capability-backed virtual filesystem, process isolation, SQL time budget or separate quota for VM result objects.
 
 ## Coverage
 
@@ -59,7 +59,7 @@ A filter or conflict callback can transfer the source ArrayBuffer through
 operation. Re-entering SQLite in either callback raises `ERR_INVALID_STATE`.
 The original database remains available after callback errors.
 
-Use `python3 ../silkjs_clone/check.py ../silkjs_runtime/.vel-cache/out/silkjs --modules ../../modules`
+Use `python3 ../silkjs_clone/check.py ../silkjs_runtime/.silk-cache/out/silkjs --modules ../../modules`
 to run the [local changeset checks](changes.cjs) and the upstream SilkJS
 conflict-callback fixture against Node 24.
 
@@ -86,7 +86,7 @@ Run the [typed values and tag store checks](typed.cjs) and compare the
 unmodified SQLite fixture byte for byte against Node 24.22.3.
 
 ```sh
-NODE_REFERENCE=/path/to/node sh check.sh ../silkjs_runtime/.vel-cache/out/silkjs-native \
+NODE_REFERENCE=/path/to/node sh check.sh ../silkjs_runtime/.silk-cache/out/silkjs-native \
   ../../modules/silkjs/modules/runtime/tests
 ```
 

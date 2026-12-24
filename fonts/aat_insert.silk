@@ -1,0 +1,168 @@
+// Adapted from the original Silk font-shape/aat_insert. Keep the processed prefix at
+// the front and unread suffix at the back of the caller's slice. The gap
+// lets an insertion emit glyphs in linear time even when every input
+// glyph expands. Rewinds account for the original two-cursor work limit.
+import fonts.aat_map { Ranges, flags }
+import fonts.aat_lookup { machine, entry, nextState, glyphClass, spend }
+import fonts.buffer { Glyph, ShapeError }
+import fonts.view { word, longWord, sub, tail, fits }
+
+struct Cursor {
+  out: usize,
+  input: usize,
+  consumed: usize,
+  mark: usize,
+  failed: bool,
+}
+
+fn step(buf: &mut [Glyph], c: &mut Cursor) {
+  buf[c.out] = buf[c.input]
+  c.out++
+  c.input++
+  c.consumed++
+}
+
+fn moveTo(buf: &mut [Glyph], c: &mut Cursor, target: usize, work: &mut usize) -> bool {
+  if (target > c.out) {
+    var count = target - c.out
+    if (count > buf.len - c.input || !spend(work, count)) return false
+    while (c.out < target) step(buf, c)
+  } else if (target < c.out) {
+    var count = c.out - target
+    if (count > c.consumed) {
+      // A rewind past the input start would move the entire unread suffix.
+      if (!spend(work, buf.len - c.input)) return false
+      c.consumed = count
+    }
+    if (!spend(work, count)) return false
+    c.consumed = c.consumed - count
+    while (c.out > target) {
+      c.out--
+      c.input--
+      buf[c.input] = buf[c.out]
+    }
+  }
+  return true
+}
+
+fn unsafeBreak(buf: &mut [Glyph], c: &Cursor, first: usize) {
+  var end = c.out + (c.input < buf.len ? 1 : 0)
+  if (first >= end || end - first > 255) return
+  var cluster: usize = 0xffffffff
+  for (var i = first; i < end; i++) {
+    var index = i == c.out ? c.input : i
+    if (buf[index].cluster < cluster) cluster = buf[index].cluster
+  }
+  for (var i = first; i < end; i++) {
+    var index = i == c.out ? c.input : i
+    if (buf[index].cluster != cluster) buf[index].flags = buf[index].flags | 1
+  }
+}
+
+fn action(buf: &mut [Glyph], c: &mut Cursor, table: str, record: str,
+  marked: bool, work: &mut usize) -> Result<bool, ShapeError> {
+  var bits = word(record, 2)
+  var index = word(record, marked ? 6 : 4)
+  if (index == 65535) return .Ok(true)
+  var count = marked ? bits & 31 : (bits >> 5)&31
+  if (!fits(table, index * 2, count * 2)) return .Ok(true)
+  if (!spend(work, count) || (marked && *work == 0)) return .Ok(false)
+  var before = (bits & (marked ? 0x400 : 0x800)) != 0
+  var end = c.out
+  var mark = c.mark
+  if (marked && !moveTo(buf, c, mark, work)) {
+    c.failed = true
+    return .Ok(false)
+  }
+  if (c.input >= buf.len) return .Ok(true)
+  if (count > c.input - c.out) return .Err(.BufferFull)
+  var old = *c
+  var g = buf[c.input]
+  if (!before) step(buf, c)
+  g.substituted = true
+  for (var i: usize = 0; i < count; i++) {
+    g.id = word(table, 2 * (index + i))
+    buf[c.out] = g
+    c.out++
+  }
+  var target = end + count
+  if (!marked && (bits & 0x4000) != 0) target = end
+  if (!moveTo(buf, c, target, work)) {
+    // A failed rewind leaves the input from the last successful transition.
+    *c = old
+    c.failed = true
+    return .Ok(false)
+  }
+  if (marked) unsafeBreak(buf, c, c.mark)
+  return .Ok(true)
+}
+
+fn actionable(record: str) -> bool {
+  return (word(record, 2) & 1023) != 0 && (word(record, 4) != 65535 || word(record, 6) != 65535)
+}
+
+pub fn applyTracked(data: str, classic: bool, ranges: &Ranges, mask: usize, buf: &mut [Glyph],
+  n: usize, work: &mut usize, successful: &mut bool, leans: &mut bool) -> Result<usize, ShapeError> {
+  var marked = false
+  var m = machine(data, classic, 8)
+  if (m.count == 0) return .Ok(n)
+  var table = classic ? sub(data, 8) : tail(data, longWord(data, 16))
+  var c: Cursor = { 0, buf.len - n, 0, 0, false }
+  for (var i = n; i > 0; i--) buf[c.input + i - 1] = buf[i - 1]
+  var state: usize = 0
+  var active = false
+  while (true) {
+    var atEnd = c.input == buf.len
+    if (!atEnd) active = (flags(ranges, buf[c.input].cluster) & mask) != 0
+    if (!active) {
+      if (atEnd) break
+      state = 0
+      step(buf, &mut c)
+      continue
+    }
+    var cls: usize = 0
+    if (!atEnd) {
+      cls = glyphClass(m.classes, buf[c.input].id, classic, 65536)
+      if (cls >= m.count) cls = 1
+    }
+    var record = entry(&m, state, cls)
+    if (record.len == 0) {
+      *successful = false
+      break
+    }
+    var next = nextState(&m, record)
+    if (next > 65535) {
+      *successful = false
+      break
+    }
+    var bits = word(record, 2)
+    if (c.out > 0 && !atEnd) {
+      var start = entry(&m, 0, cls)
+      var end = entry(&m, state, 0)
+      var same = word(start, 0) == word(record, 0) && ((word(start, 2) ^ bits) & 0xc000) == 0
+      var safe = !actionable(record) &&
+        (state == 0 || ((bits & 0xc000) == 0x4000 && next == 0) ||
+        (!actionable(start) && same)) && !actionable(end)
+      if (!safe) unsafeBreak(buf, &c, c.out - 1)
+    }
+    if (!marked && word(record, 6) != 65535) *leans = true
+    var here = c.out
+    var written = try action(buf, &mut c, table, record, true, work)
+    if (!written) break
+    if ((bits & 0x8000) != 0) { c.mark = here
+      marked = true }
+    written = try action(buf, &mut c, table, record, false, work)
+    if (!written || c.input >= buf.len) break
+    state = next
+    if ((bits & 0x4000) == 0 || !spend(work, 1)) step(buf, &mut c)
+  }
+  while (c.input < buf.len) step(buf, &mut c)
+  if (c.failed) *successful = false
+  return .Ok(c.out)
+}
+
+pub fn apply(data: str, classic: bool, ranges: &Ranges, mask: usize, buf: &mut [Glyph],
+  n: usize, work: &mut usize, successful: &mut bool) -> Result<usize, ShapeError> {
+  var leans = false
+  return applyTracked(data,classic,ranges,mask,buf,n,work,successful,&mut leans)
+}

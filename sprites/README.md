@@ -4,9 +4,9 @@ Adapted from [Silk UI sprites](https://github.com/silk-lang/modules/tree/f87d615
 
 ## Inline icons for Loom
 
-The [six embedded SVGs](assets.vel) are `SEARCH`, `BELL`, `GEAR`, `STAR`, `HEART`, and `FOLDER`. Their paths use CSS `currentColor`. Use a label for meaningful images, or an empty string for a decorative icon next to text. The [web helper](web.vel) writes through Loom's element and attribute APIs. It needs no external files or texture atlas.
+The [six embedded SVGs](assets.silk) are `SEARCH`, `BELL`, `GEAR`, `STAR`, `HEART`, and `FOLDER`. Their paths use CSS `currentColor`. Use a label for meaningful images, or an empty string for a decorative icon next to text. The [web helper](web.silk) writes through Loom's element and attribute APIs. It needs no external files or texture atlas.
 
-```vel
+```silk
 import sprites.assets
 import sprites.web
 import loom { Html }
@@ -32,7 +32,7 @@ fn main() -> i32 {
 
 ## Atlas workflow
 
-Use `import sprites { IconCache, IconStyle, ImageStore }` and `import graphics.atlas { Atlas, AtlasOptions }`. Create each cache or store with `.make(allocator)` and use the same [atlas](../graphics/atlas.vel) for its lifetime. Keep the allocator alive for all three objects.
+Use `import sprites { IconCache, IconStyle, ImageStore }` and `import graphics.atlas { Atlas, AtlasOptions }`. Create each cache or store with `.make(allocator)` and use the same [atlas](../graphics/atlas.silk) for its lifetime. Keep the allocator alive for all three objects.
 
 1. `cache.registerSvg(source)` owns the parsed SVG, including decoded resources. `assets.icon(index)` returns a static SVG string, or the empty string for an invalid index.
 2. Start a frame with `atlas.beginFrame()`. Call `cache.icon(&mut atlas, id, width, height, style)`. A miss [renders the SVG](../svg/) at the requested size. A hit touches the live tile. `IconStyle.Mask` stores one alpha byte per pixel and `IconStyle.Color` stores four premultiplied RGBA bytes. Tile size is capped at 2²⁴ pixels and is subject to the atlas texture limit.
@@ -55,4 +55,4 @@ off-thread rasterization. Keep the prepared display list alive through
 Applications still own GPU texture writes and the underlying resource limits
 apply to SVG, JPEG and PNG decoding.
 
-Run `vel task check sprites both` from the repository root. [Tests](tests.vel) compare mask and RGBA bytes with the SVG renderer and exercise Loom output, invalid dimensions, malformed inputs, frame protection, re-rendering after eviction, stale handles and PNG and JPEG uploads.
+Run `silk task check sprites both` from the repository root. [Tests](tests.silk) compare mask and RGBA bytes with the SVG renderer and exercise Loom output, invalid dimensions, malformed inputs, frame protection, re-rendering after eviction, stale handles and PNG and JPEG uploads.

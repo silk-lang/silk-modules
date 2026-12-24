@@ -1,4 +1,4 @@
-// The @silkui/vite development server against the Vel host. Port of the
+// The @silkui/vite development server against the Silk host. Port of the
 // upstream React dev test (packages/react/test/dev.test.js) with the real
 // launcher in place of its recording stand-in.
 // Usage: node dev-test.mjs <app executable> <prepared js workspace>
@@ -14,7 +14,7 @@ const { createServer } = await req('vite');
 const silk = (await import(pathToFileURL(join(workspace, 'packages/vite/src/index.js')).href)).default;
 const react = (await import(pathToFileURL(join(workspace, 'packages/react/src/vite.js')).href)).default;
 
-const root = mkdtempSync(join(workspace, 'packages/react/test/.vel-dev-'));
+const root = mkdtempSync(join(workspace, 'packages/react/test/.silk-dev-'));
 cpSync(join(workspace, 'packages/react/test/dev-fixture'), root, { recursive: true });
 const script = join(root, 'headless.script');
 // The first realm sees the edit in place. The script then waits for text
@@ -71,7 +71,7 @@ try {
       if (line === 'main 2' && err.includes('reloaded')) failed = '';
     }
   }
-  const code = await Promise.race([exited, new Promise(r => setTimeout(() => r('timeout'), 90_000))]);
+  const code = await Promise.race([exited, new Promise(r => setTimeout(() => r('timeout'), 90_000).unref())]);
   if (code !== 0 && !failed) failed = 'host exited with ' + code;
 } finally {
   child?.kill();

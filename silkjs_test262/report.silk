@@ -1,0 +1,310 @@
+import config { Options, find, compare }
+import execution { Observation }
+import metadata { Metadata }
+import std.collections.slice
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem { AllocRef, AllocError }
+import std.text { eq, startsWith, parseUsize, trimAscii }
+import std.io
+import std.fs
+
+struct Previous<'a> { found: bool, line: usize, text: str<'a> }
+fn previous<'a>(known: str<'a>, file: str, strict: bool) -> Previous<'a> {
+  var at: usize = 0
+  while (at < known.len) {
+    var start = find(known, file, at)
+    at = start + file.len
+    if (at >= known.len) break
+    if (known[at] != 58 || (start > 0 && known[start - 1] != 10 && known[start - 1] != 40)) continue
+    var end = find(known, "\n", at)
+    var record = known[at + 1..end]
+    var colon = find(record, ":", 0)
+    var n = match parseUsize(trimAscii(record[..colon])) { .Some(v) => v, .None => 0, }
+    var message = trimAscii(colon < record.len && n != 0 ? record[colon + 1..] : record)
+    if (strict != startsWith(message, "strict mode: ")) continue
+    if (strict) message = message[13..]
+    if (startsWith(message, "unexpected error: ")) message = message[18..]
+    return { true, n, message }
+  }
+  return { false, 0, "" }
+}
+fn record(out: &mut ByteBuf, file: str, line: usize, strict: bool, prefix: str, message: str) -> Result<bool, AllocError> {
+  try out.pushStr(file)
+  try out.push(58)
+  try out.pushU64(line)
+  try out.pushStr(": ")
+  if (strict) try out.pushStr("strict mode: ")
+  try out.pushStr(prefix)
+  try out.pushStr(message)
+  return out.push(10)
+}
+
+struct Sample { index: usize, count: usize, bytes: usize, objects: usize }
+pub owned struct Report {
+  a: AllocRef, pub stdout: ByteBuf, pub log: ByteBuf, pub stderr: ByteBuf, pub counts: Vec<usize>, records: Vec<ByteBuf>,
+  pub runs: usize, pub tests: usize, pub failed: usize, pub skipped: usize, pub excluded: usize,
+  pub fatal: bool, pub added: usize, pub fixed: usize, pub changed: usize,
+  pub live: usize, pub bytes: usize, min: Sample, max: Sample, total: Sample,
+}
+
+impl Report {
+  pub fn make(a: AllocRef, o: &Options) -> Result<Self, AllocError> {
+    var r: Self = {
+      .a = a, .stdout = ByteBuf.new(a), .log = ByteBuf.new(a), .stderr = ByteBuf.new(a),
+      .counts = Vec<usize>.new(a), .records = Vec<ByteBuf>.new(a)
+    }
+    try r.counts.pushRepeated(0, o.disabled.len())
+    return .Ok(r)
+  }
+  pub fn merge(self: &mut Self, worker: &mut Report) -> Result<bool, AllocError> {
+    try self.stdout.pushStr(worker.stdout.asStr())
+    try self.log.pushStr(worker.log.asStr())
+    try self.stderr.pushStr(worker.stderr.asStr())
+    try self.records.append(&mut worker.records)
+    for (var i: usize = 0; i < worker.counts.len(); i++) self.counts.asMutSlice()[i] += worker.counts.asSlice()[i]
+    self.tests += worker.tests
+    self.failed += worker.failed
+    self.skipped += worker.skipped
+    self.excluded += worker.excluded
+    self.fatal = self.fatal || worker.fatal
+    self.added += worker.added
+    self.fixed += worker.fixed
+    self.changed += worker.changed
+    self.live += worker.live
+    self.bytes += worker.bytes
+    if (worker.runs != 0) {
+      if (self.runs == 0 || worker.min.bytes < self.min.bytes) self.min = worker.min
+      if (self.runs == 0 || worker.max.bytes > self.max.bytes) self.max = worker.max
+      self.runs += worker.runs
+      self.total.count += worker.total.count
+      self.total.bytes += worker.total.bytes
+      self.total.objects += worker.total.objects
+    }
+    return .Ok(true)
+  }
+
+  pub fn describe(self: &mut Self, index: usize, file: str, m: &Metadata) -> Result<bool, AllocError> {
+    try self.log.pushU64(index)
+    try self.log.pushStr(": ")
+    try self.log.pushStr(file)
+    if (m.noStrict) try self.log.pushStr("  @noStrict")
+    if (m.onlyStrict) try self.log.pushStr("  @onlyStrict")
+    if (m.asyncTest) try self.log.pushStr("  async")
+    if (m.moduleMode) try self.log.pushStr("  module")
+    if (m.negative) try self.log.pushStr("  @negative")
+    if (m.skip) try self.log.pushStr("  SKIPPED")
+    return self.log.push(10)
+  }
+  fn output(self: &mut Self, obs: &Observation, prepared: bool, strict: bool) -> Result<bool, AllocError> {
+    try self.log.pushStr(obs.printed.asStr())
+    if (!obs.threw) return .Ok(true)
+    if (prepared) {
+      try self.stderr.pushStr(obs.message.asStr())
+      try self.stderr.push(10)
+      return self.stderr.pushStr(obs.stack.asStr())
+    }
+    if (obs.primitive) {
+      if (strict) try self.log.pushStr("strict mode: ")
+      try self.log.pushStr("Throw: ")
+    }
+    try self.log.pushStr(obs.message.asStr())
+    try self.log.push(10)
+    if (!obs.primitive) {
+      // Both the rendered error object and the explicit stack property
+      // contribute their frames to the upstream serial report.
+      if (obs.stack.len() == 0) try self.log.push(10)
+      else {
+        try self.log.pushStr(obs.stack.asStr())
+        try self.log.pushStr(obs.stack.asStr())
+      }
+    }
+    return .Ok(true)
+  }
+  pub fn observe(self: &mut Self, o: &Options, index: usize, m: &Metadata, strict: bool, obs: &Observation, known: str, log: bool) -> Result<bool, AllocError> {
+    var sample: Sample = { index, obs.memory.live, obs.memory.liveBytes, obs.objects }
+    if (self.runs == 0 || sample.bytes < self.min.bytes) self.min = sample
+    if (self.runs == 0 || sample.bytes > self.max.bytes) self.max = sample
+    self.runs++
+    self.total.count += sample.count
+    self.total.bytes += sample.bytes
+    self.total.objects += sample.objects
+    self.live += obs.released.live
+    self.bytes += obs.released.liveBytes
+    if (obs.fatal) {
+      self.fatal = true
+      return .Ok(false)
+    }
+    if (log) try self.output(obs, o.prepared, strict)
+    if (!o.verbose || o.prepared) return .Ok(true)
+    var file = o.tests.asSlice()[index].asStr()
+    var prior = previous(known, file, strict)
+    var message = obs.message.asStr()
+    var prefix: str = ""
+    if (m.negative) {
+      if (!obs.failed) {
+        if (prior.found && (eq(prior.text, "expected error") || startsWith(prior.text, "unexpected error type:") || eq(prior.text, message))) {
+          self.fixed++
+          try record(&mut self.stdout, file, obs.line, strict, "OK, now has error ", message)
+        }
+        return .Ok(true)
+      }
+      if (prior.found) return .Ok(true)
+      prefix = obs.threw ? "unexpected error type: " : "expected error"
+    } else {
+      if (!obs.threw) {
+        if (prior.found) {
+          self.fixed++
+          try record(&mut self.stdout, file, prior.line, strict, "OK, fixed error: ", prior.text)
+        }
+        return .Ok(true)
+      }
+      if (prior.found && eq(message, prior.text)) return .Ok(true)
+      if (o.errors.len() != 0 && !o.update) prefix = "unexpected error: "
+    }
+    if (o.update) {
+      var item = ByteBuf.new(self.a)
+      try record(&mut item, file, obs.line, strict, prefix, message)
+      try self.records.push(item)
+    } else {
+      try record(&mut self.stdout, file, obs.line, strict, prefix, message)
+      if (prior.found) try record(&mut self.stdout, file, prior.line, strict, "previous error: ", prior.text)
+    }
+    if (prior.found) self.changed++
+    else self.added++
+    return .Ok(true)
+  }
+  pub fn flush(self: &mut Self, toConsole: bool) -> Result<bool, AllocError> {
+    if (toConsole) {
+      io.print(self.log.asStr())
+      self.log.clear()
+    }
+    io.print(self.stdout.asStr())
+    self.stdout.clear()
+    io.eprint(self.stderr.asStr())
+    self.stderr.clear()
+    return .Ok(true)
+  }
+  pub fn save(self: &mut Self, o: &Options) -> Result<bool, AllocError> {
+    if (o.report.len() > 0 && !o.single && !o.prepared && !o.report.eqStr("-") && !o.report.eqStr("none") && o.threads == 1) {
+      if let .Err(_) = fs.writeFile(self.a, o.report.asStr(), self.log.asBytes()) {
+        io.eprintln("run-test262: cannot write report")
+        return .Ok(false)
+      }
+    }
+    if (o.update && !self.fatal && o.errors.len() > 0) {
+      slice.sortBy<ByteBuf>(self.records.asMutSlice(), compare)
+      var data = ByteBuf.new(self.a)
+      for (var i: usize = 0; i < self.records.len(); i++) try data.pushStr(self.records.asSlice()[i].asStr())
+      if let .Err(_) = fs.writeFileAtomic(self.a, o.errors.asStr(), data.asBytes()) {
+        io.eprintln("run-test262: cannot update errors")
+        return .Ok(false)
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+fn table(out: &mut ByteBuf, heading: str, name: str, sample: Sample, divisor: usize) -> Result<bool, AllocError> {
+  try out.push(10)
+  try out.pushStr(heading)
+  if (name.len > 0) try out.pushStr(name)
+  else {
+    try out.pushU64(divisor)
+    try out.pushStr(" tests")
+  }
+  try out.pushStr(":\n\nSilk VM memory usage\n\nNAME                    COUNT     SIZE\n")
+  try out.pushStr("memory allocated        ")
+  try out.pushU64(sample.count / divisor)
+  try out.push(32)
+  try out.pushU64(sample.bytes / divisor)
+  try out.pushStr("\nmemory used             ")
+  try out.pushU64(sample.objects / divisor)
+  try out.push(32)
+  try out.pushU64(sample.bytes / divisor)
+  try out.pushStr("  (VM objects, live requested bytes)\n")
+  return .Ok(true)
+}
+fn count(out: &mut ByteBuf, n: usize, label: str) -> Result<bool, AllocError> {
+  if (n != 0) {
+    try out.pushStr(", ")
+    try out.pushU64(n)
+    try out.push(32)
+    try out.pushStr(label)
+  }
+  return .Ok(true)
+}
+pub fn summary(a: AllocRef, o: &Options, r: &Report, elapsed: u64, ledger: bool) -> Result<i32, AllocError> {
+  var out = ByteBuf.new(a)
+  if (o.memory > 0 && r.runs > 0) {
+    if (o.memory > 1) {
+      try table(&mut out, "Mininum memory statistics for ", o.tests.asSlice()[r.min.index].asStr(), r.min, 1)
+      try table(&mut out, "Maximum memory statistics for ", o.tests.asSlice()[r.max.index].asStr(), r.max, 1)
+    }
+    try table(&mut out, "Average memory statistics for ", "", r.total, r.runs)
+    try out.push(10)
+  }
+  if (o.countFeatures) {
+    var first = true
+    for (var i: usize = 0; i < r.counts.len(); i++) {
+      var n = r.counts.asSlice()[i]
+      if (n == 0) continue
+      if (first) {
+        first = false
+        try out.pushStr("SKIPPED FEATURE                  COUNT\n")
+      }
+      var feature = o.disabled.asSlice()[i].asStr()
+      var start = out.len()
+      try out.pushStr(feature[..(feature.len > 30 ? 30 : feature.len)])
+      var digits = ByteBuf.new(a)
+      try digits.pushU64(n)
+      if (out.len() - start + digits.len() < 38) try out.pushRepeated(32, 38 - (out.len() - start + digits.len()))
+      try out.pushStr(digits.asStr())
+      try out.push(10)
+    }
+    try out.push(10)
+  }
+  io.print(out.asStr())
+  out.clear()
+  if (!o.single && !o.prepared) {
+    try out.pushStr("Result: ")
+    try out.pushU64(r.failed)
+    try out.push(47)
+    try out.pushU64(r.tests)
+    try out.pushStr(r.tests == 1 ? " error" : " errors")
+    try count(&mut out, r.excluded + o.excluded, "excluded")
+    try count(&mut out, r.skipped, "skipped")
+    if (!o.update && o.errors.len() != 0) {
+      try count(&mut out, r.added, "new")
+      try count(&mut out, r.changed, "changed")
+      try count(&mut out, r.fixed, "fixed")
+    }
+    try out.push(10)
+    if (o.timings) {
+      try out.pushStr("Total user time: ")
+      try out.pushU64(elapsed / 1000)
+      try out.push(46)
+      if (elapsed % 1000 < 100) try out.push(48)
+      if (elapsed % 1000 < 10) try out.push(48)
+      try out.pushU64(elapsed % 1000)
+      try out.pushStr("s (nthreads=")
+      try out.pushI64(o.threads)
+      try out.pushStr(")\n")
+    }
+  }
+  if (ledger) {
+    try out.pushStr("Native runner ledger: threads=")
+    try out.pushI64(o.threads)
+    try out.pushStr(" runtimes=")
+    try out.pushU64(r.runs)
+    try out.pushStr(" live=")
+    try out.pushU64(r.live)
+    try out.pushStr(" bytes=")
+    try out.pushU64(r.bytes)
+    try out.push(10)
+  }
+  io.eprint(out.asStr())
+  if (r.fatal || r.live != 0 || r.bytes != 0) return .Ok(1)
+  if (o.prepared) return .Ok(r.failed != 0 ? 1 : 0)
+  return .Ok(!o.update && r.added + r.fixed + r.changed != 0 ? 1 : 0)
+}

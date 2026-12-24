@@ -11,7 +11,7 @@ over `ui-inspect-cli`:
 * `performance` reports a non-zero `gpuMs` and `windowMs`.
 
 Needs the bridge library (`python3 window/bridge/check.py linux`), the Dawn runtime
-(`vel task graphics prepare`), xvfb-run and a Vulkan driver such as lavapipe. Without any
+(`silk task graphics prepare`), xvfb-run and a Vulkan driver such as lavapipe. Without any
 of these the check prints why and exits 0.
 """
 import base64
@@ -28,11 +28,11 @@ import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-VEL = shutil.which(os.environ.get('VEL', 'vel')) or 'vel'
+SILK = shutil.which(os.environ.get('SILK', 'silk')) or 'silk'
 NATIVE = ROOT / 'build' / 'window' / 'native'
-DAWN = ROOT / 'build' / 'gpu' / 'libvel_dawn.so'
+DAWN = ROOT / 'build' / 'gpu' / 'libsilk_dawn.so'
 LAVAPIPE = Path('/usr/share/vulkan/icd.d/lvp_icd.json')
-CLI = ROOT / '.vel-cache' / 'out' / 'ui-inspect-cli'
+CLI = ROOT / '.silk-cache' / 'out' / 'ui-inspect-cli'
 # Most a channel may differ between the CPU pixels and the GPU copy.
 TOLERANCE = 2
 
@@ -142,9 +142,9 @@ def serve(exe, env, work, cpu):
 
 
 def check(backend, env, work):
-    subprocess.run([VEL, 'build', '--target', 'loom-native-inspect', '--backend=' + backend, '-O2'],
+    subprocess.run([SILK, 'build', '--target', 'loom-native-inspect', '--backend=' + backend, '-O2'],
                    cwd=HERE, check=True)
-    exe = HERE / '.vel-cache' / 'out' / 'loom-native-inspect'
+    exe = HERE / '.silk-cache' / 'out' / 'loom-native-inspect'
     shot, performance = serve(exe, env, work, cpu=False)
     assert shot.get('source') == 'gpu', {k: v for k, v in shot.items() if k != 'png'}
     gpu = pixels(base64.b64decode(shot['png']))
@@ -172,14 +172,14 @@ def check(backend, env, work):
 
 
 def main():
-    for need, how in ((NATIVE / 'libvelwindow.so', 'python3 window/bridge/check.py linux'),
-                      (DAWN, 'vel task graphics prepare')):
+    for need, how in ((NATIVE / 'libsilkwindow.so', 'python3 window/bridge/check.py linux'),
+                      (DAWN, 'silk task graphics prepare')):
         if not need.exists():
             skip(f'missing {need}; run `{how}`')
     if not shutil.which('xvfb-run'):
         skip('xvfb-run is not installed')
     env = environment()
-    subprocess.run([VEL, 'build', '--target', 'ui-inspect-cli', '--backend=direct', '-O2'], cwd=ROOT, check=True)
+    subprocess.run([SILK, 'build', '--target', 'ui-inspect-cli', '--backend=direct', '-O2'], cwd=ROOT, check=True)
     backends = sys.argv[1:] or ['direct', 'llvm']
     with tempfile.TemporaryDirectory() as work:
         for backend in backends:

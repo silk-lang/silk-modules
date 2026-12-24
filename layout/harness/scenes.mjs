@@ -1,4 +1,4 @@
-// Port of css/src/task_bench_updates_workloads.silk. Build the immutable
+// Port of css/src/task_bench_updates_workloads.original. Build the immutable
 // source document and each edit sequence before the measurement starts.
 export const scenes=['cards','article','rows','grid'];
 const words='layout boxes flow into lines and every line of text breaks where the engine finds room for the next word while floats and flex items share the space they are given'.split(' ');

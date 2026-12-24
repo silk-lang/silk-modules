@@ -1,8 +1,8 @@
 // Engine frame benchmark in headless Chromium, for this package and for
-// Silk's. Both serve their own dist at /pkg/ and render the same scene: 64
+// the original Silk's. Both serve their own dist at /pkg/ and render the same scene: 64
 // boxes and tori, 8 point lights, the default sun and post effects, 512x512.
 //
-//   node gfx/wasm/bench-engine.mjs <vel dist> <silk dist> [runs]
+//   node gfx/wasm/bench-engine.mjs <silk dist> <original dist> [runs]
 //
 // Runs alternate between the two packages. Each run opens a fresh page, so
 // shader caches inside the browser profile are cleared by a fresh profile.
@@ -16,9 +16,9 @@ const require = createRequire(import.meta.url);
 let playwright;
 try { playwright = require('playwright'); } catch { playwright = require('/opt/node-tools/node_modules/playwright'); }
 
-const [velDist, silkDist, runsArg] = process.argv.slice(2);
-if (!velDist || !silkDist) {
-  console.error('usage: node gfx/wasm/bench-engine.mjs <vel dist> <silk dist> [runs]');
+const [silkDist, originalDist, runsArg] = process.argv.slice(2);
+if (!silkDist || !originalDist) {
+  console.error('usage: node gfx/wasm/bench-engine.mjs <silk dist> <original dist> [runs]');
   process.exit(2);
 }
 const runs = Number(runsArg) || 5;
@@ -116,7 +116,7 @@ async function once(dist) {
     await p.waitForFunction(() => window.__RESULT__ || null, null, { timeout: 600000 }).catch(() => {});
     const r = await p.evaluate(() => window.__RESULT__);
     if (!r) throw new Error(`no result: ${errors.join('; ')}`);
-    if (process.env.BENCH_SHOT) await p.locator('canvas').screenshot({ path: `${process.env.BENCH_SHOT}-${dist === velDist ? 'vel' : 'silk'}.png` });
+    if (process.env.BENCH_SHOT) await p.locator('canvas').screenshot({ path: `${process.env.BENCH_SHOT}-${dist === silkDist ? 'silk' : 'original'}.png` });
     if (process.env.BENCH_COUNT) console.log('after', await p.evaluate(() => (window.__COUNTS__.list ?? []).length));
     if (cdp) {
       // BENCH_PROFILE=1 prints the main thread's top self times for the run.
@@ -137,11 +137,11 @@ async function once(dist) {
 }
 
 const median = (xs) => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
-const results = { vel: [], silk: [] };
+const results = { silk: [], original: [] };
 for (let i = 0; i < runs; i++) {
-  const order = i % 2 ? ['silk', 'vel'] : ['vel', 'silk'];
+  const order = i % 2 ? ['original', 'silk'] : ['silk', 'original'];
   for (const name of order) {
-    const r = await once(name === 'vel' ? velDist : silkDist);
+    const r = await once(name === 'silk' ? silkDist : originalDist);
     results[name].push(r);
     console.log(name, JSON.stringify(r));
   }
@@ -151,9 +151,9 @@ const sizeOf = (dist) => {
   const raw = fs.readFileSync(file);
   return `${raw.length} / ${require('node:zlib').gzipSync(raw, { level: 9 }).length}`;
 };
-console.log('| Metric | Silk | Vel |');
+console.log('| Metric | Original | Silk |');
 console.log('|---|---:|---:|');
 for (const key of ['created', 'first', 'firstCpu', 'firstGpu', 'steady']) {
-  console.log(`| ${key} (ms) | ${median(results.silk.map((r) => r[key])).toFixed(0)} | ${median(results.vel.map((r) => r[key])).toFixed(0)} |`);
+  console.log(`| ${key} (ms) | ${median(results.original.map((r) => r[key])).toFixed(0)} | ${median(results.silk.map((r) => r[key])).toFixed(0)} |`);
 }
-console.log(`| gfx-full.wasm raw / gzip (bytes) | ${sizeOf(silkDist)} | ${sizeOf(velDist)} |`);
+console.log(`| gfx-full.wasm raw / gzip (bytes) | ${sizeOf(originalDist)} | ${sizeOf(silkDist)} |`);

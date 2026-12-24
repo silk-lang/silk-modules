@@ -96,7 +96,7 @@
   };
   globalThis.cancelIdleCallback ??= (id) => clearTimeout(id);
 
-  // Silk functions on a background thread: `fn.async(...)` of a `.silk` import. The host runs
+  // The original Silk functions on a background thread: `fn.async(...)` of a `.silk` import. The host runs
   // the call on a thread and settles the promise once it ends: kind 0 is a value, 1 a
   // TypeError and 2 an Error.
   const nativeCalls = new Map();

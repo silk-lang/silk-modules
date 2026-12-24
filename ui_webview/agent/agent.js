@@ -311,7 +311,7 @@
     return { x, y };
   }
 
-  // Positions go to Silk as JSON text; two decimals keep them free of exponents.
+  // Positions go to the original Silk as JSON text; two decimals keep them free of exponents.
   function round(value) {
     return Math.round(value * 100) / 100;
   }

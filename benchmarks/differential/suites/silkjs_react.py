@@ -4,7 +4,7 @@ import hashlib
 from harness import ROOT, Case, Program, Skip, optimize_flags
 
 TITLE = "SilkJS React mount and streaming"
-ABOUT = ("The production React bundle of Silk's `engine/bench/react` on the Silk release driver and on "
+ABOUT = ("The production React bundle of the original Silk's `engine/bench/react` on the original Silk release driver and on "
          "[silkjs_react](../../silkjs_react/). Mount renders 1,000 rows, stream mounts 200 rows and "
          "times 200 updates. Process CPU includes startup, evaluation and collection. Every run checks "
          "the host node count (54 per row plus the root) and the number of stream ticks.")
@@ -32,14 +32,14 @@ def parser(messages, ticks):
 
 
 def cases(ctx):
-    src = ctx.silk_copy("silkjs/modules/engine", "silkjs/modules/benchkit")
+    src = ctx.original_copy("silkjs/modules/engine", "silkjs/modules/benchkit")
     bundle = ctx.modules / "silkjs/modules/engine/bench/react/dist/bundle.js"
     if hashlib.sha256(bundle.read_bytes()).hexdigest() != SHA256:
         raise Skip("the React bundle is not the pinned f87d615 production bundle")
-    silk = ctx.silk_build(src / "silkjs/modules/engine/bench/react/driver", "silkjs-react-bench")
-    drivers = {"silk": silk}
+    original = ctx.original_build(src / "silkjs/modules/engine/bench/react/driver", "silkjs-react-bench")
+    drivers = {"original": original}
     for backend in ctx.backends:
-        drivers[backend] = ctx.vel_target("silkjs_react", None, backend,
+        drivers[backend] = ctx.silk_target("silkjs_react", None, backend,
                                           flags=("--no-cache", *optimize_flags(backend)), out_name="silkjs-react-bench")
     workloads = [("mount", 200 if ctx.quick else 1000, 0),
                  ("stream", 50 if ctx.quick else 200, 50 if ctx.quick else 200)]

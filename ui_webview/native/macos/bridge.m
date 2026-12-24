@@ -1,7 +1,7 @@
 // The WKWebView backend of ui-webview (C ABI in ../bridge.h).
 //
 // Each view is a WKWebView inside a clip view, both children of platform-window's content view
-// (a flipped SilkView whose layer is the window's CAMetalLayer), so the page draws over the Silk
+// (a flipped SilkView whose layer is the window's CAMetalLayer), so the page draws over the original Silk
 // UI at its hosted node. `place` moves the clip view to the node's visible part and the web view
 // to the node's bounds inside it.
 //
@@ -77,7 +77,7 @@ static void push_texts(SilkWebViewEvent event, NSArray<NSData *> *texts) {
     queued.texts = texts;
     [queue addObject:queued];
     // Woken from the main queue rather than here: this runs inside WebKit's callbacks, and the
-    // wake may switch to Silk, which must not close a view while its delegate is on the stack.
+    // wake may switch to the original Silk, which must not close a view while its delegate is on the stack.
     static BOOL wakePending;
     if (wakePending) return;
     wakePending = YES;
@@ -427,7 +427,7 @@ static NSURL *url_from(NSString *text) {
 }
 
 // A click on the Silk UI takes keyboard focus back from a web view, as a click outside a text
-// field does: AppKit would leave the page first responder, since the Silk view takes no focus
+// field does: AppKit would leave the page first responder, since the original Silk view takes no focus
 // on its own.
 static void watch_clicks(void) {
     static id monitor;

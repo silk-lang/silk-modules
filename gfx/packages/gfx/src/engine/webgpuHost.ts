@@ -254,7 +254,7 @@ export const prewarmGpu = (gpu: GPU): GpuPrewarm => {
 }
 
 /**
- * TypeScript Silk browser WebGPU host.
+ * TypeScript the original Silk browser WebGPU host.
  * Splits unexpected `device.lost` (`onDeviceLost`, ignoring normal `"destroyed"`)
  * from non-fatal validation/internal `uncapturederror` (`onUncapturedError`).
  */

@@ -1,5 +1,5 @@
 /* llhttp 9.4.3 adapter. Parsing and framing remain entirely in llhttp.
- * This translation unit owns C layout knowledge; the runtime owner is Vel. */
+ * This translation unit owns C layout knowledge; the runtime owner is Silk. */
 #include <stdlib.h>
 #include "llhttp.h"
 

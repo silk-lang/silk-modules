@@ -1,12 +1,12 @@
 # Layout
 
-A Vel port of the core algorithms from [Silk css-layout](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/layout), under its [MIT license](LICENSE). The engine computes horizontal CSS box geometry in caller-owned memory. A single import provides the tree, computed styles, measurements and line fitting. Font shaping and CSS parsing are optional.
+A Silk port of the core algorithms from [the original Silk css-layout](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/layout), under its [MIT license](LICENSE). The engine computes horizontal CSS box geometry in caller-owned memory. A single import provides the tree, computed styles, measurements and line fitting. Font shaping and CSS parsing are optional.
 
 ## Start with a row
 
 The upstream sidebar example uses a 300 px flex row with a fixed 100 px sidebar and a growing main area.
 
-```vel
+```silk
 import layout { Node, Tree, Style, Display, Dimension, NO_NODE }
 
 fn main() -> i32 {
@@ -29,9 +29,9 @@ fn main() -> i32 {
 }
 ```
 
-The root is node zero. Append children to any existing parent. IDs remain stable until you rebuild the tree. `append` returns `NO_NODE` for invalid parents, exhausted storage, text parents and nesting past 256 levels. For larger documents, use an arena as shown in [bench.vel](bench.vel). Nodes hold styles, measurements, scratch space and cached layout.
+The root is node zero. Append children to any existing parent. IDs remain stable until you rebuild the tree. `append` returns `NO_NODE` for invalid parents, exhausted storage, text parents and nesting past 256 levels. For larger documents, use an arena as shown in [bench.silk](bench.silk). Nodes hold styles, measurements, scratch space and cached layout.
 
-Use `Style.make()` for defaults, including content-box sizing, zero margins and a flex shrink factor of one. Use `Dimension.px(12)`, `Dimension.percent(0.5)`, `Dimension.calc(-8, 0.5)` or `Dimension.automatic()`. The calc example represents 50% minus 8 px. Supply finite numeric inputs and nonnegative gaps. [style.vel](style.vel) lists all fields.
+Use `Style.make()` for defaults, including content-box sizing, zero margins and a flex shrink factor of one. Use `Dimension.px(12)`, `Dimension.percent(0.5)`, `Dimension.calc(-8, 0.5)` or `Dimension.automatic()`. The calc example represents 50% minus 8 px. Supply finite numeric inputs and nonnegative gaps. [style.silk](style.silk) lists all fields.
 
 Check the boolean result of each compute before reading geometry. `sourceBounds(id)` returns the border box in viewport coordinates and `contentBounds(id)` subtracts padding and border. Hidden nodes and invalid IDs return zero rectangles. Updates via `setStyle`, `setMeasurement` and `setText` invalidate ancestors. `tree.stats.laidOut` and `tree.stats.reused` count box layout calls and constraint cache hits. Reuse of a single parent skips its subtree. Positions are stored relative to their containing box so a reused subtree can move.
 
@@ -89,7 +89,7 @@ return means that gutters changed. Apply `bars.reserve(&style)` using the
 original style, recompute and check overflow again. A gutter on one axis can
 trigger scrolling on the other. Overlay scrollbars only set visibility flags.
 The CSS bridge supports `scrollbar-width` and `scrollbar-gutter`. The
-[native harness](harness/output.vel) demonstrates the full update cycle.
+[native harness](harness/output.silk) demonstrates the full update cycle.
 
 Block boxes align in-flow children as a group with `alignContent`. Center and end alignment on overflow default to safe alignment for regular blocks and unsafe alignment in scroll containers. Override this with `alignContentSafety` set to `OverflowAlignment.Safe` or `Unsafe`. The CSS adapter accepts `overflow`, `overflow-x`, `overflow-y` and `safe` or `unsafe` alignment prefixes. Scrollable flex items use a zero automatic minimum in the main axis.
 
@@ -106,7 +106,7 @@ root edge percentages against the horizontal viewport. Use
 `tree.compute(viewportHeight, viewportWidth)` and convert results with
 `axes.physical(tree.sourceBounds(0), tree.sourceBounds(id))`.
 `logicalScroll`, `physicalScroll`, `metrics` and `gutters` handle the same
-axis conversion for host scrolling. [The harness](harness/state.vel) shows
+axis conversion for host scrolling. [The harness](harness/state.silk) shows
 the conversions for retained updates, measurement and grid placement.
 For a subgrid with two inherited axes, `WritingAxes.subgridPosition`
 maps definite child cells from a different writing mode into parent
@@ -120,7 +120,7 @@ uses the containing block and the nearest scrollport, with the viewport
 as the fallback. The engine wraps fixed-size inline blocks, stacks block
 children across the parent line and handles a single flex line. Use
 `baselineShift` to supply a synthetic baseline offset for an orthogonal
-item in a column flexbox. See `orthogonalInline` in [tests.vel](tests.vel).
+item in a column flexbox. See `orthogonalInline` in [tests.silk](tests.silk).
 General mixed writing modes and vertical text shaping remain unsupported.
 
 ## Text and CSS
@@ -137,9 +137,9 @@ The CSS bridge accepts `aspect-ratio: auto 3 / 2` for a 3:2 fallback.
 
 A measured leaf accepts a `Measurement` containing min-content width, max-content width, height and first baseline in pixels. To reflow text at its final width, supply a `TextRun` through `tree.setText(id, descriptor)` and pass the associated `TextToken` slice to `tree.computeWithText(width, height, tokens)`. Descriptors use zero-based token offsets and counts. Use `computeWithContent(width, height, tracks, tokens)` when both inputs are present. External slices may change in place, so these calls invalidate cached results when a slice is nonempty.
 
-[The integration example](../integration/tests.vel) parses declarations with `css.box.style`, shapes a real font with `fonts.shape`, converts glyph clusters with `layout.shaping.tokens` and verifies two viewport widths using the same advances. A renderer can call `nextLine` on a run's token slice, using the returned half-open token range and continuing at `line.next`. Tokens preserve source byte offsets. The line fitter collapses spaces and supports explicit soft and hard breaks, unwrapped text, emergency wrapping and anywhere wrapping. The optional font adapter treats ASCII hyphens as soft opportunities and can preserve line feeds. Multiple glyphs with the same byte cluster stay together.
+[The integration example](../integration/tests.silk) parses declarations with `css.box.style`, shapes a real font with `fonts.shape`, converts glyph clusters with `layout.shaping.tokens` and verifies two viewport widths using the same advances. A renderer can call `nextLine` on a run's token slice, using the returned half-open token range and continuing at `line.next`. Tokens preserve source byte offsets. The line fitter collapses spaces and supports explicit soft and hard breaks, unwrapped text, emergency wrapping and anywhere wrapping. The optional font adapter treats ASCII hyphens as soft opportunities and can preserve line feeds. Multiple glyphs with the same byte cluster stay together.
 
-For adjacent text sources, use [InlineProfile](profile.vel). Supply one
+For adjacent text sources, use [InlineProfile](profile.silk). Supply one
 `InlineUnit` per cluster with its shaped `advance`, `source` and `kind`.
 Set `lineHeight`, `baseline`, `spaceWidth` and `tabWidth` in pixels.
 A positive advance on a space overrides the default `spaceWidth`. A
@@ -163,7 +163,7 @@ ends with a hard break. Fitting leaves source fragments untouched.
 Commit the fit with `profile.place(units, fit, x, y, last)`, or retry at
 a different width. For the next fit, pass `fit.end` as the start,
 `false` for the paragraph start and `fit.forced` for the hard-break flag.
-See [line_pages.vel](harness/line_pages.vel) for a paginated example.
+See [line_pages.silk](harness/line_pages.silk) for a paginated example.
 
 Profiles support hanging and per-line indentation, explicit breaks,
 preserved spaces, tabs, alignment and inter-word or inter-character
@@ -180,13 +180,13 @@ a horizontal interval. `profile.layoutBetween` supports opposing floats. An `Anc
 space. Its `anchorOffset` shifts the recorded rectangle from the insertion
 point. The RTL option handles reversed placement, override and
 Latin or numeric fields. General Unicode bidi resolution and font shaping
-remain the host's responsibility. See [profile_tests.vel](profile_tests.vel)
-for measured clusters and [the harness](harness/state.vel) for integrating
+remain the host's responsibility. See [profile_tests.silk](profile_tests.silk)
+for measured clusters and [the harness](harness/state.silk) for integrating
 mixed runs with tree measurement and invalidation.
 
 ## Fragmentation
 
-[Frames and FrameCursor](fragmentation.vel) project a continuous block flow
+[Frames and FrameCursor](fragmentation.silk) project a continuous block flow
 onto sequential pages, columns or regions. Supply logical frame sizes, physical
 origins and writing axes. A repeating final frame uses `stepX` and `stepY`
 to find subsequent origins. To represent nested pages, columns and regions,
@@ -220,7 +220,7 @@ preferences at shared row boundaries in a `FragmentRow` array, then call
 frame, excluding gaps at page breaks. Forced breaks take priority over
 avoidance. The return value is the number of bands written, or zero for
 empty input, insufficient space or a row larger than its frame. See
-[fragmentation_tests.vel](fragmentation_tests.vel) for examples.
+[fragmentation_tests.silk](fragmentation_tests.silk) for examples.
 
 ## Scope
 
@@ -228,15 +228,15 @@ This port uses one rectangle per source box and an append-only tree. It omits ge
 
 ## Verification and benchmarks
 
-Run from the repository root with Vel on PATH.
+Run from the repository root with Silk on PATH.
 
 ```sh
-vel task check layout both
-vel task check integration both
-vel task bench layout both
+silk task check layout both
+silk task check integration both
+silk task bench layout both
 ```
 
-[tests.vel](tests.vel) identifies the upstream specification fixtures used for expected geometry. It also checks cache invalidation, bounds, overflow handling, text breaks and reflow. The benchmark adapts the upstream `bench/first-layout` grids and nested documents to fixed measurements. It times only compute, excludes construction and edits, discards one warmup, then reports median nanoseconds across nine fresh trees. Each sample checks expected geometry. The grid case has 2,000 four-column tables with three rows each and times a second compute after editing one cell. The flex case has 100 alternating row and column chains of depth 32. The measured leaves and simpler document wrappers make these useful Vel workloads, with no direct performance comparison to the full Silk engine.
+[tests.silk](tests.silk) identifies the upstream specification fixtures used for expected geometry. It also checks cache invalidation, bounds, overflow handling, text breaks and reflow. The benchmark adapts the upstream `bench/first-layout` grids and nested documents to fixed measurements. It times only compute, excludes construction and edits, discards one warmup, then reports median nanoseconds across nine fresh trees. Each sample checks expected geometry. The grid case has 2,000 four-column tables with three rows each and times a second compute after editing one cell. The flex case has 100 alternating row and column chains of depth 32. The measured leaves and simpler document wrappers make these useful Silk workloads, with no direct performance comparison to the full original Silk engine.
 
 ## Differential tests
 

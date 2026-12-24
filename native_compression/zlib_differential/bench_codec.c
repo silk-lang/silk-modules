@@ -1,10 +1,10 @@
-// Codec throughput: the Vel adapter and linked zlib (zr_*) on the same calls, in turns.
+// Codec throughput: the Silk adapter and linked zlib (zr_*) on the same calls, in turns.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
-// The Vel adapter owns the stream for the whole call.
+// The Silk adapter owns the stream for the whole call.
 typedef size_t (*codec_fn)(int, int, int, unsigned char *, size_t, unsigned char *, size_t, size_t);
 void *zr_deflate_new(int, int, int, int); void zr_deflate_free(void *);
 int zr_deflate(void *, unsigned char *, size_t, unsigned char *, size_t, int, size_t *, size_t *);
@@ -40,7 +40,7 @@ static size_t inflate_all(inew mk, dfree fr, istep st, int wb, unsigned char *in
 static int cmp(const void *a, const void *b) { double x = *(double *)a, y = *(double *)b; return x < y ? -1 : x > y; }
 int bench_codec(codec_fn codec, const char* path, int rounds, int quick) {
   if (rounds < 1 || rounds > 16) return 2; const char *kinds[] = {"text", "json", "random", "binary"};
-  printf("%-34s %9s %9s %6s\n", "case", "zlib MB/s", "vel MB/s", "vel/zlib");
+  printf("%-34s %9s %9s %6s\n", "case", "zlib MB/s", "silk MB/s", "silk/zlib");
   for (int kind = 0; kind < 4; kind++) {
     size_t n = quick ? 32768 : kind == 3 ? 16u << 20 : 4u << 20; unsigned char *in = malloc(n); n = fill(in, n, kind, path); if (!n) { free(in); return 2; }
     size_t cap = n + n / 8 + 1024; unsigned char *z = malloc(cap), *back = malloc(n + 1024);
@@ -49,10 +49,10 @@ int bench_codec(codec_fn codec, const char* path, int rounds, int quick) {
       size_t zl = deflate_all(zr_deflate_new, zr_deflate_free, zr_deflate, level, wb, in, n, z, cap, 0);
       double t[2][16];
       for (int r = 0; r < rounds; r++) for (int k = 0; k < 2; k++) {
-        int vel = (k + r) & 1; double a = now(); size_t got;
-        if (op == 0) got = vel ? codec(1, level, wb, in, n, z, cap, chunk) : deflate_all(zr_deflate_new, zr_deflate_free, zr_deflate, level, wb, in, n, z, cap, chunk);
-        else got = vel ? codec(0, level, wb, z, zl, back, n + 1024, chunk) : inflate_all(zr_inflate_new, zr_inflate_free, zr_inflate, wb, z, zl, back, n + 1024, chunk);
-        t[vel][r] = now() - a;
+        int silk = (k + r) & 1; double a = now(); size_t got;
+        if (op == 0) got = silk ? codec(1, level, wb, in, n, z, cap, chunk) : deflate_all(zr_deflate_new, zr_deflate_free, zr_deflate, level, wb, in, n, z, cap, chunk);
+        else got = silk ? codec(0, level, wb, z, zl, back, n + 1024, chunk) : inflate_all(zr_inflate_new, zr_inflate_free, zr_inflate, wb, z, zl, back, n + 1024, chunk);
+        t[silk][r] = now() - a;
         if (!got || (op == 0 && !chunk && got != zl) || (op == 1 && got != n)) { printf("wrong result: %zu\n", got); return 1; }
       }
       qsort(t[0], rounds, sizeof(double), cmp); qsort(t[1], rounds, sizeof(double), cmp);

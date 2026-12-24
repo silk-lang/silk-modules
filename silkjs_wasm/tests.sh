@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 python3 - "$tmp" "${SILKJS_MACRO:-../modules/silkjs/modules/engine/bench/macro}" <<'PY'
 import json,re,sys
 from pathlib import Path
-src=Path('silkjs_wasi_bench/main.vel').read_text()
+src=Path('silkjs_wasi_bench/main.silk').read_text()
 upstream=Path(sys.argv[2])
 for name in 'fib','closures':
     script=json.loads(re.search('const '+name.upper()+': str = (.*);',src).group(1))

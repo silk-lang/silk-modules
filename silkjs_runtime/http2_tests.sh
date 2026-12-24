@@ -2,7 +2,7 @@
 # Run in the native CLI. The TLS cases create ephemeral certificates using OpenSSL.
 set -eu
 cd "$(dirname "$0")"
-cli=${1:-.vel-cache/out/silkjs-native}
+cli=${1:-.silk-cache/out/silkjs-native}
 result=$("$cli" builtins/http2.cjs)
 test "$result" = 'HTTP/2 compatibility request and trailers passed'
 echo "$result"

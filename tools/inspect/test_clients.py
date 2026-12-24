@@ -13,7 +13,7 @@ import threading
 import zlib
 
 
-BIN = Path(sys.argv[1] if len(sys.argv) > 1 else ".vel-cache/out").resolve()
+BIN = Path(sys.argv[1] if len(sys.argv) > 1 else ".silk-cache/out").resolve()
 
 
 def chunk(kind, data):
@@ -87,7 +87,7 @@ def exercise(server, address, directory):
         return proc.stdout
 
     assert cli("snapshot") == "☀\nsecond line\n"
-    # Text replies print their text even with --json, as in Silk.
+    # Text replies print their text even with --json, as in the original Silk.
     assert cli("snapshot", "--json") == "☀\nsecond line\n"
     assert json.loads(cli("wait"))["ok"] and server.waits == 2
     waited = subprocess.run([BIN / "ui-inspect-cli", "--connect", address, "wait", "--timeout", "8", "--test-id", "never"],

@@ -2,7 +2,7 @@
 
 Adapted from `silk-ui/docs/src/markdown.silk` and `prose.silk`. The block cursor borrows input and drops the original requirement that pages live for the lifetime of the program. Keep the source alive through parsing.
 
-```vel
+```silk
 import markdown
 import loom { Html }
 import std.io
@@ -23,7 +23,7 @@ fn main() -> i32 {
 
 The parser accepts ATX headings, paragraphs, triple-backtick fences, lists with two-space indentation, notes, leading-pipe tables, horizontal rules and `::name argument` directives. Use `markdown.Cursor.make(source).next()` on a mutable cursor to handle directives yourself. The built-in renderer displays them as text. It disambiguates heading IDs within each render, recognizes links, images, code, emphasis and strong spans, and routes text and URLs through Loom. Raw HTML is escaped. Check both return values before using output.
 
-Use `renderHighlighted` instead of `render` for token spans in fenced code. Both functions render a fence's `title="..."` as an escaped caption. `listing` renders one highlighted block. The lexer recognizes Silk, Vel, JS, TS, HTML, JSON, TOML, YAML and shell (`sh`) using simple lexical rules. Other languages fall back to escaped plain code. Use Loom's theme or style the `token-keyword`, `token-type`, `token-call`, `token-text`, `token-comment` and `token-number` classes.
+Use `renderHighlighted` instead of `render` for token spans in fenced code. Both functions render a fence's `title="..."` as an escaped caption. `listing` renders one highlighted block. The lexer recognizes the original Silk, Silk, JS, TS, HTML, JSON, TOML, YAML and shell (`sh`) using simple lexical rules. Other languages fall back to escaped plain code. Use Loom's theme or style the `token-keyword`, `token-type`, `token-call`, `token-text`, `token-comment` and `token-number` classes.
 
 `excerpt(source, needle)` borrows the first matching declaration, preceding doc lines and its body using indentation. A missing needle returns the entire source. This helper targets the source layout of the docs site.
 

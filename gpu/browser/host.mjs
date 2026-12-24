@@ -101,13 +101,13 @@ export class WebGPUHost {
   }
   attach(instance) {
     this.exports = instance.exports ?? instance;
-    if (!(this.exports.memory instanceof WebAssembly.Memory)) throw new TypeError('Vel wasm must export memory');
+    if (!(this.exports.memory instanceof WebAssembly.Memory)) throw new TypeError('Silk wasm must export memory');
     return this;
   }
-  /** Every entry into Vel (including frames) must use call, so wake never reenters a loan. */
+  /** Every entry into Silk (including frames) must use call, so wake never reenters a loan. */
   call(name, ...args) {
     const fn = this.exports?.[name];
-    if (typeof fn !== 'function') throw new TypeError(`Missing Vel export ${name}`);
+    if (typeof fn !== 'function') throw new TypeError(`Missing Silk export ${name}`);
     this.depth++;
     try { return fn(...args); }
     finally { this.depth--; }
@@ -118,7 +118,7 @@ export class WebGPUHost {
     queueMicrotask(() => {
       this.scheduled = false;
       if (this.depth) { this.scheduleWake(); return; }
-      // wake does not itself dispatch callbacks; Vel enters its marked pump.
+      // wake does not itself dispatch callbacks; Silk enters its marked pump.
       if (this.exports?.webgpu_wake) this.call('webgpu_wake');
       this.onWake?.();
     });
@@ -141,9 +141,9 @@ export class WebGPUHost {
   }
   alloc(size) {
     if (!size) return 0;
-    if (!this.exports.webgpu_alloc) throw new TypeError('Vel must export webgpu_alloc(size) for browser-owned result storage');
+    if (!this.exports.webgpu_alloc) throw new TypeError('Silk must export webgpu_alloc(size) for browser-owned result storage');
     const ptr = Number(this.exports.webgpu_alloc(size));
-    if (!ptr) throw new RangeError('Vel allocation failed');
+    if (!ptr) throw new RangeError('Silk allocation failed');
     this.bytes(ptr, size).fill(0);
     this.allocations.set(ptr, size);
     return ptr;
@@ -152,7 +152,7 @@ export class WebGPUHost {
     if (!ptr) return;
     const size = this.allocations.get(ptr);
     if (size === undefined) throw new TypeError(`Unknown browser allocation ${ptr}`);
-    if (!this.exports.webgpu_free) throw new TypeError('Vel must export webgpu_free(pointer, size)');
+    if (!this.exports.webgpu_free) throw new TypeError('Silk must export webgpu_free(pointer, size)');
     this.allocations.delete(ptr);
     this.exports.webgpu_free(ptr, size);
   }
@@ -346,7 +346,7 @@ export class WebGPUHost {
   callback(info, values) {
     if (!info.callback) return;
     const fn = this.callbacks.get(info.callback);
-    if (!fn) throw new TypeError(`Unregistered Vel callback token ${info.callback}`);
+    if (!fn) throw new TypeError(`Unregistered Silk callback token ${info.callback}`);
     const owned = [];
     const args = [];
     try {
@@ -373,7 +373,7 @@ export class WebGPUHost {
   }
   start(info, promise, success, failure, owner = 0, discard) {
     if (info.mode === C.WGPUCallbackMode_AllowSpontaneous)
-      throw new TypeError('Spontaneous callbacks violate the Vel deferred-callback loan contract');
+      throw new TypeError('Spontaneous callbacks violate the Silk deferred-callback loan contract');
     const id = this.nextFuture++;
     const source = this.table.entries.get(owner);
     const instance = source?.type === 'WGPUInstance' ? owner : source?.instance;

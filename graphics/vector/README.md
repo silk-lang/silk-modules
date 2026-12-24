@@ -1,6 +1,6 @@
 # CPU vector rasterizer
 
-This independent Vel package adapts the CPU workloads from Silk's
+This independent Silk package adapts the CPU workloads from the original Silk's
 `lib/graphics/modules/vector/bench`. Build a device-space `Path`, optionally
 configure its clip on an empty path, append lines, quadratics or cubic Béziers, then use
 `Rasterizer.fill` on premultiplied RGBA words. The rasterizer implicitly
@@ -23,7 +23,7 @@ continues to use its existing rasterizer.
 
 ## Benchmark verification
 
-From the repository root, with Vel on PATH or an absolute path in VEL,
+From the repository root, with Silk on PATH or an absolute path in SILK,
 run the following commands.
 
 ```sh
@@ -33,21 +33,21 @@ python3 graphics/vector/bench/compare.py --backend llvm
 
 The six seed-7 workloads use 512 × 512 pixels, opaque white clears and 20
 frames. The reported value is element 10 after sorting the 20 durations,
-matching Silk. The runner writes the last frame of each case under
+matching original Silk. The runner writes the last frame of each case under
 `build/vector/<backend>` and checks all six SHA-256 digests. The reference
-files came from Silk's release LLVM build on Linux x86-64. Both Vel
+files came from the original Silk's release LLVM build on Linux x86-64. Both Silk
 backends matched all 6,291,456 bytes exactly in this environment.
 
-Pass `--silk /path/to/graphics-vector-bench --runs 4` to alternate execution
+Pass `--original /path/to/graphics-vector-bench --runs 4` to alternate execution
 order with a prebuilt upstream binary. Use `--no-build` for repeated timing
-runs after a successful build. A Vel/Silk ratio above 1 indicates a slowdown.
+runs after a successful build. A Silk/original ratio above 1 indicates a slowdown.
 Avoid concurrent builds during measurements. The checksums establish
 output fidelity for these scenes. Performance parity remains unverified.
 
 ## Coverage and sampling checks
 
-`cd graphics/vector/tests` and run `vel run --backend=direct -O3` and
-`vel run --backend=llvm -O3`. These compare four-pixel even-odd blends
+`cd graphics/vector/tests` and run `silk run --backend=direct -O3` and
+`silk run --backend=llvm -O3`. These compare four-pixel even-odd blends
 with the scalar path using a constant gradient at several opacities.
 They check fractional fills, quadratic segments and stroke endpoints,
 and compare full-row draws with independent per-pixel image samples

@@ -1,5 +1,5 @@
 // Adapted from gfx/modules/wasm_motion. GPU callbacks never enter a suspended
-// Vel stack. The host validates each mapped image before advancing the poll.
+// Silk stack. The host validates each mapped image before advancing the poll.
 const compose = `
 @group(0) @binding(0) var caption:texture_2d<f32>;
 @group(0) @binding(1) var cube:texture_2d<f32>;

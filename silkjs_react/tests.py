@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare React workload counters across the Vel driver and the Node reference."""
+"""Compare React workload counters across the Silk driver and the Node reference."""
 import argparse
 import hashlib
 import json
@@ -21,7 +21,7 @@ reactBench.unmount();
 """
 args = argparse.ArgumentParser(description=__doc__)
 args.add_argument('bundle', type=Path)
-args.add_argument('--driver', default='./.vel-cache/out/silkjs-react-bench')
+args.add_argument('--driver', default='./.silk-cache/out/silkjs-react-bench')
 args.add_argument('--full', action='store_true')
 options = args.parse_args()
 if hashlib.sha256(options.bundle.read_bytes()).hexdigest() != SHA256:

@@ -1,0 +1,245 @@
+// Dispatch native exports and image codecs on an application pool. Requests
+// snapshot values at the call site. Only the owner thread enters the VM.
+import modules { pool, transport }
+import ui_js as ui { Bridge, Arg }
+import ui_js_canvas as canvas
+import ui_js_gpu as gpu
+import std.mem.ops { swap }
+import silkjs as js { VM, RuntimeError, NativeHost, NativeCall, Value }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.sync { SyncAllocRef, Arc }
+import std.mem { AllocRef, AllocError }
+import std.encoding.endian { readU32Le, writeU32Le }
+
+const BOOT: str =
+  "const host=globalThis.__ui, send=globalThis.__silkUI, waiting=new Map();let sequence=0;"
+  "function result(r){if(r.kind===1)throw new TypeError(r.value);if(r.kind===2){"
+  "const e=new Error(r.value);e.name='InternalError';throw e;}return r.value;}"
+  "function queue(kind,args){return new Promise((resolve,reject)=>{"
+  "const token=++sequence;if(!send(kind,token,...args))throw Error('worker queue closed');"
+  "waiting.set(token,{resolve,reject});});}"
+  "globalThis.__workerDone=(token,r)=>{const job=waiting.get(token);if(!job)return;waiting.delete(token);"
+  "try{if(r.kind===3||r.kind===4){const bytes=new Uint8Array(r.value);send('worker:take',bytes);"
+  "job.resolve(r.kind===3?bytes:{width:r.width,height:r.height,data:new Uint8ClampedArray(bytes.buffer)});}"
+  "else job.resolve(result(r));}catch(e){job.reject(e);}};"
+  "host.native=(id,...args)=>result(send('worker:call',0,id,...args));"
+  "host.nativeStart=(id,...args)=>queue('worker:async',[id,...args]);"
+  "host.pngEncode=(w,h,bytes)=>send('worker:png',0,w,h,bytes);"
+  "host.pngTake=bytes=>send('worker:pngTake',bytes);"
+  "host.pngEncodeAsync=(w,h,bytes)=>queue('worker:encode',[w,h,bytes]);"
+  "host.imageDecodeAsync=bytes=>queue('worker:decode',[bytes]);"
+
+pub fn compile(a:AllocRef,name:str,source:str) -> Result<VM,RuntimeError> {
+  var app=match ByteBuf.fromStr(a,"import '@silkui/workers';\n") { .Ok(v)=>v,.Err(_)=>{return .Err(.OutOfMemory)} }
+  if let .Err(_)=app.pushStr(source) {return .Err(.OutOfMemory)}
+  var vm=try ui.compileRealm(a,name,app.asStr())
+  _=try ui.addSource(a,&mut vm.program,"@silkui/workers",BOOT)
+  return .Ok(vm)
+}
+
+// This host forwards requests to a separately driven GPU service. Leave
+// the module unregistered on hosts without GPU capability.
+pub fn enableGpu(a:AllocRef,vm:&mut VM) -> Result<bool,RuntimeError> {
+  _=try ui.addSource(a,&mut vm.program,"@silkui/gpu",gpu.source())
+  return .Ok(true)
+}
+
+pub owned enum Reply {
+  Nothing, Number(f64), Flag(bool), Text(ByteBuf), TypeError(ByteBuf), Failure(ByteBuf), Png(ByteBuf), Image(ByteBuf),
+}
+pub struct Exports { pub call:*fn(AllocRef,u32,&[Arg])->Result<Reply,AllocError> }
+owned enum Input { Nothing, Number(f64), Flag(bool), Text(ByteBuf) }
+owned enum Request { Native(u32,Vec<Input>), Encode(ByteBuf), Decode(ByteBuf) }
+owned struct Completion { token:f64, result:Result<Reply,AllocError> }
+
+fn perform(a:AllocRef,dispatcher:Exports,request:&Request) -> Result<Reply,AllocError> {
+  match request {
+    .Native(id,values)=>{
+      if (dispatcher.call==nullptr) return .Ok(.Nothing)
+      var args=try Vec<Arg>.withCapacity(a,values.len())
+      for (var i:usize=0; i<values.len(); i++) {
+        var value:Arg=match &values.asSlice()[i] {
+          .Number(n)=>.Number(*n), .Flag(b)=>.Flag(*b), .Text(t)=>.Text(t.asStr()), .Nothing=>.Nothing,
+        }
+        try args.push(value)
+      }
+      return dispatcher.call(a,*id,args.asSlice())
+    },
+    .Encode(bytes)=>{
+      var output=ByteBuf.new(a)
+      if (!(try canvas.encode(a,bytes.asBytes(),&mut output))) return .Ok(.Nothing)
+      return .Ok(.Png(output))
+    },
+    .Decode(bytes)=>{
+      var output=ByteBuf.new(a)
+      if (!(try canvas.decode(a,bytes.asBytes(),&mut output))) return .Ok(.Nothing)
+      return .Ok(.Image(output))
+    },
+  }
+}
+
+fn capture(a:AllocRef,vm:&VM,args:NativeCall,op:str) -> Result<Request,AllocError> {
+  if (op=="worker:decode" || op=="worker:encode" || op=="worker:png") {
+    var decode=op=="worker:decode"
+    var view=args.arg(vm,decode ? 2 : 4)
+    if (!vm.viewInBounds(view) || vm.isShared(view)) return .Err(.InvalidLayout)
+    var bytes=vm.bytes(view)
+    if (decode) return .Ok(.Decode(try ByteBuf.fromSlice(a,bytes)))
+    var w=args.arg(vm,2).number
+    var h=args.arg(vm,3).number
+    if (!(w>0 && w<=4294967295.0 && h>0 && h<=4294967295.0)) return .Err(.InvalidLayout)
+    var data=try ByteBuf.withCapacity(a,bytes.len+8)
+    try data.pushRepeated(0,8)
+    writeU32Le(data.asMutBytes(),0,@cast<u32>(w))
+    writeU32Le(data.asMutBytes(),4,@cast<u32>(h))
+    try data.pushBytes(bytes)
+    return .Ok(.Encode(data))
+  }
+  var values=Vec<Input>.new(a)
+  for (var i:usize=3; i<args.count; i++) {
+    var arg=args.arg(vm,i)
+    var value:Input=match arg.tag {
+      .Number=>.Number(arg.number), .Boolean=>.Flag(arg.id!=0),
+      .String=>.Text(try ByteBuf.fromStr(a,vm.asText(arg))), _=>.Nothing,
+    }
+    try values.push(value)
+  }
+  return .Ok(.Native(@cast<u32>(args.arg(vm,2).number),values))
+}
+
+pub owned struct Host {
+  pub bridge: Bridge, pool: pool.WorkPoolHandle, wake: Arc<transport.WakeHandle>,
+  group:u32, exports: Exports, results:transport.Channel<Completion>,
+  gpuCommands:gpu.Writer, outstanding:usize, png: ByteBuf, bytes:ByteBuf, start:usize,
+}
+
+impl Host {
+  pub fn make(a:AllocRef,workers:pool.WorkPoolHandle,group:u32,wake:transport.WakeHandle,exports:Exports)
+    -> Result<Self,AllocError> {
+    var shared=workers.allocator()
+    var results=try transport.Channel<Completion>.make(shared,8,false)
+    var notify=try Arc<transport.WakeHandle>.new(shared,wake)
+    var result:Self={Bridge.new(a),workers,notify,group,exports,results,gpu.Writer.make(a),0,ByteBuf.new(a),ByteBuf.new(a),0}
+    return .Ok(result)
+  }
+  pub fn takeGpuCommands(self:&mut Self,a:AllocRef) -> ByteBuf {
+    var out=ByteBuf.new(a)
+    swap(&mut out,&mut self.gpuCommands.bytes)
+    return out
+  }
+  fn gpuMessage(vm:&mut VM,reply:&gpu.Reply) -> Result<Value,AllocError> {
+    var obj=try vm.object(5)
+    var text=try vm.string(reply.text.asStr())
+    var payload=try vm.array(reply.bytes.len())
+    for (var i:usize=0; i<reply.bytes.len(); i++) try vm.push(payload,js.number(@cast<f64>(reply.bytes.asBytes()[i])))
+    try vm.setField(obj,"text",text)
+    try vm.setField(obj,"bytes",payload)
+    try vm.setField(obj,"token",js.number(@cast<f64>(reply.token)))
+    try vm.setField(obj,"status",js.number(@cast<f64>(reply.status)))
+    try vm.setField(obj,"number",js.number(reply.number))
+    return .Ok(obj)
+  }
+  pub fn answerGpu(self:&mut Self,vm:&mut VM,reply:&gpu.Reply) -> Result<bool,RuntimeError> {
+    var obj=match Host.gpuMessage(vm,reply) { .Ok(v)=>v,.Err(_)=>{return .Err(.OutOfMemory)} }
+    var cb=match vm.globalValue("__deliverGPU") { .Ok(v)=>v,.Err(_)=>{return .Err(.OutOfMemory)} }
+    var args:[1]Value={obj}
+    var value=try vm.callbackWith("__silkUI",self,cb,args)
+    _=try ui.flush(self,vm)
+    return .Ok(value.id!=0)
+  }
+  pub fn pending(self:&Self) -> usize {return self.outstanding}
+  pub fn run(self:&mut Self,vm:&mut VM) -> Result<bool,RuntimeError> {
+    _=try vm.runWith("__silkUI",self)
+    _=try ui.flush(self,vm)
+    return .Ok(true)
+  }
+  fn respond(self:&mut Self,vm:&mut VM,reply:Reply) -> Result<Value,AllocError> {
+    var obj=try vm.object(4)
+    var kind:u32=0
+    var value=js.undefined()
+    match reply {
+      .Nothing=>{},
+      .Number(n)=>{value=js.number(n)},
+      .Flag(b)=>{value=js.boolean(b)},
+      .Text(t)=>{value=try vm.string(t.asStr())},
+      .TypeError(t)=>{kind=1
+        value=try vm.string(t.asStr())},
+      .Failure(t)=>{kind=2
+        value=try vm.string(t.asStr())},
+      .Png(bytes)=>{kind=3
+        self.start=0
+        value=js.number(@cast<f64>(bytes.len()))
+        self.bytes=bytes},
+      .Image(bytes)=>{
+        kind=4
+        self.start=8
+        try vm.setField(obj,"width",js.number(@cast<f64>(readU32Le(bytes.asBytes(),0))))
+        try vm.setField(obj,"height",js.number(@cast<f64>(readU32Le(bytes.asBytes(),4))))
+        value=js.number(@cast<f64>(bytes.len()-8))
+        self.bytes=bytes
+      },
+    }
+    try vm.setField(obj,"kind",js.number(@cast<f64>(kind)))
+    try vm.setField(obj,"value",value)
+    return .Ok(obj)
+  }
+  pub fn finish(self:&mut Self,vm:&mut VM) -> Result<bool,RuntimeError> {
+    var done=match self.results.receiver.tryRecv() { .Ok(v)=>v,.Err(_)=>{return .Ok(false)} }
+    self.outstanding--
+    var reply=match done.result { .Ok(v)=>v,.Err(_)=>{return .Err(.OutOfMemory)} }
+    var obj=match self.respond(vm,reply) { .Ok(v)=>v,.Err(_)=>{return .Err(.OutOfMemory)} }
+    var callback=match vm.globalValue("__workerDone") { .Ok(v)=>v,.Err(_)=>{return .Err(.OutOfMemory)} }
+    var args:[2]Value={js.number(done.token),obj}
+    _=try vm.callbackWith("__silkUI",self,callback,args)
+    _=try ui.flush(self,vm)
+    return .Ok(true)
+  }
+}
+
+fn transfer(vm:&mut VM,target:Value,bytes:&mut ByteBuf,start:usize) -> Value {
+  if (!vm.viewInBounds(target) || vm.isShared(target) || start>bytes.len()) return js.boolean(false)
+  var out=vm.bytesMut(target)
+  var data=bytes.asBytes()[start..]
+  if (out.len!=data.len) return js.boolean(false)
+  for (var i:usize=0;i<out.len;i++) out[i]=data[i]
+  bytes.clear()
+  return js.boolean(true)
+}
+
+impl NativeHost for Host {
+  fn call(self:&mut Self,vm:&mut VM,args:NativeCall) -> Result<Value,AllocError> {
+    var first=args.arg(vm,0)
+    if (first.tag==.Number && first.number==3000) {
+      if (!(try gpu.fields(vm,&mut self.gpuCommands,args.arg(vm,1)))) return .Err(.InvalidLayout)
+      return .Ok(js.item(.Null,0))
+    }
+    if (first.tag!=.String) return self.bridge.native(vm,args)
+    var op=vm.asText(first)
+    if (op.len<7 || op[..7]!="worker:") return self.bridge.native(vm,args)
+    var a=self.pool.allocator()
+    var token=args.arg(vm,1)
+    if (op=="worker:take") return .Ok(transfer(vm,token,&mut self.bytes,self.start))
+    if (op=="worker:pngTake") return .Ok(transfer(vm,token,&mut self.png,0))
+    var input=try capture(a.asAllocRef(),vm,args,op)
+    if (op=="worker:call" || op=="worker:png") {
+      var reply=try perform(a.asAllocRef(),self.exports,&input)
+      if (op=="worker:call") return self.respond(vm,reply)
+      if let .Png(bytes)=reply {
+        self.png=bytes
+        return .Ok(js.number(@cast<f64>(self.png.len())))
+      }
+      return .Ok(js.number(0))
+    }
+    var exports=self.exports
+    var sink=self.results.sender.clone()
+    var id=token.number
+    var alloc=a
+    _=try self.pool.submit(self.group,try transport.CancellationToken.make(a),.Some(self.wake.clone()),Closure.alloc(&mut alloc,move || {
+      var done:Completion={id,perform(a.asAllocRef(),exports,&input)}
+      _=sink.send(done)
+    }))
+    self.outstanding++
+    return .Ok(js.boolean(true))
+  }
+}

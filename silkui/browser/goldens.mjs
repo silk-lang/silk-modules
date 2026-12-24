@@ -36,7 +36,7 @@ for (const [index,name] of names.entries()) {
   assert.equal(pixels.length,height*stride)
   let changed = 0, peak = 0, sum = 0
   for (let y=0;y<height;y++) {
-    // All four checked-in Silk goldens are unfiltered RGBA8.
+    // All four checked-in the original Silk goldens are unfiltered RGBA8.
     assert.equal(pixels[y*stride],0)
     for (let x=0;x<width;x++) {
       let diff = 0

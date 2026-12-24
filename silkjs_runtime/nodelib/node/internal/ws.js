@@ -2,7 +2,7 @@
 
 // The `ws` package's API over the runtime's native WebSocket peers (net_native.silk). As in Bun,
 // a program that requires the installed `ws` package gets this module: the frames are read,
-// checked and written in Silk, and the frames that one poll's callbacks send go out in one
+// checked and written in the original Silk, and the frames that one poll's callbacks send go out in one
 // system call per socket. permessage-deflate is not negotiated.
 
 const EventEmitter = require('events');

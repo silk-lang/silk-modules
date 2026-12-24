@@ -85,7 +85,7 @@ export function composeModelMatrix(px, py, pz, rx, ry, rz, sx, sy = sx, sz = sx)
   const cz = Math.cos(rz);
   const sinz = Math.sin(rz);
 
-  // R = Ry * Rx * Rz (matches Silk Transform column-major order)
+  // R = Ry * Rx * Rz (matches the original Silk Transform column-major order)
   const m00 = (cy * cz + siny * sinx * sinz) * sx;
   const m01 = (cx * sinz) * sx;
   const m02 = (-siny * cz + cy * sinx * sinz) * sx;

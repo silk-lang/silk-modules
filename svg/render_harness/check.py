@@ -86,8 +86,8 @@ def main():
     if runner is None:
         runner = ROOT / 'build' / f'svg-render-test-harness-{args.backend}'
         runner.parent.mkdir(exist_ok=True)
-        subprocess.run([os.environ.get('VEL', 'vel'), '--root', '.', f'--backend={args.backend}',
-                        '-O3', '-o', runner, 'svg/render_harness/main.vel'], cwd=ROOT, check=True)
+        subprocess.run([os.environ.get('SILK', 'silk'), '--root', '.', f'--backend={args.backend}',
+                        '-O3', '-o', runner, 'svg/render_harness/main.silk'], cwd=ROOT, check=True)
     check(runner.resolve())
 
 

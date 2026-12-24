@@ -315,26 +315,26 @@ export function createGL(canvas, memory, shaders) {
   }
 
   return {
-    vel_gl_program: (id, vert, vertSize, frag, fragSize) => program(id, text(vert, vertSize), text(frag, fragSize)),
-    vel_gl_use: use,
-    vel_gl_mesh: mesh,
-    vel_gl_draw: draw,
-    vel_gl_fullscreen: () => draw(),
-    vel_gl_target: target,
-    vel_gl_begin: begin,
-    vel_gl_state: state,
-    vel_gl_additive() {
+    silk_gl_program: (id, vert, vertSize, frag, fragSize) => program(id, text(vert, vertSize), text(frag, fragSize)),
+    silk_gl_use: use,
+    silk_gl_mesh: mesh,
+    silk_gl_draw: draw,
+    silk_gl_fullscreen: () => draw(),
+    silk_gl_target: target,
+    silk_gl_begin: begin,
+    silk_gl_state: state,
+    silk_gl_additive() {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE);
     },
-    vel_gl_texture: texture,
-    vel_gl_mipmaps: mipmaps,
-    vel_gl_f1: (address, length, first) => gl.uniform1f(uniform(address, length), first),
-    vel_gl_f2: (address, length, first, second) => gl.uniform2f(uniform(address, length), first, second),
-    vel_gl_f3: (address, length, first, second, third) => gl.uniform3f(uniform(address, length), first, second, third),
-    vel_gl_f4: (address, length, first, second, third, fourth) =>
+    silk_gl_texture: texture,
+    silk_gl_mipmaps: mipmaps,
+    silk_gl_f1: (address, length, first) => gl.uniform1f(uniform(address, length), first),
+    silk_gl_f2: (address, length, first, second) => gl.uniform2f(uniform(address, length), first, second),
+    silk_gl_f3: (address, length, first, second, third) => gl.uniform3f(uniform(address, length), first, second, third),
+    silk_gl_f4: (address, length, first, second, third, fourth) =>
       gl.uniform4f(uniform(address, length), first, second, third, fourth),
-    vel_gl_i1: (address, length, value) => gl.uniform1i(uniform(address, length), value),
-    vel_gl_matrix: matrix,
+    silk_gl_i1: (address, length, value) => gl.uniform1i(uniform(address, length), value),
+    silk_gl_matrix: matrix,
   };
 }

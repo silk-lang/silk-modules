@@ -1,7 +1,7 @@
 # Vector coverage
 
-This Vel package shares analytic device-space path coverage between
-[font masks](../fonts/raster.vel), the [CPU scene renderer](../graphics/scene_cpu.vel)
+This Silk package shares analytic device-space path coverage between
+[font masks](../fonts/raster.silk), the [CPU scene renderer](../graphics/scene_cpu.silk)
 and the [vector painter](../graphics/vector). It has only standard library
 dependencies. Package consumers can import `Path`, `mask` and `VectorError`
 through the dependency alias in their manifest.

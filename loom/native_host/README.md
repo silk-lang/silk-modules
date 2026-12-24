@@ -5,12 +5,12 @@ native window under the retained inspector. The window comes from
 [`silkui/native_host`](../../silkui/native_host/README.md): the window
 bridge (X11, Wayland, Win32, AppKit) with WebGPU presentation through Dawn.
 
-`run` in [lib.vel](lib.vel) owns the loop. Each frame it dispatches the
+`run` in [lib.silk](lib.silk) owns the loop. Each frame it dispatches the
 inspector's queued input, restyles, lays out and paints with
-`loom/retained_styled.vel`, and presents the pixels. Window input goes to
+`loom/retained_styled.silk`, and presents the pixels. Window input goes to
 the tree through `silkui.host.translate`.
 
-With `inspector.state.liveFrames` on, the host does what Silk's window host
+With `inspector.state.liveFrames` on, the host does what the original Silk's window host
 does for the inspector:
 
 * A `screenshot` waits for the next frame. The host asks the window for a
@@ -25,15 +25,15 @@ Frames that no screenshot asked for are not copied.
 
 ## Example
 
-`loom-native-inspect` ([example.vel](example.vel)) shows a toolbar of three
+`loom-native-inspect` ([example.silk](example.silk)) shows a toolbar of three
 buttons and a panel from a stylesheet. Run it from this directory:
 
 ```sh
-vel task graphics prepare                  # from the repository root
+silk task graphics prepare                  # from the repository root
 python3 window/bridge/check.py linux       # from the repository root
-vel build --target loom-native-inspect -O2
+silk build --target loom-native-inspect -O2
 LD_LIBRARY_PATH=../../build/window/native SILK_UI_INSPECT=/tmp/app.sock \
-  .vel-cache/out/loom-native-inspect
+  .silk-cache/out/loom-native-inspect
 ```
 
 Then ask it with `ui-inspect-cli --connect /tmp/app.sock screenshot` or any

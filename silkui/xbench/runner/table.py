@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Medians per app and scene from a cpu.jsonl written by xbench_vel.py, as Markdown tables.
+"""Medians per app and scene from a cpu.jsonl written by xbench_silk.py, as Markdown tables.
 
   python3 runner/table.py [results/cpu.jsonl] [--session SESSION]
 
@@ -46,7 +46,7 @@ def main():
                 put(f"{name} frames", app, d["frames"])
             for name, m in r["marks"].items():
                 put(f"mem {name} MB", app, m.get("pss", 0) / 1048576)
-            ff = r.get("silk_first_frame")
+            ff = r.get("original_first_frame")
             if ff:
                 put("nodes", app, ff["nodes"])
         print(f"### {scene}\n")

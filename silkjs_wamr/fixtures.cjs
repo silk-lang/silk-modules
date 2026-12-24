@@ -28,4 +28,4 @@ for(const [name,bytes] of Object.entries(fixtures)){
   if(!WebAssembly.validate(bytes)) throw new Error(name);
   result += 'pub const '+name+': str = "['+Array.from(bytes).join(',')+']"\n';
 }
-fs.writeFileSync('fixtures.vel',result);
+fs.writeFileSync('fixtures.silk',result);

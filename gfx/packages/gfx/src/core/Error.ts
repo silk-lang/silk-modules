@@ -364,7 +364,7 @@ export const isGfxError = (value: unknown): value is GfxError =>
 
 export const gfxError = (reason: GfxErrorReason): GfxError => new GfxError({ reason })
 
-/** Maps Silk WASM reactor negative status codes `-1..-9` strictly 1:1 into `GfxError`. */
+/** Maps the original Silk WASM reactor negative status codes `-1..-9` strictly 1:1 into `GfxError`. */
 export const mapReactorCode = (
   operation: string,
   code: number,

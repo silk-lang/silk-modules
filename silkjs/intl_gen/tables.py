@@ -1,8 +1,8 @@
-"""Writes generated Intl data tables as Vel modules.
+"""Writes generated Intl data tables as Silk modules.
 
-A table maps keys to JSON texts. Each table becomes `intl_table_<name>.vel`
-with its keys sorted bytewise, and `intl_tables.vel` dispatches lookups by
-table name. intl_native.vel serves them to the prelude, which parses each
+A table maps keys to JSON texts. Each table becomes `intl_table_<name>.silk`
+with its keys sorted bytewise, and `intl_tables.silk` dispatches lookups by
+table name. intl_native.silk serves them to the prelude, which parses each
 value on first use.
 """
 import json
@@ -73,7 +73,7 @@ def write_table(table: str, entries: dict, header: str):
             parts = ['']
         lines.append('  return ' + '\n    '.join('"%s"' % p for p in parts))
         lines.append('}')
-    (SILKJS / (module_name(table) + '.vel')).write_text('\n'.join(lines) + '\n')
+    (SILKJS / (module_name(table) + '.silk')).write_text('\n'.join(lines) + '\n')
 
 
 def write_dispatch(tables):
@@ -124,4 +124,4 @@ def write_dispatch(tables):
     for t in tables:
         lines.append('  if (same(table,"%s")) return t_%s.keys()' % (t, t))
     lines += ['  return ""', '}']
-    (SILKJS / 'intl_tables.vel').write_text('\n'.join(lines) + '\n')
+    (SILKJS / 'intl_tables.silk').write_text('\n'.join(lines) + '\n')

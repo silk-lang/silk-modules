@@ -1,4 +1,4 @@
-// Adapted from @silkui/core/src/indexeddb.js for the Vel Node host.
+// Adapted from @silkui/core/src/indexeddb.js for the Silk Node host.
 // IndexedDB over memory, for apps that keep caches and keys in it: databases, versions and
 // upgrades, object stores with key paths and generators, indexes (compound and multiEntry),
 // key ranges, cursors, and transactions that commit once their requests are done or undo

@@ -1,5 +1,5 @@
 import { registerHooks } from 'node:module';
-import { existsSync, openSync, readFileSync, readSync, closeSync } from 'node:fs';
+import { watchFile, existsSync, openSync, readFileSync, readSync, closeSync } from 'node:fs';
 import { pathToFileURL,fileURLToPath } from 'node:url';
 import { install, frame, snapshot, testId } from './bridge.mjs';
 import { installWebViews } from './webviews.mjs';
@@ -54,7 +54,7 @@ desktop?.install();
 // nonnegative IDs to live sheets created by application code.
 const sidecar=new URL(url ?? 'file:///');
 if (url && sidecar.pathname.endsWith('.js')) {
-  // The Vel plugin writes app.vcs. The original @silkui/vite plugin writes
+  // The Silk plugin writes app.vcs. The original @silkui/vite plugin writes
   // app.sheet (SILKCSS), which the host converts once.
   const base=sidecar.pathname.slice(0,-3);
   sidecar.pathname=base+'.vcs';
@@ -62,14 +62,13 @@ if (url && sidecar.pathname.endsWith('.js')) {
   if (existsSync(sidecar)) __ui.styleSheet(1,-1,readFileSync(sidecar));
 }
 // Read the stamp before importing the bundle. A completed rebuild
-// restarts both the realm and its Vel tree in the supervising launcher.
+// restarts both the realm and its Silk tree in the supervising launcher.
 if (args.includes('--watch')) {
   const stamp=entry+'.stamp';
   const version=readFileSync(stamp,'utf8');
-  // Poll as upstream does, every 200 ms. This needs no fs.watchFile.
-  setInterval(()=>{
+  watchFile(stamp,{interval:200},()=>{
     if (existsSync(stamp) && readFileSync(stamp,'utf8')!==version) process.exit(75);
-  },200);
+  });
 }
 // A failing entry must be visible to the command line.
 process.removeListener('uncaughtException', __ui.report);

@@ -32,7 +32,7 @@ def _blob(source, name):
 
 
 def tables(args, out, headers):
-    path = args.silk / 'silkjs' / 'modules' / 'engine' / 'src' / 'intl_list_data.silk'
+    path = args.original / 'silkjs' / 'modules' / 'engine' / 'src' / 'intl_list_data.silk'
     source = path.read_text()
     names = _blob(source, 'locales').split(b'\0')
     table = _blob(source, 'table')

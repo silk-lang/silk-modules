@@ -79,7 +79,7 @@ def range_set(rules, at):
 
 
 def tables(args, out, headers):
-    src = Path(args.silk) / 'silkjs' / 'modules' / 'engine' / 'src'
+    src = Path(args.original) / 'silkjs' / 'modules' / 'engine' / 'src'
     text = (src / 'intl_plural_data.silk').read_text()
     locales = names(byte_function(text, 'locales'))
     offsets = byte_function(text, 'offsets')

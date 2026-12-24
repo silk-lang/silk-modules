@@ -1,4 +1,4 @@
-"""Repack the pinned WHATWG data as immutable Vel strings. Python is only used on updates."""
+"""Repack the pinned WHATWG data as immutable Silk strings. Python is only used on updates."""
 from pathlib import Path
 import re
 import hashlib
@@ -52,4 +52,4 @@ for name in ['gb18030', 'jis0208', 'jis0212', 'eucKr']:
     emit(name.upper(), bmp(name))
 for name in ['tablebig5', 'rangeData', 'labelRecords', 'labelText']:
     emit(name.upper(), table(name))
-(here / 'tables.vel').write_text('\n'.join(out))
+(here / 'tables.silk').write_text('\n'.join(out))

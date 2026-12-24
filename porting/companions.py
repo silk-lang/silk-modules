@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 
-FIELDS = ("source_path", "source_manifest", "package", "category", "object_id", "same_content", "vel_directories")
+FIELDS = ("source_path", "source_manifest", "package", "category", "object_id", "same_content", "silk_directories")
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -57,12 +57,12 @@ def owner(path, manifests):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
-    parser.add_argument("--vel", type=Path, default=ROOT, help="Vel modules Git checkout")
+    parser.add_argument("--silk", type=Path, default=ROOT, help="Silk modules Git checkout")
     args = parser.parse_args()
     with (ROOT / "porting/catalog.csv").open(encoding="utf-8", newline="") as file:
         manifests = {PurePosixPath(r["source_manifest"]): r for r in csv.DictReader(file)}
     same = defaultdict(list)
-    for path, kind, oid in entries(args.vel):
+    for path, kind, oid in entries(args.silk):
         same[kind, oid].append(str(path))
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(FIELDS)
@@ -72,7 +72,7 @@ def main():
         manifest = owner(path, manifests)
         row = manifests[manifest]
         writer.writerow([path, manifest, row["package"], category(path, kind), oid,
-                         " | ".join(same.get((kind, oid), ())), row["vel_directories"]])
+                         " | ".join(same.get((kind, oid), ())), row["silk_directories"]])
 
 
 if __name__ == "__main__":

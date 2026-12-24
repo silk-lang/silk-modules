@@ -6,7 +6,7 @@ from harness import Skip
 TREES = ("silk-ui", "lib", "loom")
 
 
-def silk_tree(ctx):
+def original_tree(ctx):
     """One copy of the Silk UI sources for every UI suite, so their builds
     share a single checkout-shaped tree with working path dependencies."""
     target = ctx.work.parent / "_ui-silk"
@@ -14,7 +14,7 @@ def silk_tree(ctx):
     for name in TREES:
         src = ctx.modules / name
         if not src.is_dir():
-            raise Skip(f"{src} is missing from the Silk checkout")
+            raise Skip(f"{src} is missing from the original Silk checkout")
         if not (target / name).exists():
             partial = target / (name + ".partial")
             shutil.rmtree(partial, ignore_errors=True)
@@ -23,10 +23,10 @@ def silk_tree(ctx):
     return target
 
 
-def silk_program(ctx, package, binary):
+def original_program(ctx, package, binary):
     """Release build of a package inside the shared tree. Returns the path,
     or raises Skip with the compiler's message."""
-    return ctx.silk_build(silk_tree(ctx) / package, binary)
+    return ctx.original_build(original_tree(ctx) / package, binary)
 
 
 def try_build(build, name):

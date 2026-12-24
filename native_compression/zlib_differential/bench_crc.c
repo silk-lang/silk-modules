@@ -1,4 +1,4 @@
-// CRC-32 throughput: the optional native Vel provider and zlib, in turns.
+// CRC-32 throughput: the optional native Silk provider and zlib, in turns.
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -16,7 +16,7 @@ int bench_crc(void *ctx, crc_fn zs_crc32, int quick) {
       for (size_t i = 0; i < reps; i++) c = who ? zs_crc32(ctx, c, d, n) : (unsigned)crc32(c, d, n);
       double t = now() - a; if (t < best[who]) best[who] = t; r[who] = c;
     }
-    printf("%9zu bytes: zlib %8.0f MB/s  vel %8.0f MB/s  %s\n", n, n * (double)reps / 1048576 / best[0], n * (double)reps / 1048576 / best[1], r[0] == r[1] ? "same" : "DIFFERENT");
+    printf("%9zu bytes: zlib %8.0f MB/s  silk %8.0f MB/s  %s\n", n, n * (double)reps / 1048576 / best[0], n * (double)reps / 1048576 / best[1], r[0] == r[1] ? "same" : "DIFFERENT");
     if (r[0] != r[1]) { free(d); return 1; }
   }
   free(d);

@@ -1,4 +1,4 @@
-// Adapted from Node.js v24.22.1 lib/internal/inspector/network_undici.js for Silk.
+// Adapted from Node.js v24.22.1 lib/internal/inspector/network_undici.js for the original Silk.
 // Copyright Node.js contributors. MIT license; see the PROVENANCE.json licenseFile.
 'use strict';
 

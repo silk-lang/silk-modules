@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { compileStylesheet as compile, createCompiler } from './compiler.mjs'
 
-const file = process.env.VEL_CSS_WASM
+const file = process.env.SILK_CSS_WASM
 const text = bytes => new TextDecoder().decode(bytes)
 const strict = { strict: true }
 const sample = '@layer theme, utilities; @layer theme { :root { --gap: 4px } } ' +

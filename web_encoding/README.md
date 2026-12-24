@@ -4,7 +4,7 @@ The module exposes the WHATWG Encoding Standard decoders and the CSS Syntax 3
 stylesheet encoding algorithm. It works on complete input byte slices. No
 platform codecs or dynamic allocations are needed.
 
-```vel
+```silk
 import web_encoding as enc
 
 fn main() -> i32 {
@@ -27,4 +27,4 @@ Run `python3 web_encoding/generate.py` at the workspace root with a sibling
 `modules` checkout to repack the pinned WHATWG data. The generated tables
 include the upstream BSD-3-Clause license. The BMP tables use two bytes per
 entry. Big5 and the GB18030 range table use three bytes per scalar.
-Tests are in `css/encoding_tests.vel` and run with the CSS suite.
+Tests are in `css/encoding_tests.silk` and run with the CSS suite.

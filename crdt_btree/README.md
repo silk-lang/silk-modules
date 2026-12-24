@@ -1,7 +1,7 @@
 # Persistent B+ tree
 
-Vel port of `lib/crdt/modules/btree/src/tree.silk`. The [text CRDT](../crdt_text/)
-uses the tree to retain historical fragments. Import `crdt_btree { Tree, Root }` and see [tests.vel](tests.vel)
+Silk port of `lib/crdt/modules/btree/src/tree.silk`. The [text CRDT](../crdt_text/)
+uses the tree to retain historical fragments. Import `crdt_btree { Tree, Root }` and see [tests.silk](tests.silk)
 for a working example with counts, visible widths and maximum keys.
 
 ## Versions and summaries
@@ -9,7 +9,7 @@ for a working example with counts, visible widths and maximum keys.
 `Tree<T, S>.make(allocator, filler, zero, summarize, add)` takes Copy items and
 summaries. The filler initializes unused slots. Supply an identity summary,
 a function from `&T` to `S`, and an associative, ordered merge function
-`add(&mut S, &S)`. These callbacks implement Silk's Item and Summary contracts.
+`add(&mut S, &S)`. These callbacks implement the original Silk's Item and Summary contracts.
 
 Create a version with `Root.empty()` or `try tree.build(items)`. Use
 `var snapshot = tree.retain(root)` before editing the original or the snapshot.
@@ -52,7 +52,7 @@ A unique path is updated in place. Retaining a version takes constant
 time. Release reclaims unreferenced nodes without allocating. The arena
 and edit path retain capacity until the tree is dropped. Removal discards
 empty nodes and collapses unary roots, leaving partially filled siblings
-in place as in Silk.
+in place as in the original Silk.
 
 `Node`, `Step` and underscore-prefixed methods are implementation details
 exposed for generic specialization. Tests exercise bulk packing, split boundaries, version isolation,

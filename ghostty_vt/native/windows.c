@@ -1,7 +1,7 @@
 // Built only on Windows, by scripts/prepare, into ghostty-bridge.lib.
 //
 // The release's Windows library is built for windows-gnu and carries Zig's compiler_rt, whose
-// weak fmod and fmodf collide with Silk's own. prepare takes compiler_rt out of the archive;
+// weak fmod and fmodf collide with the original Silk's own. prepare takes compiler_rt out of the archive;
 // the C library supplies everything else the library needs from it except MinGW's stack probe,
 // which is MSVC's __chkstk under another name (both probe RAX bytes below RSP and change no
 // register).

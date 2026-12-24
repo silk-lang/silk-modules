@@ -8,7 +8,7 @@ const SIMPLE_UNITS=['acre','bit','byte','celsius','centimeter','day','degree','f
   'megabit','megabyte','meter','microsecond','mile','mile-scandinavian','milliliter','millimeter','millisecond',
   'minute','month','nanosecond','ounce','percent','petabyte','pound','second','stone','terabit','terabyte','week',
   'yard','year'];
-// Time zone identifiers come from the shared zone database (time_zone.vel).
+// Time zone identifiers come from the shared zone database (time_zone.silk).
 function timeZoneNames(){
   const text=native('timeZones');
   if(text===undefined||text==='')return [];

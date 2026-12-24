@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Regenerate ../wgsl.vel from a Silk modules checkout.
+"""Regenerate ../wgsl.silk from an original Silk modules checkout.
 
-Usage: python3 gfx/engine/tools/gen_wgsl.py ../modules > gfx/engine/wgsl.vel
+Usage: python3 gfx/engine/tools/gen_wgsl.py ../modules > gfx/engine/wgsl.silk
 
-The WGSL text is copied byte for byte from the pinned Silk sources so pixel
-comparisons against Silk test the pipeline and not a shader rewrite.
+The WGSL text is copied byte for byte from the pinned original Silk sources so pixel
+comparisons against the original Silk test the pipeline and not a shader rewrite.
 """
 import re, sys, os
 

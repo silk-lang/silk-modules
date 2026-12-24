@@ -45,7 +45,7 @@
 enum {
     WM_SILK_RUN = WM_APP + 1,       // run a deferred task on the pump fiber
     WM_SILK_KEYSTATE = WM_APP + 2,  // test hook: restore the keyboard state
-    WM_SILK_WAKE = WM_APP + 3,      // silk_window_wake: return to Silk
+    WM_SILK_WAKE = WM_APP + 3,      // silk_window_wake: return to the original Silk
     WM_SILK_TRAY = WM_APP + 4,      // the notification area's callback for our icons
     TRAY_ICON = 1,                  // the tray icon's id
     NOTICE_ICON = 2,                // an icon added only to show a notification
@@ -253,7 +253,7 @@ static void check_vblank(void) {
     if (WaitForSingleObject(vblankEvent, 0) == WAIT_OBJECT_0) deliver_frames(true);
 }
 
-// From the pump fiber: hands control back to Silk when there is something to return or
+// From the pump fiber: hands control back to the original Silk when there is something to return or
 // the wait is over. Safe to call from inside the system's modal loops.
 // Set by silk_window_wake from any thread, cleared when silk_window_next_event returns.
 static volatile LONG woken;

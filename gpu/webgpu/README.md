@@ -1,8 +1,8 @@
 # gpu_webgpu
 
-A native WebGPU package with a [path dependency](vel.toml) on [gpu_webgpu_sys](sys). The [preparation guide](../README.md) builds the pinned Dawn shared library. Import this package as `webgpu` and the low-level package as `webgpu_sys` for constants and descriptor types.
+A native WebGPU package with a [path dependency](silk.toml) on [gpu_webgpu_sys](sys). The [preparation guide](../README.md) builds the pinned Dawn shared library. Import this package as `webgpu` and the low-level package as `webgpu_sys` for constants and descriptor types.
 
-```vel
+```silk
 import webgpu { Device, GpuError, Pass, Draw }
 import webgpu_sys as sys
 import std.mem.allocator { AllocRef }
@@ -27,7 +27,7 @@ fn clear(a: AllocRef, library: str) -> Result<bool, GpuError> {
 
 `Device.open` and `Device.openConfigured` wait for the requested device. To do other work during selection, start a `DeviceRequest`. Adapter options include the backend, power preference, fallback requirement and feature level. The default level is Core.
 
-```vel
+```silk
 var request = try DeviceRequest.start(a,library,{ .backendType=sys.WGPUBackendType_Vulkan })
 try request.wait()
 var features: [1]u32 = { sys.WGPUFeatureName_DepthClipControl }
@@ -83,11 +83,11 @@ Compile WGSL with `shader`, create a render or compute pipeline, and build bind 
 
 For more control, pass `&ComputePipelineOptions` to `createComputePipeline` or `startComputePipelineWith`, or pass `&RenderPipelineOptions` to `createRenderPipeline` or `startRenderPipelineWith`. Give each stage its own shader handle, entry name and slice of key/value constants. Omit an entry name to select the only entry for that stage. Render pipelines accept multiple vertex and instance buffers and independent color targets. `ColorTarget.color(format)` enables all channels. To blend, set both `blend` and `blendEnabled`. Use the `init()` defaults on raw multisample, primitive and depth-stencil records when customizing them. The pipeline call consumes the descriptor immediately, including for async creation.
 
-Use `beginRenderPassWith(&options)` to specify multiple color attachments, individual resolve targets and load/store operations, a depth and stencil attachment, queries and a draw limit. A color attachment clears and stores by default. Supply `.At(index)` for a 3D depth slice and `.AtMost(count)` for a draw limit. The `depth` handle provides the view for `depthStencil`. Leave raw view and extension pointers null. The [pipeline tests](tests/pipelines.vel) use a compute shader with nine override constants and check every pixel of two independently rendered attachments. Up to eight entries in each constant, buffer layout, target or attachment list fit on the stack.
+Use `beginRenderPassWith(&options)` to specify multiple color attachments, individual resolve targets and load/store operations, a depth and stencil attachment, queries and a draw limit. A color attachment clears and stores by default. Supply `.At(index)` for a 3D depth slice and `.AtMost(count)` for a draw limit. The `depth` handle provides the view for `depthStencil`. Leave raw view and extension pointers null. The [pipeline tests](tests/pipelines.silk) use a compute shader with nine override constants and check every pixel of two independently rendered attachments. Up to eight entries in each constant, buffer layout, target or attachment list fit on the stack.
 
 The whole-texture transfer helpers use 8-bit RGBA or BGRA in native channel order. Queue writes are tightly packed. A texture-to-buffer copy rounds row pitch up to 256 bytes. Allocate at least `pitch * height` bytes in a MapRead and CopyDst buffer and use `readBuffer` after submitting. Buffer transfer sizes must be multiples of four and mapped offsets must be multiples of eight.
 
-For mip levels, array layers, 3D origins or other formats, use `TextureRegion` and `BufferImage` with `writeTextureRegion`, `copyBufferToRegion`, `copyRegionToBuffer` and `copyTextureRegion`. Queue writes accept an explicit byte offset and unaligned row pitch. Encoder copies use a 256-byte pitch when a stride is required. Start with `WGPUTexelCopyBufferLayout.init()` to leave optional strides undefined. The driver validates block alignment, sizes and format compatibility. The [descriptor tests](tests/descriptors.vel) copy two R8 layers between different mip levels and verify padding around each row.
+For mip levels, array layers, 3D origins or other formats, use `TextureRegion` and `BufferImage` with `writeTextureRegion`, `copyBufferToRegion`, `copyRegionToBuffer` and `copyTextureRegion`. Queue writes accept an explicit byte offset and unaligned row pitch. Encoder copies use a 256-byte pitch when a stride is required. Start with `WGPUTexelCopyBufferLayout.init()` to leave optional strides undefined. The driver validates block alignment, sizes and format compatibility. The [descriptor tests](tests/descriptors.silk) copy two R8 layers between different mip levels and verify padding around each row.
 
 ## Resource descriptors
 
@@ -109,7 +109,7 @@ Use `submit()` to finish and submit the active command encoder directly. Use `fi
 
 For occlusion, create a `querySet` and supply it to `beginRenderPassWithQueries`. Surround the draws with `beginOcclusionQuery(index)` and `endOcclusionQuery()`. For timestamps, enable `WGPUFeatureName_TimestampQuery` during device selection. Provide a timestamp query set and indices to `beginComputePassWithQueries` or `beginRenderPassWithQueries`. Use `WGPU_QUERY_SET_INDEX_UNDEFINED` to skip one endpoint. The pinned Dawn build restricts command-level `writeTimestamp` independently of the feature flag. The extension tests use the supported pass endpoints.
 
-Call `resolveQuerySet` into a QueryResolve buffer with a 256-byte-aligned offset. Each result occupies eight bytes. The [command tests](tests/commands.vel) verify visible and empty occlusion queries, ordered pass timestamps when supported, the output of repeated render bundles and a padded `copyBufferToTexture` upload followed by readback.
+Call `resolveQuerySet` into a QueryResolve buffer with a 256-byte-aligned offset. Each result occupies eight bytes. The [command tests](tests/commands.silk) verify visible and empty occlusion queries, ordered pass timestamps when supported, the output of repeated render bundles and a padded `copyBufferToTexture` upload followed by readback.
 
 ## Native surfaces
 
@@ -119,11 +119,11 @@ To create another surface on an existing device, use the unsafe `xlibSurface`, `
 
 `surfaceCapabilities(surface)` returns a snapshot of supported formats, usage flags and presentation and alpha modes. Use `configureSurfaceWith` for explicit selection including view formats. `resizeSurface` preserves these settings and rejects zero extents without changing the saved configuration. `currentTexture` exposes the suboptimal presentation flag alongside the texture handle.
 
-For automatic RGBA8 or BGRA8 selection, use `configureSurface`. Call it on creation and after resizing. Each frame, acquire the backbuffer, create a view, record, submit and present. Release that frame's handles before acquiring the next one. Unconfigure the surface and drop the device before closing the window and display. See [the executable example](../main.vel).
+For automatic RGBA8 or BGRA8 selection, use `configureSurface`. Call it on creation and after resizing. Each frame, acquire the backbuffer, create a view, record, submit and present. Release that frame's handles before acquiring the next one. Unconfigure the surface and drop the device before closing the window and display. See [the executable example](../main.silk).
 
 ## Streaming commands and mapped buffers
 
-For command streams, use `beginRenderPass(pass)` inside an encoder instead of prebuilding a draw list. The returned `RenderPassEncoder` exclusively borrows the device. Call `setPipeline`, `setBindGroup`, `setVertexBuffer`, `setIndexBuffer`, `setViewport` or `setScissorRect`, then `draw`, `drawIndexed` or `drawIndirect`. Leaving scope ends and releases the pass, including on early return. Submit the encoder after the pass scope ends. A `writer(buffer, offset, size)` validates a fixed CopyDst range once, accepts repeated writes of that exact length, and borrows the device until the writer leaves scope. Use `submitWrites()` for an empty queue submission. See [the benchmark](../bench/main.vel).
+For command streams, use `beginRenderPass(pass)` inside an encoder instead of prebuilding a draw list. The returned `RenderPassEncoder` exclusively borrows the device. Call `setPipeline`, `setBindGroup`, `setVertexBuffer`, `setIndexBuffer`, `setViewport` or `setScissorRect`, then `draw`, `drawIndexed` or `drawIndirect`. Leaving scope ends and releases the pass, including on early return. Submit the encoder after the pass scope ends. A `writer(buffer, offset, size)` validates a fixed CopyDst range once, accepts repeated writes of that exact length, and borrows the device until the writer leaves scope. Use `submitWrites()` for an empty queue submission. See [the benchmark](../bench/main.silk).
 
 Use `mapAsync(buffer, mode, offset, size)` for a nonempty MapRead or MapWrite range. The returned `BufferMap` holds an exclusive device borrow while pending and while mapped. Poll with `poll()` or block with `wait()`. Once ready, use `read` or `write` with absolute offsets within that range. The wrapper checks transfer direction, alignment and bounds. Dropping the owner unmaps the buffer. Dropping an unfinished request cancels the map and drains its callback before returning the device borrow. `readBuffer` remains the synchronous convenience API.
 
@@ -144,7 +144,7 @@ SwiftShader is selected for Wayland and the process cannot provide
 
 Inside an active command encoder, call `beginComputePass()` to reuse a pipeline and bind groups across dispatches. Its exclusive borrow ends when the owned pass goes out of scope, including early returns. Set the pipeline and any bind groups, then call `dispatchWorkgroups(x,y,z)` or `dispatchWorkgroupsIndirect(buffer, offset)`. The latter requires a four-byte aligned offset and three consecutive u32 counts in a buffer with Indirect usage. For a single operation the existing `Device.dispatch` shortcut is still available.
 
-Command encoders now expose `clearBuffer` for aligned CopyDst ranges. Command, render and compute encoders support debug groups, markers and labels. Balance each push with a pop. Both pass types support clearing a binding and setting aligned immediate data on pipelines configured for it. The [native sample](../main.vel) checks indirect offsets and buffer usage and reads back all four results. The [compute benchmark](../bench/compute/) compares shared passes with single dispatches.
+Command encoders now expose `clearBuffer` for aligned CopyDst ranges. Command, render and compute encoders support debug groups, markers and labels. Balance each push with a pop. Both pass types support clearing a binding and setting aligned immediate data on pipelines configured for it. The [native sample](../main.silk) checks indirect offsets and buffer usage and reads back all four results. The [compute benchmark](../bench/compute/) compares shared passes with single dispatches.
 
 ## Pipeline compilation
 
@@ -154,17 +154,17 @@ Call `pollPipeline(request)` to check completion without waiting, or `waitPipeli
 
 ## WebAssembly host memory
 
-The standalone [host allocator](host_memory.vel) accepts a durable Vel
+The standalone [host allocator](host_memory.silk) accepts a durable Silk
 allocator and returns aligned storage for WebGPU records or mapped bytes.
 The trailing allocator record allows the guest to release the original
 block from a pointer and its exact byte count. Release only after all
 callbacks and JavaScript views are done with the payload. On failure,
 `hostAllocate` returns the null pointer.
 
-[The example exports](../host_tests.vel) use the same `webgpu_alloc` and
-`webgpu_free` names as the Silk host. In a guest application use your
+[The example exports](../host_tests.silk) use the same `webgpu_alloc` and
+`webgpu_free` names as the original Silk host. In a guest application use your
 own allocator in place of the test heap. Run `sh gpu/check_host.sh` from
-the repository root with Vel, wasm-ld and Node on PATH. It tests both
+the repository root with Silk, wasm-ld and Node on PATH. It tests both
 wasm32 backends for alignment, independent payloads, zero-sized requests,
 overflow, allocation failures and storage reuse.
 
@@ -194,11 +194,11 @@ matching slices of length `count`. Exported native handles are borrowed
 from the producer. Release the resources through the usual device
 stack once both sides have finished.
 
-The [native tests](tests/main.vel) open two cached pipelines, exercise
+The [native tests](tests/main.silk) open two cached pipelines, exercise
 feature negotiation and reject malformed sharing descriptors. On macOS
 they instead request `shared.imageFeatures()` on two Metal devices and
 check both rows of a 4×2 IOSurface after a producer-to-consumer transfer.
-Run `vel run --target tests -O3` from `gpu/webgpu/tests` after preparing
+Run `silk run --target tests -O3` from `gpu/webgpu/tests` after preparing
 the library. The Metal and Windows entry points have been cross-compiled
 for arm64 and x86-64 respectively. Runtime coverage here uses software
 Vulkan, which lacks positive external memory and strict shader support.

@@ -4,7 +4,7 @@ This package ports the Linux measurement core of [SilkJS benchkit](https://githu
 
 ```sh
 cd benchkit
-vel run --backend=direct -O3 -- 5 /bin/echo same --next /usr/bin/printf 'same\n'
+silk run --backend=direct -O3 -- 5 /bin/echo same --next /usr/bin/printf 'same\n'
 sh tests.sh
 ```
 

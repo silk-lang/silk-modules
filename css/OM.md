@@ -4,7 +4,7 @@ These modules are optional. The streaming parser and cascade can still run witho
 
 ## Editing declarations
 
-```vel
+```silk
 import css { Declaration }
 import css.cssom { StyleDeclaration }
 import css.typed_om { StylePropertyMap, UnitValue }
@@ -25,7 +25,7 @@ fn main() -> i32 {
 
 The borrowed stores above retain source strings and backing arrays. Keep them alive for the lifetime of the store. A successful typed setter or list append can retain its output buffer as declaration text. Use separate buffers for subsequent edits. Read-only serialization uses temporary caller storage and returns `.None` if it runs out of space.
 
-* `css.cssom.lookup` and `item` expose 464 properties, initial values, inheritance and ordered shorthand targets from Silk. Names use ASCII case folding. Custom names retain case.
+* `css.cssom.lookup` and `item` expose 464 properties, initial values, inheritance and ordered shorthand targets from the original Silk. Names use ASCII case folding. Custom names retain case.
 * `StyleDeclaration.parse` resolves duplicates and important priorities. `setCssText` stages a replacement in caller scratch. `setProperty`, `removeProperty` and `clear` report whether the declaration block changed. A read-only block rejects mutations. `get` reads stored entries directly. `getPropertyValue` reconstructs supported shorthands.
 * `MediaList` stores comma-separated queries and evaluates them with `Media`. `StyleSheet` stores top-level rules. `item` maps a live index to a stable ID for `rule`. Deleted and replaced rules remain readable and consume slots. Size the array for the total number of inserted rules. `beginReplace` blocks edits until `cancelReplace` or `finishReplace`. An oversized replacement leaves the live list intact. Replacement ignores imports.
 * `StyleSheet.apply` matches enabled sheets directly into a cascade, including nested styles and media blocks. Use `rulesFor(id)` and the returned iterator’s `nextNested()` to inspect child rules and post-rule declaration runs. For layer processing, serialize with `cssText` and call `Cascade.layeredSheet`.
@@ -49,7 +49,7 @@ Read a rule's `ruleType` and `conditionText` through its rule reference.
 Use `setConditionText` on the sheet to update media, supports and container
 conditions. Use `setKeyText` for offsets and `setKeyframesName` for animation
 names. These edits preserve rule IDs. Invalid edits leave the sheet unchanged.
-See [stylesheet tests](om_sheet_tests.vel).
+See [stylesheet tests](om_sheet_tests.silk).
 
 `loadResponse` accepts bytes, MIME and origin information supplied by a trusted
 loader. MIME, network and decoding failures leave the current rules intact.
@@ -67,7 +67,7 @@ shadow roots. A root created with `createRoot(document)` can also adopt
 constructed sheets from the same document. `styleSheets`,
 `adoptedStyleSheets` and `finalStyleSheets` return live collection handles.
 Pass the owning store back to each handle's `length` and `item`. See
-[document collection tests](om_document_tests.vel).
+[document collection tests](om_document_tests.silk).
 
 ## Typed values
 
@@ -91,14 +91,14 @@ Create a live `css.style_map.StylePropertyMap` with `forDeclaration` or
 `forInline`. Pass the value store when reading or writing entries. The
 inline version updates the owner's serialized style attribute after
 successful edits. Typed writes use `setTypedProperty` and return `TypeError`
-for invalid declarations. See [typed value tests](typed_value_tests.vel).
+for invalid declarations. See [typed value tests](typed_value_tests.silk).
 
 `css.typed_color.CSSColorValue` retains numeric components, units and
 `none`. Use `absolute` to inspect coordinates, `to` to obtain another
 color space and `serialize` to write CSS. The same conversion code handles
 Typed OM, CSS color functions and compiled colors, including analogous
 missing components across 15 color spaces. See
-[typed color tests](typed_color_tests.vel).
+[typed color tests](typed_color_tests.silk).
 
 ## Geometry and views
 
@@ -120,7 +120,7 @@ fragment, origin and viewport queries using one stable layout snapshot.
 `getBoxQuads` requires room for all fragments and leaves the output
 untouched on errors. Conversions check every document up to the common
 container. Cyclic parent paths return `InvalidHierarchy`. See
-[the host fixture](view_tests.vel) and [matrix examples](geometry_tests.vel).
+[the host fixture](view_tests.silk) and [matrix examples](geometry_tests.silk).
 
 ## Owned declarations and computed styles
 
@@ -140,7 +140,7 @@ attachment state, pseudo and optional layout facts. Check `layoutComplete`
 to tell when a resolved value requires additional host measurements.
 The typed map uses computed values, keeping percentages independent of
 layout. Use `element()` to get the associated element and `keys()` on the
-map for an owned snapshot of property names. Read [the computed examples](om_computed_tests.vel) for details.
+map for an owned snapshot of property names. Read [the computed examples](om_computed_tests.silk) for details.
 
 ## Adopted stylesheets
 
@@ -166,14 +166,14 @@ distinct input and parent pair plus room for hash collisions allows partial
 restyles. If `canRetain` becomes false, reset before the next style pass.
 Registration changes invalidate old scope IDs. The cache respects lexer
 limits and compares input bytes and priorities on a hash hit. See
-[the adoption tests](adopted_tests.vel) for storage setup, conditional
+[the adoption tests](adopted_tests.silk) for storage setup, conditional
 value substitution and serial and worker resolution.
 
 ## Binary storage
 
 `css.sheet_archive.encode` and `decode` add a version and property catalog
-fingerprint to the compact Vel rule tree. Persistent archives use the
-`VELCSS` envelope. Keep using `CompiledSheet.encoded` for direct access
+fingerprint to the compact Silk rule tree. Persistent archives use the
+`SILKSHT` envelope. Keep using `CompiledSheet.encoded` for direct access
 to the existing in-memory format. The decoders check lengths and nesting
 before making the tree available for adoption.
 
@@ -181,12 +181,12 @@ The SILKCSS version 9 header and keyframe section are available separately
 through `readHeader`, `writeHeader`, `readKeyframes` and `writeKeyframes`.
 Pass the enclosing section counts in `Bounds` to validate all references.
 `css.sheet_tokens`, `css.sheet_values` and `css.sheet_colors` implement
-the Silk token, written-value and color program sections. Whole SILKCSS
-archives with Silk selector programs require conversion before use with
+the original Silk token, written-value and color program sections. Whole SILKCSS
+archives with the original Silk selector programs require conversion before use with
 the native tree. The section readers borrow binary input and caller storage.
-Consult [the binary tests](sheet_binary_tests.vel) and
-[archive examples](sheet_archive_tests.vel) for lifetime and error handling.
+Consult [the binary tests](sheet_binary_tests.silk) and
+[archive examples](sheet_archive_tests.silk) for lifetime and error handling.
 
-[The adoption benchmark](adopted_bench.vel) checks a responsive layered sheet
+[The adoption benchmark](adopted_bench.silk) checks a responsive layered sheet
 over 4,096 elements. It measures indexed resolution and compiled replay,
 then compares retained scopes with rebuilding the same sibling scopes.

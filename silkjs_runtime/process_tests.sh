@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-cli=${1:-.vel-cache/out/silkjs-native}
+cli=${1:-.silk-cache/out/silkjs-native}
 actual=$("$cli" builtins/process.cjs)
 test "$actual" = 'File watch delivered a change through the event loop'
 echo "$actual"

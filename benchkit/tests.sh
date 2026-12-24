@@ -1,13 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-vel=${VEL:-vel}
+silk=${SILK:-silk}
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 for backend in direct llvm; do
     for level in 0 3; do
         exe=$temp/$backend-$level
-        "$vel" --backend="$backend" -O"$level" --cfg allocChecks -o "$exe" benchkit/main.vel
+        "$silk" --backend="$backend" -O"$level" --cfg allocChecks -o "$exe" benchkit/main.silk
         "$exe" 2 /bin/echo success --next /bin/sh -c 'echo success; echo compute_ns 131 >&2' >"$temp/report"
         python3 - "$temp/report" <<'PY'
 import json,sys

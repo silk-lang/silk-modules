@@ -5,11 +5,11 @@ set -eu
 src=$(cd "${1:-../modules}" && pwd)
 tests=$src/silkjs/modules/runtime/tests
 cd "$(dirname "$0")/../silkjs_runtime"
-vel=${VEL:-vel}
-for target in silkjs-native silkjs-vel-http; do
-  "$vel" build --target "$target" --backend="${2:-direct}" "${3:--O3}" --cfg allocChecks
-  log=.vel-cache/out/$target.http.log
-  ".vel-cache/out/$target" "$tests/http-parser-cases.cjs" >"$log"
+silk=${SILK:-silk}
+for target in silkjs-native silkjs-silk-http; do
+  "$silk" build --target "$target" --backend="${2:-direct}" "${3:--O3}" --cfg allocChecks
+  log=.silk-cache/out/$target.http.log
+  ".silk-cache/out/$target" "$tests/http-parser-cases.cjs" >"$log"
   node - "$log" <<'JS'
 const assert = require('node:assert/strict');
 const results = require('node:fs').readFileSync(process.argv[2], 'utf8').trim().split('\n').map(JSON.parse);
@@ -24,4 +24,4 @@ assert.deepEqual(results.find(r => r.name === 'get').events, [
 ]);
 JS
 done
-node "$tests/http-parser-differential.mjs" .vel-cache/out/silkjs-vel-http .vel-cache/out/silkjs-native
+node "$tests/http-parser-differential.mjs" .silk-cache/out/silkjs-silk-http .silk-cache/out/silkjs-native

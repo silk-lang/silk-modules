@@ -21,7 +21,7 @@
 
 'use strict';
 
-// Adapted from Node.js v24.22.1 lib/internal/buffer.js for Silk QuickJS: the
+// Adapted from Node.js v24.22.1 lib/internal/buffer.js for the original Silk QuickJS: the
 // internalBinding('buffer') operations come from internal/buffer_binding.
 
 const {

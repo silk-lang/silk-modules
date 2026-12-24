@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Generates the reader scenarios of scenarios.py as a Silk oracle and as cases.vel.
+"""Generates the reader scenarios of scenarios.py as an original Silk oracle and as cases.silk.
 
-1. Copy the Silk screen_reader module somewhere outside the repository, point
+1. Copy the original Silk screen_reader module somewhere outside the repository, point
    its silk.toml dependencies at the original accesskit packages, and add to
    its src/tests.silk a test that runs `oracle.runAll`.
-2. python3 gen.py silk > <copy>/src/oracle.silk
+2. python3 gen.py original > <copy>/src/oracle.silk
 3. silk test --ignore-warnings > out.txt 2>&1 (lines starting with @@ are the
-   Silk reader's answers: scenario|step|speech # requests #mode)
-4. python3 gen.py vel out.txt > ../cases.vel
+   the original Silk reader's answers: scenario|step|speech # requests #mode)
+4. python3 gen.py silk out.txt > ../cases.silk
 """
 import sys, copy
 from scenarios import SCENARIOS
@@ -24,16 +24,16 @@ def bounds(spec):
     top = row * 20.0
     return (float(x), top, float(x) + float(w), top + 16.0)
 
-def silk_str(s):
+def original_str(s):
     return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
-vel_str = silk_str
+silk_str = original_str
 
-def silk_node(nid, spec):
+def original_node(nid, spec):
     o = []
     o.append(f'  let mut n{nid} = Node.make(Role.{spec["role"]})')
     for k, m in (('label', 'setLabel'), ('value', 'setValue'), ('description', 'setDescription'), ('placeholder', 'setPlaceholder')):
-        if k in spec: o.append(f'  run n{nid}.{m}({silk_str(spec[k])})')
+        if k in spec: o.append(f'  run n{nid}.{m}({original_str(spec[k])})')
     for k, m in (('level', 'setLevel'), ('pos', 'setPositionInSet'), ('size', 'setSizeOfSet'), ('rows', 'setRowCount'), ('cols', 'setColumnCount')):
         if k in spec: o.append(f'  run n{nid}.{m}({spec[k]})')
     if 'toggled' in spec: o.append(f'  run n{nid}.setToggled(Toggled.{spec["toggled"]})')
@@ -62,11 +62,11 @@ def silk_node(nid, spec):
     o.append(f'  run update.push(NodeId.of({nid}), move n{nid})')
     return o
 
-def vel_node(nid, spec):
+def silk_node(nid, spec):
     o = []
     o.append(f'  var n{nid} = Node.make(a, Role.{spec["role"]})')
     for k, m in (('label', 'setLabel'), ('value', 'setValue'), ('description', 'setDescription'), ('placeholder', 'setPlaceholder')):
-        if k in spec: o.append(f'  try n{nid}.{m}({vel_str(spec[k])})')
+        if k in spec: o.append(f'  try n{nid}.{m}({silk_str(spec[k])})')
     for k, m in (('level', 'setLevel'), ('pos', 'setPositionInSet'), ('size', 'setSizeOfSet'), ('rows', 'setRowCount'), ('cols', 'setColumnCount')):
         if k in spec: o.append(f'  try n{nid}.{m}({spec[k]})')
     if 'toggled' in spec: o.append(f'  try n{nid}.setToggled(Toggled.{spec["toggled"]})')
@@ -140,7 +140,7 @@ def expand(scenario):
             out.append(step)
     return out
 
-def gen_silk():
+def gen_original():
     o = []
     o.append('''//! Generated oracle scenarios: prints what the reader says.
 import accesskit.lib { ActionRequest, Node, NodeId, Role, Action, TreeInfo, TreeUpdate, Toggled, Live, Rect, Invalid }
@@ -222,20 +222,20 @@ effect fn emit(case: string, step: usize, text: string) -> ()
                 o.append(f'  let mut update = TreeUpdate.make(NodeId.of({focus}))')
                 if full: o.append(f'  update.tree = Option.Some {{ value: TreeInfo.make(NodeId.of(1)) }}')
                 for nid, spec in nodes:
-                    o += silk_node(nid, spec)
+                    o += original_node(nid, spec)
                 o.append(f'  run r.update(move update)')
             elif kind == 'key':
                 code = st[1]; mods = mods_value(st[2] if len(st) > 2 else ''); text = st[3] if len(st) > 3 else ''
-                o.append(f'  let taken = run r.key({silk_str(text)}, {silk_str(code)}, {mods}, true)')
-                o.append(f'  drop run r.key({silk_str(text)}, {silk_str(code)}, {mods}, false)')
+                o.append(f'  let taken = run r.key({original_str(text)}, {original_str(code)}, {mods}, true)')
+                o.append(f'  drop run r.key({original_str(text)}, {original_str(code)}, {mods}, false)')
                 o.append(f'  run out.append(if taken {{ "T " }} else {{ "F " }})')
             elif kind == 'down':
                 code = st[1]; mods = mods_value(st[2] if len(st) > 2 else '')
-                o.append(f'  let taken = run r.key("", {silk_str(code)}, {mods}, true)')
+                o.append(f'  let taken = run r.key("", {original_str(code)}, {mods}, true)')
                 o.append(f'  run out.append(if taken {{ "T " }} else {{ "F " }})')
             elif kind == 'up':
                 code = st[1]; mods = mods_value(st[2] if len(st) > 2 else '')
-                o.append(f'  let taken = run r.key("", {silk_str(code)}, {mods}, false)')
+                o.append(f'  let taken = run r.key("", {original_str(code)}, {mods}, false)')
                 o.append(f'  run out.append(if taken {{ "T " }} else {{ "F " }})')
             elif kind == 'perform':
                 o.append(f'  run r.perform({st[1]})')
@@ -260,14 +260,14 @@ effect fn emit(case: string, step: usize, text: string) -> ()
     o.append('}\n')
     return '\n'.join(o)
 
-def vel_escape(s):
-    return vel_str(s)
+def silk_escape(s):
+    return silk_str(s)
 
-def gen_vel(expected):
+def gen_silk(expected):
     o = []
-    o.append('''// Scenarios checked against the Silk reader: each step's speech, action
+    o.append('''// Scenarios checked against the original Silk reader: each step's speech, action
 // requests and mode, exactly as the original says them. Generated from the
-// scenario list used to run the Silk oracle (see README).
+// scenario list used to run the original Silk oracle (see README).
 import accesskit { Node, ActionRequest, Action, TreeUpdate, Role, Toggled, Live, Invalid, Rect }
 import lib { Flavor, Reader, Utterance, Kind, Command }
 import std.collections.vec { Vec }
@@ -338,19 +338,19 @@ fn verify(name: str, step: usize, got: &ByteBuf, expected: str) -> bool {
                 o.append(f'  var update = TreeUpdate.make(a, {focus})')
                 if full: o.append(f'  update.tree = .Some({{ .root = 1 }})')
                 for nid, spec in nodes:
-                    o += vel_node(nid, spec)
+                    o += silk_node(nid, spec)
                 o.append(f'  _ = try r.update(update)')
             elif kind in ('key', 'down', 'up'):
                 code = st[1]; mods = mods_value(st[2] if len(st) > 2 else ''); text = st[3] if (kind == 'key' and len(st) > 3) else ''
                 if kind == 'key':
-                    o.append(f'  var taken = try r.key({vel_str(text)}, {vel_str(code)}, {mods}, true)')
-                    o.append(f'  _ = try r.key({vel_str(text)}, {vel_str(code)}, {mods}, false)')
+                    o.append(f'  var taken = try r.key({silk_str(text)}, {silk_str(code)}, {mods}, true)')
+                    o.append(f'  _ = try r.key({silk_str(text)}, {silk_str(code)}, {mods}, false)')
                 else:
-                    o.append(f'  var taken = try r.key("", {vel_str(code)}, {mods}, {"true" if kind == "down" else "false"})')
+                    o.append(f'  var taken = try r.key("", {silk_str(code)}, {mods}, {"true" if kind == "down" else "false"})')
                 o.append(f'  try out.pushStr(taken ? "T " : "F ")')
             elif kind == 'perform':
                 cmd = st[1].replace('Command.', '.')
-                # Silk struct variants to Vel tuple variants
+                # Original Silk struct variants to Silk tuple variants
                 cmd = cmd.replace('Jump { kind: Kind.', 'Jump(Kind.').replace(', forward: ', ', ').replace(' }', ')')
                 cmd = cmd.replace('ElementsList { kind: Kind.', 'ElementsList(Kind.')
                 cmd = cmd.replace('TableMove { rows: ', 'TableMove(').replace(', columns: ', ', ')
@@ -361,11 +361,11 @@ fn verify(name: str, step: usize, got: &ByteBuf, expected: str) -> bool {
                 o.append(f'  try r.setFlavor(Flavor.{st[1]})')
             o.append(f'  try record(a, &mut r, &mut out)')
             exp = expected[(name, si)]
-            o.append(f'  if (!verify("{name}", {si}, &out, {vel_str(exp)})) failed++')
+            o.append(f'  if (!verify("{name}", {si}, &out, {silk_str(exp)})) failed++')
             o.append(f'  }}')
         o.append(f'  return .Ok(failed)')
         o.append('}\n')
-    o.append('/// The number of scenario steps where the reader differs from Silk.')
+    o.append('/// The number of scenario steps where the reader differs from the original Silk.')
     o.append('pub fn checkScenarios(a: AllocRef) -> Result<usize, AllocError> {')
     o.append('  var failed: usize = 0')
     for n in names:
@@ -375,8 +375,8 @@ fn verify(name: str, step: usize, got: &ByteBuf, expected: str) -> bool {
     return '\n'.join(o) + '\n'
 
 if __name__ == '__main__':
-    if sys.argv[1] == 'silk':
-        print(gen_silk())
+    if sys.argv[1] == 'original':
+        print(gen_original())
     else:
         expected = {}
         for line in open(sys.argv[2], encoding='utf-8'):
@@ -384,4 +384,4 @@ if __name__ == '__main__':
             body = line[2:].rstrip('\n')
             case, step, text = body.split('|', 2)
             expected[(case, int(step))] = text
-        sys.stdout.write(gen_vel(expected))
+        sys.stdout.write(gen_silk(expected))

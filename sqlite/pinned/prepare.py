@@ -1,4 +1,4 @@
-"""Provision the exact db-sqlite archive and compiler options used by Silk."""
+"""Provision the exact db-sqlite archive and compiler options used by the original Silk."""
 import argparse
 from hashlib import sha256
 import os
@@ -42,23 +42,23 @@ def provision(work):
     extract(work)
     cc = os.environ.get('CC', 'cc')
     objects = native_objects(work, [cc, '-fPIC'])
-    name = 'libvel_sqlite.a'
+    name = 'libsilk_sqlite.a'
     sp.run([os.environ.get('AR','ar'), 'rcs', work / name, *objects], check=True)
     (work/name).replace(OUT/name)
     print(OUT/name)
 
 
 def check():
-    vel = os.environ.get('VEL', 'vel')
+    silk = os.environ.get('SILK', 'silk')
     for backend in ('direct','llvm'):
         flag = '--backend='+backend
-        sp.run([vel,'run',flag,'-O3'], cwd=HERE, check=True)
-        for name, source in (('sqlite', ROOT / 'sqlite/tests.vel'),
-                             ('sqlite_store', ROOT / 'sqlite_store/tests.vel'),
-                             ('platform', HERE / 'platform.vel')):
+        sp.run([silk,'run',flag,'-O3'], cwd=HERE, check=True)
+        for name, source in (('sqlite', ROOT / 'sqlite/tests.silk'),
+                             ('sqlite_store', ROOT / 'sqlite_store/tests.silk'),
+                             ('platform', HERE / 'platform.silk')):
             exe = OUT / (name + '-pinned-' + backend)
-            sp.run([vel, '--root', ROOT, flag, '-O3', '-o', exe, source,
-                    OUT / 'libvel_sqlite.a', '-lm', '-lpthread', '-ldl'], cwd=ROOT, check=True)
+            sp.run([silk, '--root', ROOT, flag, '-O3', '-o', exe, source,
+                    OUT / 'libsilk_sqlite.a', '-lm', '-lpthread', '-ldl'], cwd=ROOT, check=True)
             sp.run([exe], cwd=ROOT, check=True)
 
 
@@ -72,14 +72,14 @@ CROSS = {
 }
 
 
-def vel_objects(work, target):
+def silk_objects(work, target):
     # Keep object units local to this invocation. Stale COFF units from a
     # different configuration would otherwise define duplicate symbols.
     obj = work / 'platform.o'
-    cmd = [os.environ.get('VEL', 'vel'), '--root', ROOT, '--target', target,
-           '--backend=llvm', '--no-cache', '-O2', '-c', '-o', obj, HERE / 'platform.vel']
-    if os.environ.get('VEL_STDLIB'):
-        cmd.extend(['--stdlib', os.environ['VEL_STDLIB']])
+    cmd = [os.environ.get('SILK', 'silk'), '--root', ROOT, '--target', target,
+           '--backend=llvm', '--no-cache', '-O2', '-c', '-o', obj, HERE / 'platform.silk']
+    if os.environ.get('SILK_STDLIB'):
+        cmd.extend(['--stdlib', os.environ['SILK_STDLIB']])
     sp.run(cmd, check=True, cwd=ROOT)
     units = sorted((work / 'platform.o.units').glob('*.o'))
     return units or [obj]
@@ -111,7 +111,7 @@ def windows(work, check_only):
     archive = WIN_DIR / 'silksqlite.lib'
     if check_only:
         exe = WIN_DIR / 'sqlite-tests.exe'
-        sp.run([*compiler, *vel_objects(work, WIN_TARGET), archive,
+        sp.run([*compiler, *silk_objects(work, WIN_TARGET), archive,
                 *(WIN_DIR / name for name in WIN_LIBS), '-o', exe], check=True)
         sp.run([exe], check=True)
         print('SQLite wrapper, shim and optional API tests passed on Windows')
@@ -135,9 +135,9 @@ def windows(work, check_only):
 
 
 def cross_link(work, name):
-    vel_target, zig_target = CROSS[name]
+    silk_target, zig_target = CROSS[name]
     compiler = [os.environ.get('ZIG', 'zig'), 'cc', '-target', zig_target, '-g0']
-    objects = vel_objects(work, vel_target)
+    objects = silk_objects(work, silk_target)
     extract(work)
     objects.extend(native_objects(work, compiler, cross=True))
     if name == 'windows':

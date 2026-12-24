@@ -1,4 +1,4 @@
-// Freestanding Vel host shared by the SVG and shaping guests. The exports
+// Freestanding Silk host shared by the SVG and shaping guests. The exports
 // are synchronous, never retain a heap pointer and never own JS buffers.
 export async function instantiate(source) {
   source = await source

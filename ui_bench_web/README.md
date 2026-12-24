@@ -1,8 +1,8 @@
 # ui-bench-web
 
-The Vel port of the keyed Silk UI entry for [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark) uses Loom's runtime, Wasm page and original DOM host. Both modes use real HTML controls and table elements. The default browser host runs the program in a worker. With prerendering enabled the host adopts the generated HTML on the main thread.
+The Silk port of the keyed Silk UI entry for [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark) uses Loom's runtime, Wasm page and original DOM host. Both modes use real HTML controls and table elements. The default browser host runs the program in a worker. With prerendering enabled the host adopts the generated HTML on the main thread.
 
-Run from the vel-modules root with `vel` on PATH or set `VEL` to the compiler executable. The page build needs Node. The browser test needs Playwright and Chromium, with `CHROMIUM` pointing to the executable if it is outside `/usr/bin`.
+Run from the silk-modules root with `silk` on PATH or set `SILK` to the compiler executable. The page build needs Node. The browser test needs Playwright and Chromium, with `CHROMIUM` pointing to the executable if it is outside `/usr/bin`.
 
 ```sh
 sh ui_bench_web/build.sh
@@ -27,10 +27,10 @@ The runtime encodes each row as three word indices and an update count alongside
 With no arguments the native driver creates 1,000 rows and performs 200 selections through the same runtime and batch encoder. The `shell` argument prints the first view for prerendering.
 
 ```sh
-vel --root . --backend=direct -O3 -o /tmp/ui-bench-web-direct ui_bench_web/main.vel
-vel --root . --backend=llvm -O3 -o /tmp/ui-bench-web-llvm ui_bench_web/main.vel
+silk --root . --backend=direct -O3 -o /tmp/ui-bench-web-direct ui_bench_web/main.silk
+silk --root . --backend=llvm -O3 -o /tmp/ui-bench-web-llvm ui_bench_web/main.silk
 /tmp/ui-bench-web-direct shell
 python3 ui_bench_web/compare.py /tmp/ui-bench-web-direct /tmp/ui-bench-web-llvm
 ```
 
-Pass a native Silk release build of `silk-ui/modules/bench/web` to the comparison script as another executable. The script compares the shell's tag structure, public classes, IDs and text. It runs five warmups then 35 measured trials in shuffled order and prints elapsed median and quartiles. This times end-to-end startup and the native profile, including the Vel implementation's specialized row updates. Browser paint and the benchmark project's complete WebDriver suite require separate measurements.
+Pass a native original Silk release build of `silk-ui/modules/bench/web` to the comparison script as another executable. The script compares the shell's tag structure, public classes, IDs and text. It runs five warmups then 35 measured trials in shuffled order and prints elapsed median and quartiles. This times end-to-end startup and the native profile, including the Silk implementation's specialized row updates. Browser paint and the benchmark project's complete WebDriver suite require separate measurements.
