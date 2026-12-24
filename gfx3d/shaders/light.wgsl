@@ -248,7 +248,7 @@ fn fogAmount(world: vec3f, most: f32) -> f32 {
   let density = frame.fogColor.w;
   if (density <= 0.0) { return 0.0; }
   let ray = world - frame.eye.xyz;
-  let dist = min(length(ray), most);
+  let dist = max(min(length(ray), most) - frame.wind.w, 0.0);
   let rise = ray.y / max(length(ray), 1e-4);
   let k = frame.fog.x;
   var depth = density * dist;
@@ -265,6 +265,7 @@ fn fogLight(dir: vec3f) -> vec3f {
   let glow = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * mu, 1.5) * 0.25;
   let flat_ = normalize(vec3f(dir.x, max(dir.y, 0.0) * 0.5 + 0.08, dir.z));
   let air = textureSampleLevel(glossyCube, smooth_, flat_, 4.0).rgb * 0.8 + textureSampleLevel(diffuseCube, smooth_, vec3f(0, 1, 0), 0.0).rgb * 0.2;
+  if (frame.skyKey.w > 0.5 && frame.skyKey.w < 2.5) { return frame.fogColor.rgb * frame.skyHorizon.rgb * frame.skyGround.w + select(frame.fogColor.rgb * frame.sunColor.rgb * glow, vec3f(0.0), frame.fog.y > 0.0 || frame.skyKey.w > 1.5); }
   return frame.fogColor.rgb * (air + select(frame.sunColor.rgb * glow, vec3f(0.0), frame.fog.y > 0.0));
 }
 
@@ -361,11 +362,16 @@ fn litColor(in: Point, front: bool, solid: bool) -> vec4f {
   if (s.transmit > 0.0) {
     // Looks through the surface at what is behind it, bent and blurred.
     let bent = refract(-v, s.normal, 1.0 / m.ior);
-    let exit = s.world + bent * max(m.thick, 0.001);
+    // Solid things bend light once more on the way out, by about as much.
+    let out = normalize(mix(bent, bent * 2.0 + v, saturate1(m.thick * 2.0)));
+    let exit = s.world + bent * m.thick + out * m.thick * 2.0;
     let c = frame.viewProj * vec4f(exit, 1.0);
-    let uv = clamp(c.xy / c.w * vec2f(0.5, -0.5) + 0.5, vec2f(0.001), vec2f(0.999));
+    let uv = c.xy / c.w * vec2f(0.5, -0.5) + 0.5;
+    let off = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
     let lod = log2(frame.size.x) * saturate1(s.rough * (m.ior * 2.0 - 2.0)) * 0.75;
-    var behind = textureSampleLevel(behindMap, smooth_, uv, lod).rgb;
+    var behind = textureSampleLevel(behindMap, smooth_, clamp(uv, vec2f(0.002), vec2f(0.998)), lod).rgb;
+    let beyond = textureSampleLevel(glossyCube, smooth_, out, s.rough * 6.0).rgb;
+    behind = mix(behind, beyond, select(smoothstep(0.42, 0.52, off), 1.0, c.w <= 0.0));
     if (m.absorb.w > 0.0) { behind *= pow(max(m.absorb.rgb, vec3f(1e-4)), vec3f(m.thick / m.absorb.w)); }
     light += behind * s.color * s.transmit * (1.0 - s.metal) * (1.0 - mirrored);
   }

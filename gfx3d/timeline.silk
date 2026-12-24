@@ -1,0 +1,399 @@
+// Animation over time for films, motion graphics and cutscenes. seek() puts
+// the scene at any moment, forwards or backwards, always with the same result.
+//
+//   var film = Timeline.new(a)
+//   film.move(logo).start(0.0, -2.0, 0.0).to(0.0, 1.0, 0.0).at(0.2).lasts(1.2).ease(.OutBack)
+//   film.turn(logo).to(0.0, TAU, 0.0).at(1.0).lasts(3.0)
+//   film.camera().through(points, false).lookAt({ 0.0, 1.0, 0.0 }).lasts(6.0)
+import gfx_math { Vec3, Quat }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.math.single as math
+import color { Color }
+import geometry { ok, PI, TAU }
+import material { Material }
+import scene { Scene, Node }
+import shape { curvePoint }
+
+pub enum Ease : u8 {
+  Linear,
+  // Slow at the start, at the end, or both.
+  In, Out, InOut,
+  // Stronger versions.
+  InExpo, OutExpo, InOutExpo,
+  // Gentle, like a sine wave.
+  InOutSine,
+  // Overshoots and settles.
+  OutBack, InBack, OutElastic, OutBounce, Spring,
+  // Jumps at the end.
+  Hold,
+}
+
+fn bounce(x: f32) -> f32 {
+  var t = x
+  if (t < 0.363636f) return 7.5625f * t * t
+  if (t < 0.727273f) {
+    t -= 0.545455f
+    return 7.5625f * t * t + 0.75f
+  }
+  if (t < 0.909091f) {
+    t -= 0.818182f
+    return 7.5625f * t * t + 0.9375f
+  }
+  t -= 0.954545f
+  return 7.5625f * t * t + 0.984375f
+}
+
+pub fn ease(kind: Ease, x: f32) -> f32 {
+  var t = math.min(math.max(x, 0.0f), 1.0f)
+  if (t <= 0.0) return 0.0
+  if (t >= 1.0) return 1.0
+  var back = 1.0f - t
+  return match kind {
+    .Linear => t,
+    .In => t * t * t,
+    .Out => 1.0f - back * back * back,
+    .InOut => t < 0.5f ? 4.0f * t * t * t : 1.0f - 4.0f * back * back * back,
+    .InExpo => math.exp2(10.0f * t - 10.0f),
+    .OutExpo => 1.0f - math.exp2(-10.0f * t),
+    .InOutExpo => t < 0.5f ? math.exp2(20.0f * t - 10.0f) * 0.5f : 1.0f - math.exp2(10.0f - 20.0f * t) * 0.5f,
+    .InOutSine => 0.5f - 0.5f * math.cos(PI * t),
+    .OutBack => 1.0f + 2.70158f * (t - 1.0f) * (t - 1.0f) * (t - 1.0f) + 1.70158f * (t - 1.0f) * (t - 1.0f),
+    .InBack => 2.70158f * t * t * t - 1.70158f * t * t,
+    .OutElastic => math.exp2(-10.0f * t) * math.sin((t * 10.0f - 0.75f) * TAU / 3.0f) + 1.0f,
+    .OutBounce => bounce(t),
+    .Spring => 1.0f - math.exp(-6.5f * t) * math.cos(12.0f * t),
+    .Hold => 0.0,
+  }
+}
+
+enum What : u8 { Move, Turn, Scale, Tint, Light, Surface, Show, Eye, Look, Fov, Focus, Exposure, Hour, Call }
+
+struct Clip {
+  what: What,
+  node: Node,
+  begin: f32,
+  length: f32,
+  curve: Ease,
+  low: Vec3,
+  high: Vec3,
+  // Whether `low` was given. Otherwise the clip goes on from the one before.
+  given: bool,
+  repeats: f32,
+  back: bool,
+  // First clip on its target: also holds before it begins.
+  leads: bool,
+  before: Material,
+  after: Material,
+  path: usize,
+  points: usize,
+  closed: bool,
+  // What the camera looks at while it moves: a node, or a point.
+  follow: Node,
+  aims: bool,
+  aim: Vec3,
+  call: Option<*fn(&mut Scene, f32) -> void>,
+}
+
+struct Rest { node: Node, rotation: Quat }
+
+pub owned struct Timeline {
+  clips: Vec<Clip>,
+  points: Vec<Vec3>,
+  rests: Vec<Rest>,
+  ready: bool,
+  failed: bool,
+}
+
+// A chain of settings on one movement.
+pub struct Act<'a> { film: &'a mut Timeline, index: usize }
+
+fn sameTarget(a: &Clip, b: &Clip) -> bool { return a.what == b.what && a.node.same(b.node) && a.what != .Call }
+
+// What a clip would change, as it is now.
+fn current(s: &Scene, c: &Clip) -> Vec3 {
+  return match c.what {
+    .Move => s.local(c.node).translation,
+    .Scale => s.local(c.node).scale,
+    .Tint => Vec3.one(),
+    .Light => Vec3.splat(s.lightStrength(c.node)),
+    .Eye => s.camera.position,
+    .Look => s.camera.position.add(s.camera.forward()),
+    .Fov => Vec3.splat(s.camera.fov),
+    .Focus => Vec3.splat(s.camera.focus),
+    .Exposure => Vec3.splat(s.effects.exposure),
+    _ => Vec3.zero(),
+  }
+}
+
+impl Timeline {
+  pub fn new(a: AllocRef) -> Self { return { Vec<Clip>.new(a), Vec<Vec3>.new(a), Vec<Rest>.new(a), false, false } }
+
+  fn add<'a>(self: &'a mut Self, what: What, node: Node) -> Act<'a> {
+    self.ready = false
+    var c: Clip = { .what = what, .node = node, .length = 1.0, .curve = .InOut, .repeats = 1.0, .call = .None }
+    var index = self.clips.len()
+    if (!ok(self.clips.push(c))) self.failed = true
+    return { self, index }
+  }
+  pub fn move<'a>(self: &'a mut Self, node: Node) -> Act<'a> { return self.add(.Move, node) }
+  // Angles in radians, on top of the rotation that the node has.
+  pub fn turn<'a>(self: &'a mut Self, node: Node) -> Act<'a> { return self.add(.Turn, node) }
+  pub fn scale<'a>(self: &'a mut Self, node: Node) -> Act<'a> { return self.add(.Scale, node) }
+  pub fn tint<'a>(self: &'a mut Self, node: Node) -> Act<'a> { return self.add(.Tint, node) }
+  // Changes one material into another.
+  pub fn material<'a>(self: &'a mut Self, node: Node, from: Material, to: Material) -> Act<'a> {
+    var act = self.add(.Surface, node)
+    if let .Some(c) = act.clip() {
+      c.before = from
+      c.after = to
+    }
+    return act
+  }
+  // The intensity of a light.
+  pub fn light<'a>(self: &'a mut Self, node: Node) -> Act<'a> { return self.add(.Light, node) }
+  // Makes a node appear at a moment.
+  pub fn show<'a>(self: &'a mut Self, node: Node) -> Act<'a> { return self.add(.Show, node) }
+  // Where the camera is. Add lookAt() or follow() to aim it.
+  pub fn camera<'a>(self: &'a mut Self) -> Act<'a> { return self.add(.Eye, Node.none()) }
+  // What the camera looks at.
+  pub fn target<'a>(self: &'a mut Self) -> Act<'a> { return self.add(.Look, Node.none()) }
+  pub fn fov<'a>(self: &'a mut Self) -> Act<'a> { return self.add(.Fov, Node.none()) }
+  // The distance in focus.
+  pub fn focus<'a>(self: &'a mut Self) -> Act<'a> { return self.add(.Focus, Node.none()) }
+  pub fn exposure<'a>(self: &'a mut Self) -> Act<'a> { return self.add(.Exposure, Node.none()) }
+  // The hour of the day for a physical sky.
+  pub fn hour<'a>(self: &'a mut Self) -> Act<'a> { return self.add(.Hour, Node.none()) }
+  // Calls a function with the progress from 0 to 1, for everything else.
+  pub fn call<'a>(self: &'a mut Self, f: *fn(&mut Scene, f32) -> void) -> Act<'a> {
+    var act = self.add(.Call, Node.none())
+    if let .Some(c) = act.clip() { c.call = .Some(f) }
+    return act
+  }
+
+  // When the last movement ends, in seconds.
+  pub fn duration(self: &Self) -> f32 {
+    var end = 0.0f
+    for (var i: usize = 0; i < self.clips.len(); i++) {
+      var c = self.clips.at(i)
+      end = math.max(end, c.begin + c.length * math.min(c.repeats, 1.0e6f))
+    }
+    return end
+  }
+
+  // Sorts the clips and links each to the one before it.
+  fn prepare(self: &mut Self, s: &Scene) {
+    self.ready = true
+    var list = self.clips.asMutSlice()
+    for (var i: usize = 1; i < list.len; i++) {
+      var c = list[i]
+      var k = i
+      while (k > 0 && list[k - 1].begin > c.begin) {
+        list[k] = list[k - 1]
+        k--
+      }
+      list[k] = c
+    }
+    for (var i: usize = 0; i < list.len; i++) {
+      var last = i
+      for (var k: usize = 0; k < i; k++) if (sameTarget(&list[k], &list[i])) last = k
+      list[i].leads = last == i
+      if (!list[i].given) {
+        list[i].low = last == i ? current(s, &list[i]) : list[last].back ? list[last].low : list[last].high
+      }
+      if (list[i].what == .Turn) {
+        var known = false
+        for (var k: usize = 0; k < self.rests.len(); k++) if (self.rests.at(k).node.same(list[i].node)) known = true
+        if (!known && !ok(self.rests.push({ list[i].node, s.local(list[i].node).rotation }))) self.failed = true
+      }
+    }
+  }
+
+  fn valueAt(self: &Self, c: &Clip, k: f32) -> Vec3 {
+    if (c.points == 0) return Vec3.lerp(c.low, c.high, k)
+    return curvePoint(self.points.asSlice()[c.path..c.path + c.points], c.closed, k)
+  }
+
+  // Puts everything where it is at a time in seconds.
+  pub fn seek(self: &mut Self, s: &mut Scene, time: f32) {
+    if (self.failed) {
+      s.report("out of memory")
+      return
+    }
+    if (!self.ready) self.prepare(s)
+    s.time = @cast<f64>(time)
+    var aim: Option<Vec3> = .None
+    for (var i: usize = 0; i < self.clips.len(); i++) {
+      var c = *self.clips.at(i)
+      if (time < c.begin && !c.leads) continue
+      var turns = c.length <= 0.0 ? (time >= c.begin ? 1.0f : 0.0f) : math.max((time - c.begin) / c.length, 0.0f)
+      var part = 1.0f
+      if (turns < c.repeats) part = turns - math.floor(turns)
+      // There and back within one length.
+      if (c.back) part = part < 0.5f ? part * 2.0f : 2.0f - part * 2.0f
+      var k = ease(c.curve, part)
+      var v = self.valueAt(&c, k)
+      match c.what {
+        .Move => { _ = s.edit(c.node).position(v) },
+        .Turn => {
+          var rest = Quat.identity()
+          for (var r: usize = 0; r < self.rests.len(); r++) if (self.rests.at(r).node.same(c.node)) rest = self.rests.at(r).rotation
+          _ = s.edit(c.node).rotation(rest.mul(Quat.fromEuler(v.x, v.y, v.z)))
+        },
+        .Scale => { _ = s.edit(c.node).stretch(v.x, v.y, v.z) },
+        .Tint => { _ = s.edit(c.node).tintOf(Color.linear(v.x, v.y, v.z)) },
+        .Light => { s.setLightStrength(c.node, v.x) },
+        .Surface => { _ = s.edit(c.node).material(Material.lerp(&c.before, &c.after, k)) },
+        .Show => { _ = s.edit(c.node).visible(time >= c.begin) },
+        .Eye => { s.camera.position = v },
+        .Look => { aim = .Some(v) },
+        .Fov => { s.camera.fov = v.x },
+        .Focus => { s.camera.focus = v.x },
+        .Exposure => { s.effects.exposure = v.x },
+        .Hour => { s.setHour(v.x) },
+        .Call => {
+          if (time >= c.begin) {
+            if let .Some(f) = c.call { f(s, k) }
+          }
+        },
+      }
+      if (c.what == .Eye || c.what == .Look) {
+        if (c.follow.exists()) aim = .Some(s.world(c.follow).translation)
+        else if (c.aims) aim = .Some(c.aim)
+      }
+    }
+    if let .Some(p) = aim { s.camera = s.camera.lookAt(p) }
+  }
+}
+
+impl<'a> Act<'a> {
+  fn clip(self: &mut Self) -> Option<&mut Clip> { return self.film.clips.getMut(self.index) }
+  // Where it begins. Without it, the movement goes on from where things are.
+  pub fn start(self: Self, x: f32, y: f32, z: f32) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.low = { x, y, z }
+      c.given = true
+    }
+    return act
+  }
+  pub fn to(self: Self, x: f32, y: f32, z: f32) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.high = { x, y, z }
+    }
+    return act
+  }
+  pub fn startAt(self: Self, p: Vec3) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.low = p
+      c.given = true
+    }
+    return act
+  }
+  pub fn toPoint(self: Self, p: Vec3) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.high = p
+    }
+    return act
+  }
+  // For things with one number: scale, light, fov, focus, exposure, hour.
+  pub fn values(self: Self, from: f32, to: f32) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.low = Vec3.splat(from)
+      c.high = Vec3.splat(to)
+      c.given = true
+    }
+    return act
+  }
+  pub fn colors(self: Self, from: str, to: str) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.low = Color.of(from).toVec3()
+      c.high = Color.of(to).toVec3()
+      c.given = true
+    }
+    return act
+  }
+  // When it begins, in seconds.
+  pub fn at(self: Self, seconds: f32) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.begin = seconds
+    }
+    return act
+  }
+  pub fn lasts(self: Self, seconds: f32) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.length = seconds
+    }
+    return act
+  }
+  pub fn ease(self: Self, curve: Ease) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.curve = curve
+    }
+    return act
+  }
+  // Plays it more than once.
+  pub fn times(self: Self, count: f32) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.repeats = count
+    }
+    return act
+  }
+  pub fn forever(self: Self) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.repeats = 1.0e9
+    }
+    return act
+  }
+  // Goes there and comes back within its length.
+  pub fn andBack(self: Self) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.back = true
+    }
+    return act
+  }
+  // Aims the camera at a point while this lasts.
+  pub fn lookAt(self: Self, p: Vec3) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.aims = true
+      c.aim = p
+    }
+    return act
+  }
+  // Keeps the camera on a node.
+  pub fn follow(self: Self, node: Node) -> Self {
+    var act = self
+    if let .Some(c) = act.clip() {
+      c.follow = node
+    }
+    return act
+  }
+  // Moves along a smooth curve through these points.
+  pub fn through(self: Self, points: &[Vec3], closed: bool) -> Self {
+    var act = self
+    var first = act.film.points.len()
+    if (!ok(act.film.points.pushSlice(points))) {
+      act.film.failed = true
+      return act
+    }
+    if let .Some(c) = act.clip() {
+      c.path = first
+      c.points = points.len
+      c.closed = closed
+      if (points.len > 0) c.high = closed ? points[0] : points[points.len - 1]
+    }
+    return act
+  }
+}

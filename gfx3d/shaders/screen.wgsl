@@ -139,7 +139,8 @@ fn viewAt(uv: vec2f, d: f32) -> vec3f {
   let v = select(normalize(p), vec3f(0, 0, -1), frame.clusters.w > 0.5);
   var n = normalize((frame.view * vec4f(nr.xyz, 0.0)).xyz);
   // Rough surfaces scatter their mirror rays. Time averages them.
-  let u = vec2f(noiseAt(in.position.xy, frame.jitter.z), noiseAt(in.position.yx + 41.0, frame.jitter.z));
+  let turn = frame.jitter.z % 1024.0;
+  let u = fract(vec2f(noiseAt(in.position.xy, 0.0), noiseAt(in.position.yx + 41.0, 0.0)) + turn * vec2f(0.75487766, 0.56984029));
   let a = nr.w * nr.w;
   let c = sqrt((1.0 - u.x * 0.8) / (1.0 + (a * a - 1.0) * u.x * 0.8));
   let s = sqrt(1.0 - c * c);
@@ -153,19 +154,19 @@ fn viewAt(uv: vec2f, d: f32) -> vec3f {
   let steps = knobs[0].x;
   let first = noiseAt(in.position.xy + 73.0, frame.jitter.z);
   var past = 0.0;
+  var before = true;
   for (var i = 0.0; i < steps; i += 1.0) {
-    let t = pow((i + 0.2 + first) / steps, 1.7);
+    let t = pow((i + 0.2 + first) / steps, 2.0);
     let q = mix(start0, to, t);
     let uv = q.xy / q.w * vec2f(0.5, -0.5) + 0.5;
     if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0)) || t > 1.0) { break; }
     let e = depthAt(uv);
-    let here = metres(q.z / q.w);
-    let there = metres(e);
-    let room = max((t - past) * reach * 1.2, here * 0.01);
-    if (e > 0.0 && here > there && here - there < room) {
+    let front = e <= 0.0 || metres(q.z / q.w) <= metres(e);
+    if (before && !front) {
+      // The ray went behind something. Find where, and check that it really touched it.
       var lo = past;
       var hi = t;
-      for (var k = 0; k < 6; k++) {
+      for (var k = 0; k < 7; k++) {
         let mid = (lo + hi) * 0.5;
         let m = mix(start0, to, mid);
         let w = m.xy / m.w * vec2f(0.5, -0.5) + 0.5;
@@ -173,13 +174,16 @@ fn viewAt(uv: vec2f, d: f32) -> vec3f {
       }
       let m = mix(start0, to, hi);
       let hit = m.xy / m.w * vec2f(0.5, -0.5) + 0.5;
+      let here = metres(m.z / m.w);
       let face = normalize((frame.view * vec4f(textureLoad(mapA, vec2i(hit * frame.size.xy), 0).xyz, 0.0)).xyz);
-      if (dot(face, r) > 0.1) { past = t; continue; }
-      let moved = textureLoad(mapC, vec2i(hit * frame.size.xy), 0).xy;
-      let edge = smoothstep(vec2f(0.0), vec2f(0.1), hit) * smoothstep(vec2f(1.0), vec2f(0.9), hit);
-      let color = min(textureSampleLevel(mapB, smooth_, hit - moved, 0.0).rgb, vec3f(40.0));
-      return vec4f(color, sure * edge.x * edge.y * smoothstep(1.0, 0.7, t));
+      if (here - metres(depthAt(hit)) < here * 0.02 && dot(face, r) < 0.1) {
+        let moved = textureLoad(mapC, vec2i(hit * frame.size.xy), 0).xy;
+        let edge = smoothstep(vec2f(0.0), vec2f(0.1), hit) * smoothstep(vec2f(1.0), vec2f(0.9), hit);
+        let color = min(textureSampleLevel(mapB, smooth_, hit - moved, 0.0).rgb, vec3f(40.0));
+        return vec4f(color, sure * edge.x * edge.y * smoothstep(1.0, 0.7, t));
+      }
     }
+    before = front;
     past = t;
   }
   return vec4f(0.0);
@@ -351,8 +355,8 @@ fn agx(c: vec3f) -> vec3f {
   x = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
   // A little more punch than the plain curve, which looks flat.
   let l = luma(x);
-  x = pow(max(x, vec3f(0.0)), vec3f(1.12));
-  x = mix(vec3f(luma(x)), x, 1.18);
+  x = pow(max(x, vec3f(0.0)), vec3f(1.2));
+  x = mix(vec3f(luma(x)), x, 1.35);
   return pow(max(back * x, vec3f(0.0)), vec3f(2.2));
 }
 fn aces(c: vec3f) -> vec3f {

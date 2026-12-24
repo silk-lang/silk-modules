@@ -19,7 +19,7 @@ struct Frame {
   fogColor: vec4f,  // w: density
   fog: vec4f,       // falloff, shafts, forward, far plane
   clusters: vec4f,  // slice scale, slice bias, lights, 1 when orthographic
-  wind: vec4f,      // w: steps used by noisy effects
+  wind: vec4f,      // w: where fog starts, in metres
   effects: vec4f,   // occlusion, reflections, bounce, 1 when a previous frame exists
 }
 
@@ -48,8 +48,7 @@ fn saturate1(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
 fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
 // Even noise that changes every frame and averages out over time.
 fn noiseAt(p: vec2f, n: f32) -> f32 {
-  let q = p + 5.588238 * (n % 64.0);
-  return fract(52.9829189 * fract(dot(q, vec2f(0.06711056, 0.00583715))));
+  return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))) + (n % 1024.0) * 0.61803399);
 }
 fn hash13(p: vec3f) -> f32 {
   var q = fract(p * 0.1031);
