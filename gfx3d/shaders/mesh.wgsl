@@ -71,19 +71,31 @@ fn swayed(p: vec3f, height: f32, amount: f32, time: f32) -> vec3f {
   //SKIN }
   var world = place(o.now0, o.now1, o.now2, position);
   var old = place(o.old0, o.old1, o.old2, before);
+  // Columns of the matrix, for a normal that survives uneven scale.
+  var x = vec3f(o.now0.x, o.now1.x, o.now2.x);
+  var y = vec3f(o.now0.y, o.now1.y, o.now2.y);
+  var z = vec3f(o.now0.z, o.now1.z, o.now2.z);
+  if ((o.flags & 384u) != 0u) {
+    // Turned to the camera.
+    var up = vec3f(frame.view[0].y, frame.view[1].y, frame.view[2].y);
+    if ((o.flags & 256u) != 0u) { up = vec3f(0.0, 1.0, 0.0); }
+    let back = vec3f(frame.view[0].z, frame.view[1].z, frame.view[2].z);
+    let right = normalize(cross(up, back) + vec3f(1e-6, 0.0, 0.0));
+    x = right * length(x);
+    y = up * length(y);
+    z = cross(right, up) * length(z);
+    world = vec3f(o.now0.w, o.now1.w, o.now2.w) + x * position.x + y * position.y + z * position.z;
+    old = world + vec3f(o.old0.w - o.now0.w, o.old1.w - o.now1.w, o.old2.w - o.now2.w);
+  }
   let height = max(in.position.y, 0.0);
   world = swayed(world, height, o.sway, frame.eye.w);
   old = swayed(old, height, o.sway, frame.eye.w - 0.0166);
   var out: Point;
   out.position = eyeView.viewProj * vec4f(world, 1.0);
   out.world = world;
-  // Columns of the matrix, for a normal that survives uneven scale.
-  let x = vec3f(o.now0.x, o.now1.x, o.now2.x);
-  let y = vec3f(o.now0.y, o.now1.y, o.now2.y);
-  let z = vec3f(o.now0.z, o.now1.z, o.now2.z);
   let flip = select(1.0, -1.0, dot(cross(x, y), z) < 0.0);
   out.normal = normalize(aimNormal(x, y, z, normal)) * flip;
-  out.tangent = vec4f(aim(o.now0, o.now1, o.now2, tangent), in.tangent.w * flip);
+  out.tangent = vec4f(x * tangent.x + y * tangent.y + z * tangent.z, in.tangent.w * flip);
   out.uv = in.uv;
   out.color = in.color * unpack4x8unorm(o.tint);
   out.now = frame.steadyViewProj * vec4f(world, 1.0);

@@ -84,6 +84,35 @@ fn custom(s: ptr<function, Surface>, params: vec4f) {
 
 **Sky, air and lens**: `scene.sky = g.Sky.timeOfDay(17.5)`, or `.gradient(top, horizon, ground) .studio(color) .picture(hdrTexture)`. `scene.fog = g.Fog.height(0.02, 0.3).volumetric(1.0)` gives light shafts. `scene.effects` is a plain struct: `exposure autoExposure tone bloom occlusion reflections bounce motionBlur contrast saturation warmth vignette grain aberration sharpen quality`. `Effects.plain()` keeps colours exactly as given.
 
+## Fire, smoke, rain and marks
+
+```silk
+scene.campfire().at(0.0, 0.0, 0.0)                       // fire, smoke, embers and a flickering light
+scene.explosion().at(4.0, 1.0, 0.0)                      // once, and it cleans up after itself
+scene.particles(g.rain()).at(0.0, 10.0, 0.0)
+
+var tap = scene.particles(g.sparks()).at(0.0, 1.0, 0.0).node
+scene.emit(tap, false)                                   // turns it off, scene.burst(tap, 40) lets 40 out at once
+```
+
+`fire smoke embers sparks blast dust rain snowfall magic fireflies confetti bubbles spray steam` are recipes. A recipe is a plain value, so change what you like, or start from `g.particles(.Soft)`:
+
+```silk
+var portal = g.magic("#38e1ff").perSecond(300.0).fromDisc(1.2).life(0.5, 1.5).swirling(0.8, 1.0, 1.2)
+portal.follows = true                                    // moves along with its node
+scene.particles(portal.picture(sheet, 8, 8))             // a texture with 8 by 8 pictures that play over its life
+```
+
+Particles leave along the Y axis of their node. They take light and shadow, fade where they touch surfaces and drift with `scene.wind`. Where one is follows from its birth and the time alone, so films show the same picture at the same second.
+
+```silk
+scene.decal(g.material("#17191c").map(puddle).roughness(0.03), 2.0, 2.0).at(0.0, 0.0, 0.0)   // painted onto what is below
+scene.decal(hole, 0.1, 0.1).standOn(hit.point, hit.normal)                                    // where a ray hit
+scene.sprite(tree, 3.0, 5.0).at(6.0, 2.5, -8.0).upright()                                     // a picture that faces the camera
+```
+
+`Image.mask(f)` cuts a picture out. Glass does not show the decals behind it yet.
+
 ## Films
 
 A `Timeline` moves anything over time. `film.seek(&mut scene, seconds)` puts the scene at any moment, forwards or backwards, always with the same result.
@@ -185,7 +214,7 @@ Clustered lights without a fixed limit, sun shadows in four cascades, soft shado
 
 ## Not there yet
 
-Particles, decals, text and SVG shapes are being added. Until then use [gfx](../gfx/) for those. The pictures above were drawn by a software GPU, and frame times on real graphics cards have not been measured.
+Text and SVG shapes are being added. Until then use [gfx](../gfx/) for those. The pictures above were drawn by a software GPU, and frame times on real graphics cards have not been measured.
 
 ## Checks
 

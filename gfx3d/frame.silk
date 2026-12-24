@@ -10,9 +10,10 @@ import camera { Camera }
 import geometry { ok, PI }
 import light { Light, LightKind }
 import look { SkyKind }
-import material { GLASS, SIDES }
+import material { GLASS, SIDES, Texture }
 import model { NOTHING }
-import scene { Scene, NodeData, NodeKind, CASTS, RECEIVES, pointBy, directionBy, joinBounds }
+import particles { Birth }
+import scene { Scene, NodeData, NodeKind, CASTS, RECEIVES, FACES, STANDS, DECAL, pointBy, directionBy, joinBounds }
 
 pub struct GpuObject {
   now: [12]f32,
@@ -37,7 +38,8 @@ pub const TWO_SIDED: u32 = 2
 pub const MIRRORED: u32 = 4
 pub const SKINNED: u32 = 8
 pub const CLEAR: u32 = 16
-pub const LOOK_SHIFT: u32 = 5
+pub const PAINTED: u32 = 32
+pub const LOOK_SHIFT: u32 = 6
 
 // Neighbours in object order that share everything a draw call needs.
 pub struct Item {
@@ -59,7 +61,10 @@ pub struct Item {
   stamp: u64,
 }
 
-pub struct Batch { pub mesh: u32, pub material: u32, pub look: u32, pub first: u32, pub count: u32 }
+pub struct Batch { pub mesh: u32, pub material: u32, pub look: u32, pub first: u32, pub count: u32, pub distance: f32 }
+
+// The particles of one node, in `births`.
+pub struct Puff { pub first: u32, pub count: u32, pub texture: Texture, pub distance: f32 }
 
 pub struct Range { pub first: usize, pub count: usize }
 
@@ -72,6 +77,7 @@ struct GroupState { node: u32, item: u32, version: u32, mesh: u32, material: u32
 
 pub const VIEWS: usize = 69
 pub const LAMP_LAYERS: usize = 64
+pub const RECIPE_BYTES: usize = 224
 
 pub owned struct Frame {
   pub uniform: Vec<f32>,
@@ -99,6 +105,12 @@ pub owned struct Frame {
   // Which light node a lamp layer belongs to, or 0.
   owners: [LAMP_LAYERS]u32,
   pub hasGlass: bool,
+  // From far to near.
+  pub puffs: Vec<Puff>,
+  pub births: Vec<Birth>,
+  // RECIPE_BYTES for each puff.
+  pub recipes: Vec<f32>,
+  order: Vec<u64>,
   pub lights: Vec<GpuLight>,
   pub lampViews: Vec<Mat4>,
   pub clusters: Vec<u32>,
@@ -152,6 +164,8 @@ fn turns(m: &Mat4) -> bool {
   var y = Vec3.new(m.v[4], m.v[5], m.v[6])
   return x.cross(y).dot(Vec3.new(m.v[8], m.v[9], m.v[10])) < 0.0
 }
+fn puffByDistance(a: &Puff, b: &Puff) -> Ordering { return a.distance > b.distance ? .Less : a.distance < b.distance ? .Greater : .Equal }
+fn upwards(a: &u64, b: &u64) -> Ordering { return *a < *b ? .Less : *a > *b ? .Greater : .Equal }
 fn sameMatrix(a: &Mat4, b: &Mat4) -> bool {
   for (var i: usize = 0; i < 16; i++) if (a.v[i] != b.v[i]) return false
   return true
@@ -164,7 +178,8 @@ impl Frame {
     return { .uniform = Vec<f32>.new(a), .copies = Vec<GpuObject>.new(a), .objects = Vec<GpuObject>.new(a), .ids = Vec<u32>.new(a),
       .batches = Vec<Batch>.new(a), .lights = Vec<GpuLight>.new(a), .lampViews = Vec<Mat4>.new(a), .clusters = Vec<u32>.new(a),
       .items = Vec<Item>.new(a), .joints = Vec<f32>.new(a), .morphs = Vec<f32>.new(a), .bonesAt = Vec<u32>.new(a),
-      .facesAt = Vec<u32>.new(a), .targetsAt = Vec<Target>.new(a), .clumps = Vec<Clump>.new(a), .groups = Vec<GroupState>.new(a), .pairs = Vec<u64>.new(a), .wishes = Vec<Wish>.new(a),
+      .facesAt = Vec<u32>.new(a), .targetsAt = Vec<Target>.new(a), .clumps = Vec<Clump>.new(a), .groups = Vec<GroupState>.new(a), .pairs = Vec<u64>.new(a), .wishes = Vec<Wish>.new(a), .puffs = Vec<Puff>.new(a), .births = Vec<Birth>.new(a),
+      .recipes = Vec<f32>.new(a), .order = Vec<u64>.new(a),
       .bounds = Aabb.empty(), .alloc = a }
   }
 
@@ -344,16 +359,24 @@ impl Frame {
         center = box.center()
         extent = box.extents()
       }
+      var distance = center.distance(eye)
+      if ((d.flags & (FACES | STANDS)) != 0) extent = Vec3.splat(extent.length())
+      if ((d.flags & DECAL) != 0) {
+        look = (look & ~(CUTOUT | TWO_SIDED)) | CLEAR | PAINTED
+        // Before all see-through things, in the order they were made.
+        distance = 8.0e6f - @cast<f32>(i)
+      }
       var item: Item = { .key = self.keyOf(s, look, d.material, d.item), .mesh = d.item, .material = d.material, .look = look, .count = 1,
         .flags = d.flags, .layers = d.layers, .center = center, .extent = extent, .node = @cast<u32>(i),
-        .distance = center.distance(eye) }
+        .distance = distance }
       var fine = ok(self.items.push(item))
       self.keep(fine)
     }
     slices.sortBy(self.items.asMutSlice(), byKey)
     for (var i: usize = 0; i < self.items.len(); i++) {
       var d = s.nodes.at(self.items.at(i).node)
-      var o: GpuObject = { .now = rows(&d.world), .old = rows(&d.before), .tint = d.tint, .material = d.material, .flags = d.flags & RECEIVES }
+      var o: GpuObject = { .now = rows(&d.world), .old = rows(&d.before), .tint = d.tint, .material = d.material,
+        .flags = d.flags & (RECEIVES | FACES | STANDS) }
       if ((self.items.at(i).look & SKINNED) != 0) {
         // Bones bring vertices straight to the world.
         var still = mat4Identity()
@@ -419,7 +442,7 @@ impl Frame {
           joined = true
         }
       }
-      if (fine && !joined) fine = ok(self.batches.push({ it.mesh, it.material, it.look, start, it.count }))
+      if (fine && !joined) fine = ok(self.batches.push({ it.mesh, it.material, it.look, start, it.count, it.distance }))
       if (!fine) self.failed = true
     }
     return { from, self.batches.len() - from }
@@ -626,6 +649,64 @@ impl Frame {
     self.keep(fine)
   }
 
+  fn putRow(self: &mut Self, x: f32, y: f32, z: f32, w: f32) {
+    var v: [4]f32 = { x, y, z, w }
+    var fine = ok(self.recipes.pushSlice(v))
+    self.keep(fine)
+  }
+  // Copies the births that still count, the farthest first where they cover each other.
+  fn addParticles(self: &mut Self, s: &mut Scene) {
+    self.puffs.clear()
+    self.births.clear()
+    self.recipes.clear()
+    s.stepParticles()
+    var now = s.time
+    var eye = s.camera.position
+    var forward = s.camera.forward()
+    for (var i: usize = 0; i < s.emitters.len(); i++) {
+      var e = s.emitters.at(i)
+      if (!e.alive || !s.nodes.at(e.node).shown || (s.nodes.at(e.node).layers & s.camera.layers) == 0) continue
+      var list = e.births.asSlice()[e.head..]
+      if (list.len == 0) continue
+      var r = &e.recipe
+      var index = @cast<u32>(self.puffs.len())
+      var first = @cast<u32>(self.births.len())
+      var fine = ok(self.births.reserve(list.len))
+      if (r.additive < 0.95 && list.len <= 16384) {
+        self.order.clear()
+        for (var k: usize = 0; fine && k < list.len; k++) {
+          // Positive numbers sort like their bits.
+          var ahead = math.max(e.placeOf(&list[k], now, s.wind).sub(eye).dot(forward), 0.0f)
+          fine = ok(self.order.push((@cast<u64>(~@bitcast<u32>(ahead)) << 32) | @cast<u64>(k)))
+        }
+        slices.sortBy(self.order.asMutSlice(), upwards)
+        for (var k: usize = 0; fine && k < self.order.len(); k++) fine = ok(self.births.push(list[@cast<usize>(*self.order.at(k) & 0xffffffff)]))
+      } else fine = fine && ok(self.births.pushSlice(list))
+      var mine = self.births.asMutSlice()
+      for (var k = @cast<usize>(first); k < mine.len; k++) mine[k].bits |= index << 16
+      var m = s.nodes.at(e.node).world
+      fine = fine && ok(self.puffs.push({ first, @cast<u32>(list.len), r.texture, Vec3.new(m.v[12], m.v[13], m.v[14]).distance(eye) }))
+      self.keep(fine)
+      var scale = Vec3.new(m.v[4], m.v[5], m.v[6]).length()
+      self.putRow(r.colorStart.r * r.glow, r.colorStart.g * r.glow, r.colorStart.b * r.glow, r.alphaStart)
+      self.putRow(r.colorMiddle.r * r.glow, r.colorMiddle.g * r.glow, r.colorMiddle.b * r.glow, r.alphaMiddle)
+      self.putRow(r.colorEnd.r * r.glow, r.colorEnd.g * r.glow, r.colorEnd.b * r.glow, r.alphaEnd)
+      self.putRow(r.sizeStart, r.sizeMiddle, r.sizeEnd, r.vary)
+      self.putRow(r.gravity.x, r.gravity.y, r.gravity.z, r.drag)
+      self.putRow(r.follows ? r.swirl : r.swirl * scale, r.follows ? r.swirls : r.swirls / math.max(scale, 1e-4f), r.swirlSpeed, r.wind)
+      self.putRow(@cast<f32>(@cast<u32>(r.speck)), r.additive, r.lit, r.soft * scale)
+      self.putRow(r.spin, r.stretch, r.middle, r.twinkle)
+      self.putRow(@cast<f32>(r.columns), @cast<f32>(r.rows), r.texture.exists() ? 1.0 : 0.0, r.flat ? 1.0 : 0.0)
+      self.putRow(r.shortest, r.longest, @cast<f32>(now - e.epoch), scale)
+      self.putRow(r.ground, r.lands ? 1.0 : 0.0, 0.0, 0.0)
+      if (!r.follows) m = mat4Identity()
+      self.putRow(m.v[0], m.v[4], m.v[8], m.v[12])
+      self.putRow(m.v[1], m.v[5], m.v[9], m.v[13])
+      self.putRow(m.v[2], m.v[6], m.v[10], m.v[14])
+    }
+    slices.sortBy(self.puffs.asMutSlice(), puffByDistance)
+  }
+
   // Works out everything that the passes of this frame need.
   pub fn build(self: &mut Self, s: &mut Scene, input: &FrameInput) {
     s.update()
@@ -639,6 +720,7 @@ impl Frame {
     var aspect = w / h
     self.gatherGroups(s)
     self.gather(s, input.number)
+    self.addParticles(s)
 
     // Nothing beyond the scene needs precision or shadows.
     var reach: f32 = 1.0
