@@ -43,9 +43,9 @@ Pictures and films need no window or screen. On a machine without a GPU, point `
 1. Choose a **look** first. It sets sky, sun, fog, exposure and grading together: `Studio GoldenHour Noon Overcast Sunset BlueHour Night Neon Snow Desert`. Products and portraits want `Studio`. Outdoor scenes want `GoldenHour`.
 2. Put a **ground** under things. A floor with roughness 0.1 to 0.35 gives reflections, and contact shadows make objects sit.
 3. Use **real sizes**. A door is 2 metres, a person 1.8. Light, fog and focus all depend on it.
-4. Give surfaces **materials with a reason**: `gold() chrome() glass() carPaint("#c81030") velvet("#5a1238") skin("#e0a58a")`, or `g.pattern(&mut scene, .Planks, dark, light)` for wood, brick, marble, tiles, fabric, rock and more, without any files.
+4. Give surfaces **materials with a reason**: `gold() chrome() glass() carPaint("#c81030") silk("#0f6b52") skin("#e0a58a")`, or `g.pattern(&mut scene, .Planks, dark, light)` for wood, brick, marble, tiles, fabric, rock and more, without any files.
 5. Replace `box` with `roundedBox` for anything made by people. Edges that catch light look real.
-6. Choose a **lens**: `.lens(28.0)` for places, `50.0` for things, `85.0` for portraits. Add `.depthOfField(2.0, distance)` for close-ups.
+6. Choose a **lens**: `.lens(28.0)` for places, `50.0` for things, `85.0` for portraits. Add `.depthOfField(2.0, distance)` for close-ups. Still pictures of 24 frames or more look through every point of the lens and of soft lights, so blur and shadows are as smooth as in a photo: `savePngWith(a, &mut renderer, &mut scene, "close.png", 40)`.
 7. **Look at the result.** `savePng` with 480 by 270 pixels is quick. Read the picture, fix what is wrong, and save the large one last.
 
 ## The scene
@@ -95,7 +95,17 @@ var heart = g.Outline.path(a, "M12 21C5 15 2 12 2 8a5 5 0 0110-2 5 5 0 0110 2c0 
 
 There are also `Outline.rectangle circle polygon`, or `move line quad cubic close` by hand. Text and whole SVG pictures are in [lettering](../lettering/).
 
-**Cloth**: `g.silk("#c81030")` has stretched highlights and lets light through. `material.translucent(0.4)` does that for any thin sheet: paper, leaves, lampshades.
+![Crumpled silk under a window](pictures/silk.jpg)
+
+**Cloth**: `silk satin chiffon velvet linen cotton denim`, each with a colour: `g.silk("#0f6b52")`. They are lit thread by thread, so silk gets its broad bands of light and dark folds, and close-ups show the weave. Cloth needs a mesh with **UVs in metres**. `Geometry.sheet` makes one from a grid of points and lays a smooth surface over them, so a physics cloth with 2 cm between points is enough for soft folds:
+
+```silk
+var cloth = p.Soft.cloth(a, place, 2.0, 2.0, 100, 100)                      // the physics package
+var sheet = scene.mesh(g.Geometry.sheet(a, cloth.points.asSlice(), 100, 100, 2.0, 2.0, 5))
+scene.add(sheet, g.silk("#0f6b52"))
+```
+
+On other shapes, tell how many metres their UVs cover: `g.velvet("#5a1238").repeat(1.2, 0.8)`. For a cloth of your own, change `material.weave` or pass a `Weave` to `material.woven`: thread count, share of the warp, colours of warp and weft, creases, holes, shine. Cloth looks real under **large soft lights** such as `g.area(1.8, 1.4)` or an overcast sky, with colours that are not fully saturated. Small lamps make it look like plastic. `material.translucent(0.4)` lets light through any thin sheet: paper, leaves, lampshades.
 
 ## Fire, smoke, rain and marks
 
@@ -211,7 +221,6 @@ Milliseconds for a live frame at 1920x1080 with everything on, on the virtual Ap
 | `camp night` | 22.7 | 12.9 |
 | `materials studio` | 30.0 | 15.8 |
 | `street neon` | 43.6 | 21.7 |
-| `silk golden`, 742,000 triangles | 62.1 | 38.9 |
 
 What costs the most, and how to get it back: `scene.effects.scale = 0.67` draws live frames with less than half of the pixels, and earlier frames fill in the rest. It looks nearly the same, and on a Retina or 4K screen it is the first thing to try. Still pictures and films always draw every pixel. `scene.effects.quality` goes from `.Low` to `.Ultra`. Lamps with `.shadows(false)` are much cheaper than those with shadows. `scene.fog.shafts = 0.0` keeps fog but leaves out the light in the air.
 

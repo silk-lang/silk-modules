@@ -101,7 +101,9 @@ fn lampSpot(l: Light, world: vec3f, moved: vec3f) -> vec4f {
 fn lampShadow(l: Light, world: vec3f, normal: vec3f, toLight: vec3f, pixel: vec2f) -> f32 {
   if (l.layer < 0.0) { return 1.0; }
   let dist = distance(world, l.position);
-  let p = lampSpot(l, world, world + normal * dist * 0.006 + toLight * 0.01);
+  // Panels see twice as much with the same map.
+  let texel = dist * select(2.0, 3.5, l.kind > 2.5) / f32(textureDimensions(lampMap).x);
+  let p = lampSpot(l, world, world + normal * texel * 2.5 + toLight * min(0.01, texel * 3.0));
   if (p.w < 0.0) { return 1.0; }
   let uv = p.xy;
   let layer = i32(p.w);
