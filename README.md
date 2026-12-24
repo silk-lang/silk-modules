@@ -113,6 +113,7 @@ are separate from the offline suite.
 | [markdown](markdown/) | Block iterator, highlighted code, excerpts and rendering through Loom |
 | [ecs](ecs/) | Entities made of components: queries, a tree, states, messages, waiting changes and saving as JSON |
 | [audio](audio/) | Mixer with 3D sound and rooms, sounds made from a description, tunes written as text, WAV files and sound cards |
+| [physics](physics/) | Rigid bodies, joints, queries, characters, cars, ragdolls, cloth, ropes, jelly, water and wind, on several threads with exact replays |
 | [nav](nav/) | Ways over ground with storeys, stairs and obstacles, flows to a shared goal, and crowds |
 | [crdt](crdt/) | Lamport clocks, causal graphs, encoding and replicated add-wins maps |
 | [crdt_btree](crdt_btree/) | Persistent B+ tree with shared roots, summaries and seeks |
