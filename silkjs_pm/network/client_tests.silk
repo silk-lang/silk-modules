@@ -5,10 +5,10 @@ import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.ops { swap }
-import std.http { Header, Message }
-import std.http.server { Connection, Limits }
-import std.net { TcpListener, TcpStream, Endpoint }
-import std.sync { Mutex, Condvar, Arc, AtomicUsize, AtomicBool, Ordering }
+import std.http.serve as http
+import std.http.serve { Deferred, Handler, Header, Options, Server, Stop }
+import std.net { Endpoint }
+import std.sync { Mutex, Condvar, Arc, AtomicUsize, Ordering }
 import std.thread { spawnWith, JoinHandle }
 import std.text { eq, startsWith }
 import std.time { unixNowNs }
@@ -17,8 +17,9 @@ import std.testing { expect, expectOk, expectErr, expectSome, expectStrEqual, te
 const LARGE: usize = 8388608
 
 owned struct World {
+  // Connections that sent a request.
   accepted: AtomicUsize,
-  stop: AtomicBool,
+  stop: Stop,
   // Requests on /pair/ that arrived.
   pair: Mutex<usize>,
   met: Condvar,
@@ -26,126 +27,116 @@ owned struct World {
 unsafe impl Send for World {}
 unsafe impl Sync for World {}
 
-owned struct Serve { listener: TcpListener, world: Arc<World> }
-owned struct Talk { stream: TcpStream, world: Arc<World> }
+owned struct Serve { server: Server, world: Arc<World> }
+owned struct Pair { reply: Deferred, world: Arc<World> }
 
-fn reply(c: &mut Connection, stream: &mut TcpStream, status: u16, reason: str, fields: &[Header], body: &[u8]) -> bool {
-  return match c.reply(stream, status, reason, fields, body, false) { .Ok(_) => true, .Err(_) => false, }
+// Answers "together" only if the other request of the pair arrived while this one waited.
+fn answerPair(job: Pair) -> bool {
+  var none: [1]Header = {}
+  var world = job.world.get()
+  var together = false
+  {
+    var guard = world.pair.lock()
+    var arrived = *guard.getMut() + 1
+    *guard.getMut() = arrived
+    world.met.notifyAll()
+    var start = unixNowNs()
+    while (*guard.getMut() < 2 && unixNowNs() - start < 5000000000) {
+      _ = world.met.waitTimeoutMs(&mut guard, 100)
+    }
+    together = *guard.getMut() >= 2
+  }
+  return match job.reply.send(200, "OK", none[..0], together ? "together" : "alone") { .Ok(_) => true, .Err(_) => false, }
 }
 
-fn talk(job: Talk) -> bool {
-  var w = workerAlloc()
-  job.stream.setReadTimeoutMs(10000)
-  job.stream.setWriteTimeoutMs(10000)
-  var limits: Limits = { 1024, 100, 1000 }
-  var c = Connection.new(limits)
-  var world = job.world.get()
-  while (true) {
-    var message = match c.next(w, &mut job.stream) {
-      .Ok(m) => match m { .Some(v) => v, .None => { return true }, },
-      .Err(_) => { return false },
+owned struct Registry { world: Arc<World>, peers: Vec<u16> }
+
+impl Handler for Registry {
+  fn handle(self: &mut Self, request: &http.Request, response: &mut http.Response) -> Result<bool, http.HttpError> {
+    // A client's port identifies its connection.
+    var port = match response.peerAddress() { .Ok(peer) => peer.port, .Err(_) => { return .Err(.IoFailed) }, }
+    var known = false
+    for (var i: usize = 0; i < self.peers.len(); i++) { if (*self.peers.at(i) == port) known = true }
+    if (!known) {
+      _ = self.peers.push(port)
+      _ = self.world.get().accepted.fetchAdd(1, Ordering.SeqCst)
     }
-    var h = match message.head() { .Ok(v) => v, .Err(_) => { return false }, }
-    var path = h.target
+    var path = request.target()
     var none: [1]Header = {}
     if (startsWith(path, "/plain/")) {
-      var body = ByteBuf.new(w)
+      var fields: [2]Header = { { "ETag", "\"tag\"" }, { "Content-Type", "text/plain" } }
+      var body = response.body()
       _ = body.pushStr("body:")
       _ = body.pushStr(path[7..])
-      var fields: [2]Header = { { "ETag", "\"tag\"" }, { "Content-Type", "text/plain" } }
-      if (!reply(&mut c, &mut job.stream, 200, "OK", fields[..], body.asBytes())) return false
-    } else if (eq(path, "/etag")) {
-      var tag = match h.header("If-None-Match") { .Some(v) => v, .None => "", }
-      var fields: [1]Header = { { "ETag", "\"v1\"" } }
-      if (eq(tag, "\"v1\"")) {
-        if (!reply(&mut c, &mut job.stream, 304, "Not Modified", fields[..], "")) return false
-      } else {
-        if (!reply(&mut c, &mut job.stream, 200, "OK", fields[..], "fresh")) return false
-      }
-    } else if (eq(path, "/headers")) {
-      var body = ByteBuf.new(w)
-      _ = body.pushStr(match h.header("Accept-Encoding") { .Some(v) => v, .None => "-", })
-      _ = body.pushStr("|")
-      _ = body.pushStr(match h.header("Accept") { .Some(v) => v, .None => "-", })
-      _ = body.pushStr("|")
-      _ = body.pushStr(match h.header("Authorization") { .Some(v) => v, .None => "-", })
-      if (!reply(&mut c, &mut job.stream, 200, "OK", none[..0], body.asBytes())) return false
-    } else if (eq(path, "/large")) {
-      var body = ByteBuf.new(w)
-      for (var i: usize = 0; i < LARGE; i++) { _ = body.push(@cast<u8>('a' + i % 26)) }
-      if (!reply(&mut c, &mut job.stream, 200, "OK", none[..0], body.asBytes())) return false
-    } else if (eq(path, "/redirect")) {
-      var fields: [1]Header = { { "Location", "/headers" } }
-      if (!reply(&mut c, &mut job.stream, 302, "Found", fields[..], "")) return false
-    } else if (eq(path, "/loop")) {
-      var fields: [1]Header = { { "Location", "/loop" } }
-      if (!reply(&mut c, &mut job.stream, 302, "Found", fields[..], "")) return false
-    } else if (startsWith(path, "/pair/")) {
-      // Answers "together" only if the other request of the pair arrived while this one waited.
-      var together = false
-      {
-        var guard = world.pair.lock()
-        var arrived = *guard.getMut() + 1
-        *guard.getMut() = arrived
-        world.met.notifyAll()
-        var start = unixNowNs()
-        while (*guard.getMut() < 2 && unixNowNs() - start < 5000000000) {
-          _ = world.met.waitTimeoutMs(&mut guard, 100)
-        }
-        together = *guard.getMut() >= 2
-      }
-      if (!reply(&mut c, &mut job.stream, 200, "OK", none[..0], together ? "together" : "alone")) return false
-    } else {
-      if (!reply(&mut c, &mut job.stream, 404, "Not Found", none[..0], "no")) return false
+      return response.sendBody(200, "OK", fields[..])
     }
+    if (eq(path, "/etag")) {
+      var tag = match request.header("If-None-Match") { .Some(v) => v, .None => "", }
+      var fields: [1]Header = { { "ETag", "\"v1\"" } }
+      if (eq(tag, "\"v1\"")) return response.send(304, "Not Modified", fields[..], "")
+      return response.send(200, "OK", fields[..], "fresh")
+    }
+    if (eq(path, "/headers")) {
+      var body = response.body()
+      _ = body.pushStr(match request.header("Accept-Encoding") { .Some(v) => v, .None => "-", })
+      _ = body.pushStr("|")
+      _ = body.pushStr(match request.header("Accept") { .Some(v) => v, .None => "-", })
+      _ = body.pushStr("|")
+      _ = body.pushStr(match request.header("Authorization") { .Some(v) => v, .None => "-", })
+      return response.sendBody(200, "OK", none[..0])
+    }
+    if (eq(path, "/large")) {
+      var body = ByteBuf.new(workerAlloc())
+      for (var i: usize = 0; i < LARGE; i++) { _ = body.push(@cast<u8>('a' + i % 26)) }
+      return response.sendOwned(200, "OK", none[..0], body)
+    }
+    if (eq(path, "/redirect")) {
+      var fields: [1]Header = { { "Location", "/headers" } }
+      return response.send(302, "Found", fields[..], "")
+    }
+    if (eq(path, "/loop")) {
+      var fields: [1]Header = { { "Location", "/loop" } }
+      return response.send(302, "Found", fields[..], "")
+    }
+    if (startsWith(path, "/pair/")) {
+      // The wait happens on a thread of its own, so the server can take the other request.
+      var job: Pair = { try response.defer(), self.world.clone() }
+      return match spawnWith<Pair, bool>(syncAlloc(), job, answerPair) { .Ok(_) => .Ok(true), .Err(_) => .Err(.OutOfMemory), }
+    }
+    return response.send(404, "Not Found", none[..0], "no")
   }
-  return true
 }
 
 fn serve(job: Serve) -> bool {
-  var world = job.world.get()
-  while (!world.stop.load(Ordering.SeqCst)) {
-    match job.listener.acceptTimeoutMs(100) {
-      .Ok(found) => match found {
-        .Some(stream) => {
-          _ = world.accepted.fetchAdd(1, Ordering.SeqCst)
-          var talker: Talk = { stream, job.world.clone() }
-          // Detached: it ends when the client closes the connection.
-          _ = spawnWith<Talk, bool>(syncAlloc(), talker, talk)
-        },
-        .None => {},
-      },
-      .Err(_) => { return false },
-    }
-  }
-  return true
+  var registry: Registry = { job.world.clone(), Vec<u16>.new(workerAlloc()) }
+  return match job.server.run(&mut registry, &job.world.get().stop) { .Ok(_) => true, .Err(_) => false, }
 }
 
-owned struct Server { world: Arc<World>, thread: Option<JoinHandle<bool>>, base: ByteBuf }
+owned struct Running { world: Arc<World>, thread: Option<JoinHandle<bool>>, base: ByteBuf }
 
-impl Drop for Server {
+impl Drop for Running {
   fn drop(self: &mut Self) {
-    self.world.get().stop.store(true, Ordering.SeqCst)
+    self.world.get().stop.request()
     var taken: Option<JoinHandle<bool>> = .None
     swap<Option<JoinHandle<bool>>>(&mut self.thread, &mut taken)
     match taken { .Some(t) => { _ = t.join() }, .None => {}, }
   }
 }
 
-fn start(a: AllocRef) -> Server {
-  var listener = expectOk(TcpListener.bind(Endpoint.loopback(0), 64))
-  var ep = expectOk(listener.localAddress())
+fn start(a: AllocRef) -> Running {
+  var server = expectOk(Server.bind(syncAlloc(), Endpoint.loopback(0), 1, Options.defaults()))
+  var ep = expectOk(server.localAddress())
   var base = expectOk(ByteBuf.fromStr(a, "http://127.0.0.1:"))
   _ = expectOk(base.pushU64(@cast<u64>(ep.port)))
-  var made: World = { AtomicUsize.new(0), AtomicBool.new(false), Mutex<usize>.new(0), Condvar.new() }
+  var made: World = { AtomicUsize.new(0), Stop.new(), Mutex<usize>.new(0), Condvar.new() }
   var world = expectOk(Arc<World>.new(syncAlloc(), made))
-  var job: Serve = { listener, world.clone() }
+  var job: Serve = { server, world.clone() }
   var handle = expectOk(spawnWith<Serve, bool>(syncAlloc(), job, serve))
-  var server: Server = { world, .Some(handle), base }
-  return server
+  var running: Running = { world, .Some(handle), base }
+  return running
 }
 
-fn get(a: AllocRef, server: &Server, path: str) -> Request {
+fn get(a: AllocRef, server: &Running, path: str) -> Request {
   var address = expectOk(ByteBuf.fromStr(a, server.base.asStr()))
   _ = expectOk(address.pushStr(path))
   return expectOk(Request.get(a, address.asStr()))
