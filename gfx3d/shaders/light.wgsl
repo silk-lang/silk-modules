@@ -230,6 +230,36 @@ fn clusterOf(pixel: vec2f, depth: f32) -> u32 {
   return u32(cell.x + cell.y * 16 + slice * 144);
 }
 
+// Rough mirrors scatter their rays, so neighbours share what they found.
+// Bright finds count for less, which stops single pixels from sparkling.
+fn mirrorAt(at: vec2i, rough: f32) -> vec4f {
+  let mine = textureLoad(mirrorMap, at, 0);
+  if (rough < 0.04) { return mine; }
+  let far = metres(textureLoad(depthMap, at, 0));
+  let last = vec2i(frame.size.xy) - 1;
+  let wide = 1.0 + 5.0 * smoothstep(0.04, 0.3, rough);
+  var sum = vec3f(0.0);
+  var found = 0.0;
+  var total = 0.0;
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      for (var ring = 1; ring <= 2; ring++) {
+        let q = clamp(at + vec2i(round(vec2f(f32(x), f32(y)) * wide * f32(ring) * 0.5)), vec2i(0), last);
+        let there = textureLoad(mirrorMap, q, 0);
+        var w = exp(-abs(metres(textureLoad(depthMap, q, 0)) - far) / (far * 0.01));
+        total += w;
+        found += there.a * w;
+        w *= there.a / (1.0 + luma(there.rgb));
+        sum += there.rgb * w;
+      }
+    }
+  }
+  if (found <= 0.0) { return vec4f(0.0); }
+  // The weights without the brightness term give the average back.
+  let tamed = sum / found;
+  return vec4f(tamed / max(1.0 - luma(tamed), 0.05), found / total);
+}
+
 // How much of a mirror's light comes back, for the light of the surroundings.
 fn mirrorShare(rough: f32, nv: f32) -> vec2f {
   let c0 = vec4f(-1.0, -0.0275, -0.572, 0.022);
@@ -343,7 +373,7 @@ fn litColor(in: Point, front: bool, solid: bool) -> vec4f {
     let g = textureLoad(bounceMap, vec2i(pixel), 0);
     open = min(open, mix(1.0, g.a, frame.effects.x));
     bounce = g.rgb * frame.effects.z;
-    mirror = textureLoad(mirrorMap, vec2i(pixel), 0) * vec4f(1.0, 1.0, 1.0, frame.effects.y);
+    mirror = mirrorAt(vec2i(pixel), s.rough) * vec4f(1.0, 1.0, 1.0, frame.effects.y);
   }
   let around = textureSampleLevel(diffuseCube, smooth_, s.normal, 0.0).rgb;
   // Bright surfaces light their own corners.
