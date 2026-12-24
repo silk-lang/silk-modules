@@ -21,7 +21,7 @@ argument. For example, run `silk task graphics vector llvm`.
 | `scene` | GPU scene composition, filters and pixel checks |
 | `ui` | Native UI renderer in RGBA and BGRA against CPU output |
 | `gfx` | Native engine packet, Loom component tests and examples, SVG integration |
-| `gfx3d` | Embedded shaders, tests that draw and compare pixels, and the examples of [gfx3d](../gfx3d/) |
+| `gfx3d` | Embedded shaders, tests that draw and compare pixels, the examples of [gfx3d](../gfx3d/), and a window in Xvfb with keys, mouse and resizing |
 | `x11` | Authenticated 24-bit Xvfb, independent RGBA capture, platform input and canvas tests, WebGPU swapchain readback and resize |
 | `demo-smoke` | Run all five 3D demo modes in Xvfb, read pixels from two presented frames per window and inject a click |
 | `browser` | All three Chromium suites below |

@@ -15,7 +15,8 @@ source = ('// Made by embed.py from shaders/. Do not edit.\n' +
     declaration('MESH', ['common', 'mesh']) +
     declaration('LIGHT', ['light', 'fog']) +
     declaration('SCREEN', ['common', 'sky', 'screen']) +
-    declaration('LINES', ['common', 'lines']))
+    declaration('LINES', ['common', 'lines']) +
+    declaration('OVERLAY', ['common', 'overlay']))
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--check', action='store_true', help='fail when shaders.silk is out of date')

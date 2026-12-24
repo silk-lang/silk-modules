@@ -1,0 +1,364 @@
+// A window that shows a scene and tells what the keyboard and the mouse do.
+import gfx_math { Vec2, Vec3 }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.text.utf8
+import std.thread
+import std.time { Instant }
+import webgpu { GpuError, Handle, NativeSurface }
+import window as native
+import window { X11Platform, X11Error, KeyCode, MouseButton, Modifiers, Cursor }
+import errors { Error, gpu }
+import geometry { ok }
+import camera { Camera }
+import controls { Orbit, Fly }
+import renderer { Renderer, openForSurface }
+import scene { Scene }
+
+// What happened since the last frame, in order. Positions are pixels from the top left.
+pub enum Event {
+  KeyDown { key: KeyCode, modifiers: Modifiers, repeat: bool },
+  // Also sent for keys that are still down when the window loses the focus.
+  KeyUp { key: KeyCode, modifiers: Modifiers },
+  // One character of typed text.
+  Text(u32),
+  MouseMove { x: f32, y: f32, dx: f32, dy: f32 },
+  MouseDown { button: MouseButton, x: f32, y: f32, clicks: u32 },
+  MouseUp { button: MouseButton, x: f32, y: f32 },
+  // Notches of the wheel. Up and right are positive.
+  Wheel { x: f32, y: f32 },
+  Focus(bool),
+  Resize { width: u32, height: u32 },
+  // Someone wants to close the window. next() is false after this frame, unless you call stay().
+  Close,
+}
+
+pub struct WindowOptions<'a> {
+  pub title: str<'a>,
+  // 0 means 1280 and 720.
+  pub width: u32,
+  pub height: u32,
+  pub fixedSize: bool,
+  pub fullScreen: bool,
+  // Path of libsilk_dawn.so. Empty looks at SILK_DAWN and the usual places.
+  pub library: str<'a>,
+}
+
+// Three flags for something that can be pressed: now, since the last frame, and let go since then.
+const HELD: u8 = 1
+const PRESSED: u8 = 2
+const RELEASED: u8 = 4
+
+//   var w = try Window.open(a, "Hello", 1280, 720)
+//   while (w.next()) {
+//     scene.advance(w.dt)
+//     try w.draw(&mut scene)
+//   }
+pub owned struct Window {
+  // First in the list, so that the GPU lets go of the window before it closes.
+  pub renderer: Renderer,
+  platform: X11Platform,
+  id: u32,
+  surface: Handle,
+  // Size of the picture on the GPU's side. 0 when it must be set up again.
+  surfaceWidth: u32,
+  surfaceHeight: u32,
+  format: u32,
+  // Seconds since the last frame, at most a quarter, so nothing jumps after a pause.
+  pub dt: f32,
+  // Seconds since the window was opened.
+  pub time: f64,
+  // In pixels.
+  pub width: u32,
+  pub height: u32,
+  pub focused: bool,
+  // Where the mouse is, how far it moved and how many notches the wheel turned in this frame.
+  pub mouse: Vec2,
+  pub mouseMove: Vec2,
+  pub wheel: Vec2,
+  happened: Vec<Event>,
+  keys: [256]u8,
+  buttons: [8]u8,
+  start: Instant,
+  last: f64,
+  raw: Vec2,
+  // The next motion only tells a place, not a distance.
+  lost: bool,
+  grabbed: bool,
+  asked: bool,
+  closing: bool,
+  full: bool,
+}
+
+fn whyNot(e: X11Error) -> Error {
+  return match e {
+    .MissingLibrary => .Window("a window needs the library libX11.so.6"),
+    .DisplayUnavailable => .Window("there is no display: start this in a desktop session, or with xvfb-run"),
+    _ => .Window("windows work on Linux with X11 or Wayland so far"),
+  }
+}
+fn open_(a: AllocRef, o: &WindowOptions) -> Result<Window, Error> {
+  var platform = match X11Platform.connect(a) {
+    .Ok(v) => v,
+    .Err(e) => { return .Err(whyNot(e)) },
+  }
+  var width = o.width == 0 ? 1280 : o.width
+  var height = o.height == 0 ? 720 : o.height
+  var options = native.WindowOptions.make(o.title, @cast<f64>(width), @cast<f64>(height))
+  options.resizable = !o.fixedSize
+  var id = match platform.openWindow(options) { .Ok(v) => v, .Err(_) => { return .Err(.Window("the window could not be opened")) } }
+  var xid = match platform.window(id) { .Some(w) => w.xid, .None => 0 }
+  // The GPU talks to the display through a connection that has to know the window first.
+  platform.sync()
+  var target: NativeSurface = .Xlib({ .display = platform.xlibDisplay(), .window = @cast<u64>(xid) })
+  var renderer = try openForSurface(a, width, height, o.library, target)
+  var surface = match renderer.device.compatibleSurface() { .Some(h) => h, .None => { return .Err(.Window("the GPU cannot draw into this window")) } }
+  var w: Window = { .renderer = renderer, .platform = platform, .id = id, .surface = surface, .width = width, .height = height,
+    .happened = Vec<Event>.new(a), .start = Instant.now(), .lost = true }
+  return .Ok(w)
+}
+
+impl Window {
+  pub fn open(a: AllocRef, title: str, width: u32, height: u32) -> Result<Self, Error> {
+    return Window.with(a, { .title = title, .width = width, .height = height })
+  }
+  pub fn with(a: AllocRef, options: WindowOptions) -> Result<Self, Error> {
+    var w = try open_(a, &options)
+    if (options.fullScreen) w.fullScreen(true)
+    return .Ok(w)
+  }
+
+  fn note(self: &mut Self, e: Event) { _ = self.happened.push(e) }
+
+  fn key(self: &mut Self, code: KeyCode, down: bool) {
+    var i = @cast<usize>(@cast<u32>(code)) & 255
+    if (down && (self.keys[i] & HELD) == 0) self.keys[i] |= HELD | PRESSED
+    else if (!down && (self.keys[i] & HELD) != 0) self.keys[i] = (self.keys[i] & ~HELD) | RELEASED
+  }
+  fn button(self: &mut Self, button: MouseButton, down: bool) {
+    var i = @cast<usize>(@cast<u32>(button)) & 7
+    if (down) self.buttons[i] |= HELD | PRESSED
+    else if ((self.buttons[i] & HELD) != 0) self.buttons[i] = (self.buttons[i] & ~HELD) | RELEASED
+  }
+  // Nothing tells when a key goes up while another window has the focus.
+  fn letGo(self: &mut Self) {
+    var at = self.mouse
+    for (var i: u32 = 0; i < 256; i++) {
+      if ((self.keys[i] & HELD) == 0) continue
+      var code = native.keyCodeFromValue(i)
+      self.key(code, false)
+      self.note(.KeyUp { .key = code, .modifiers = Modifiers.fromBits(0) })
+    }
+    for (var i: u32 = 0; i < 6; i++) {
+      if ((self.buttons[i] & HELD) == 0) continue
+      var which = @cast<MouseButton>(@cast<u8>(i))
+      self.button(which, false)
+      self.note(.MouseUp { .button = which, .x = at.x, .y = at.y })
+    }
+  }
+
+  fn place(self: &mut Self, p: native.Point) {
+    if (!self.grabbed) self.mouse = { @cast<f32>(p.x), @cast<f32>(p.y) }
+  }
+
+  fn take(self: &mut Self, event: &native.Event) {
+    match event {
+      .Resized(_, size, scale) => {
+        var width = @cast<u32>(size.width * *scale + 0.5)
+        var height = @cast<u32>(size.height * *scale + 0.5)
+        if (width != 0 && height != 0 && (width != self.width || height != self.height)) {
+          self.width = width
+          self.height = height
+          self.note(.Resize { .width = width, .height = height })
+        }
+      },
+      .KeyDown { code, modifiers, repeat, .. } => {
+        self.key(*code, true)
+        self.note(.KeyDown { .key = *code, .modifiers = *modifiers, .repeat = *repeat })
+      },
+      .KeyUp(_, _, code, modifiers) => {
+        self.key(*code, false)
+        self.note(.KeyUp { .key = *code, .modifiers = *modifiers })
+      },
+      .TextInput(_, bytes) => {
+        var text = bytes.asStr()
+        var at: usize = 0
+        while (at < text.len) {
+          var c = utf8.decodeLossy(text, at)
+          if (c.cp >= 32 && c.cp != 127) self.note(.Text(c.cp))
+          at = c.nextPos
+        }
+      },
+      .MouseMoved(_, p, _) => {
+        var now: Vec2 = { @cast<f32>(p.x), @cast<f32>(p.y) }
+        var way = self.lost ? Vec2.zero() : now.sub(self.raw)
+        self.raw = now
+        self.lost = false
+        self.place(*p)
+        self.mouseMove = self.mouseMove.add(way)
+        var at = self.mouse
+        self.note(.MouseMove { .x = at.x, .y = at.y, .dx = way.x, .dy = way.y })
+      },
+      .MouseEntered(_, p) => {
+        if (!self.grabbed) self.raw = { @cast<f32>(p.x), @cast<f32>(p.y) }
+        if (!self.grabbed) self.lost = false
+        self.place(*p)
+      },
+      .MouseDown(_, which, p, _, clicks) => {
+        self.button(*which, true)
+        self.place(*p)
+        var at = self.mouse
+        self.note(.MouseDown { .button = *which, .x = at.x, .y = at.y, .clicks = *clicks })
+      },
+      .MouseUp(_, which, p, _) => {
+        self.button(*which, false)
+        self.place(*p)
+        var at = self.mouse
+        self.note(.MouseUp { .button = *which, .x = at.x, .y = at.y })
+      },
+      .Scroll(_, _, delta, _, _) => {
+        // Trackpads tell points. A notch is about 40 of them.
+        var way: Vec2 = match delta {
+          .Lines(d) => Vec2.new(@cast<f32>(d.x), @cast<f32>(d.y)),
+          .Points(d) => Vec2.new(@cast<f32>(d.x) / 40.0f, @cast<f32>(d.y) / 40.0f),
+        }
+        self.wheel = self.wheel.add(way)
+        self.note(.Wheel { .x = way.x, .y = way.y })
+      },
+      .Focused(_, on) => {
+        self.focused = *on
+        if (!*on) self.letGo()
+        self.note(.Focus(*on))
+      },
+      .FullScreenChanged(_, on) => { self.full = *on },
+      .CloseRequested(_) => {
+        self.asked = true
+        self.note(.Close)
+      },
+      _ => {},
+    }
+  }
+
+  // Starts a frame: reads the keyboard and the mouse, and measures the time. False when the window should close.
+  pub fn next(self: &mut Self) -> bool {
+    if (self.asked || self.closing) return false
+    self.happened.clear()
+    self.mouseMove = Vec2.zero()
+    self.wheel = Vec2.zero()
+    for (var i: usize = 0; i < 256; i++) self.keys[i] &= HELD
+    for (var i: usize = 0; i < 8; i++) self.buttons[i] &= HELD
+    while (true) {
+      var e = match self.platform.nextEvent() { .Some(v) => v, .None => { break } }
+      self.take(&e)
+    }
+    var now = @cast<f64>(self.start.elapsed().asNs()) / 1e9
+    var dt = @cast<f32>(now - self.last)
+    self.dt = dt > 0.25 ? 0.25 : dt
+    self.last = now
+    self.time = now
+    return true
+  }
+  // Ends the loop: next() is false from now on.
+  pub fn close(self: &mut Self) { self.closing = true }
+  // Answers Event.Close with no, for example to ask about unsaved work first.
+  pub fn stay(self: &mut Self) { self.asked = false }
+
+  // Everything that happened in this frame, for programs that want more than the questions below.
+  pub fn events(self: &Self) -> &[Event] { return self.happened.asSlice() }
+
+  // Keys are named by their place on a US keyboard: .KeyW, .Space, .ArrowLeft, .ShiftLeft, .Digit1.
+  pub fn held(self: &Self, key: KeyCode) -> bool { return (self.keys[@cast<u32>(key) & 255] & HELD) != 0 }
+  // Went down, or up, in this frame.
+  pub fn pressed(self: &Self, key: KeyCode) -> bool { return (self.keys[@cast<u32>(key) & 255] & PRESSED) != 0 }
+  pub fn released(self: &Self, key: KeyCode) -> bool { return (self.keys[@cast<u32>(key) & 255] & RELEASED) != 0 }
+  pub fn buttonHeld(self: &Self, button: MouseButton) -> bool { return (self.buttons[@cast<u32>(button) & 7] & HELD) != 0 }
+  pub fn buttonPressed(self: &Self, button: MouseButton) -> bool { return (self.buttons[@cast<u32>(button) & 7] & PRESSED) != 0 }
+  pub fn buttonReleased(self: &Self, button: MouseButton) -> bool { return (self.buttons[@cast<u32>(button) & 7] & RELEASED) != 0 }
+
+  // Hides the mouse and keeps it in the window. `mouse` stands still, and only `mouseMove` goes on.
+  pub fn grabMouse(self: &mut Self, on: bool) {
+    if (on == self.grabbed) return
+    self.grabbed = on
+    _ = self.platform.capturePointer(self.id, on)
+    var here = self.platform.pointerPosition(self.id)
+    self.raw = { @cast<f32>(here.x), @cast<f32>(here.y) }
+    self.lost = false
+  }
+  pub fn cursor(self: &mut Self, shape: Cursor) { if (!self.grabbed) self.platform.setCursor(self.id, shape) }
+  pub fn setTitle(self: &mut Self, title: str) { _ = self.platform.setTitle(self.id, title) }
+  pub fn fullScreen(self: &mut Self, on: bool) {
+    if (on == self.full) return
+    if (self.platform.toggleFullScreen(self.id)) self.full = on
+  }
+  // The X11 window, for tools that need it.
+  pub fn nativeWindow(self: &Self) -> usize { return match self.platform.window(self.id) { .Some(w) => w.xid, .None => 0 } }
+  pub fn isFullScreen(self: &Self) -> bool { return self.full }
+  // Asks for another size. The answer comes as Event.Resize.
+  pub fn resize(self: &mut Self, width: u32, height: u32) {
+    _ = self.platform.setContentSize(self.id, { @cast<f64>(width), @cast<f64>(height) })
+  }
+
+  // The left button turns, the right or middle button slides, and the wheel goes closer.
+  pub fn steerOrbit(self: &Self, orbit: &mut Orbit, camera: &mut Camera) {
+    var way = self.mouseMove.scale(1.0f / @cast<f32>(self.height))
+    if (self.buttonHeld(.Left)) orbit.turn(way.x, way.y)
+    else if (self.buttonHeld(.Right) || self.buttonHeld(.Middle)) orbit.slide(camera, way.x, way.y)
+    if (self.wheel.y != 0.0) orbit.zoom(self.wheel.y)
+    orbit.apply(self.dt, camera)
+  }
+  // W, A, S and D move, E and Q go up and down, Shift is faster. The mouse looks around while the right button
+  // is down or the mouse is grabbed.
+  pub fn steerFly(self: &Self, fly: &mut Fly, camera: &mut Camera) {
+    if (self.grabbed || self.buttonHeld(.Right)) {
+      var way = self.mouseMove.scale(1.0f / @cast<f32>(self.height))
+      fly.turn(way.x, way.y)
+    }
+    var go = Vec3.zero()
+    if (self.held(.KeyW)) go.z -= 1.0
+    if (self.held(.KeyS)) go.z += 1.0
+    if (self.held(.KeyA)) go.x -= 1.0
+    if (self.held(.KeyD)) go.x += 1.0
+    if (self.held(.KeyE)) go.y += 1.0
+    if (self.held(.KeyQ)) go.y -= 1.0
+    var speed = fly.speed
+    if (self.held(.ShiftLeft)) fly.speed = speed * 4.0f
+    fly.apply(self.dt, go, camera)
+    fly.speed = speed
+  }
+
+  // Draws the scene in the size of the window and shows it. Waits for the screen, so a loop runs as fast as
+  // the screen does. False when the window cannot show anything right now.
+  pub fn draw(self: &mut Self, scene: &mut Scene) -> Result<bool, Error> {
+    try gpu(self.renderer.resize(self.width, self.height))
+    try self.renderer.render(scene, false)
+    return self.show()
+  }
+  // Shows the last picture of the renderer again.
+  pub fn show(self: &mut Self) -> Result<bool, Error> {
+    // The size can change between the question and the answer, so it may take a second try.
+    for (var turn: i32 = 0; turn < 2; turn++) {
+      if (self.surfaceWidth != self.width || self.surfaceHeight != self.height) {
+        self.format = try gpu(self.renderer.device.configureSurface(self.surface, self.width, self.height))
+        self.surfaceWidth = self.width
+        self.surfaceHeight = self.height
+      }
+      match self.renderer.device.currentTexture(self.surface) {
+        .Ok(t) => {
+          try gpu(self.renderer.copyTo(t.texture, self.format))
+          var shown = self.renderer.device.present(self.surface)
+          self.renderer.device.release(t.texture)
+          if let .Err(_) = shown { self.surfaceWidth = 0 }
+          return .Ok(true)
+        },
+        .Err(e) => match e {
+          .SurfaceTimeout => { break },
+          .SurfaceOutdated => { self.surfaceWidth = 0 },
+          .SurfaceLost => { self.surfaceWidth = 0 },
+          _ => { return .Err(.Gpu(e)) },
+        },
+      }
+    }
+    thread.sleepMs(8)
+    return .Ok(false)
+  }
+}
