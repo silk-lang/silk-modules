@@ -13,23 +13,23 @@ import std.mem.layout { AllocError }
 import std.mem.system { SystemAllocator }
 
 fn edit(a: AllocRef) -> Result<bool, AllocError> {
-  x := Text.make(a, 7);
-  y := Text.make(a, 7);
-  packet := match try x.insert(DeltaId.make(1, 42), 0, "hello") {
-    .Some(b) => b, .None => { return .Ok(false); },
-  };
-  if ((try y.apply(packet.asStr())) != Apply.Added) return .Ok(false);
-  cut := match try y.delete(1, 3) {
-    .Some(b) => b, .None => { return .Ok(false); },
-  };
-  try x.apply(cut.asStr());
-  visible := try x.read();
-  return .Ok(visible.eqStr("ho"));
+  var x = Text.make(a, 7)
+  var y = Text.make(a, 7)
+  var packet = match try x.insert(DeltaId.make(1, 42), 0, "hello") {
+    .Some(b) => b, .None => { return .Ok(false) },
+  }
+  if ((try y.apply(packet.asStr())) != Apply.Added) return .Ok(false)
+  var cut = match try y.delete(1, 3) {
+    .Some(b) => b, .None => { return .Ok(false) },
+  }
+  try x.apply(cut.asStr())
+  var visible = try x.read()
+  return .Ok(visible.eqStr("ho"))
 }
 
 fn main() -> i32 {
-  sys := SystemAllocator.new();
-  return match edit(AllocRef.from(&mut sys)) { .Ok(b) => b ? 0 : 1, .Err(_) => 2 };
+  var sys = SystemAllocator.new()
+  return match edit(AllocRef.from(&mut sys)) { .Ok(b) => b ? 0 : 1, .Err(_) => 2 }
 }
 ```
 
@@ -48,11 +48,11 @@ Packets match the individual [Silk document operation bodies](https://github.com
 
 ## History and editing cost
 
-Save a historical view with `saved := x.version()`. This retains a tree root and the insertion and byte counts in constant time. Later edits copy only shared paths. Even an unpublished extension of the last insertion leaves the saved bytes unchanged.
+Save a historical view with `var saved = x.version()`. This retains a tree root and the insertion and byte counts in constant time. Later edits copy only shared paths. Even an unpublished extension of the last insertion leaves the saved bytes unchanged.
 
 - `try x.readVersionBytes(saved, &mut out)` appends the visible UTF-8 bytes.
 - `try x.encodeAt(saved, &mut out)` appends a Silk snapshot, including tombstones.
-- `branch := try x.restore(saved)` creates an independently editable replica with its own buffers and indexes. Use a fresh actor for new edits.
+- `var branch = try x.restore(saved)` creates an independently editable replica with its own buffers and indexes. Use a fresh actor for new edits.
 - Call `x.release(saved)` once after the last use. Copied handles refer to the same retained root. Keep handles with the originating text and discard every copy after release.
 
 Insertion IDs use a hash index. Tree summaries track visible bytes, total bytes and maximum order labels. Each insertion keeps its first label inline and gains a sorted list of split positions only when fragmented. Caret and origin lookups use binary search and tree seeks. Inserting in a crowded gap redistributes labels in a nearby range.
@@ -64,6 +64,8 @@ Appends after the last physical fragment take amortized constant time for fixed-
 Import `RichText`, `Expand` and `EMBED` from [crdt_text.rich](rich.vel). Use the recent standard library described in the [root README](../README.md) for slice sorting and hash table reservations.
 
 `RichText.make(alloc, object)` accepts the same local `insert`, `extend`, `delete` and remote `apply` operations as `Text`. Read the underlying text with `text()`. Use `mark(id, offset, length, key, value, expand)` or `unmark(id, offset, length, key, expand)` to change a nonempty byte range. Send the returned tag-3 packet to other replicas. A mark with expansion `.Start`, `.End` or `.Both` covers new text typed at those edges. With `.None` neither edge expands. Mark a newline to store block attributes.
+
+Mark keys and `Attr.key` are unsigned `u64` values. The tag-3 packet and snapshot formats use the same variable-length integer encoding for all keys, including existing 32-bit keys. `EMBED` remains `0xffffffff`.
 
 `insertEmbed(id, markId, offset, data)` inserts U+FFFC with a nonexpanding `EMBED` mark. Send its `insert` and `mark` packets in order. Use fresh, increasing Lamport times.
 

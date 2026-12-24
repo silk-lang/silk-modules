@@ -116,12 +116,12 @@ def generate():
         out.write("pub struct Track { pub id: u32, pub effect: Effect, pub mode: Playback, pub duration: f64, pub delay: f64 }\n")
         for name, kind, lines in (("ITEMS", "Item", rows), ("ATTRS", "css.Attribute", attrs), ("TRACKS", "Track", animations)):
             out.write(f"\npub const {name}: [{len(lines)}]{kind} = {{\n")
-            out.write("\n".join(lines) + "\n};\n")
+            out.write("\n".join(lines) + "\n}\n")
         theme = re.search(r"@layer theme\{:root,:host\{([^}]+)", css)[1]
-        out.write("\npub const THEME: str = " + literal(theme) + ";\n")
+        out.write("\npub const THEME: str = " + literal(theme) + "\n")
         out.write("\npub const SHEET: str =\n")
         parts = css.replace("}", "}\n").splitlines(True)
-        out.write("\n".join("  " + literal(line) for line in parts) + ";\n")
+        out.write("\n".join("  " + literal(line) for line in parts) + "\n")
 
 
 if __name__ == "__main__":

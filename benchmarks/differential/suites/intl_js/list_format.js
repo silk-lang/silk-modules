@@ -1,0 +1,1 @@
+bench(10000, function (n) { var f = new Intl.ListFormat('en', {type: 'conjunction'}), g = new Intl.ListFormat('es', {type: 'disjunction'}); var a = ['red', 'green', 'blue', 'cyan']; for (var i = 0; i < n; i++) { mix(f.format(a.slice(0, 1 + i % 4))); mix(g.format(a.slice(0, 1 + (i + 1) % 4))); } });

@@ -11,7 +11,7 @@ ui_assets = { path = "../vel-modules/ui_assets" }
 import ui_assets as assets
 
 fn toolbarIcon() -> str<'static> {
-  return assets.icon(assets.SEARCH);
+  return assets.icon(assets.SEARCH)
 }
 ```
 

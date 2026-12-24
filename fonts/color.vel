@@ -1,24 +1,34 @@
 import fonts.colr_view
+import fonts.colr_view { baseGlyph, v0Layer, LayerRange }
 // Adapted from font-raster/src/color.silk. The palette and foreground use
 // straight 0xRRGGBBAA, the target buffer uses premultiplied 0xRRGGBBAA.
+// Glyph images try a COLR version 1 paint graph, then version 0 layers,
+// then an sbix or CBDT bitmap.
 import fonts.parse { Font, fontTable }
 import fonts.buffer { Glyph }
 import fonts.view { word, longWord, fits }
 import fonts.variation_store { Coords }
 import fonts.bitmap
 import fonts.colr as colrPaint { Colors }
+import fonts.colr_paint { ColorPaint, PaintError, flatten }
+import fonts.rasterize { FontFace, GlyphImage, GlyphRasterizer, Outcome, crop }
 import graphics.geometry as g { matrix, Transform }
 import fonts.vector
 import graphics.geometry { identity }
 import graphics.color { premultiply }
+import graphics.pixmap { Pixmap, Rgba8 }
+import graphics.strips { Coverage }
+import graphics.projective { GeometryError }
 import svg.path { Segment }
 import svg.fill { fillPath }
 import std.collections.vec { Vec }
+import std.mem { AllocError }
 import std.mem.allocator { AllocRef }
+import std.math { floor, ceil }
 import std.num { f64IsFinite }
 
-pub const PALETTE_LIGHT: usize = 65535;
-pub const PALETTE_DARK: usize = 65534;
+pub const PALETTE_LIGHT: usize = 65535
+pub const PALETTE_DARK: usize = 65534
 
 pub struct PaletteOverride {
   pub index: usize,
@@ -30,34 +40,84 @@ pub struct PaletteChoice<'a> {
   pub overrides: &'a [PaletteOverride],
 }
 
-pub fn paletteFor(cpal: str, base: usize) -> usize {
-  count := word(cpal, 4);
-  if (base != PALETTE_LIGHT && base != PALETTE_DARK) return base < count ? base : 0;
-  if (word(cpal, 0) != 1) return 0;
-  types := longWord(cpal, 12 + count * 2);
-  if (types == 0 || !fits(cpal, types, 4 * count)) return 0;
-  mask: usize = base == PALETTE_LIGHT ? 1 : 2;
-  for (i: usize = 0; i < count; i++) {
-    if ((longWord(cpal, types + i * 4) & mask) != 0) return i;
+impl<'a> PaletteChoice<'a> {
+  // The font's default palette, unchanged (`font-palette: normal`).
+  pub fn normal() -> Self {
+    var choice: Self = {}
+    return choice
   }
-  return 0;
+
+  pub fn same(self: &Self, other: &PaletteChoice) -> bool {
+    if (self.base != other.base || self.overrides.len != other.overrides.len) return false
+    for (var i: usize = 0; i < self.overrides.len; i++) {
+      if (self.overrides[i].index != other.overrides[i].index || self.overrides[i].color != other.overrides[i].color) return false
+    }
+    return true
+  }
+}
+
+pub fn paletteFor(cpal: str, base: usize) -> usize {
+  var count = word(cpal, 4)
+  if (base != PALETTE_LIGHT && base != PALETTE_DARK) return base < count ? base : 0
+  if (word(cpal, 0) != 1) return 0
+  var types = longWord(cpal, 12 + count * 2)
+  if (types == 0 || !fits(cpal, types, 4 * count)) return 0
+  var mask: usize = base == PALETTE_LIGHT ? 1 : 2
+  for (var i: usize = 0; i < count; i++) {
+    if ((longWord(cpal, types + i * 4) & mask) != 0) return i
+  }
+  return 0
 }
 
 pub fn entry(cpal: str, palette: usize, index: usize) -> Option<u32> {
-  if (palette >= word(cpal, 4) || index >= word(cpal, 2) || !fits(cpal, 12 + palette * 2, 2)) return .None;
-  n := word(cpal, 12 + palette * 2) + index;
-  if (n >= word(cpal, 6)) return .None;
-  pos := longWord(cpal, 8) + n * 4;
-  if (!fits(cpal, pos, 4)) return .None;
-  return .Some((@cast<u32>(cpal[pos + 2]) << 24) | (@cast<u32>(cpal[pos + 1]) << 16) | (@cast<u32>(cpal[pos]) << 8) | @cast<u32>(cpal[pos + 3]));
+  if (palette >= word(cpal, 4) || index >= word(cpal, 2) || !fits(cpal, 12 + palette * 2, 2)) return .None
+  var n = word(cpal, 12 + palette * 2) + index
+  if (n >= word(cpal, 6)) return .None
+  var pos = longWord(cpal, 8) + n * 4
+  if (!fits(cpal, pos, 4)) return .None
+  return .Some((@cast<u32>(cpal[pos + 2]) << 24) | (@cast<u32>(cpal[pos + 1]) << 16) | (@cast<u32>(cpal[pos]) << 8) | @cast<u32>(cpal[pos + 3]))
+}
+
+// The color tables of one font.
+pub struct ColorTables<'a> {
+  pub colr: str<'a>,
+  pub cpal: str<'a>,
+  pub sbix: str<'a>,
+  pub cblc: str<'a>,
+  pub cbdt: str<'a>,
+}
+
+impl<'a> ColorTables<'a> {
+  pub fn read(font: &Font<'a>) -> Self {
+    var tables: Self = {
+      fontTable(font, 0x434f4c52), fontTable(font, 0x4350414c), fontTable(font, 0x73626978),
+      fontTable(font, 0x43424c43), fontTable(font, 0x43424454),
+    }
+    return tables
+  }
+
+  // True when the font has any color table this module draws.
+  pub fn any(self: &Self) -> bool {
+    return self.colr.len != 0 || self.sbix.len != 0 || (self.cblc.len != 0 && self.cbdt.len != 0)
+  }
+
+  // Palette 0 entry `index` as straight RGBA.
+  pub fn paletteColor(self: &Self, index: usize) -> Option<u32> { return entry(self.cpal, 0, index) }
+
+  // The number of CPAL palettes, 0 without a CPAL table.
+  pub fn paletteCount(self: &Self) -> usize { return self.cpal.len == 0 ? 0 : word(self.cpal, 4) }
+
+  pub fn paletteFor(self: &Self, base: usize) -> usize { return paletteFor(self.cpal, base) }
+
+  pub fn entry(self: &Self, palette: usize, index: usize) -> Option<u32> { return entry(self.cpal, palette, index) }
 }
 
 fn resolve(cpal: str, palette: usize, overrides: &[PaletteOverride], foreground: u32, index: usize) -> u32 {
-  if (index == 65535) return foreground;
-  for (i := overrides.len; i > 0; i--) {
-    if (overrides[i - 1].index == index) return overrides[i - 1].color;
+  if (index == 65535) return foreground
+  for (var i = overrides.len; i > 0; i--) {
+    if (overrides[i - 1].index == index) return overrides[i - 1].color
   }
-  return match entry(cpal, palette, index) { .Some(c) => c, .None => foreground, };
+  return match entry(cpal, palette, index) { .Some(c) => c, .None => foreground, }
 }
 
 struct Palette<'a> {
@@ -69,84 +129,188 @@ struct Palette<'a> {
 
 impl Colors for Palette {
   fn color(self: &Self, index: usize) -> u32 {
-    return resolve(self.cpal, self.base, self.overrides, self.foreground, index);
+    return resolve(self.cpal, self.base, self.overrides, self.foreground, index)
   }
 }
 
-// Version 1 tables can include a separate version 0 layer list.
-pub fn layers(colr: str, id: usize) -> str {
-  return colr_view.layers(colr,id);
-}
-
+pub fn colorGlyphWith(r: &mut GlyphRasterizer, face: &FontFace, glyph: usize, pixelsPerEm: f64, subpixelOffset: f64,
+    foreground: u32, choice: &PaletteChoice, out: &mut GlyphImage) -> Result<Outcome, AllocError>
+fn colrLayers(r: &mut GlyphRasterizer, face: &FontFace, colr: str, range: LayerRange, pixelsPerEm: f64,
+    subpixelOffset: f64, colors: &Palette, out: &mut GlyphImage) -> Result<Outcome, AllocError>
 fn drawAt(a: AllocRef, face: &Font, coords: &Coords, id: usize, x: f64, baseline: f64, size: f64,
   placement: Transform, strikes: bool, choice: &PaletteChoice, foreground: u32,
-  width: usize, height: usize, pixels: &mut [u32]) -> bool;
+  width: usize, height: usize, pixels: &mut [u32]) -> bool
+
+// Version 1 tables can include a separate version 0 layer list.
+pub fn layers(colr: str, id: usize) -> str {
+  return colr_view.layers(colr,id)
+}
 
 pub fn hasPaint(colr: str, id: usize) -> bool {
-  return colr.len != 0 && (colrPaint.root(colr,id).len != 0 || layers(colr,id).len != 0);
+  if (colr.len == 0) return false
+  if (colrPaint.root(colr,id).len != 0) return true
+  return match baseGlyph(colr,id) { .Some(_) => true, .None => false, }
+}
+
+// Replaces `out` with the color rendering of `glyph` as premultiplied RGBA
+// bytes, or returns Missing when the font has none for it.
+pub fn colorGlyph(r: &mut GlyphRasterizer, face: &FontFace, glyph: usize, pixelsPerEm: f64, subpixelOffset: f64,
+    foreground: u32, out: &mut GlyphImage) -> Result<Outcome, AllocError> {
+  var normal = PaletteChoice.normal()
+  return colorGlyphWith(r, face, glyph, pixelsPerEm, subpixelOffset, foreground, &normal, out)
+}
+
+// `colorGlyph` with the palette `choice` names.
+pub fn colorGlyphWith(r: &mut GlyphRasterizer, face: &FontFace, glyph: usize, pixelsPerEm: f64, subpixelOffset: f64,
+    foreground: u32, choice: &PaletteChoice, out: &mut GlyphImage) -> Result<Outcome, AllocError> {
+  out.clear()
+  out.bytesPerPixel = 4
+  if (!(pixelsPerEm > 0.0)) return .Ok(.Missing)
+  var tables = ColorTables.read(face.font)
+  var colors: Palette = { tables.cpal, tables.paletteFor(choice.base), choice.overrides, foreground }
+  if (tables.colr.len != 0 && colrPaint.root(tables.colr, glyph).len != 0) {
+    match try colrPaint.colrV1(r, face, tables.colr, glyph, pixelsPerEm, subpixelOffset, &colors, out) {
+      .Drawn => { return .Ok(.Drawn) },
+      .Missing => {},
+    }
+    out.clear()
+    out.bytesPerPixel = 4
+  }
+  if let .Some(range) = baseGlyph(tables.colr, glyph) {
+    return colrLayers(r, face, tables.colr, range, pixelsPerEm, subpixelOffset, &colors, out)
+  }
+  if let .Some(image) = bitmap.findIn(tables.sbix, tables.cblc, tables.cbdt, face.font.numGlyphs, glyph, pixelsPerEm) {
+    return bitmap.resample(r.allocator(), &image, pixelsPerEm, subpixelOffset, out)
+  }
+  return .Ok(.Missing)
+}
+
+fn colrLayers(r: &mut GlyphRasterizer, face: &FontFace, colr: str, range: LayerRange, pixelsPerEm: f64,
+    subpixelOffset: f64, colors: &Palette, out: &mut GlyphImage) -> Result<Outcome, AllocError> {
+  // The union of the layers' control boxes.
+  var inf = 1.0 / 0.0
+  var x0 = inf
+  var y0 = inf
+  var x1 = -inf
+  var y1 = -inf
+  for (var i = range.start; i < range.end; i++) {
+    var layer = match v0Layer(colr, i) { .Some(v) => v, .None => { continue }, }
+    if (!try r.outlinePath(face, layer.glyph, pixelsPerEm, subpixelOffset, 0.0)) continue
+    var points = r.lastPath().pointList()
+    for (var p: usize = 0; p < points.len; p++) {
+      if (points[p].x < x0) x0 = points[p].x
+      if (points[p].y < y0) y0 = points[p].y
+      if (points[p].x > x1) x1 = points[p].x
+      if (points[p].y > y1) y1 = points[p].y
+    }
+  }
+  if (!(x0 < x1 && y0 < y1) || !f64IsFinite(x0) || !f64IsFinite(y0) || !f64IsFinite(x1) || !f64IsFinite(y1)) return .Ok(.Drawn)
+  var left = floor(x0)
+  var top = floor(y0)
+  var width = ceil(x1) - left
+  var height = ceil(y1) - top
+  if (width > 8192.0 || height > 8192.0) return .Ok(.Drawn)
+  var w = @cast<u32>(width)
+  var h = @cast<u32>(height)
+  var a = r.allocator()
+  var pixmap = match Pixmap.make(a, w, h) { .Ok(v) => v, .Err(_) => { return .Err(AllocError.OutOfMemory) }, }
+  var transform = g.translate(-left, -top)
+  for (var i = range.start; i < range.end; i++) {
+    var layer = match v0Layer(colr, i) { .Some(v) => v, .None => { continue }, }
+    var c = colors.color(layer.palette)
+    if (!try r.outlinePath(face, layer.glyph, pixelsPerEm, subpixelOffset, 0.0)) continue
+    var coverage = Coverage.make(a, w, h)
+    if let .Err(e) = r.fillPath(transform, &mut coverage) {
+      if (e == GeometryError.Allocation) return .Err(AllocError.OutOfMemory)
+      return .Ok(.Missing)
+    }
+    pixmap.fillCoverage(&coverage, Rgba8.make(@cast<u8>(c >> 24), @cast<u8>(c >> 16), @cast<u8>(c >> 8), @cast<u8>(c)))
+  }
+  try crop(pixmap.data(), w, h, @cast<i32>(left), @cast<i32>(top), 4, out)
+  return .Ok(.Drawn)
 }
 
 // Map scalable COLR paint into the caller's coordinate frame. Bitmap
 // strikes are only available through the axis-aligned draw entry point.
 pub fn drawTransformed(a: AllocRef, face: &Font, coords: &Coords, id: usize, size: f64,
   placement: Transform, choice: &PaletteChoice, foreground: u32, width: usize, height: usize, pixels: &mut [u32]) -> bool {
-  if (!g.isFiniteTransform(placement)) return false;
-  return drawAt(a,face,coords,id,0.0,0.0,size,placement,false,choice,foreground,width,height,pixels);
+  if (!g.isFiniteTransform(placement)) return false
+  return drawAt(a,face,coords,id,0.0,0.0,size,placement,false,choice,foreground,width,height,pixels)
 }
 
 pub fn draw(a: AllocRef, face: &Font, coords: &Coords, id: usize, x: f64, baseline: f64, size: f64,
   choice: &PaletteChoice, foreground: u32, width: usize, height: usize, pixels: &mut [u32]) -> bool {
-  return drawAt(a,face,coords,id,x,baseline,size,identity(),true,choice,foreground,width,height,pixels);
+  return drawAt(a,face,coords,id,x,baseline,size,identity(),true,choice,foreground,width,height,pixels)
 }
 
+// Composites `id` onto premultiplied canvas pixels with the same fallback
+// chain as glyph images, then the outline in the foreground color.
 fn drawAt(a: AllocRef, face: &Font, coords: &Coords, id: usize, x: f64, baseline: f64, size: f64,
   placement: Transform, strikes: bool, choice: &PaletteChoice, foreground: u32,
   width: usize, height: usize, pixels: &mut [u32]) -> bool {
-  if (id >= face.numGlyphs || width == 0 || height == 0 || height > pixels.len / width) return false;
-  if (!(size > 0.0) || !f64IsFinite(size) || !f64IsFinite(x) || !f64IsFinite(baseline)) return false;
-  colr := fontTable(face, 0x434f4c52);
-  cpal := fontTable(face, 0x4350414c);
-  palette := paletteFor(cpal, choice.base);
-  graph := colrPaint.root(colr, id);
-  if (graph.len != 0) {
-    colors: Palette = { cpal, palette, choice.overrides, foreground };
-    scale := size / @cast<f64>(face.unitsPerEm);
-    t := matrix(scale, 0.0, 0.0, -scale, x, baseline);
-    return colrPaint.drawGlyph(a, face, coords, &colors, colr, id, g.multiply(placement,t), width, height, pixels);
+  if (width == 0 || height == 0 || height > pixels.len / width) return false
+  if (!(size > 0.0) || !f64IsFinite(size) || !f64IsFinite(x) || !f64IsFinite(baseline)) return false
+  var colr = fontTable(face, 0x434f4c52)
+  var cpal = fontTable(face, 0x4350414c)
+  var palette = paletteFor(cpal, choice.base)
+  var colors: Palette = { cpal, palette, choice.overrides, foreground }
+  if (colrPaint.root(colr, id).len != 0) {
+    var paint = ColorPaint.make(a)
+    match flatten(colr, coords, id, &mut paint) {
+      .Ok(found) => {
+        if (found) {
+          var r = GlyphRasterizer.make(a)
+          var fontFace = FontFace.make(0, face, coords)
+          var scale = size / @cast<f64>(fontFace.upem())
+          var unit = g.multiply(placement, matrix(scale, 0.0, 0.0, scale, x, baseline))
+          return colrPaint.paintOnto(&mut r, &fontFace, &paint, &colors, unit, width, height, pixels)
+        }
+      },
+      .Err(e) => { if (e == PaintError.OutOfMemory) return false },
+    }
   }
-  list := layers(colr, id);
-  if (strikes && list.len == 0) {
+  var range: LayerRange = { 0, 1 }
+  var layered = false
+  if let .Some(v) = baseGlyph(colr, id) { range = v
+    layered = true }
+  if (!layered && strikes) {
     match bitmap.find(face, id, size) {
-      .Some(image) => { return bitmap.draw(a, &image, x, baseline, size, width, height, pixels); },
+      .Some(image) => { return bitmap.draw(a, &image, x, baseline, size, width, height, pixels) },
       .None => {},
-    };
+    }
   }
-  path := Vec<Segment>.new(a);
-  glyph: [1]Glyph = {};
-  count := list.len == 0 ? 1 : list.len / 4;
-  if (count > 4096) return false;
-  for (i: usize = 0; i < count; i++) {
-    path.clear();
-    glyph[0].id = list.len == 0 ? id : word(list, 4 * i);
-    rgba := foreground;
-    if (list.len != 0) rgba = resolve(cpal, palette, choice.overrides, foreground, word(list, 4 * i + 2));
-    if (!vector.appendRunAt(a, face, coords, glyph[..], x, baseline, size, &mut path)) return false;
-    if (!fillPath(a, path.asSlice(), placement, premultiply(rgba), false, width, height, pixels)) return false;
+  var path = Vec<Segment>.new(a)
+  var glyph: [1]Glyph = {}
+  for (var i = range.start; i < range.end; i++) {
+    path.clear()
+    var rgba = foreground
+    glyph[0].id = id
+    if (layered) {
+      var layer = match v0Layer(colr, i) { .Some(v) => v, .None => { continue }, }
+      if (layer.glyph >= face.numGlyphs) continue
+      glyph[0].id = layer.glyph
+      rgba = colors.color(layer.palette)
+    }
+    if (!vector.appendRunAt(a, face, coords, glyph[..], x, baseline, size, &mut path)) {
+      if (layered) continue
+      return false
+    }
+    if (!fillPath(a, path.asSlice(), placement, premultiply(rgba), false, width, height, pixels)) return false
   }
-  return true;
+  return true
 }
 
 // CPAL v1 optional arrays follow the per-palette record indices.
 pub fn paletteTypes(cpal: str) -> str {
-  n := word(cpal,4);
-  start := longWord(cpal,12+2*n);
-  if (word(cpal,0)!=1 || start == 0 || !fits(cpal,start,4*n)) return "";
-  return cpal[start..start+4*n];
+  var n = word(cpal,4)
+  var start = longWord(cpal,12+2*n)
+  if (word(cpal,0)!=1 || start == 0 || !fits(cpal,start,4*n)) return ""
+  return cpal[start..start+4*n]
 }
 
 pub fn paletteLabels(cpal: str, entries: bool) -> str {
-  n := word(cpal,entries ? 2 : 4);
-  start := longWord(cpal,(entries ? 20 : 16)+2*word(cpal,4));
-  if (word(cpal,0)!=1 || start == 0 || !fits(cpal,start,2*n)) return "";
-  return cpal[start..start+2*n];
+  var n = word(cpal,entries ? 2 : 4)
+  var start = longWord(cpal,(entries ? 20 : 16)+2*word(cpal,4))
+  if (word(cpal,0)!=1 || start == 0 || !fits(cpal,start,2*n)) return ""
+  return cpal[start..start+2*n]
 }

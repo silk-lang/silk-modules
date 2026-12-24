@@ -8,24 +8,36 @@ import {
 } from './primordials.mjs';
 
 import * as ES from './ecmascript.mjs';
+import * as EngineIntl from '../engine_intl.mjs';
 import { DateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 
 import { CALENDAR, GetSlot, ISO_DATE_TIME } from './slots.mjs';
+import { installNative, nativeFunction, setLength } from '../native.mjs';
+
+const initDateTime = nativeFunction(399, () => false);
 
 export class PlainDateTime {
   constructor(
     isoYear,
     isoMonth,
     isoDay,
-    hour = 0,
-    minute = 0,
-    second = 0,
-    millisecond = 0,
-    microsecond = 0,
-    nanosecond = 0,
-    calendar = 'iso8601'
+    hour,
+    minute,
+    second,
+    millisecond,
+    microsecond,
+    nanosecond,
+    calendar
   ) {
+    if (initDateTime(this, isoYear, isoMonth, isoDay, hour, minute, second, millisecond, microsecond, nanosecond, calendar)) return;
+    if (hour === undefined) hour = 0;
+    if (minute === undefined) minute = 0;
+    if (second === undefined) second = 0;
+    if (millisecond === undefined) millisecond = 0;
+    if (microsecond === undefined) microsecond = 0;
+    if (nanosecond === undefined) nanosecond = 0;
+    if (calendar === undefined) calendar = 'iso8601';
     const year = ES.SnapToInteger(isoYear, 'truncate', 'isoYear');
     const month = ES.SnapToInteger(isoMonth, 'truncate', 'isoMonth');
     const day = ES.SnapToInteger(isoDay, 'truncate', 'isoDay');
@@ -263,6 +275,7 @@ export class PlainDateTime {
   }
   toLocaleString(locales = undefined, options = undefined) {
     if (!ES.IsTemporalDateTime(this)) throw new TypeErrorCtor('invalid receiver');
+    if (EngineIntl.available()) return EngineIntl.localeString(this, locales, options);
     return new DateTimeFormat(locales, options).format(this);
   }
   valueOf() {
@@ -296,4 +309,17 @@ export class PlainDateTime {
   }
 }
 
+setLength(PlainDateTime, 3);
 MakeIntrinsicClass(PlainDateTime, 'Temporal.PlainDateTime');
+installNative(
+  PlainDateTime.prototype,
+  {
+    year: 300, month: 301, day: 302, calendarId: 303, toString: 304, toJSON: 305, add: 306, subtract: 307, equals: 308,
+    monthCode: 309, dayOfWeek: 310, dayOfYear: 311, weekOfYear: 312, yearOfWeek: 313, daysInWeek: 314,
+    daysInMonth: 315, daysInYear: 316, monthsInYear: 317, inLeapYear: 318, era: 319, eraYear: 320,
+    hour: 330, minute: 331, second: 332, millisecond: 333, microsecond: 334, nanosecond: 335,
+    with: 336, withPlainTime: 337, round: 338
+  },
+  PlainDateTime.prototype
+);
+installNative(PlainDateTime, { compare: 390, from: 391 }, PlainDateTime.prototype);

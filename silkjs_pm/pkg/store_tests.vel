@@ -1,0 +1,178 @@
+// Port of src/pkg/store_tests.silk.
+import pkg.test_archive { ARCHIVE }
+import pkg.store { PackageFiles, Store, directoryFiles, fileOf, gunzip }
+import pkg.files { makeDirectories, removeTree, writeFile }
+import pkg.fail { Fail, isMemory, ok }
+import pkg.sys
+import pkg.text { same }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import std.os.fs { OsStat }
+import std.testing { expect, testAlloc }
+import std.thread as thread
+
+// The status of `path`, of a link itself; a zero status when there is nothing.
+fn statusOf(path: str) -> OsStat {
+  var found: OsStat = {}
+  _ = sys.status(path, false, &mut found)
+  return found
+}
+
+// Makes a new store directory below /tmp.
+fn temporaryStore(a: AllocRef) -> Result<Store, Fail> {
+  var directory: [64]u8 = {}
+  var length = match sys.makeTemporaryDirectory("/tmp/pm-store-XXXXXX", directory[..]) {
+    .Ok(value) => value,
+    .Err(code) => { return .Err(sys.failed(a, code, "/tmp/pm-store-XXXXXX")) },
+  }
+  return Store.open(a, directory[..length])
+}
+
+fn unpackTwice(a: AllocRef) -> Result<bool, Fail> {
+  expect(ARCHIVE.len == 256, "the test archive has its 256 bytes")
+  var store = try temporaryStore(a)
+  var files = try store.addTarball(a, ARCHIVE)
+  var entries = files.all()
+  expect(entries.len == 3, "three files, the directory member left out")
+  expect(same(files.name(&entries[0]), "package.json"), "the top directory is dropped")
+  expect(same(files.name(&entries[1]), "bin/cli.js"), "nested paths are kept")
+  expect(entries[1].executable && !entries[0].executable, "the executable bit is kept")
+  expect(entries[2].size == 19 && entries[2].key[0] == 109, "the key is the SHA-256 of the content")
+
+  var path = try store.filePath(a, &entries[1].key, true)
+  var status = statusOf(path.asStr())
+  expect(status.size == entries[1].size, "the store file holds the whole content")
+  expect((status.mode & 73u32) != 0, "the store file of an executable is executable")
+
+  // The package is recorded and found again without the archive.
+  var before = try store.recorded(a, "sha512-demo")
+  expect(match before { .Some(_) => false, .None => true }, "nothing is recorded at first")
+  try store.record(a, "sha512-demo", &files)
+  match try store.recorded(a, "sha512-demo") {
+    .None => { expect(false, "the record is found") },
+    .Some(found) => {
+      var listed = found.all()
+      expect(listed.len == 3, "the record lists every file")
+      expect(same(found.name(&listed[1]), "bin/cli.js") && listed[1].executable, "names and modes survive")
+      expect(listed[2].size == 19 && listed[2].key[0] == 109 && listed[2].key[31] == entries[2].key[31], "sizes and keys survive")
+    },
+  }
+
+  // A file can be given an executable variant after the fact.
+  try store.makeExecutable(a, &entries[0].key)
+  var variant = try store.filePath(a, &entries[0].key, true)
+  var made = statusOf(variant.asStr())
+  expect((made.mode & 73u32) != 0 && made.size == entries[0].size, "the executable variant has the same content")
+
+  // A second unpack finds every file in place and changes nothing.
+  var again = try store.addTarball(a, ARCHIVE)
+  expect(again.all().len == 3, "unpacking again lists the same files")
+  var after = statusOf(path.asStr())
+  expect(after.ino == status.ino, "an existing store file is not rewritten")
+  return .Ok(true)
+}
+
+test "tarballUnpacksIntoTheStoreOnce" {
+  expect(match unpackTwice(testAlloc()) { .Ok(v) => v, .Err(_) => false }, "no failure")
+}
+
+fn rejects(a: AllocRef, bytes: str) -> bool {
+  return match gunzip(a, bytes) { .Ok(_) => false, .Err(f) => !isMemory(&f) }
+}
+
+test "damagedGzipIsRejected" {
+  var a = testAlloc()
+  expect(rejects(a, "\x1f\x8b"), "two bytes are not a gzip stream")
+  expect(rejects(a, ARCHIVE[..ARCHIVE.len - 9]), "a truncated stream is rejected")
+}
+
+// What a writer thread is given: the store directory.
+struct Writer {
+  rootPointer: *const u8,
+  rootLength: usize,
+}
+
+unsafe impl Send for Writer {}
+
+// Unpacks the test archive into the store at the root, with an allocator of its own. Answers
+// whether every file arrived.
+fn unpacks(writer: Writer) -> bool {
+  var system = SystemAllocator.new()
+  var a = system.syncAllocRef().asAllocRef()
+  var root: str = { .ptr = writer.rootPointer, .len = writer.rootLength }
+  var copied = match ByteBuf.fromStr(a, root) { .Ok(value) => value, .Err(_) => { return false } }
+  var store = Store.at(copied)
+  return match store.addTarball(a, ARCHIVE) {
+    .Ok(files) => files.all().len == 3,
+    .Err(_) => false,
+  }
+}
+
+fn manyWriters(a: AllocRef) -> Result<bool, Fail> {
+  var store = try temporaryStore(a)
+  var root = store.directory()
+  var system = SystemAllocator.new()
+  var started: usize = 0
+  var done: usize = 0
+  // 64 writers of the same content, 16 at a time.
+  while (started < 64) {
+    var handles = Vec<thread.JoinHandle<bool>>.new(a)
+    for (var index: usize = 0; index < 16; index++) {
+      var writer: Writer = { root.ptr, root.len }
+      match thread.spawnWith<Writer, bool>(system.syncAllocRef(), writer, unpacks) {
+        .Ok(handle) => { _ = try ok(a, handles.push(handle)) },
+        .Err(_) => { expect(false, "a writer thread starts") },
+      }
+      started++
+    }
+    while (true) {
+      match handles.pop() {
+        .None => { break },
+        .Some(handle) => {
+          if (match handle.join() { .Ok(v) => v, .Err(_) => false }) done++
+        },
+      }
+    }
+  }
+  expect(done == 64, "writers of the same content at the same time all succeed")
+  var files = try store.addTarball(a, ARCHIVE)
+  var entries = files.all()
+  var path = try store.filePath(a, &entries[2].key, false)
+  expect(statusOf(path.asStr()).size == 19, "and the file is whole")
+  return .Ok(true)
+}
+
+test "sameContentFromManyThreads" {
+  expect(match manyWriters(testAlloc()) { .Ok(v) => v, .Err(_) => false }, "no failure")
+}
+
+// Not in the Silk tests: the file of an archive, and a directory as a package.
+fn readsWithoutUnpacking(a: AllocRef) -> Result<bool, Fail> {
+  var manifest = try fileOf(a, ARCHIVE, "package.json")
+  expect(match manifest { .Some(text) => text.len() > 0 && text.asStr()[0] == 123, .None => false }, "a file of the archive is found")
+  var missing = try fileOf(a, ARCHIVE, "nothing.js")
+  expect(match missing { .Some(_) => false, .None => true }, "a missing file is none")
+  var root = "/tmp/pm-store-directory-test"
+  try removeTree(a, root)
+  try makeDirectories(a, "/tmp/pm-store-directory-test/a")
+  try makeDirectories(a, "/tmp/pm-store-directory-test/node_modules/x")
+  try makeDirectories(a, "/tmp/pm-store-directory-test/.git")
+  try writeFile(a, "/tmp/pm-store-directory-test/b.js", "b")
+  try writeFile(a, "/tmp/pm-store-directory-test/a/z.js", "z")
+  try writeFile(a, "/tmp/pm-store-directory-test/node_modules/x/index.js", "x")
+  try writeFile(a, "/tmp/pm-store-directory-test/.git/HEAD", "ref")
+  var found = match try directoryFiles(a, root, .None) { .Some(v) => v, .None => { return .Ok(false) } }
+  var entries = found.all()
+  expect(entries.len == 2, "node_modules and .git are left out")
+  expect(same(found.name(&entries[0]), "a/z.js") && same(found.name(&entries[1]), "b.js"), "files come in the order of their names")
+  var digest = try found.digest(a)
+  expect(digest.len() == 95 && same(digest.asStr()[..7], "sha512-"), "the digest is an integrity string")
+  try removeTree(a, root)
+  return .Ok(true)
+}
+
+test "filesAreReadWithoutUnpacking" {
+  expect(match readsWithoutUnpacking(testAlloc()) { .Ok(v) => v, .Err(_) => false }, "no failure")
+}

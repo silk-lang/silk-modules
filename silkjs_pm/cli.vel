@@ -1,0 +1,363 @@
+// Port of src/cli.silk.
+//
+// The command line of the package manager: reads the arguments, sets up the registry client,
+// the store and the thread pool, runs one of the commands of npm/commands.vel on the project in
+// the working directory, and prints what it did.
+//
+// The runtime executable calls `execute` when its first argument is one of the commands, which
+// `isCommand` tells, before it starts the JavaScript engine.
+//
+// `install` installs the dependencies of `package.json` and keeps the lockfile beside it; `ci`,
+// or `--frozen-lockfile`, fails when the lockfile does not match. `add`, `remove` and `update`
+// change the dependencies and install.
+//
+// The install scripts of a dependency run only when `allowBuilds` in the `package.json` of the
+// root project says so: `"allowBuilds": { "esbuild": true }`. A package that has scripts and is
+// not named there is listed after the install; `false` leaves it out of the list.
+//
+// `run <script>` runs a script of `package.json` and `exec <command>` a command of the
+// dependencies, with the words after it as arguments. Both end with the exit code of what ran.
+// `dlx <package>` runs the command of a package the project does not have.
+// `run -r <script>` runs the script in every package of the workspace that has it, a package
+// after the ones it depends on, and stops at the first that fails.
+//
+// In a workspace every command installs for the whole workspace, from any of its packages.
+// `add` and `remove` change the package in the working directory, the package that
+// `--filter <name>` names, or with `-w` the root project.
+//
+// The Silk HostInput service is `arguments`, the words of the command line with the program
+// first, and the environment of the process. The HTTP client is given: the network package
+// makes the native one, as Silk's `NativeHttp.fromEnvironment().withConcurrency(64)`.
+import host.http { Http }
+import host.pool { Pool }
+import host.system { executablePath, processId, unixSeconds, variable, workingDirectory }
+import npm.commands { Outcome, addDependencies, executeCommand, installProject, packageDirectory, removeDependencies, rootDirectory, runPackage, runScript,
+  scriptList, scriptedPackages, updateProject }
+import npm.install { Done, Job, unpacker }
+import npm.manifest { DEVELOPMENT, OPTIONAL, PRODUCTION }
+import npm.npmrc { Npmrc }
+import npm.registry { NetworkRegistry, Registry }
+import npm.resolve { Host }
+import pkg.documents { Documents }
+import pkg.fail { Fail, failure, isMemory, ok }
+import pkg.files { linkTo, readOptional }
+import pkg.store { Store }
+import pkg.text { same }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.io
+import std.mem.allocator { AllocRef }
+
+// The value of the variable `name`, or nothing.
+fn valueOf(a: AllocRef, name: str) -> Result<ByteBuf, Fail> {
+  return match try variable(a, name) {
+    .None => .Ok(ByteBuf.new(a)),
+    .Some(value) => .Ok(value),
+  }
+}
+
+fn addSettings(a: AllocRef, config: &mut Npmrc, directory: str) -> Result<bool, Fail> {
+  var path = try ok(a, ByteBuf.fromStr(a, directory))
+  try ok(a, path.pushStr("/.npmrc"))
+  match try readOptional(a, path.asStr()) {
+    .None => {},
+    .Some(value) => { _ = try config.add(a, value.asStr()) },
+  }
+  return .Ok(true)
+}
+
+// The settings of the user's `.npmrc`, then the one at the root of the workspace, and then the
+// one in the working directory.
+fn settings(a: AllocRef) -> Result<Npmrc, Fail> {
+  var config = Npmrc.make(a)
+  var user = try valueOf(a, "HOME")
+  try addSettings(a, &mut config, user.asStr())
+  var here = try workingDirectory(a)
+  match rootDirectory(a, here.asStr()) {
+    .Ok(root) => {
+      if (!same(root.asStr(), here.asStr())) try addSettings(a, &mut config, root.asStr())
+    },
+    .Err(error) => {
+      // The command itself says what is wrong with the workspace.
+      if (isMemory(&error)) return .Err(error)
+    },
+  }
+  try addSettings(a, &mut config, here.asStr())
+  return .Ok(config)
+}
+
+// The directory of the store: the one `SILKJS_STORE` names, or the one in the home directory.
+fn storeRoot(a: AllocRef) -> Result<ByteBuf, Fail> {
+  var root = try valueOf(a, "SILKJS_STORE")
+  if (root.len() == 0) {
+    root = try valueOf(a, "HOME")
+    try ok(a, root.pushStr("/.silkjs/store"))
+  }
+  return .Ok(root)
+}
+
+// Opens the store.
+fn openStore(a: AllocRef) -> Result<Store, Fail> {
+  var root = try storeRoot(a)
+  return match Store.open(a, root.asStr()) {
+    .Ok(value) => .Ok(value),
+    .Err(error) => {
+      if (isMemory(&error)) return .Err(error)
+      var made: Fail = { "the store cannot be opened at", root }
+      return .Err(made)
+    },
+  }
+}
+
+const USAGE: str<'static> = "commands: install [--frozen-lockfile] [--filter <name>[...]]... | ci | add <package>... [-D] [-O] [-E] | remove <package>... | update [package]... | run [-r] [script] [argument]... | exec <command> [argument]... | dlx <package> [argument]...; in a workspace, --filter <name> or -w choose the package that add, remove, run and exec work in, and --filter narrows an install to the packages it names, with ... after a name for the packages of the workspace it depends on too"
+
+fn usage(a: AllocRef) -> Fail {
+  return failure(a, USAGE, "")
+}
+
+fn isOneOf(word: str, first: str, second: str) -> bool {
+  return same(word, first) || same(word, second)
+}
+
+/// Whether `word`, the first argument of a command line, names a command of the package
+/// manager.
+pub fn isCommand(word: str) -> bool {
+  return isOneOf(word, "install", "i") || same(word, "ci") || same(word, "add")
+    || isOneOf(word, "remove", "rm") || isOneOf(word, "uninstall", "un")
+    || isOneOf(word, "update", "up") || same(word, "upgrade")
+    || isOneOf(word, "run", "run-script") || same(word, "exec") || same(word, "dlx")
+}
+
+// The argument at `position`, or none.
+fn argument(arguments: &[str], position: usize) -> Option<str> {
+  if (position < arguments.len) return .Some(arguments[position])
+  return .None
+}
+
+fn copied(a: AllocRef, text: str) -> Result<ByteBuf, Fail> {
+  return ok(a, ByteBuf.fromStr(a, text))
+}
+
+// `run` and `exec`: the words after the flags of the package manager belong to what runs.
+fn passOn(a: AllocRef, arguments: &[str], verb: str, store: &Store) -> Result<i32, Fail> {
+  var here = try workingDirectory(a)
+  var chosen = try copied(a, here.asStr())
+  var words = Vec<ByteBuf>.new(a)
+  var everywhere = false
+  var position: usize = 2
+  while (true) {
+    var text = match argument(arguments, position) { .None => { break }, .Some(value) => value }
+    position = position + 1
+    if (words.len() > 0) {
+      try ok(a, words.push(try copied(a, text)))
+    } else if (isOneOf(text, "-w", "--workspace-root")) {
+      chosen = try rootDirectory(a, here.asStr())
+    } else if (isOneOf(text, "-r", "--recursive")) {
+      everywhere = true
+    } else if (isOneOf(text, "-F", "--filter")) {
+      var name = match argument(arguments, position) { .None => { return .Err(usage(a)) }, .Some(value) => value }
+      position = position + 1
+      chosen = try packageDirectory(a, here.asStr(), name)
+    } else if (text.len > 0 && text[0] == '-') {
+      return .Err(failure(a, "this flag is not known", text))
+    } else {
+      try ok(a, words.push(try copied(a, text)))
+    }
+  }
+  var project = chosen.asStr()
+  var all = words.asSlice()
+  var host = Host.current()
+  if (same(verb, "exec")) {
+    if (all.len == 0) return .Err(usage(a))
+    return executeCommand(a, project, store, here.asStr(), host, all)
+  }
+  if (all.len == 0) {
+    var scripts = try scriptList(a, project)
+    io.print(scripts.asStr())
+    return .Ok(0)
+  }
+  // `--` before the arguments of a script is the way npm wants them; it is not one of them.
+  var given = all[1..]
+  if (given.len > 0 && same(given[0].asStr(), "--")) given = given[1..]
+  if (!everywhere) return runScript(a, project, store, here.asStr(), host, all[0].asStr(), given)
+  // In every package of the workspace that has the script, until one fails.
+  var packages = try scriptedPackages(a, project, all[0].asStr())
+  var places = packages.asSlice()
+  if (places.len == 0) return .Err(failure(a, "no package of the workspace has a script named", all[0].asStr()))
+  for (var index: usize = 0; index < places.len; index++) {
+    io.print("in ")
+    io.print(places[index].asStr())
+    io.print("\n")
+    var code = try runScript(a, places[index].asStr(), store, here.asStr(), host, all[0].asStr(), given)
+    if (code != 0) return .Ok(code)
+  }
+  return .Ok(0)
+}
+
+// Puts the program file `executable` among the fallback commands of the store under the name
+// `node`, for the scripts of packages on a machine that has no Node.js.
+fn standIn(a: AllocRef, store: &Store, executable: str) -> Result<bool, Fail> {
+  var link = try store.commands(a)
+  try ok(a, link.pushStr("/node"))
+  // Without the link a script that asks for `node` fails as it would have.
+  _ = linkTo(a, executable, link.asStr())
+  return .Ok(true)
+}
+
+// The command that changes what is installed.
+fn change(a: AllocRef, verb: str, installs: bool, project: str, store: &Store, pool: &Pool<Job, Done>, host: Host, frozen: bool, narrowed: &[ByteBuf],
+    wanted: &[ByteBuf], kind: u8, exact: bool, registry: &mut dyn Registry) -> Result<Outcome, Fail> {
+  if (installs) return installProject(a, project, store, pool, host, frozen || same(verb, "ci"), narrowed, registry)
+  if (same(verb, "add") && wanted.len > 0) return addDependencies(a, project, store, pool, host, wanted, kind, exact, registry)
+  if ((isOneOf(verb, "remove", "rm") || isOneOf(verb, "uninstall", "un")) && wanted.len > 0) {
+    return removeDependencies(a, project, store, pool, host, wanted, registry)
+  }
+  if (isOneOf(verb, "update", "up") || same(verb, "upgrade")) return updateProject(a, project, store, pool, host, wanted, registry)
+  return .Err(usage(a))
+}
+
+fn command(a: AllocRef, arguments: &[str], pool: &Pool<Job, Done>, executable: str, registry: &mut dyn Registry) -> Result<i32, Fail> {
+  var verb = match argument(arguments, 1) { .None => { return .Err(usage(a)) }, .Some(value) => value }
+  if (isOneOf(verb, "run", "run-script") || same(verb, "exec")) {
+    var store = try openStore(a)
+    if (executable.len > 0) try standIn(a, &store, executable)
+    return passOn(a, arguments, verb, &store)
+  }
+  if (same(verb, "dlx")) {
+    // Every word after the verb is the package or belongs to its command.
+    var words = Vec<ByteBuf>.new(a)
+    for (var next: usize = 2; next < arguments.len; next++) try ok(a, words.push(try copied(a, arguments[next])))
+    if (words.len() == 0) return .Err(usage(a))
+    var store = try openStore(a)
+    if (executable.len > 0) try standIn(a, &store, executable)
+    var origin = try workingDirectory(a)
+    return runPackage(a, &store, pool, Host.current(), origin.asStr(), words.asSlice(), registry)
+  }
+  // The words after the verb: package names, and flags that start with a dash.
+  var names = Vec<ByteBuf>.new(a)
+  var frozen = false
+  var exact = false
+  var kind = PRODUCTION
+  var atRoot = false
+  var filters = Vec<ByteBuf>.new(a)
+  var position: usize = 2
+  while (true) {
+    var text = match argument(arguments, position) { .None => { break }, .Some(value) => value }
+    position = position + 1
+    if (text.len == 0 || text[0] != '-') {
+      try ok(a, names.push(try copied(a, text)))
+    } else if (same(text, "--frozen-lockfile")) {
+      frozen = true
+    } else if (isOneOf(text, "-D", "--save-dev")) {
+      kind = DEVELOPMENT
+    } else if (isOneOf(text, "-O", "--save-optional")) {
+      kind = OPTIONAL
+    } else if (isOneOf(text, "-P", "--save-prod")) {
+      kind = PRODUCTION
+    } else if (isOneOf(text, "-E", "--save-exact")) {
+      exact = true
+    } else if (isOneOf(text, "-w", "--workspace-root")) {
+      atRoot = true
+    } else if (isOneOf(text, "-F", "--filter")) {
+      match argument(arguments, position) {
+        .None => { return .Err(usage(a)) },
+        .Some(value) => { _ = try ok(a, filters.push(try copied(a, value))) },
+      }
+      position = position + 1
+    } else {
+      return .Err(failure(a, "this flag is not known", text))
+    }
+  }
+  var wanted = names.asSlice()
+  var store = try openStore(a)
+  if (executable.len > 0) try standIn(a, &store, executable)
+  var host = Host.current()
+  var here = try workingDirectory(a)
+  var narrowed = filters.asSlice()
+  // An install takes any number of filters; the other commands work in one package.
+  var installs = (isOneOf(verb, "install", "i") || same(verb, "ci")) && wanted.len == 0
+  if (!installs && narrowed.len > 1) {
+    return .Err(failure(a, "this command works in one package, and --filter was given more than once", ""))
+  }
+  var chosen = try copied(a, here.asStr())
+  if (atRoot) {
+    chosen = try rootDirectory(a, here.asStr())
+  } else if (!installs && narrowed.len == 1) {
+    chosen = try packageDirectory(a, here.asStr(), narrowed[0].asStr())
+  }
+  var project = chosen.asStr()
+  var outcome = try change(a, verb, installs, project, &store, pool, host, frozen, narrowed, wanted, kind, exact, registry)
+  var line = try copied(a, outcome.changes.asStr())
+  if (outcome.lockfile) try ok(a, line.pushStr("lockfile written\n"))
+  try ok(a, line.pushU64(@cast<u64>(outcome.summary.packages)))
+  try ok(a, line.pushStr(" packages: "))
+  try ok(a, line.pushU64(@cast<u64>(outcome.summary.downloaded)))
+  try ok(a, line.pushStr(" downloaded, "))
+  try ok(a, line.pushU64(@cast<u64>(outcome.summary.linked)))
+  try ok(a, line.pushStr(" linked"))
+  if (outcome.summary.built > 0) {
+    try ok(a, line.pushStr(", "))
+    try ok(a, line.pushU64(@cast<u64>(outcome.summary.built)))
+    try ok(a, line.pushStr(" built"))
+  }
+  try ok(a, line.pushStr("\n"))
+  if (outcome.summary.blocked.len() > 0) {
+    try ok(a, line.pushStr("install scripts that did not run, because allowBuilds in package.json does not name the package:\n"))
+    try ok(a, line.pushStr(outcome.summary.blocked.asStr()))
+  }
+  io.print(line.asStr())
+  return .Ok(0)
+}
+
+/// Writes `{program}: {message} {subject}` to the standard error, without the subject when it
+/// is empty.
+pub fn report(program: str, message: str, subject: str) {
+  io.eprint(program)
+  io.eprint(": ")
+  io.eprint(message)
+  if (subject.len > 0) {
+    io.eprint(" ")
+    io.eprint(subject)
+  }
+  io.eprint("\n")
+}
+
+fn program(a: AllocRef, name: str, node: bool, arguments: &[str], http: &mut dyn Http) -> Result<i32, Fail> {
+  var config = try settings(a)
+  // Metadata is kept beside the store, under the name of this process while it is written.
+  var metadata = try storeRoot(a)
+  try ok(a, metadata.pushStr("/metadata"))
+  var process: u64 = @cast<u64>(processId())
+  var seconds = unixSeconds()
+  var now: u64 = seconds > 0 ? @cast<u64>(seconds) : 0u64
+  var registry = NetworkRegistry.make(config, http, Documents.at(metadata, process), now)
+  // One worker per processor for unpacking; the calling thread does the network.
+  var executable = ByteBuf.new(a)
+  if (node) {
+    executable = match executablePath(a) {
+      .Ok(value) => value,
+      .Err(error) => {
+        if (isMemory(&error)) return .Err(error)
+        ByteBuf.new(a)
+      },
+    }
+  }
+  var pool = try unpacker(a, 0)
+  return command(a, arguments, &pool, executable.asStr(), &mut registry)
+}
+
+/// Runs the command that `arguments` name, `arguments[0]` being the program and `arguments[1]`
+/// the command, with `http` for the registry. `name` is what the executable is called in
+/// messages. `node` says that the executable runs JavaScript as `node` does when it is called
+/// by that name; it is then what a script gets for `node` on a machine that has none. Returns
+/// the exit code: 0 when the command did its work, 1 when it could not, and for `run` and
+/// `exec` the exit code of what ran.
+pub fn execute(a: AllocRef, name: str, node: bool, arguments: &[str], http: &mut dyn Http) -> i32 {
+  return match program(a, name, node, arguments, http) {
+    .Ok(value) => value,
+    .Err(error) => {
+      report(name, error.message, error.subject.asStr())
+      1
+    },
+  }
+}

@@ -8,6 +8,7 @@ wall time, peak RSS and any timing the program prints about itself.
 from dataclasses import dataclass, field
 import hashlib
 import os
+import re
 from pathlib import Path
 import shutil
 import statistics
@@ -18,6 +19,15 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 LABELS = ("silk", "direct", "llvm")
 PROCESS_METRICS = ("cpu_ms", "wall_ms", "rss_mib")
+
+
+def optimize_flags(backend):
+    """Vel optimization flags for a measured build.
+
+    Silk compiles optimized executables for ThinLTO, so the LLVM backend
+    links with ThinLTO too. Direct has no link-time optimization.
+    """
+    return ("-O3", "-flto=thin") if backend == "llvm" else ("-O3",)
 
 
 class Skip(Exception):
@@ -78,6 +88,7 @@ class Context:
                 raise Skip(f"{src} is missing from the Silk checkout")
             dst = target / rel
             if dst.exists():
+                self._pin_silk_version(dst)
                 continue
             ignore = shutil.ignore_patterns("build", "node_modules", ".cache", ".git")
             if src.is_dir():
@@ -85,7 +96,32 @@ class Context:
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
+            self._pin_silk_version(dst)
         return target
+
+    def _pin_silk_version(self, dst):
+        """A copied package leaves its workspace behind, and with it the
+        workspace's silk-version. Silk builds a package's tasks file even
+        with --ignore-silk-version, and refuses a manifest without one, so
+        copy the workspace pin into each copied [package] table."""
+        workspace = self.modules / "silk.toml"
+        if not workspace.exists():
+            return
+        pin = re.search(r'^silk-version\s*=\s*"([^"]+)"', workspace.read_text(), re.M)
+        if not pin:
+            return
+        manifests = [dst / "silk.toml"] if dst.is_dir() else []
+        if dst.is_dir():
+            manifests += [p for p in dst.rglob("silk.toml") if p != dst / "silk.toml"]
+        for manifest in manifests:
+            if not manifest.is_file():
+                continue
+            text = manifest.read_text()
+            if re.search(r"^silk-version\s*=", text, re.M) or not re.search(r"^\[package\]\s*$", text, re.M):
+                continue
+            text = re.sub(r"^\[package\]\s*$", f'[package]\nsilk-version = "{pin.group(1)}"', text,
+                          count=1, flags=re.M)
+            manifest.write_text(text)
 
     def silk_build(self, package_dir, binary, args=("--release",), profile="release"):
         """Run silk build in package_dir and return the built executable."""
@@ -103,8 +139,9 @@ class Context:
         return found[0]
 
     # Vel side ----------------------------------------------------------
-    def vel_target(self, package_dir, target, backend, flags=("-O3",), out_name=None):
+    def vel_target(self, package_dir, target, backend, flags=None, out_name=None):
         """vel build --target in a package, copied aside per backend."""
+        flags = optimize_flags(backend) if flags is None else flags
         package_dir = (ROOT / package_dir).resolve()
         out = self.work / backend / (out_name or target)
         if out.exists():
@@ -121,8 +158,9 @@ class Context:
         shutil.copy2(built, out)
         return out
 
-    def vel_file(self, source, backend, root=".", flags=("-O3",), extra=()):
+    def vel_file(self, source, backend, root=".", flags=None, extra=()):
         """Compile one entry file the way `vel task bench` does."""
+        flags = optimize_flags(backend) if flags is None else flags
         out = self.work / backend / Path(source).with_suffix("").as_posix().replace("/", "-")
         if out.exists():
             return out

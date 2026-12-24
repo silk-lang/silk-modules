@@ -12,14 +12,22 @@ import {
 } from './primordials.mjs';
 
 import * as ES from './ecmascript.mjs';
+import * as EngineIntl from '../engine_intl.mjs';
 import { DateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 import { EPOCHNANOSECONDS, CreateSlots, GetSlot, SetSlot } from './slots.mjs';
+import { nativeFunction } from '../native.mjs';
+
+// Constructor fast path (id 699): fills the slots and returns true, or false.
+const initInstant = nativeFunction(699, () => false);
 
 import bigInt from '../shims/big-integer.mjs';
 
 export class Instant {
   constructor(epochNanoseconds) {
+    // The engine takes an in-range BigInt (and an identifier and the ISO
+    // calendar) directly.
+    if (initInstant(this, epochNanoseconds)) return;
     // Note: if the argument is not passed, ToBigInt(undefined) will throw. This check exists only
     //       to improve the error message.
     if (arguments.length < 1) {
@@ -101,7 +109,7 @@ export class Instant {
     other = ES.ToTemporalInstant(other);
     const one = GetSlot(this, EPOCHNANOSECONDS);
     const two = GetSlot(other, EPOCHNANOSECONDS);
-    return bigInt(one).equals(two);
+    return one === two;
   }
   toString(options = undefined) {
     if (!ES.IsTemporalInstant(this)) throw new TypeErrorCtor('invalid receiver');
@@ -125,6 +133,7 @@ export class Instant {
   }
   toLocaleString(locales = undefined, options = undefined) {
     if (!ES.IsTemporalInstant(this)) throw new TypeErrorCtor('invalid receiver');
+    if (EngineIntl.available()) return EngineIntl.localeString(this, locales, options);
     return new DateTimeFormat(locales, options).format(this);
   }
   valueOf() {
@@ -138,7 +147,7 @@ export class Instant {
 
   static fromEpochMilliseconds(epochMilliseconds) {
     epochMilliseconds = ES.ToNumber(epochMilliseconds);
-    const epochNanoseconds = bigInt(epochMilliseconds).multiply(1e6);
+    const epochNanoseconds = bigInt(epochMilliseconds) * 1000000n;
     ES.ValidateEpochNanoseconds(epochNanoseconds);
     return new Instant(epochNanoseconds);
   }
@@ -155,8 +164,8 @@ export class Instant {
     two = ES.ToTemporalInstant(two);
     one = GetSlot(one, EPOCHNANOSECONDS);
     two = GetSlot(two, EPOCHNANOSECONDS);
-    if (bigInt(one).lesser(two)) return -1;
-    if (bigInt(one).greater(two)) return 1;
+    if (one < two) return -1;
+    if (one > two) return 1;
     return 0;
   }
 }

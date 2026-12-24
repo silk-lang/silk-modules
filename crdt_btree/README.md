@@ -12,7 +12,7 @@ a function from `&T` to `S`, and an associative, ordered merge function
 `add(&mut S, &S)`. These callbacks implement Silk's Item and Summary contracts.
 
 Create a version with `Root.empty()` or `try tree.build(items)`. Use
-`snapshot := tree.retain(root)` before editing the original or the snapshot.
+`var snapshot = tree.retain(root)` before editing the original or the snapshot.
 Copying a root handle alone does not increment its reference count. Release
 each owned version once with `tree.release(root)`. Keep handles in their
 originating tree and discard them on release. The arena can reuse their

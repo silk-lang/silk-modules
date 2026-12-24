@@ -10,14 +10,14 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
 
 fn main() -> i32 {
-  sys := SystemAllocator.new();
-  a := AllocRef.from(&mut sys);
-  source: str = "# Hello\n\nSee [the example](example.html).";
-  ui := Html.make(a);
-  ui.beginPage(markdown.titleOf(source), "", "");
-  if (!markdown.render(a, &mut ui, source) || !ui.finish()) return 1;
-  io.println(ui.markup());
-  return 0;
+  var sys = SystemAllocator.new()
+  var a = AllocRef.from(&mut sys)
+  var source: str = "# Hello\n\nSee [the example](example.html)."
+  var ui = Html.make(a)
+  ui.beginPage(markdown.titleOf(source), "", "")
+  if (!markdown.render(a, &mut ui, source) || !ui.finish()) return 1
+  io.println(ui.markup())
+  return 0
 }
 ```
 

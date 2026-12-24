@@ -1,4 +1,4 @@
-"""Compare descriptor and ownership costs on two builds of the SilkJS CLI."""
+"""Compare property access and descriptor costs on two builds of the SilkJS CLI."""
 import argparse
 from pathlib import Path
 import resource
@@ -8,6 +8,14 @@ import tempfile
 
 
 CASES = {
+    "sameKeyDifferentLayouts": (b"300000", """
+function read(a, b) {
+  let total = 0;
+  for (let i = 0; i < 100000; i++) total += a.x + b.x;
+  return total;
+}
+console.log(read({x: 1, y: 5}, {y: 7, x: 2}));
+"""),
     "defineProperty": (b"79999", """
 const obj = {x: 0}, d = {value: 0, writable: true, configurable: true};
 for (let i = 0; i < 80000; i++) {

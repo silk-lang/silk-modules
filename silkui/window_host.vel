@@ -6,7 +6,11 @@
 // `paint`. The host owns the windows, input translation, frame scheduling and
 // presentation. The first root shows in the window the host opens. Every
 // other root gets a window of its own through RootWindows.
-import silkui { NONE }
+import silkui { NONE, Tree }
+import silkui.styled { Styled }
+import silkui.styled_text { Shaping }
+import silkui.text { TextSystem }
+import silkui.scrollbar { Bars }
 import silkui.roots { Roots, RootSupport, FIRST_ROOT }
 import silkui.root_windows { RootWindows, WindowSystem }
 import silkui.host { translate, editMenuEvent }
@@ -16,17 +20,25 @@ import silkui.scene_paint { ScenePainter, Port, ATLAS, IMAGES }
 import silkui.render_thread { Mailbox }
 import graphics as g { Scene, Bounds, ScrollPosition }
 import graphics.scene_cpu { drawScene, SceneTexture }
-import window as win { Event, WindowOptions, HeadlessPlatform, X11Platform, Size }
+import window as win { Event, WindowOptions, HeadlessPlatform, Size }
 import layout
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
-import std.time { Instant }
-import std.thread { sleepMs }
-import std.env
-import std.fmt
-import std.io
+import std.mem.ops { swap }
+static if (Target.os != TargetOs.Freestanding) {
+  import window { X11Platform }
+  import std.time { Instant }
+  import std.thread { sleepMs }
+  import std.env
+  import std.fmt
+  import std.io
+}
+
+// Wait a little before polling again. In a page the platform waits for the
+// next event itself.
+static if (Target.os != TargetOs.Freestanding) { fn idle() { sleepMs(2) } } else { fn idle() {} }
 
 // A window's retained scene, kept between frames so the host can draw it
 // again at new scroll positions.
@@ -36,31 +48,46 @@ pub owned struct Retained {
   pub painter: ScenePainter,
   // The scene finished painting and still matches the window.
   pub ready: bool,
+  // The window's previous frame, swapped out before `scene` is cleared,
+  // and whether it finished: paintTree replays unchanged subtrees from it.
+  pub previous: Scene,
+  pub reusable: bool,
+}
+
+impl Retained {
+  // Paint a styled, shaped tree into `scene` with `painter`, copying the
+  // subtrees that did not change from the previous frame (paintReplaying).
+  pub fn paintTree<'f>(self: &mut Self, tree: &Tree, styled: &Styled, shaping: &Shaping, system: &TextSystem<'f>,
+      viewport: Bounds, roots: Option<&Roots>, bars: Option<&Bars>) -> Result<bool, AllocError> {
+    var previous: Option<&Scene> = .None
+    if (self.reusable) previous = .Some(&self.previous)
+    return self.painter.paintReplaying(&mut self.scene, tree, styled, shaping, system, viewport, roots, bars, previous)
+  }
 }
 
 pub interface WindowClient {
   // Create the client's nodes and open its roots. Called once, after the
   // first window opens and before the first frame.
-  fn start(self: &mut Self, roots: &mut Roots) -> Result<bool, AllocError>;
+  fn start(self: &mut Self, roots: &mut Roots) -> Result<bool, AllocError>
   // Deliver queued records and root events, reconcile nodes, then clear the
   // queues the client read. True asks for a frame of every open root.
-  fn pump(self: &mut Self, roots: &mut Roots) -> Result<bool, AllocError>;
+  fn pump(self: &mut Self, roots: &mut Roots) -> Result<bool, AllocError>
   // Advance timers to `time`, host seconds. True asks for a frame.
-  fn tick(self: &mut Self, roots: &mut Roots, time: f64) -> Result<bool, AllocError>;
+  fn tick(self: &mut Self, roots: &mut Roots, time: f64) -> Result<bool, AllocError>
   // Paint root `root`, laid out for this frame, into tightly packed
   // premultiplied 0xRRGGBBAA pixels. False skips presenting the frame.
   fn paint(self: &mut Self, roots: &Roots, root: u32, width: usize, height: usize, pixels: &mut [u32])
-    -> Result<bool, AllocError>;
+    -> Result<bool, AllocError>
   // Paint root `root`, laid out for this frame, into `retained.scene`,
   // usually with `retained.painter`. True means the scene is finished and
   // the painter's ports list its scroll containers: the host draws it and
   // scrolls those groups on wheel input without asking the client to
   // paint again. False paints pixels through `paint` instead.
-  fn scene(self: &mut Self, roots: &Roots, root: u32, retained: &mut Retained) -> Result<bool, AllocError>;
+  fn scene(self: &mut Self, roots: &Roots, root: u32, retained: &mut Retained) -> Result<bool, AllocError>
   // The first window was asked to close. False keeps it open.
-  fn closing(self: &mut Self, roots: &mut Roots) -> bool;
+  fn closing(self: &mut Self, roots: &mut Roots) -> bool
   // True ends the loop without asking `closing`.
-  fn quitting(self: &Self) -> bool;
+  fn quitting(self: &Self) -> bool
 }
 
 pub struct HostOptions {
@@ -75,8 +102,8 @@ pub struct HostOptions {
 
 impl HostOptions {
   pub fn make(title: str, width: f64, height: f64) -> Self {
-    o: HostOptions = { .title = title, .width = width, .height = height, .roots = 0xffffffff };
-    return o;
+    var o: HostOptions = { .title = title, .width = width, .height = height, .roots = 0xffffffff }
+    return o
   }
 }
 
@@ -92,13 +119,15 @@ pub struct HostStats {
 }
 
 fn isClose(event: &Event) -> bool {
-  return match event { .CloseRequested(_) => true, _ => false };
+  return match event { .CloseRequested(_) => true, _ => false }
 }
 
+fn leadGap(a: f32, b: f32) -> f32 { return a > b ? a - b : b - a }
+
 fn extent(value: f64) -> usize {
-  if (!(value > 0)) return 0;
-  if (value > 32767) return 32767;
-  return @cast<usize>(value);
+  if (!(value > 0)) return 0
+  if (value > 32767) return 32767
+  return @cast<usize>(value)
 }
 
 pub owned struct WindowHost {
@@ -117,58 +146,59 @@ pub owned struct WindowHost {
 
 impl WindowHost {
   pub fn make(a: AllocRef) -> Self {
-    h: WindowHost = { .alloc = a, .windows = RootWindows.make(a, 0), .pixels = Vec<u32>.new(a),
-      .open = Vec<u32>.new(a), .retained = Vec<Retained>.new(a), .stats = {}, .renderer = .None };
-    return h;
+    var h: WindowHost = { .alloc = a, .windows = RootWindows.make(a, 0), .pixels = Vec<u32>.new(a),
+      .open = Vec<u32>.new(a), .retained = Vec<Retained>.new(a), .stats = {}, .renderer = .None }
+    return h
   }
 
   // Hand retained scenes to a render thread from now on: frames go to
   // `mailbox` instead of being drawn and presented here, and wheel input
   // scrolls on that thread. Pixel-painted frames still present here.
   pub fn offload(self: &mut Self, mailbox: Mailbox) {
-    self.renderer = .Some(mailbox);
+    self.renderer = .Some(mailbox)
   }
 
   fn requestAll(self: &mut Self, roots: &Roots, platform: &mut dyn WindowSystem, all: bool) -> Result<bool, AllocError> {
-    self.open.clear();
-    count := roots.openRoots(self.open.asMutSlice());
-    try self.open.pushRepeated(0, count);
-    _ := roots.openRoots(self.open.asMutSlice());
-    for (i: usize = 0; i < self.open.len(); i++) {
-      root := self.open.asSlice()[i];
-      if (!all && !roots.needsFrameOf(root)) continue;
-      window := self.windows.windowOf(root);
-      if (window != 0) platform.requestRootFrame(window);
+    self.open.clear()
+    var count = roots.openRoots(self.open.asMutSlice())
+    try self.open.pushRepeated(0, count)
+    _ = roots.openRoots(self.open.asMutSlice())
+    for (var i: usize = 0; i < self.open.len(); i++) {
+      var root = self.open.asSlice()[i]
+      if (!all && !roots.needsFrameOf(root)) continue
+      var window = self.windows.windowOf(root)
+      if (window != 0) platform.requestRootFrame(window)
     }
-    return .Ok(true);
+    return .Ok(true)
   }
 
   pub fn retainedOf(self: &Self, window: u32) -> Option<&Retained> {
-    for (i: usize = 0; i < self.retained.len(); i++) if (self.retained.asSlice()[i].window == window) return .Some(&self.retained.asSlice()[i]);
-    return .None;
+    for (var i: usize = 0; i < self.retained.len(); i++) if (self.retained.asSlice()[i].window == window) return .Some(&self.retained.asSlice()[i])
+    return .None
   }
 
   // The pixels last drawn or painted, tightly packed at the window's size.
-  pub fn lastPixels(self: &Self) -> &[u32] { return self.pixels.asSlice(); }
+  pub fn lastPixels(self: &Self) -> &[u32] { return self.pixels.asSlice() }
 
   fn retainedFor(self: &mut Self, window: u32) -> Result<usize, AllocError> {
-    for (i: usize = 0; i < self.retained.len(); i++) if (self.retained.asSlice()[i].window == window) return .Ok(i);
-    kept: Retained = { .window = window, .scene = Scene.make(self.alloc), .painter = try ScenePainter.make(self.alloc) };
-    try self.retained.push(kept);
-    return .Ok(self.retained.len() - 1);
+    for (var i: usize = 0; i < self.retained.len(); i++) if (self.retained.asSlice()[i].window == window) return .Ok(i)
+    var kept: Retained = { .window = window, .scene = Scene.make(self.alloc), .painter = try ScenePainter.make(self.alloc),
+      .previous = Scene.make(self.alloc) }
+    try self.retained.push(kept)
+    return .Ok(self.retained.len() - 1)
   }
 
   // Draw a retained scene at its current scroll positions into the
   // host's pixels, white behind it.
   fn draw(self: &mut Self, index: usize, width: usize, height: usize) -> Result<bool, AllocError> {
-    count := width * height;
-    if (count == 0 || self.pixels.len() < count) return .Ok(false);
-    pixels := self.pixels.asMutSlice()[..count];
-    for (i: usize = 0; i < count; i++) pixels[i] = 0xffffffffu32;
-    kept := &self.retained.asSlice()[index];
-    textures: [2]SceneTexture = { { 0, ATLAS, kept.painter.atlas.asSlice()[..kept.painter.used * ATLAS] },
-      { 1, IMAGES, kept.painter.images.asSlice()[..kept.painter.imageRows * IMAGES] } };
-    return drawScene(self.alloc, &kept.scene, width, pixels, textures[..]);
+    var count = width * height
+    if (count == 0 || self.pixels.len() < count) return .Ok(false)
+    var pixels = self.pixels.asMutSlice()[..count]
+    for (var i: usize = 0; i < count; i++) pixels[i] = 0xffffffffu32
+    var kept = &self.retained.asSlice()[index]
+    var textures: [2]SceneTexture = { { 0, ATLAS, kept.painter.atlas.asSlice()[..kept.painter.used * ATLAS] },
+      { 1, IMAGES, kept.painter.images.asSlice()[..kept.painter.imageRows * IMAGES] } }
+    return drawScene(self.alloc, &kept.scene, width, pixels, textures[..])
   }
 
   // Scroll the retained scene of `window` the way a wheel at (x, y) would,
@@ -177,172 +207,193 @@ impl WindowHost {
   // passive or prevents it. The tree still gets the wheel afterwards.
   fn fastScroll(self: &mut Self, roots: &mut Roots, platform: &mut dyn WindowSystem, window: u32, root: u32,
       x: f32, y: f32, dx: f32, dy: f32) -> Result<bool, AllocError> {
-    index := self.retained.len();
-    for (i: usize = 0; i < self.retained.len(); i++) if (self.retained.asSlice()[i].window == window) index = i;
-    if (index == self.retained.len() || !self.retained.asSlice()[index].ready) return .Ok(false);
-    if (!roots.useRoot(root)) return .Ok(false);
-    tree := roots.currentTree();
-    target := tree.hitTest(x, y);
-    wheel := listenFlag(.Wheel);
-    for (i := target; i != NONE; ) {
-      n := match tree.view(i) { .Some(v)=>v, .None=>{ break; } };
-      if ((n.behavior.listeners & wheel) != 0 && (n.behavior.passiveListeners & wheel) == 0) return .Ok(false);
-      if ((n.behavior.prevents & wheel) != 0) return .Ok(false);
-      i = n.parent;
+    var index = self.retained.len()
+    for (var i: usize = 0; i < self.retained.len(); i++) if (self.retained.asSlice()[i].window == window) index = i
+    if (index == self.retained.len() || !self.retained.asSlice()[index].ready) return .Ok(false)
+    if (!roots.useRoot(root)) return .Ok(false)
+    var tree = roots.currentTree()
+    var target = tree.hitTest(x, y)
+    var wheel = listenFlag(.Wheel)
+    for (var i = target; i != NONE; ) {
+      var n = match tree.view(i) { .Some(v)=>v, .None=>{ break } }
+      if ((n.behavior.listeners & wheel) != 0 && (n.behavior.passiveListeners & wheel) == 0) return .Ok(false)
+      if ((n.behavior.prevents & wheel) != 0) return .Ok(false)
+      i = n.parent
     }
-    kept := &mut self.retained.asMutSlice()[index];
-    ports := kept.painter.ports.asSlice();
-    moved := false;
-    for (k := ports.len; k > 0 && (dx != 0 || dy != 0); k--) {
-      port := ports[k - 1];
-      v := port.viewport;
-      if (x < v.xMin || x >= v.xMax || y < v.yMin || y >= v.yMax) continue;
-      old := kept.scene.scrollPosition(port.node);
-      next := old.movedBy(dx, dy);
-      if (next.x == old.x && next.y == old.y) continue;
-      try kept.scene.setScroll(next);
-      if let .Some(m) = &self.renderer { self.scrollSeq = try m.scroll(window, next); }
-      dx -= next.x - old.x;
-      dy -= next.y - old.y;
-      moved = true;
+    var kept = &mut self.retained.asMutSlice()[index]
+    var ports = kept.painter.ports.asSlice()
+    // Scene scroll positions are in device pixels at the painter's scale.
+    var k = kept.painter.scale
+    dx *= k
+    dy *= k
+    // Paint kept content a lead past each port (ScenePainter.lead), a
+    // pixel short of it as ui-tree's scrollsWithinLead allows.
+    var scale = k
+    var reach = (kept.painter.lead - 1) * k
+    var moved = false
+    for (var k = ports.len; k > 0 && (dx != 0 || dy != 0); k--) {
+      var port = ports[k - 1]
+      var v = port.viewport
+      if (x < v.xMin || x >= v.xMax || y < v.yMin || y >= v.yMax) continue
+      var old = kept.scene.scrollPosition(port.node)
+      var next = old.movedBy(dx, dy)
+      if (next.x == old.x && next.y == old.y) continue
+      // Past the lead the scene lacks content: the frame paints it.
+      if (leadGap(next.x, port.position.x * scale) > reach || leadGap(next.y, port.position.y * scale) > reach) return .Ok(false)
+      try kept.scene.setScroll(next)
+      if let .Some(m) = &self.renderer { self.scrollSeq = try m.scroll(window, next) }
+      dx -= next.x - old.x
+      dy -= next.y - old.y
+      moved = true
     }
-    if (!moved) return .Ok(false);
+    if (!moved) return .Ok(false)
     if let .Some(_) = &self.renderer {
-      self.stats.handed++;
-      self.stats.scrolled++;
-      return .Ok(true);
+      self.stats.handed++
+      self.stats.scrolled++
+      return .Ok(true)
     }
-    size := platform.rootWindowSize(window);
-    width := extent(size.width);
-    height := extent(size.height);
-    if (!try self.draw(index, width, height)) return .Ok(false);
+    var size = platform.rootWindowSize(window)
+    var width = extent(size.width)
+    var height = extent(size.height)
+    if (!try self.draw(index, width, height)) return .Ok(false)
     if (platform.presentRootWindow(window, self.pixels.asSlice()[..width * height])) {
-      self.stats.presented++;
-      self.stats.scrolled++;
+      self.stats.presented++
+      self.stats.scrolled++
     }
-    return .Ok(true);
+    return .Ok(true)
   }
 
   // Lay out, paint and present the root a window shows.
   fn frame(self: &mut Self, client: &mut dyn WindowClient, roots: &mut Roots, platform: &mut dyn WindowSystem,
       scratch: &mut [layout.Node], window: u32, time: f64) -> Result<bool, AllocError> {
-    root := self.windows.rootOf(window);
-    if (root == NONE || !roots.rootOpen(root)) return .Ok(false);
-    self.now = time;
-    if (try client.tick(roots, time)) try self.requestAll(roots, platform, true);
-    size := platform.rootWindowSize(window);
-    width := extent(size.width);
-    height := extent(size.height);
-    if (!try roots.frameRoot(root, scratch, @cast<f32>(size.width), @cast<f32>(size.height), time)) return .Ok(false);
-    self.stats.frames++;
-    count := width * height;
+    var root = self.windows.rootOf(window)
+    if (root == NONE || !roots.rootOpen(root)) return .Ok(false)
+    self.now = time
+    if (try client.tick(roots, time)) try self.requestAll(roots, platform, true)
+    var size = platform.rootWindowSize(window)
+    var width = extent(size.width)
+    var height = extent(size.height)
+    if (!try roots.frameRoot(root, scratch, @cast<f32>(size.width), @cast<f32>(size.height), time)) return .Ok(false)
+    self.stats.frames++
+    var count = width * height
     if (self.pixels.len() < count) {
-      self.pixels.clear();
-      try self.pixels.pushRepeated(0, count);
+      self.pixels.clear()
+      try self.pixels.pushRepeated(0, count)
     }
-    index := try self.retainedFor(window);
-    kept: &mut Retained = &mut self.retained.asMutSlice()[index];
-    kept.scene.clear();
-    ready := false;
-    if (count != 0) ready = try client.scene(roots, root, kept);
-    kept.ready = ready;
+    var index = try self.retainedFor(window)
+    var kept: &mut Retained = &mut self.retained.asMutSlice()[index]
+    // Keep the last finished frame for replay and paint into the other.
+    if (kept.ready) swap<Scene>(&mut kept.scene, &mut kept.previous)
+    kept.reusable = kept.ready
+    kept.scene.clear()
+    var ready = false
+    if (count != 0) ready = try client.scene(roots, root, kept)
+    kept.ready = ready
+    // Stylesheet images the painter met before they loaded go to the
+    // host's loader; the root paints again once one arrives.
+    for (var i: usize = 0; ready && i < kept.painter.wantedCount(); i++) { _ = try roots.requestCssImage(kept.painter.wantedUrl(i)) }
     if (ready) {
       if let .Some(m) = &self.renderer {
-        held := &self.retained.asSlice()[index];
-        if (try m.submit(window, width, height, &held.scene, &held.painter, self.scrollSeq)) self.stats.handed++;
-        if (roots.needsFrameOf(root)) platform.requestRootFrame(window);
-        return .Ok(true);
+        var held = &self.retained.asSlice()[index]
+        if (try m.submit(window, width, height, &held.scene, &held.painter, self.scrollSeq)) self.stats.handed++
+        if (roots.needsFrameOf(root)) platform.requestRootFrame(window)
+        return .Ok(true)
       }
       if (try self.draw(index, width, height) && platform.presentRootWindow(window, self.pixels.asSlice()[..count]))
-        self.stats.presented++;
+        self.stats.presented++
     } else {
-      pixels := self.pixels.asMutSlice()[..count];
+      var pixels = self.pixels.asMutSlice()[..count]
       if (count != 0 && try client.paint(roots, root, width, height, pixels) &&
-          platform.presentRootWindow(window, pixels)) self.stats.presented++;
+          platform.presentRootWindow(window, pixels)) self.stats.presented++
     }
-    if (roots.needsFrameOf(root)) platform.requestRootFrame(window);
-    return .Ok(true);
+    if (roots.needsFrameOf(root)) platform.requestRootFrame(window)
+    return .Ok(true)
   }
 
   // Handle one platform event. Returns false when the loop should end.
   pub fn handle(self: &mut Self, client: &mut dyn WindowClient, roots: &mut Roots, platform: &mut dyn WindowSystem,
       scratch: &mut [layout.Node], event: Event) -> Result<bool, AllocError> {
-    self.stats.events++;
-    main := self.windows.main;
-    event = editMenuEvent(event, main);
-    if let .QuitRequested = &event { if (client.closing(roots)) return .Ok(false); return .Ok(true); }
+    self.stats.events++
+    var main = self.windows.main
+    event = editMenuEvent(event, main)
+    if let .QuitRequested = &event { if (client.closing(roots)) return .Ok(false)
+      return .Ok(true) }
     if let .RequestFrame(window, time) = &event {
-      try self.frame(client, roots, platform, scratch, *window, *time);
-      return .Ok(!client.quitting());
+      try self.frame(client, roots, platform, scratch, *window, *time)
+      return .Ok(!client.quitting())
     }
-    root := self.windows.routeOf(&event);
-    try self.windows.report(roots, &event);
-    changed := false;
+    var root = self.windows.routeOf(&event)
+    try self.windows.report(roots, &event)
+    var changed = false
     if (root != NONE) {
-      if let .Resized(window, _, _) = &event { platform.requestRootFrame(*window); }
+      if let .Resized(window, _, _) = &event { platform.requestRootFrame(*window) }
       // A close request is a root event. Only the first window asks the client.
-      closeMain := match &event { .CloseRequested(w) => *w == main, _ => false };
+      var closeMain = match &event { .CloseRequested(w) => *w == main, _ => false }
       if (!closeMain && !isClose(&event)) match translate(&event, self.now) {
         .Some(input) => {
           if let .Wheel(at, dx, dy) = input {
-            if let .Scroll(window, _, _, _, _) = &event { _ := try self.fastScroll(roots, platform, *window, root, at.x, at.y, dx, dy); }
+            if let .Scroll(window, _, _, _, _) = &event { _ = try self.fastScroll(roots, platform, *window, root, at.x, at.y, dx, dy) }
           }
-          changed = try roots.dispatchTo(root, input, false);
+          changed = try roots.dispatchTo(root, input, false)
         },
         .None => {},
-      };
+      }
       if (closeMain) {
-        try client.pump(roots);
-        if (client.closing(roots)) return .Ok(false);
+        try client.pump(roots)
+        if (client.closing(roots)) return .Ok(false)
       }
     }
-    if (try client.pump(roots)) changed = true;
+    if (try client.pump(roots)) changed = true
     if (try self.windows.sync(roots, platform, NONE)) {
-      if (try client.pump(roots)) changed = true;
+      if (try client.pump(roots)) changed = true
     }
-    try self.requestAll(roots, platform, changed);
-    self.stats.windows = self.windows.count();
-    return .Ok(!client.quitting());
+    try self.requestAll(roots, platform, changed)
+    self.stats.windows = self.windows.count()
+    return .Ok(!client.quitting())
   }
 
   // Open the first window, start the client and run until it quits, the
   // first window closes or, with `idleExit`, the queue runs dry.
   pub fn run(self: &mut Self, client: &mut dyn WindowClient, roots: &mut Roots, platform: &mut dyn WindowSystem,
       scratch: &mut [layout.Node], options: HostOptions) -> Result<i32, AllocError> {
-    main := match platform.openRootWindow(WindowOptions.make(options.title, options.width, options.height)) {
-      .Some(v)=>v, .None=>{ return .Ok(2); },
-    };
-    self.windows.main = main;
-    roots.support = options.roots <= 1 ? RootSupport.single() : RootSupport.windows(options.roots);
-    try client.start(roots);
-    try self.windows.sync(roots, platform, NONE);
-    size := platform.rootWindowSize(main);
-    try roots.reportRoot(FIRST_ROOT, .Resized(@cast<f32>(size.width), @cast<f32>(size.height)));
-    try client.pump(roots);
-    platform.requestRootFrame(main);
-    code: i32 = 0;
+    var main = match platform.openRootWindow(WindowOptions.make(options.title, options.width, options.height)) {
+      .Some(v)=>v, .None=>{ return .Ok(2) },
+    }
+    self.windows.main = main
+    roots.support = options.roots <= 1 ? RootSupport.single() : RootSupport.windows(options.roots)
+    try client.start(roots)
+    try self.windows.sync(roots, platform, NONE)
+    var size = platform.rootWindowSize(main)
+    try roots.reportRoot(FIRST_ROOT, .Resized(@cast<f32>(size.width), @cast<f32>(size.height)))
+    try client.pump(roots)
+    platform.requestRootFrame(main)
+    var code: i32 = 0
     while (!client.quitting()) {
-      event := match platform.nextWindowEvent() {
+      var event = match platform.nextWindowEvent() {
         .Some(e)=>e,
         .None=>{
-          if (options.idleExit) break;
-          sleepMs(2);
-          continue;
+          if (options.idleExit) break
+          idle()
+          continue
         },
-      };
-      if (!try self.handle(client, roots, platform, scratch, event)) break;
+      }
+      if (!try self.handle(client, roots, platform, scratch, event)) break
     }
-    self.windows.closeAll(platform);
-    platform.closeRootWindow(main);
-    return .Ok(code);
+    // Frames still on the render thread present before their windows go.
+    if let .Some(m) = &self.renderer { m.flush() }
+    self.windows.closeAll(platform)
+    platform.closeRootWindow(main)
+    return .Ok(code)
   }
 }
 
+// The bench and the X11 entry point need the native standard library.
+static if (Target.os != TargetOs.Freestanding) {
 // Bench timings, as ui-tree-window's SILK_UI_BENCH run prints them.
 struct FirstFrame { start: f64, layout: f64, paint: f64, nodes: usize }
 struct Window120 { frame: u32, tick: f64, layout: f64, max: f64, paint: f64, passes: u64, nodes: usize }
 
-fn ms(from: u64, to: u64) -> f64 { return @cast<f64>(to - from) / 1000000; }
+fn ms(from: u64, to: u64) -> f64 { return @cast<f64>(to - from) / 1000000 }
 
 // Run the client for `frames` frames at 120 per second with no window
 // system, writing one line for the first frame and one for every 120 after
@@ -350,79 +401,81 @@ fn ms(from: u64, to: u64) -> f64 { return @cast<f64>(to - from) / 1000000; }
 // there halfway through.
 pub fn bench(a: AllocRef, client: &mut dyn WindowClient, roots: &mut Roots, scratch: &mut [layout.Node],
     width: usize, height: usize, frames: u32, pointerX: f32, pointerY: f32, out: &mut ByteBuf) -> Result<bool, AllocError> {
-  started := Instant.now().ns;
-  roots.support = RootSupport.single();
-  try client.start(roots);
-  try roots.reportRoot(FIRST_ROOT, .Resized(@cast<f32>(width), @cast<f32>(height)));
-  try client.pump(roots);
-  pixels := try Vec<u32>.zeroed(a, width * height);
-  counted: u32 = 0;
-  tick: f64 = 0;
-  lay: f64 = 0;
-  max: f64 = 0;
-  paint: f64 = 0;
-  passes: u64 = 0;
-  for (frame: u32 = 0; frame < frames; frame++) {
-    time := @cast<f64>(frame) / 120;
-    tickStart := Instant.now().ns;
-    try client.tick(roots, time);
+  var started = Instant.now().ns
+  roots.support = RootSupport.single()
+  try client.start(roots)
+  try roots.reportRoot(FIRST_ROOT, .Resized(@cast<f32>(width), @cast<f32>(height)))
+  try client.pump(roots)
+  var pixels = try Vec<u32>.zeroed(a, width * height)
+  var counted: u32 = 0
+  var tick: f64 = 0
+  var lay: f64 = 0
+  var max: f64 = 0
+  var paint: f64 = 0
+  var passes: u64 = 0
+  for (var frame: u32 = 0; frame < frames; frame++) {
+    var time = @cast<f64>(frame) / 120
+    var tickStart = Instant.now().ns
+    try client.tick(roots, time)
     if (frame == frames / 2 && pointerX >= 0 && pointerY >= 0) {
-      p: Point = { pointerX, pointerY, 0 };
-      try roots.dispatchTo(FIRST_ROOT, .PointerMove(p), false);
-      try client.pump(roots);
-      try out.pushStr("bench: pointer moved in\n");
+      var p: Point = { pointerX, pointerY, 0 }
+      try roots.dispatchTo(FIRST_ROOT, .PointerMove(p), false)
+      try client.pump(roots)
+      try out.pushStr("bench: pointer moved in\n")
     }
-    if (client.quitting()) break;
-    layoutStart := Instant.now().ns;
-    if (!try roots.frameRoot(FIRST_ROOT, scratch, @cast<f32>(width), @cast<f32>(height), time)) return .Ok(false);
-    layoutEnd := Instant.now().ns;
-    try client.paint(roots, FIRST_ROOT, width, height, pixels.asMutSlice());
-    paintEnd := Instant.now().ns;
-    try client.pump(roots);
-    stats := roots.statsOf(FIRST_ROOT);
-    nodes := match roots.sceneOf(FIRST_ROOT) { .Some(s)=>s.len, .None=>0 };
+    if (client.quitting()) break
+    var layoutStart = Instant.now().ns
+    if (!try roots.frameRoot(FIRST_ROOT, scratch, @cast<f32>(width), @cast<f32>(height), time)) return .Ok(false)
+    var layoutEnd = Instant.now().ns
+    try client.paint(roots, FIRST_ROOT, width, height, pixels.asMutSlice())
+    var paintEnd = Instant.now().ns
+    try client.pump(roots)
+    var stats = roots.statsOf(FIRST_ROOT)
+    var nodes = match roots.sceneOf(FIRST_ROOT) { .Some(s)=>s.len, .None=>0 }
     if (frame == 0) {
-      line: FirstFrame = { ms(started, layoutStart), ms(layoutStart, layoutEnd), ms(layoutEnd, paintEnd), nodes };
-      _ := fmt.formatToBuf(out, "bench: first frame start-to-layout-ms={start} layout-ms={layout} paint-ms={paint} nodes={nodes}\n", &line);
-      continue;
+      var line: FirstFrame = { ms(started, layoutStart), ms(layoutStart, layoutEnd), ms(layoutEnd, paintEnd), nodes }
+      _ = fmt.formatToBuf(out, "bench: first frame start-to-layout-ms={start} layout-ms={layout} paint-ms={paint} nodes={nodes}\n", &line)
+      continue
     }
-    counted++;
-    tick += ms(tickStart, layoutStart);
-    spent := ms(layoutStart, layoutEnd);
-    lay += spent;
-    if (spent > max) max = spent;
-    paint += ms(layoutEnd, paintEnd);
-    if (!stats.layoutSkipped) passes++;
+    counted++
+    tick += ms(tickStart, layoutStart)
+    var spent = ms(layoutStart, layoutEnd)
+    lay += spent
+    if (spent > max) max = spent
+    paint += ms(layoutEnd, paintEnd)
+    if (!stats.layoutSkipped) passes++
     if (counted == 120) {
-      n := @cast<f64>(counted);
-      line: Window120 = { frame, tick / n, lay / n, max, paint / n, passes, nodes };
-      _ := fmt.formatToBuf(out, "bench: frame={frame} tick-ms={tick} layout-ms={layout} layout-max-ms={max} paint-ms={paint} layout-passes={passes} nodes={nodes}\n", &line);
-      counted = 0;
-      tick = 0;
-      lay = 0;
-      max = 0;
-      paint = 0;
-      passes = 0;
+      var n = @cast<f64>(counted)
+      var line: Window120 = { frame, tick / n, lay / n, max, paint / n, passes, nodes }
+      _ = fmt.formatToBuf(out, "bench: frame={frame} tick-ms={tick} layout-ms={layout} layout-max-ms={max} paint-ms={paint} layout-passes={passes} nodes={nodes}\n", &line)
+      counted = 0
+      tick = 0
+      lay = 0
+      max = 0
+      paint = 0
+      passes = 0
     }
   }
-  return .Ok(true);
+  return .Ok(true)
 }
 
 fn number(text: str) -> f64 {
-  value: f64 = 0;
-  scale: f64 = 0;
-  for (i: usize = 0; i < text.len; i++) {
-    c := text[i];
-    if (c == '.' && scale == 0) { scale = 1; continue; }
-    if (c < '0' || c > '9') return -1;
-    if (scale != 0) { scale /= 10; value += @cast<f64>(c - '0') * scale; }
-    else value = value * 10 + @cast<f64>(c - '0');
+  var value: f64 = 0
+  var scale: f64 = 0
+  for (var i: usize = 0; i < text.len; i++) {
+    var c = text[i]
+    if (c == '.' && scale == 0) { scale = 1
+      continue }
+    if (c < '0' || c > '9') return -1
+    if (scale != 0) { scale /= 10
+      value += @cast<f64>(c - '0') * scale }
+    else value = value * 10 + @cast<f64>(c - '0')
   }
-  return value;
+  return value
 }
 
 fn setting(a: AllocRef, name: str) -> Result<f64, AllocError> {
-  return match try env.get(a, name) { .Some(v)=>number(v.asStr()), .None=>-1 };
+  return .Ok(match try env.get(a, name) { .Some(v)=>number(v.asStr()), .None=>-1 })
 }
 
 // The entry point for a native app. SILK_UI_BENCH=<frames> runs `bench` and
@@ -430,17 +483,19 @@ fn setting(a: AllocRef, name: str) -> Result<f64, AllocError> {
 // SILK_UI_BENCH_Y for the pointer. Otherwise the host opens X11 windows.
 pub fn runWindow(a: AllocRef, client: &mut dyn WindowClient, roots: &mut Roots, scratch: &mut [layout.Node],
     options: HostOptions) -> Result<i32, AllocError> {
-  frames := try setting(a, "SILK_UI_BENCH");
+  var frames = try setting(a, "SILK_UI_BENCH")
   if (frames >= 1) {
-    out := ByteBuf.new(a);
-    x := try setting(a, "SILK_UI_BENCH_X");
-    y := try setting(a, "SILK_UI_BENCH_Y");
-    ok := try bench(a, client, roots, scratch, extent(options.width), extent(options.height), @cast<u32>(frames),
-      @cast<f32>(x), @cast<f32>(y), &mut out);
-    io.eprint(out.asStr());
-    return .Ok(ok ? 0 : 1);
+    var out = ByteBuf.new(a)
+    var x = try setting(a, "SILK_UI_BENCH_X")
+    var y = try setting(a, "SILK_UI_BENCH_Y")
+    var ok = try bench(a, client, roots, scratch, extent(options.width), extent(options.height), @cast<u32>(frames),
+      @cast<f32>(x), @cast<f32>(y), &mut out)
+    io.eprint(out.asStr())
+    return .Ok(ok ? 0 : 1)
   }
-  platform := match X11Platform.connect(a) { .Ok(p)=>p, .Err(_)=>{ io.eprintln("silkui: no X11 display"); return .Ok(3); } };
-  host := WindowHost.make(a);
-  return host.run(client, roots, &mut platform, scratch, options);
+  var platform = match X11Platform.connect(a) { .Ok(p)=>p, .Err(_)=>{ io.eprintln("silkui: no X11 display")
+    return .Ok(3) } }
+  var host = WindowHost.make(a)
+  return host.run(client, roots, &mut platform, scratch, options)
+}
 }

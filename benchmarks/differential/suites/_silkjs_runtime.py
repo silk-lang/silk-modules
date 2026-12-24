@@ -7,7 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from harness import Case, Program, ROOT, Skip, run_checked
+from harness import Case, Program, ROOT, Skip, optimize_flags, run_checked
 
 HERE = Path(__file__).resolve().parent
 WORKLOADS = HERE / "runtime_js" / "workloads.cjs"
@@ -50,7 +50,7 @@ def vel_runtime(ctx, backend):
                    "-j 2 openssl wamr amaro` and `sh silkjs_http2/prepare.sh` from the checkout root")
     built = package / ".vel-cache/out/silkjs-native"
     built.unlink(missing_ok=True)       # a failed link must not leave the other backend's file
-    job = subprocess.run([ctx.vel, "build", "--target", "silkjs-native", f"--backend={backend}", "-O3"],
+    job = subprocess.run([ctx.vel, "build", "--target", "silkjs-native", f"--backend={backend}", *optimize_flags(backend)],
                          cwd=package, capture_output=True, text=True)
     if job.returncode or not built.exists():
         first = next((l for l in (job.stdout + job.stderr).splitlines() if l.strip()), "no output")

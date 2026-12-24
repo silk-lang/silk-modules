@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import shutil
 
-from harness import ROOT, Case, Program, Skip, run_checked
+from harness import ROOT, Case, Program, Skip, optimize_flags, run_checked
 
 TITLE = "SilkJS embedded and WASI"
 ABOUT = (
@@ -67,7 +67,7 @@ def vel_guest(ctx, kind):
         objects = ctx.work / "vel/wasi-objects"
         shutil.rmtree(objects, ignore_errors=True)
         objects.mkdir(parents=True)
-        run_checked(common + ["--backend=llvm", "--target", "wasm32-unknown-unknown", "-O3", "-c",
+        run_checked(common + ["--backend=llvm", "--no-cache", "--target", "wasm32-unknown-unknown", "-O3", "-c",
                               "-o", objects / "main.o", source], cwd=ROOT, what="vel wasm llvm")
         units = sorted((objects / "main.o.units").glob("*.o"))
         run_checked([zig, "cc", "-target", "wasm32-wasi", "-O3", "-Wl,-z,stack-size=8388608",
@@ -75,7 +75,7 @@ def vel_guest(ctx, kind):
                     what="zig cc wasm32-wasi")
     else:
         backend = kind.removeprefix("native-")
-        run_checked(common + [f"--backend={backend}", "-O3", "-o", out, source], cwd=ROOT,
+        run_checked(common + [f"--backend={backend}", *optimize_flags(backend), "-o", out, source], cwd=ROOT,
                     what=f"vel native {backend}")
     return out
 

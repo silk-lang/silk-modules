@@ -19,10 +19,11 @@ Status uses the better Vel backend: faster at or below 0.95×, similar up to
 | [Image codecs](#image-codecs) | 5 | 5 | 0 | 0 | 0.54× | 1 | 2026-12-16 at 209abd5 |
 | [Compression](#compression) | 10 | 6 | 2 | 2 | 1.23× | 1 | 2026-12-17 at 2717aa6 |
 | [CRDT documents](#crdt-documents) | 6 | 6 | 0 | 0 | 0.63× | 0 | 2026-12-16 at 209abd5 |
-| [Fonts](#fonts) | 37 | 20 | 0 | 17 | 2.19× | 1 | 2026-12-16 at 209abd5 |
+| [Fonts](#fonts) | 37 | 30 | 6 | 1 | 1.10× | 1 | 2026-12-17 at 61c6207 |
 | [GFX 3D engine](#gfx-3d-engine) | 2 | 2 | 0 | 0 | 0.93× | 2 | 2026-12-16 at 209abd5 |
 | [WebGPU on software Vulkan](#webgpu-on-software-vulkan) | 5 | 2 | 3 | 0 | 1.02× | 1 | 2026-12-16 at 209abd5 |
 | [Graphics vector rasterizer](#graphics-vector-rasterizer) | 6 | 5 | 1 | 0 | 1.02× | 3 | 2026-12-16 at 209abd5 |
+| [SilkJS Intl](#silkjs-intl) | 21 | 3 | 1 | 17 | 9.07× | 0 | 2026-12-17 at 48647a4 |
 | [CSS layout and cascade](#css-layout-and-cascade) | 0 | 0 | 0 | 0 | n/a | 3 | 2026-12-16 at 209abd5 |
 | [Loom views](#loom-views) | 7 | 7 | 0 | 0 | 0.16× | 2 | 2026-12-16 at 209abd5 |
 | [SilkJS engine](#silkjs-engine) | 94 | 0 | 0 | 94 | 5628.27× | 2 | 2026-12-16 at 209abd5 |
@@ -31,12 +32,13 @@ Status uses the better Vel backend: faster at or below 0.95×, similar up to
 | [SilkJS React mount and streaming](#silkjs-react-mount-and-streaming) | 6 | 0 | 1 | 5 | 3.82× | 0 | 2026-12-16 at 209abd5 |
 | [SilkJS runtime](#silkjs-runtime) | 25 | 6 | 0 | 19 | 64.61× | 3 | 2026-12-17 at 2717aa6 |
 | [SilkJS embedded and WASI](#silkjs-embedded-and-wasi) | 4 | 0 | 0 | 4 | 5.08× | 4 | 2026-12-16 at 209abd5 |
-| [Silk UI tree and text](#silk-ui-tree-and-text) | 51 | 31 | 4 | 16 | 138.62× | 1 | 2026-12-16 at 209abd5 |
+| [Silk UI tree and text](#silk-ui-tree-and-text) | 89 | 47 | 3 | 39 | 108.66× | 2 | 2026-12-17 at 5919917 |
 | [SQLite](#sqlite) | 3 | 1 | 0 | 2 | 4.20× | 1 | 2026-12-17 at 2717aa6 |
 | [SVG](#svg) | 9 | 1 | 0 | 8 | 37.83× | 3 | 2026-12-16 at 209abd5 |
 | [UI chat scene](#ui-chat-scene) | 5 | 4 | 0 | 1 | 1.61× | 0 | 2026-12-16 at 209abd5 |
 | [UI from JavaScript](#ui-from-javascript) | 0 | 0 | 0 | 0 | n/a | 4 | 2026-12-16 at 209abd5 |
 | [UI web benchmark entry (native profile)](#ui-web-benchmark-entry-native-profile) | 1 | 1 | 0 | 0 | 0.02× | 0 | 2026-12-16 at 209abd5 |
+| [Silk UI xbench scenes](#silk-ui-xbench-scenes) | 24 | 21 | 0 | 3 | 4.31× | 0 | 2026-12-17 at b959562 |
 
 ## Image codecs
 
@@ -98,47 +100,47 @@ Run with `python3 benchmarks/differential/run.py crdt`. Measured 2026-12-16 on L
 
 Shaping runs Silk's `font-shape-bench` against the Vel port in [fonts/tools](../../fonts/tools/) over the corpora in `modules/lib/fonts/modules/shape/bench/corpora`, by line and by word. Parsing runs `font-parse-bench` against [fonts/parse_bench](../../fonts/parse_bench/). Times are the programs' own `compute_ns`, per pass over the corpus or per parse iteration. Call counts, glyph counts and checksums must match. The full font matrix comes from the pinned downloads of Silk's `fetch-fonts.sh`; without network access the subset fonts in `fonts/fixtures` are used instead.
 
-Run with `python3 benchmarks/differential/run.py fonts`. Measured 2026-12-16 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 687-5adadacfbff2 with vel-modules 209abd5.
+Run with `python3 benchmarks/differential/run.py fonts`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.10GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 729-530eaea948eb with vel-modules 61c6207.
 
 | Workload | Metric | Silk | Vel Direct | Vel LLVM | Direct/Silk | LLVM/Silk | Peak RSS Silk, Direct, LLVM | Status |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| shape latin-prose, Inter-Regular, lines | pass ms | 0.661 ms | 1.093 ms | 0.788 ms | 1.65× (1.65 to 1.66) | 1.18× (1.18 to 1.20) | 13.0, 13.1, 13.1 MiB | slower |
-| shape latin-prose, Inter-Regular, words | pass ms | 0.472 ms | 0.350 ms | 0.243 ms | 0.74× (0.74 to 0.74) | 0.52× (0.51 to 0.52) | 13.1, 13.1, 13.1 MiB | faster |
-| shape latin-prose, Roboto-Regular, lines | pass ms | 0.316 ms | 0.247 ms | 0.185 ms | 0.78× (0.78 to 0.79) | 0.58× (0.58 to 0.59) | 13.1, 13.0, 13.0 MiB | faster |
-| shape latin-prose, Roboto-Regular, words | pass ms | 0.390 ms | 0.197 ms | 0.145 ms | 0.50× (0.50 to 0.51) | 0.37× (0.37 to 0.38) | 13.0, 13.0, 13.0 MiB | faster |
-| shape latin-prose, NotoSans-Regular, lines | pass ms | 0.296 ms | 0.198 ms | 0.156 ms | 0.67× (0.66 to 0.68) | 0.53× (0.52 to 0.54) | 13.1, 13.1, 13.0 MiB | faster |
-| shape latin-prose, NotoSans-Regular, words | pass ms | 0.392 ms | 0.186 ms | 0.138 ms | 0.48× (0.47 to 0.48) | 0.35× (0.35 to 0.36) | 13.1, 13.1, 13.1 MiB | faster |
-| shape latin-prose, JetBrainsMono-Regular, lines | pass ms | 0.308 ms | 0.651 ms | 0.533 ms | 2.12× (2.08 to 2.14) | 1.72× (1.72 to 1.74) | 13.1, 13.2, 13.1 MiB | slower |
-| shape latin-prose, JetBrainsMono-Regular, words | pass ms | 0.363 ms | 0.363 ms | 0.260 ms | 1.01× (0.99 to 1.04) | 0.72× (0.71 to 0.73) | 13.0, 13.0, 13.1 MiB | faster |
-| shape ui-labels, Inter-Regular, lines | pass ms | 0.326 ms | 0.565 ms | 0.400 ms | 1.73× (1.69 to 1.79) | 1.21× (1.21 to 1.23) | 13.0, 13.1, 13.1 MiB | slower |
-| shape ui-labels, Inter-Regular, words | pass ms | 0.224 ms | 0.215 ms | 0.152 ms | 0.97× (0.96 to 1.00) | 0.68× (0.66 to 0.70) | 13.1, 13.0, 13.0 MiB | faster |
-| shape ui-labels, Roboto-Regular, lines | pass ms | 0.138 ms | 0.156 ms | 0.110 ms | 1.11× (1.11 to 1.13) | 0.80× (0.79 to 0.81) | 13.1, 13.1, 13.1 MiB | faster |
-| shape ui-labels, Roboto-Regular, words | pass ms | 0.188 ms | 0.128 ms | 0.093 ms | 0.68× (0.59 to 0.73) | 0.49× (0.48 to 0.51) | 13.1, 13.1, 13.1 MiB | faster |
-| shape ui-labels, NotoSans-Regular, lines | pass ms | 0.134 ms | 0.117 ms | 0.091 ms | 0.87× (0.86 to 0.88) | 0.67× (0.65 to 0.68) | 13.0, 13.0, 13.1 MiB | faster |
-| shape ui-labels, NotoSans-Regular, words | pass ms | 0.188 ms | 0.109 ms | 0.083 ms | 0.58× (0.58 to 0.59) | 0.44× (0.43 to 0.45) | 13.0, 13.1, 13.1 MiB | faster |
-| shape ui-labels, JetBrainsMono-Regular, lines | pass ms | 0.163 ms | 0.258 ms | 0.196 ms | 1.58× (1.56 to 1.61) | 1.19× (1.18 to 1.26) | 13.1, 13.1, 13.1 MiB | slower |
-| shape ui-labels, JetBrainsMono-Regular, words | pass ms | 0.177 ms | 0.217 ms | 0.154 ms | 1.22× (1.21 to 1.24) | 0.85× (0.85 to 0.86) | 13.1, 13.1, 13.1 MiB | faster |
-| shape code, JetBrainsMono-Regular, lines | pass ms | 0.891 ms | 1.995 ms | 1.494 ms | 2.21× (2.18 to 2.25) | 1.68× (1.67 to 1.69) | 13.1, 13.1, 13.0 MiB | slower |
-| shape code, JetBrainsMono-Regular, words | pass ms | 0.620 ms | 1.552 ms | 1.078 ms | 2.52× (2.48 to 2.52) | 1.73× (1.73 to 1.74) | 13.1, 13.1, 13.1 MiB | slower |
-| shape cjk, NotoSansCJKsc-Regular, lines | pass ms | 0.158 ms | 0.312 ms | 0.247 ms | 1.96× (1.87 to 1.98) | 1.56× (1.45 to 1.58) | 19.9, 18.3, 18.2 MiB | slower |
-| shape cjk, NotoSansCJKsc-Regular, words | pass ms | 0.139 ms | 0.313 ms | 0.255 ms | 2.27× (2.23 to 2.29) | 1.81× (1.80 to 1.85) | 19.7, 18.3, 18.2 MiB | slower |
-| shape arabic, NotoNaskhArabic-Regular, lines | pass ms | 0.514 ms | 0.864 ms | 0.655 ms | 1.69× (1.66 to 1.70) | 1.28× (1.28 to 1.29) | 13.0, 13.1, 13.0 MiB | slower |
-| shape arabic, NotoNaskhArabic-Regular, words | pass ms | 0.708 ms | 1.169 ms | 0.888 ms | 1.62× (1.53 to 1.74) | 1.24× (1.22 to 1.24) | 13.1, 13.1, 13.1 MiB | slower |
-| shape devanagari, NotoSansDevanagari-Regular, lines | pass ms | 1.416 ms | 1.979 ms | 1.334 ms | 1.37× (1.35 to 1.41) | 0.94× (0.93 to 0.95) | 13.1, 13.0, 13.0 MiB | faster |
-| shape devanagari, NotoSansDevanagari-Regular, words | pass ms | 1.420 ms | 2.527 ms | 1.768 ms | 1.78× (1.77 to 1.81) | 1.25× (1.22 to 1.25) | 13.1, 13.1, 13.1 MiB | slower |
-| shape emoji, NotoColorEmoji, lines | pass ms | 0.159 ms | 0.251 ms | 0.184 ms | 1.58× (1.46 to 1.61) | 1.13× (1.07 to 1.19) | 13.0, 13.1, 13.1 MiB | slower |
-| shape emoji, NotoColorEmoji, words | pass ms | 0.172 ms | 0.317 ms | 0.230 ms | 1.85× (1.81 to 1.87) | 1.33× (1.31 to 1.36) | 13.0, 13.0, 13.3 MiB | slower |
-| shape mixed, NotoSans-Regular, lines | pass ms | 0.519 ms | 1.010 ms | 0.982 ms | 1.94× (1.93 to 1.97) | 1.87× (1.87 to 1.89) | 13.1, 13.0, 13.1 MiB | slower |
-| shape mixed, NotoSans-Regular, words | pass ms | 0.450 ms | 0.990 ms | 0.986 ms | 2.21× (2.19 to 2.24) | 2.19× (2.17 to 2.21) | 13.1, 13.1, 13.0 MiB | slower |
-| shape mixed, NotoSansCJKsc-Regular, lines | pass ms | 0.682 ms | 0.965 ms | 0.903 ms | 1.39× (1.38 to 1.42) | 1.31× (1.30 to 1.32) | 19.9, 18.4, 18.2 MiB | slower |
-| shape mixed, NotoSansCJKsc-Regular, words | pass ms | 0.594 ms | 1.051 ms | 1.038 ms | 1.79× (1.72 to 1.84) | 1.75× (1.71 to 1.83) | 21.2, 18.8, 18.7 MiB | slower |
-| parse cmap, NotoSans-Regular | iteration ms | 9.901 ms | 0.251 ms | 0.149 ms | 0.03× (0.03 to 0.03) | 0.02× (0.01 to 0.02) | 13.1, 13.1, 13.1 MiB | faster |
-| parse glyf, NotoSans-Regular | iteration ms | 0.777 ms | 0.503 ms | 0.431 ms | 0.65× (0.63 to 0.65) | 0.54× (0.54 to 0.55) | 13.1, 13.1, 13.1 MiB | faster |
-| parse hmtx, NotoSans-Regular | iteration ms | 0.097 ms | 0.022 ms | 0.015 ms | 0.22× (0.21 to 0.23) | 0.15× (0.14 to 0.20) | 13.0, 13.1, 13.1 MiB | faster |
-| parse cmap, NotoSansCJKsc-Regular | iteration ms | 15.08 ms | 0.506 ms | 0.390 ms | 0.03× (0.03 to 0.03) | 0.03× (0.03 to 0.03) | 17.3, 17.1, 17.1 MiB | faster |
-| parse hmtx, NotoSansCJKsc-Regular | iteration ms | 0.106 ms | 0.069 ms | 0.057 ms | 0.71× (0.63 to 0.74) | 0.54× (0.51 to 0.62) | 17.3, 17.2, 17.1 MiB | faster |
-| parse cff, NotoSansCJKsc-Regular | iteration ms | 124.1 ms | 118.4 ms | 88.65 ms | 0.95× (0.94 to 0.96) | 0.72× (0.71 to 0.73) | 17.3, 17.2, 17.1 MiB | faster |
-| parse cffsub, NotoSansCJKsc-Regular | iteration ms | 9.496 ms | 7.567 ms | 5.431 ms | 0.80× (0.78 to 0.82) | 0.57× (0.56 to 0.58) | 17.3, 17.2, 17.1 MiB | faster |
+| shape latin-prose, Inter-Regular, lines | pass ms | 0.787 ms | 0.878 ms | 0.735 ms | 1.12× (1.09 to 1.13) | 0.95× (0.92 to 0.96) | 12.9, 12.9, 12.9 MiB | similar |
+| shape latin-prose, Inter-Regular, words | pass ms | 0.578 ms | 0.265 ms | 0.213 ms | 0.45× (0.42 to 0.47) | 0.36× (0.33 to 0.37) | 12.9, 12.9, 12.9 MiB | faster |
+| shape latin-prose, Roboto-Regular, lines | pass ms | 0.384 ms | 0.213 ms | 0.174 ms | 0.55× (0.54 to 0.57) | 0.45× (0.43 to 0.48) | 12.9, 12.9, 12.9 MiB | faster |
+| shape latin-prose, Roboto-Regular, words | pass ms | 0.474 ms | 0.170 ms | 0.141 ms | 0.36× (0.33 to 0.36) | 0.30× (0.29 to 0.33) | 12.9, 12.9, 12.9 MiB | faster |
+| shape latin-prose, NotoSans-Regular, lines | pass ms | 0.359 ms | 0.192 ms | 0.156 ms | 0.54× (0.52 to 0.58) | 0.44× (0.42 to 0.46) | 12.9, 12.9, 12.7 MiB | faster |
+| shape latin-prose, NotoSans-Regular, words | pass ms | 0.490 ms | 0.176 ms | 0.144 ms | 0.36× (0.35 to 0.37) | 0.29× (0.28 to 0.30) | 12.9, 12.7, 12.9 MiB | faster |
+| shape latin-prose, JetBrainsMono-Regular, lines | pass ms | 0.378 ms | 0.445 ms | 0.374 ms | 1.17× (1.14 to 1.21) | 0.98× (0.96 to 1.06) | 13.0, 12.9, 12.9 MiB | similar |
+| shape latin-prose, JetBrainsMono-Regular, words | pass ms | 0.439 ms | 0.278 ms | 0.224 ms | 0.63× (0.61 to 0.66) | 0.52× (0.50 to 0.53) | 12.9, 12.9, 12.9 MiB | faster |
+| shape ui-labels, Inter-Regular, lines | pass ms | 0.374 ms | 0.447 ms | 0.355 ms | 1.19× (1.15 to 1.24) | 0.92× (0.91 to 0.95) | 12.9, 12.9, 12.9 MiB | faster |
+| shape ui-labels, Inter-Regular, words | pass ms | 0.267 ms | 0.147 ms | 0.114 ms | 0.55× (0.52 to 0.57) | 0.43× (0.42 to 0.43) | 12.9, 12.9, 12.9 MiB | faster |
+| shape ui-labels, Roboto-Regular, lines | pass ms | 0.164 ms | 0.116 ms | 0.096 ms | 0.70× (0.68 to 0.70) | 0.58× (0.56 to 0.60) | 13.1, 12.9, 12.8 MiB | faster |
+| shape ui-labels, Roboto-Regular, words | pass ms | 0.221 ms | 0.098 ms | 0.082 ms | 0.44× (0.44 to 0.48) | 0.37× (0.34 to 0.38) | 12.9, 12.9, 12.9 MiB | faster |
+| shape ui-labels, NotoSans-Regular, lines | pass ms | 0.158 ms | 0.103 ms | 0.084 ms | 0.65× (0.60 to 0.68) | 0.52× (0.52 to 0.57) | 12.9, 12.9, 12.9 MiB | faster |
+| shape ui-labels, NotoSans-Regular, words | pass ms | 0.230 ms | 0.103 ms | 0.081 ms | 0.46× (0.41 to 0.51) | 0.36× (0.35 to 0.39) | 12.9, 12.9, 12.9 MiB | faster |
+| shape ui-labels, JetBrainsMono-Regular, lines | pass ms | 0.193 ms | 0.173 ms | 0.138 ms | 0.86× (0.82 to 1.00) | 0.74× (0.70 to 0.75) | 12.9, 12.7, 12.9 MiB | faster |
+| shape ui-labels, JetBrainsMono-Regular, words | pass ms | 0.203 ms | 0.162 ms | 0.127 ms | 0.75× (0.70 to 0.77) | 0.63× (0.61 to 0.64) | 12.9, 12.9, 12.9 MiB | faster |
+| shape code, JetBrainsMono-Regular, lines | pass ms | 1.122 ms | 0.951 ms | 0.802 ms | 0.89× (0.83 to 0.95) | 0.73× (0.69 to 0.77) | 12.9, 12.9, 12.9 MiB | faster |
+| shape code, JetBrainsMono-Regular, words | pass ms | 0.861 ms | 1.062 ms | 0.856 ms | 1.31× (1.21 to 1.51) | 1.00× (0.92 to 1.32) | 12.9, 13.0, 12.9 MiB | similar |
+| shape cjk, NotoSansCJKsc-Regular, lines | pass ms | 0.204 ms | 0.241 ms | 0.201 ms | 1.18× (0.93 to 1.43) | 0.87× (0.70 to 0.94) | 19.8, 18.6, 18.2 MiB | faster |
+| shape cjk, NotoSansCJKsc-Regular, words | pass ms | 0.173 ms | 0.257 ms | 0.205 ms | 1.47× (1.42 to 1.49) | 1.05× (0.98 to 1.17) | 19.8, 18.7, 18.2 MiB | similar |
+| shape arabic, NotoNaskhArabic-Regular, lines | pass ms | 0.616 ms | 0.849 ms | 0.676 ms | 1.38× (1.28 to 1.48) | 1.10× (1.05 to 1.34) | 12.9, 12.9, 12.9 MiB | slower |
+| shape arabic, NotoNaskhArabic-Regular, words | pass ms | 0.860 ms | 1.017 ms | 0.805 ms | 1.17× (1.13 to 1.23) | 0.89× (0.84 to 0.95) | 12.9, 12.7, 12.9 MiB | faster |
+| shape devanagari, NotoSansDevanagari-Regular, lines | pass ms | 1.715 ms | 1.699 ms | 1.380 ms | 0.98× (0.95 to 1.07) | 0.80× (0.78 to 0.84) | 12.9, 12.9, 12.9 MiB | faster |
+| shape devanagari, NotoSansDevanagari-Regular, words | pass ms | 1.754 ms | 2.074 ms | 1.595 ms | 1.18× (1.13 to 1.22) | 0.92× (0.86 to 0.96) | 12.9, 13.1, 13.1 MiB | faster |
+| shape emoji, NotoColorEmoji, lines | pass ms | 0.190 ms | 0.239 ms | 0.197 ms | 1.26× (1.18 to 1.36) | 1.04× (0.99 to 1.10) | 13.0, 12.9, 12.9 MiB | similar |
+| shape emoji, NotoColorEmoji, words | pass ms | 0.206 ms | 0.294 ms | 0.222 ms | 1.35× (1.07 to 1.42) | 1.08× (1.03 to 1.10) | 12.9, 12.7, 12.9 MiB | similar |
+| shape mixed, NotoSans-Regular, lines | pass ms | 0.668 ms | 0.209 ms | 0.149 ms | 0.30× (0.29 to 0.39) | 0.24× (0.22 to 0.25) | 12.9, 12.9, 12.9 MiB | faster |
+| shape mixed, NotoSans-Regular, words | pass ms | 0.551 ms | 0.140 ms | 0.103 ms | 0.26× (0.25 to 0.32) | 0.19× (0.19 to 0.19) | 12.7, 12.9, 13.1 MiB | faster |
+| shape mixed, NotoSansCJKsc-Regular, lines | pass ms | 0.820 ms | 0.238 ms | 0.177 ms | 0.29× (0.28 to 0.30) | 0.22× (0.22 to 0.26) | 19.9, 18.6, 18.1 MiB | faster |
+| shape mixed, NotoSansCJKsc-Regular, words | pass ms | 0.700 ms | 0.217 ms | 0.154 ms | 0.31× (0.26 to 0.33) | 0.22× (0.21 to 0.23) | 21.2, 19.4, 19.0 MiB | faster |
+| parse cmap, NotoSans-Regular | iteration ms | 11.86 ms | 0.273 ms | 0.172 ms | 0.02× (0.02 to 0.02) | 0.01× (0.01 to 0.02) | 12.9, 12.9, 12.9 MiB | faster |
+| parse glyf, NotoSans-Regular | iteration ms | 0.920 ms | 0.577 ms | 0.451 ms | 0.62× (0.58 to 0.73) | 0.48× (0.47 to 0.50) | 12.9, 12.9, 12.9 MiB | faster |
+| parse hmtx, NotoSans-Regular | iteration ms | 0.114 ms | 0.025 ms | 0.017 ms | 0.22× (0.20 to 0.22) | 0.16× (0.15 to 0.16) | 12.9, 12.9, 12.9 MiB | faster |
+| parse cmap, NotoSansCJKsc-Regular | iteration ms | 17.85 ms | 0.521 ms | 0.410 ms | 0.03× (0.03 to 0.03) | 0.02× (0.02 to 0.02) | 17.3, 17.2, 17.0 MiB | faster |
+| parse hmtx, NotoSansCJKsc-Regular | iteration ms | 0.115 ms | 0.069 ms | 0.037 ms | 0.55× (0.53 to 0.64) | 0.33× (0.27 to 0.34) | 17.3, 17.1, 17.0 MiB | faster |
+| parse cff, NotoSansCJKsc-Regular | iteration ms | 150.1 ms | 144.7 ms | 109.0 ms | 0.94× (0.94 to 1.00) | 0.73× (0.72 to 0.79) | 17.2, 17.3, 17.0 MiB | faster |
+| parse cffsub, NotoSansCJKsc-Regular | iteration ms | 11.41 ms | 9.173 ms | 5.521 ms | 0.81× (0.68 to 0.83) | 0.49× (0.45 to 0.55) | 17.2, 17.3, 17.0 MiB | faster |
 
 Not run:
 
@@ -208,6 +210,36 @@ Not run:
 * whole-image filters (graphics-vector-filter-bench): Vel has no port of Silk's filter-bench program; filters are only measured against older Vel revisions
 * UI renderer on WebGPU (graphics-ui-renderer-bench): Vel has no matching benchmark program; graphics/ui_renderer has software Vulkan numbers without a Silk pair
 * atlas packing, blur and dilation (graphics/bench.vel): Silk has no program with these workloads
+
+## SilkJS Intl
+
+ECMA-402 workloads from [intl_js](suites/intl_js/) on Silk's release `silkjs-engine` CLI (with `--experimental`, which installs Intl) and on the Vel `silkjs` CLI. Each script times its own loop with `Date.now()` after a short warmup and prints a checksum of every formatted string, which must match across engines. `empty loop` is a plain counting loop, the generic VM baseline against which the Intl rows can be read.
+
+Run with `python3 benchmarks/differential/run.py intl`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.10GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 690-18b32ddd7ddb with vel-modules 48647a4.
+
+| Workload | Metric | Silk | Vel Direct | Vel LLVM | Direct/Silk | LLVM/Silk | Peak RSS Silk, Direct, LLVM | Status |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| collator sort | loop ms | 18.00 ms | 114.0 ms | 107.0 ms | 6.33× (6.16 to 7.06) | 5.38× (4.74 to 5.94) | 17.6, 14.6, 13.7 MiB | slower |
+| date tolocale | loop ms | 64.00 ms | 216.0 ms | 188.0 ms | 3.33× (3.02 to 3.93) | 2.92× (2.78 to 3.17) | 16.8, 26.3, 25.8 MiB | slower |
+| dtf format | loop ms | 224.0 ms | 209.0 ms | 182.0 ms | 0.94× (0.91 to 1.07) | 0.71× (0.69 to 0.83) | 17.6, 22.2, 21.6 MiB | faster |
+| dtf to parts | loop ms | 182.0 ms | 335.0 ms | 242.0 ms | 1.78× (1.72 to 1.84) | 1.26× (1.20 to 1.30) | 17.7, 33.3, 32.6 MiB | slower |
+| duration format | loop ms | 149.0 ms | 206.0 ms | 159.0 ms | 1.37× (1.28 to 1.39) | 1.07× (1.06 to 1.07) | 19.5, 25.2, 24.3 MiB | similar |
+| empty loop | loop ms | 14.00 ms | 165.0 ms | 128.0 ms | 11.79× (10.88 to 11.85) | 9.07× (8.93 to 9.31) | 15.5, 12.9, 12.7 MiB | slower |
+| list format | loop ms | 97.00 ms | 331.0 ms | 250.0 ms | 3.76× (3.15 to 3.81) | 2.74× (2.68 to 2.80) | 16.2, 33.5, 32.5 MiB | slower |
+| locale compare | loop ms | 9.000 ms | 40.00 ms | 28.00 ms | 4.67× (4.44 to 4.75) | 3.50× (3.44 to 3.50) | 16.2, 12.9, 12.8 MiB | slower |
+| locale maximize | loop ms | 43.00 ms | 107.0 ms | 82.00 ms | 2.59× (2.42 to 2.61) | 1.93× (1.78 to 1.95) | 16.2, 20.2, 19.3 MiB | slower |
+| nf compact | loop ms | 43.00 ms | 98.00 ms | 75.00 ms | 2.12× (1.88 to 2.51) | 1.74× (1.61 to 1.74) | 16.2, 12.8, 12.7 MiB | slower |
+| nf construct | loop ms | 20.00 ms | 97.00 ms | 64.00 ms | 5.15× (4.71 to 6.05) | 3.60× (3.20 to 4.19) | 18.0, 19.7, 19.1 MiB | slower |
+| nf currency | loop ms | 181.0 ms | 213.0 ms | 164.0 ms | 1.06× (1.05 to 1.17) | 0.87× (0.80 to 0.89) | 16.2, 15.6, 14.8 MiB | faster |
+| nf decimal | loop ms | 123.0 ms | 209.0 ms | 143.0 ms | 1.92× (1.83 to 2.08) | 1.28× (1.10 to 1.29) | 16.2, 15.6, 14.8 MiB | slower |
+| nf percent | loop ms | 63.00 ms | 202.0 ms | 153.0 ms | 3.00× (2.94 to 3.63) | 2.29× (2.22 to 2.43) | 16.2, 15.1, 14.6 MiB | slower |
+| nf to parts | loop ms | 151.0 ms | 521.0 ms | 394.0 ms | 3.29× (2.97 to 3.87) | 2.44× (2.24 to 3.03) | 16.1, 44.8, 44.1 MiB | slower |
+| number tolocale | loop ms | 104.0 ms | 101.0 ms | 75.00 ms | 0.89× (0.81 to 0.97) | 0.72× (0.58 to 0.72) | 18.1, 19.1, 18.6 MiB | faster |
+| plural select | loop ms | 61.00 ms | 316.0 ms | 227.0 ms | 5.27× (4.21 to 5.28) | 3.58× (3.22 to 4.28) | 15.9, 12.7, 12.7 MiB | slower |
+| relative time | loop ms | 68.00 ms | 109.0 ms | 98.00 ms | 1.95× (1.95 to 2.18) | 1.96× (1.21 to 2.07) | 18.3, 12.8, 12.7 MiB | slower |
+| segmenter containing | loop ms | 44.00 ms | 93.00 ms | 51.00 ms | 2.10× (2.00 to 2.11) | 1.19× (1.14 to 1.20) | 16.0, 12.8, 12.7 MiB | slower |
+| segmenter graphemes | loop ms | 12.00 ms | 63.00 ms | 45.00 ms | 4.82× (4.50 to 8.40) | 3.75× (3.14 to 4.00) | 16.2, 19.0, 18.0 MiB | slower |
+| segmenter words | loop ms | 16.00 ms | 87.00 ms | 63.00 ms | 5.00× (4.74 to 5.62) | 3.71× (3.17 to 3.94) | 16.1, 23.6, 22.8 MiB | slower |
 
 ## CSS layout and cascade
 
@@ -531,71 +563,104 @@ Not run:
 
 The FerroUI-style scenarios of Silk's `ui-bench` against [silkui/bench](../../silkui/bench/), run one scenario per process with `--iterations N NAME`, which times only the operation bodies. The value is guest time per operation. Both sides validate each scenario's result internally (geometry, counts and tree state) and the harness checks that both ran the named scenario the same number of times; the two do not print a shared checksum. Silk runs with `SILK_UI_SERIAL_ENGINE=1`, as its README asks for backend comparisons, because the Vel port is serial. Text rows run Silk's `ui-text-bench` against [silkui/text_bench.vel](../../silkui/text_bench.vel) with Inter and the lib-fonts corpora; they must lay out the same number of messages and glyphs.
 
-Run with `python3 benchmarks/differential/run.py silkui`. Measured 2026-12-16 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 687-5adadacfbff2 with vel-modules 209abd5.
+Run with `python3 benchmarks/differential/run.py silkui`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 687-5adadacfbff2 with vel-modules 5919917.
 
 | Workload | Metric | Silk | Vel Direct | Vel LLVM | Direct/Silk | LLVM/Silk | Peak RSS Silk, Direct, LLVM | Status |
 |---|---|---:|---:|---:|---:|---:|---:|---|
-| stylesheets::Inline.create[Rows=1000] | op us | 20,008 µs | 1,418 µs | 1,027 µs | 0.07× (0.07 to 0.07) | 0.05× (0.05 to 0.05) | 30.6, 41.5, 41.2 MiB | faster |
-| stylesheets::Inline.idle[Rows=1000] | op us | 0.358 µs | 9.165 µs | 6.522 µs | 24.41× (23.50 to 27.24) | 16.62× (16.31 to 18.19) | 27.4, 41.5, 41.2 MiB | slower |
-| stylesheets::Inline.change_class[Rows=1000] | op us | 647.4 µs | 715.8 µs | 575.3 µs | 1.19× (1.12 to 1.24) | 0.89× (0.88 to 0.90) | 28.0, 41.6, 41.1 MiB | faster |
-| stylesheets::Inline.hover[Rows=1000] | op us | 100.8 µs | 597.4 µs | 432.4 µs | 5.57× (5.41 to 5.90) | 4.23× (4.16 to 4.32) | 27.4, 41.5, 41.1 MiB | slower |
-| stylesheets::Inline.theme[Rows=1000] | op us | 4,038 µs | 730.2 µs | 520.9 µs | 0.17× (0.17 to 0.18) | 0.13× (0.13 to 0.13) | 27.4, 41.7, 41.1 MiB | faster |
-| stylesheets::Inline.theme[Rows=5000] | op us | 23,837 µs | 4,466 µs | 3,610 µs | 0.19× (0.18 to 0.19) | 0.15× (0.15 to 0.15) | 62.3, 41.5, 41.2 MiB | faster |
-| stylesheets::Inline.create[Rows=1000,Cells=3] | op us | 29,155 µs | 4,199 µs | 3,464 µs | 0.14× (0.14 to 0.15) | 0.12× (0.11 to 0.12) | 39.6, 41.6, 41.2 MiB | faster |
-| stylesheets::Inline.theme[Rows=1000,Cells=3] | op us | 10,530 µs | 2,508 µs | 2,014 µs | 0.25× (0.23 to 0.26) | 0.20× (0.18 to 0.20) | 34.4, 41.3, 41.1 MiB | faster |
-| stylesheets::Inline.append_row[Rows=1000,Cells=3] | op us | 1,053 µs | 2,239 µs | 1,840 µs | 2.15× (2.07 to 2.18) | 1.80× (1.68 to 1.84) | 34.8, 41.5, 41.1 MiB | slower |
-| stylesheets::Inline.style_row[Rows=1000,Cells=3] | op us | 86.80 µs | 1,369 µs | 1,092 µs | 15.57× (15.08 to 15.89) | 12.24× (12.17 to 12.58) | 34.4, 41.6, 41.1 MiB | slower |
-| stylesheets::Inline.theme[Rows=1000,Cells=3,Distinct] | op us | 9,857 µs | 2,097 µs | 1,533 µs | 0.21× (0.21 to 0.22) | 0.15× (0.15 to 0.17) | 34.4, 41.6, 41.1 MiB | faster |
-| trees::Lifetime.build[Tiles=2000] | op us | 9,970 µs | 2,785 µs | 1,732 µs | 0.27× (0.26 to 0.28) | 0.16× (0.16 to 0.18) | 28.5, 41.6, 41.3 MiB | faster |
-| trees::Lifetime.attach[Tiles=2000] | op us | 0.956 µs | 0.415 µs | 0.348 µs | 0.45× (0.37 to 0.45) | 0.37× (0.30 to 0.42) | 29.5, 41.5, 41.3 MiB | faster |
-| trees::Lifetime.attach_top_down[Tiles=2000] | op us | 13,307 µs | 3,672 µs | 2,231 µs | 0.26× (0.25 to 0.28) | 0.17× (0.16 to 0.19) | 29.6, 41.6, 41.3 MiB | faster |
-| trees::Lifetime.lay_out[Tiles=2000] | op us | 83,339 µs | 14,167 µs | 10,800 µs | 0.17× (0.17 to 0.18) | 0.13× (0.13 to 0.14) | 62.4, 43.6, 43.0 MiB | faster |
-| trees::Lifetime.detach[Tiles=2000] | op us | 1,971 µs | 3.677 µs | 3.039 µs | 0.00× (0.00 to 0.00) | 0.00× (0.00 to 0.00) | 63.5, 43.4, 43.0 MiB | faster |
-| trees::Lifetime.clear[Tiles=2000] | op us | 1,296 µs | 203.3 µs | 193.5 µs | 0.16× (0.16 to 0.16) | 0.15× (0.15 to 0.15) | 30.2, 41.5, 41.2 MiB | faster |
-| trees::Lifetime.first_frame[Tiles=2000] | op us | 69,844 µs | 13,494 µs | 9,984 µs | 0.19× (0.19 to 0.19) | 0.14× (0.14 to 0.16) | 79.3, 43.5, 43.1 MiB | faster |
-| trees::Propagation.font_family[Tiles=2000] | op us | 19,810 µs | 8,883 µs | 6,874 µs | 0.45× (0.42 to 0.47) | 0.35× (0.33 to 0.44) | 80.5, 43.9, 43.6 MiB | faster |
-| trees::Propagation.font_weight[Tiles=2000] | op us | 24,203 µs | 12,168 µs | 9,593 µs | 0.45× (0.44 to 0.47) | 0.37× (0.35 to 0.38) | 81.6, 44.0, 43.4 MiB | faster |
-| trees::Propagation.is_visible[Tiles=2000] | op us | 20,098 µs | 7,899 µs | 6,769 µs | 0.36× (0.35 to 0.41) | 0.34× (0.30 to 0.35) | 79.2, 42.9, 42.6 MiB | faster |
-| trees::Propagation.flow_direction[Tiles=2000] | op us | 26,890 µs | 8,474 µs | 6,856 µs | 0.31× (0.30 to 0.32) | 0.26× (0.25 to 0.26) | 81.0, 43.1, 42.8 MiB | faster |
-| trees::Propagation.font_size[Tiles=2000] | op us | 6,369 µs | 12,939 µs | 10,003 µs | 1.95× (1.76 to 2.10) | 1.48× (1.37 to 1.57) | 71.3, 43.9, 43.5 MiB | slower |
-| trees::Propagation.foreground[Tiles=2000] | op us | 2,412 µs | 5,301 µs | 4,268 µs | 2.12× (2.09 to 2.33) | 1.79× (1.69 to 1.88) | 68.3, 43.0, 42.7 MiB | slower |
-| trees::Text.create_and_measure[Labels=2000] | op us | 16,731 µs | 3,939 µs | 3,170 µs | 0.24× (0.23 to 0.25) | 0.18× (0.18 to 0.20) | 29.2, 43.0, 42.5 MiB | faster |
-| trees::Text.change_and_lay_out[Labels=2000] | op us | 5,459 µs | 3,077 µs | 2,411 µs | 0.56× (0.54 to 0.58) | 0.43× (0.43 to 0.45) | 31.8, 43.0, 42.8 MiB | faster |
-| trees::Text.narrow_and_lay_out[Labels=2000] | op us | 138.1 µs | 262.0 µs | 181.2 µs | 1.84× (1.76 to 1.92) | 1.31× (1.19 to 1.38) | 32.3, 42.1, 41.6 MiB | slower |
-| trees::Text.ellipsis_long_line[Bytes=360K] | op us | 17,814 µs | 290.3 µs | 282.6 µs | 0.02× (0.02 to 0.02) | 0.02× (0.01 to 0.02) | 57.2, 46.1, 45.8 MiB | faster |
-| trees::Cards.resize_one_row[Cards=200,Rows=40] | op us | 35.79 µs | 5,517 µs | 4,967 µs | 155.66× (152.34 to 167.33) | 138.62× (117.09 to 149.91) | 60.9, 41.5, 41.1 MiB | slower |
-| trees::Cards.resize_one_row[Cards=200,Rows=40,contain=strict] | op us | 33.82 µs | 27.84 µs | 20.48 µs | 0.83× (0.77 to 0.88) | 0.62× (0.58 to 0.64) | 62.9, 41.7, 41.0 MiB | faster |
-| layout_subsystem::PanelMeasureArrange.stack_vertical | op us | 188.7 µs | 278.8 µs | 185.2 µs | 1.60× (1.46 to 1.64) | 1.09× (1.05 to 1.20) | 19.9, 41.6, 41.2 MiB | similar |
-| layout_subsystem::PanelMeasureArrange.stack_horizontal | op us | 120.8 µs | 244.1 µs | 185.5 µs | 1.92× (1.83 to 2.11) | 1.51× (1.49 to 1.57) | 19.9, 41.4, 41.2 MiB | slower |
-| layout_subsystem::PanelMeasureArrange.grid | op us | 258.4 µs | 256.6 µs | 187.8 µs | 0.99× (0.94 to 1.01) | 0.73× (0.72 to 0.73) | 20.7, 41.5, 41.2 MiB | faster |
-| layout_subsystem::PanelMeasureArrange.wrap | op us | 104.3 µs | 238.3 µs | 195.9 µs | 2.29× (2.24 to 2.31) | 1.87× (1.74 to 1.89) | 20.5, 41.5, 41.1 MiB | slower |
-| layout_subsystem::PanelMeasureArrange.canvas | op us | 272.6 µs | 248.3 µs | 200.3 µs | 0.91× (0.89 to 0.95) | 0.73× (0.72 to 0.78) | 23.1, 41.7, 41.1 MiB | faster |
-| layout_subsystem::PanelMeasureArrange.uniform_grid | op us | 265.3 µs | 266.4 µs | 202.4 µs | 0.99× (0.94 to 1.00) | 0.76× (0.69 to 0.77) | 20.7, 41.4, 41.1 MiB | faster |
-| layout_subsystem::Invalidation.resize_one_leaf[Leaves=4000] | op us | 86.32 µs | 1,577 µs | 1,343 µs | 17.74× (16.36 to 18.47) | 15.15× (12.06 to 16.30) | 30.7, 41.7, 41.1 MiB | slower |
-| layout_subsystem::Invalidation.measure_every_leaf[Leaves=4000] | op us | 960.5 µs | 1,491 µs | 1,286 µs | 1.51× (1.45 to 1.55) | 1.24× (1.21 to 1.31) | 31.7, 41.4, 41.2 MiB | slower |
-| layout_subsystem::ScrollAnchoring.resize_above[Rows=2000] | op us | 470.4 µs | 531.1 µs | 421.8 µs | 1.18× (1.11 to 1.37) | 0.86× (0.77 to 1.27) | 21.9, 41.6, 41.1 MiB | faster |
-| layout_subsystem::ScrollAnchoring.scroll_by[Rows=2000] | op us | 0.086 µs | 8.280 µs | 7.892 µs | 94.56× (91.48 to 96.39) | 89.67× (88.95 to 90.93) | 21.3, 41.7, 41.1 MiB | slower |
-| layout_subsystem::NestedDepth.remeasure_rearrange[Depth=200] | op us | 177.3 µs | 190.6 µs | 170.0 µs | 1.09× (1.05 to 1.12) | 0.96× (0.94 to 0.99) | 23.2, 41.8, 41.2 MiB | similar |
-| layout_subsystem::NestedDepth.leaf_resized[Depth=200] | op us | 238.4 µs | 193.4 µs | 172.3 µs | 0.80× (0.69 to 0.83) | 0.73× (0.58 to 0.74) | 23.4, 41.4, 41.0 MiB | faster |
-| layout_subsystem::SizeChange.wrap | op us | 142.9 µs | 254.2 µs | 187.1 µs | 1.74× (1.68 to 1.80) | 1.29× (1.28 to 1.34) | 20.8, 41.4, 41.1 MiB | slower |
-| layout_subsystem::SizeChange.stretch_stack | op us | 245.8 µs | 255.1 µs | 194.7 µs | 1.05× (0.97 to 1.10) | 0.75× (0.74 to 0.89) | 21.1, 41.5, 41.1 MiB | faster |
-| layout_subsystem::SizeChange.star_grid | op us | 294.4 µs | 287.8 µs | 210.8 µs | 0.94× (0.92 to 1.01) | 0.74× (0.69 to 0.74) | 21.9, 41.5, 41.2 MiB | faster |
-| layout_subsystem::SizeChange.canvas | op us | 18.22 µs | 368.2 µs | 275.4 µs | 20.05× (19.92 to 20.61) | 14.97× (14.11 to 15.22) | 23.1, 41.6, 41.2 MiB | slower |
-| text: mount | layout ms | 99.50 ms | 125.9 ms | 97.10 ms | 1.26× (1.23 to 1.30) | 1.01× (0.99 to 1.02) | 50.4, 43.7, 43.5 MiB | similar |
-| text: mount, shaping caches off | layout ms | 142.0 ms | 178.4 ms | 138.6 ms | 1.26× (1.22 to 1.27) | 0.98× (0.97 to 0.99) | 50.6, 44.2, 43.9 MiB | similar |
-| text: labels | layout ms | 26.00 ms | 15.50 ms | 12.90 ms | 0.59× (0.56 to 0.61) | 0.49× (0.46 to 0.50) | 31.0, 17.1, 16.9 MiB | faster |
-| text: stream: short paragraph | short us | 85.00 µs | 51.00 µs | 40.00 µs | 0.60× (0.57 to 0.65) | 0.47× (0.44 to 0.51) | 142.6, 382.6, 382.5 MiB | faster |
-| text: stream: long paragraph | long us | 1,073 µs | 1,851 µs | 1,412 µs | 1.65× (1.61 to 1.76) | 1.29× (1.27 to 1.43) | 142.6, 382.6, 382.5 MiB | slower |
-
-* text: mount: Vel splits text into fewer fragments than Silk, so the fragment checksums differ; messages and glyph counts must match.
-* text: mount, shaping caches off: Vel splits text into fewer fragments than Silk, so the fragment checksums differ; messages and glyph counts must match.
-* text: labels: Vel splits text into fewer fragments than Silk, so the fragment checksums differ; messages and glyph counts must match.
-* text: stream: short paragraph: Microseconds per appended word near the start and the end of a paragraph growing to 2,000 words. Only the word count and paragraph sizes are compared.
-* text: stream: long paragraph: Microseconds per appended word near the start and the end of a paragraph growing to 2,000 words. Only the word count and paragraph sizes are compared.
+| stylesheets::Inline.create[Rows=1000] | op us | 13,159 µs | 1,277 µs | 946.4 µs | 0.10× (0.10 to 0.11) | 0.07× (0.07 to 0.09) | 30.7, 42.1, 41.6 MiB | faster |
+| stylesheets::Inline.idle[Rows=1000] | op us | 0.333 µs | 0.085 µs | 0.065 µs | 0.26× (0.22 to 0.26) | 0.19× (0.17 to 0.19) | 27.3, 42.1, 41.6 MiB | faster |
+| stylesheets::Inline.change_class[Rows=1000] | op us | 653.5 µs | 726.1 µs | 526.8 µs | 1.11× (1.11 to 1.12) | 0.81× (0.81 to 0.82) | 28.1, 41.8, 41.5 MiB | faster |
+| stylesheets::Inline.hover[Rows=1000] | op us | 113.6 µs | 714.1 µs | 472.0 µs | 5.29× (5.04 to 6.52) | 4.15× (3.82 to 4.43) | 27.3, 41.9, 41.5 MiB | slower |
+| stylesheets::Inline.theme[Rows=1000] | op us | 4,145 µs | 909.8 µs | 490.2 µs | 0.18× (0.17 to 0.20) | 0.11× (0.09 to 0.12) | 27.4, 42.1, 41.5 MiB | faster |
+| stylesheets::Inline.theme[Rows=5000] | op us | 24,138 µs | 6,469 µs | 5,749 µs | 0.27× (0.27 to 0.27) | 0.23× (0.23 to 0.24) | 62.3, 42.1, 41.5 MiB | faster |
+| stylesheets::Inline.create[Rows=1000,Cells=3] | op us | 34,215 µs | 3,573 µs | 2,633 µs | 0.10× (0.09 to 0.11) | 0.09× (0.08 to 0.09) | 39.5, 41.9, 41.7 MiB | faster |
+| stylesheets::Inline.theme[Rows=1000,Cells=3] | op us | 16,144 µs | 2,619 µs | 2,284 µs | 0.18× (0.15 to 0.22) | 0.14× (0.13 to 0.18) | 34.4, 42.0, 41.6 MiB | faster |
+| stylesheets::Inline.append_row[Rows=1000,Cells=3] | op us | 821.3 µs | 1,718 µs | 1,234 µs | 2.10× (2.07 to 2.17) | 1.35× (1.34 to 1.57) | 34.9, 42.1, 41.6 MiB | slower |
+| stylesheets::Inline.style_row[Rows=1000,Cells=3] | op us | 159.5 µs | 2,458 µs | 2,187 µs | 16.08× (15.75 to 21.39) | 13.84× (13.36 to 19.56) | 34.4, 41.9, 41.5 MiB | slower |
+| stylesheets::Inline.theme[Rows=1000,Cells=3,Distinct] | op us | 13,240 µs | 2,976 µs | 2,958 µs | 0.22× (0.20 to 0.23) | 0.22× (0.20 to 0.25) | 34.4, 42.1, 41.5 MiB | faster |
+| stylesheets::Inline.idle[Rows=5000] | op us | 0.327 µs | 0.077 µs | 0.067 µs | 0.25× (0.24 to 0.27) | 0.22× (0.20 to 0.22) | 62.3, 41.8, 41.5 MiB | faster |
+| stylesheets::Tailwind.create[Rows=1000] | op us | 10,354 µs | 70,245 µs | 54,625 µs | 6.73× (6.52 to 6.76) | 5.30× (5.27 to 5.40) | 30.0, 42.8, 42.4 MiB | slower |
+| stylesheets::Tailwind.idle[Rows=1000] | op us | 0.381 µs | 0.077 µs | 0.065 µs | 0.20× (0.20 to 0.20) | 0.17× (0.15 to 0.20) | 27.2, 42.9, 42.3 MiB | faster |
+| stylesheets::Tailwind.change_class[Rows=1000] | op us | 675.0 µs | 728.0 µs | 548.3 µs | 1.08× (0.98 to 1.08) | 0.83× (0.82 to 0.87) | 27.4, 42.8, 42.3 MiB | faster |
+| stylesheets::Tailwind.hover[Rows=1000] | op us | 155.5 µs | 675.1 µs | 558.7 µs | 4.34× (3.10 to 4.42) | 3.70× (2.56 to 3.71) | 27.2, 42.8, 42.4 MiB | slower |
+| stylesheets::Tailwind.theme[Rows=1000] | op us | 1,500 µs | 69,078 µs | 61,244 µs | 44.82× (43.91 to 45.43) | 39.38× (35.95 to 40.10) | 27.2, 42.8, 42.4 MiB | slower |
+| stylesheets::Tailwind.idle[Rows=5000] | op us | 0.603 µs | 0.089 µs | 0.077 µs | 0.16× (0.14 to 0.20) | 0.14× (0.11 to 0.14) | 56.6, 42.8, 42.3 MiB | faster |
+| stylesheets::Tailwind.theme[Rows=5000] | op us | 11,208 µs | 344,164 µs | 359,982 µs | 32.42× (31.56 to 33.74) | 32.12× (29.91 to 34.72) | 56.6, 42.9, 42.4 MiB | slower |
+| stylesheets::RegisteredTailwind.create[Rows=1000] | op us | 15,671 µs | 79,702 µs | 71,013 µs | 6.32× (5.70 to 6.37) | 5.22× (4.88 to 5.45) | 30.0, 42.8, 42.3 MiB | slower |
+| stylesheets::RegisteredTailwind.idle[Rows=1000] | op us | 0.639 µs | 0.119 µs | 0.087 µs | 0.19× (0.19 to 0.20) | 0.14× (0.13 to 0.16) | 27.2, 43.0, 42.4 MiB | faster |
+| stylesheets::RegisteredTailwind.change_class[Rows=1000] | op us | 845.0 µs | 639.8 µs | 647.4 µs | 1.18× (0.90 to 1.30) | 0.77× (0.70 to 1.00) | 27.5, 43.0, 42.3 MiB | faster |
+| stylesheets::RegisteredTailwind.hover[Rows=1000] | op us | 250.5 µs | 952.8 µs | 666.3 µs | 3.99× (3.22 to 4.55) | 2.82× (2.42 to 3.20) | 27.2, 42.9, 42.4 MiB | slower |
+| stylesheets::RegisteredTailwind.theme[Rows=1000] | op us | 1,253 µs | 76,121 µs | 66,278 µs | 57.36× (52.58 to 63.67) | 52.88× (47.39 to 53.18) | 27.2, 43.0, 42.3 MiB | slower |
+| stylesheets::RegisteredTailwind.idle[Rows=5000] | op us | 0.582 µs | 0.116 µs | 0.090 µs | 0.20× (0.16 to 0.21) | 0.16× (0.15 to 0.16) | 56.6, 42.8, 42.3 MiB | faster |
+| stylesheets::RegisteredTailwind.theme[Rows=5000] | op us | 10,646 µs | 532,554 µs | 372,388 µs | 46.74× (46.48 to 53.84) | 42.61× (36.73 to 43.92) | 56.6, 42.8, 42.3 MiB | slower |
+| stylesheets::Inline.idle[Rows=1000,Cells=3] | op us | 0.467 µs | 0.107 µs | 0.076 µs | 0.25× (0.21 to 0.27) | 0.16× (0.14 to 0.17) | 34.4, 42.1, 41.5 MiB | faster |
+| stylesheets::Tailwind.create[Rows=1000,Cells=3] | op us | 36,476 µs | 245,128 µs | 242,926 µs | 8.17× (7.36 to 8.79) | 6.79× (6.54 to 8.23) | 39.1, 43.0, 42.3 MiB | slower |
+| stylesheets::Tailwind.idle[Rows=1000,Cells=3] | op us | 0.651 µs | 0.115 µs | 0.087 µs | 0.17× (0.15 to 0.18) | 0.13× (0.13 to 0.13) | 34.0, 42.8, 42.3 MiB | faster |
+| stylesheets::Tailwind.theme[Rows=1000,Cells=3] | op us | 2,973 µs | 207,239 µs | 177,806 µs | 69.23× (66.52 to 69.47) | 59.58× (54.84 to 59.70) | 34.1, 42.8, 42.2 MiB | slower |
+| stylesheets::Tailwind.append_row[Rows=1000,Cells=3] | op us | 814.9 µs | 2,424 µs | 1,821 µs | 2.35× (2.27 to 3.24) | 2.09× (1.92 to 2.62) | 34.1, 42.7, 42.3 MiB | slower |
+| stylesheets::Tailwind.style_row[Rows=1000,Cells=3] | op us | 180.3 µs | 2,251 µs | 2,081 µs | 12.49× (9.15 to 12.63) | 10.12× (8.05 to 11.81) | 34.1, 42.8, 42.1 MiB | slower |
+| stylesheets::Inline.create[Rows=1000,Cells=3,Distinct] | op us | 25,689 µs | 3,106 µs | 2,143 µs | 0.11× (0.11 to 0.12) | 0.08× (0.07 to 0.10) | 39.6, 42.1, 41.6 MiB | faster |
+| stylesheets::Inline.idle[Rows=1000,Cells=3,Distinct] | op us | 0.332 µs | 0.103 µs | 0.060 µs | 0.31× (0.27 to 0.32) | 0.18× (0.17 to 0.18) | 34.4, 41.9, 41.5 MiB | faster |
+| stylesheets::Tailwind.create[Rows=1000,Cells=3,Distinct] | op us | 18,164 µs | 208,597 µs | 175,617 µs | 11.35× (11.07 to 11.42) | 9.57× (9.28 to 9.62) | 39.3, 42.9, 42.2 MiB | slower |
+| stylesheets::Tailwind.idle[Rows=1000,Cells=3,Distinct] | op us | 0.383 µs | 0.098 µs | 0.060 µs | 0.24× (0.22 to 0.34) | 0.16× (0.15 to 0.17) | 34.1, 42.8, 42.3 MiB | faster |
+| stylesheets::Tailwind.theme[Rows=1000,Cells=3,Distinct] | op us | 5,066 µs | 227,374 µs | 184,543 µs | 44.24× (42.22 to 51.01) | 36.43× (35.05 to 41.13) | 34.1, 42.9, 42.3 MiB | slower |
+| stylesheets::SpaceY.create[Rows=1000,Cells=3] | op us | 20,828 µs | 341,547 µs | 287,445 µs | 16.40× (15.62 to 16.72) | 13.82× (13.57 to 14.08) | 39.2, 42.8, 42.3 MiB | slower |
+| stylesheets::SpaceY.idle[Rows=1000,Cells=3] | op us | 0.395 µs | 0.103 µs | 0.061 µs | 0.26× (0.22 to 0.28) | 0.17× (0.16 to 0.19) | 34.1, 42.8, 42.2 MiB | faster |
+| stylesheets::SpaceY.theme[Rows=1000,Cells=3] | op us | 4,181 µs | 363,746 µs | 296,813 µs | 83.30× (71.84 to 101.33) | 70.99× (60.49 to 75.80) | 34.0, 42.8, 42.5 MiB | slower |
+| stylesheets::SpaceY.append_row[Rows=1000,Cells=3] | op us | 1,303 µs | 2,708 µs | 2,445 µs | 2.08× (1.82 to 2.18) | 1.69× (1.55 to 1.88) | 34.2, 42.7, 42.5 MiB | slower |
+| stylesheets::Owl.create[Rows=1000,Cells=3] | op us | 29,796 µs | 449,687 µs | 358,234 µs | 15.23× (13.78 to 15.27) | 12.16× (11.44 to 12.18) | 39.3, 43.0, 42.3 MiB | slower |
+| stylesheets::Owl.idle[Rows=1000,Cells=3] | op us | 0.627 µs | 0.118 µs | 0.089 µs | 0.20× (0.19 to 0.24) | 0.15× (0.14 to 0.16) | 34.1, 42.8, 42.4 MiB | faster |
+| stylesheets::Owl.theme[Rows=1000,Cells=3] | op us | 5,231 µs | 404,303 µs | 330,965 µs | 77.29× (71.37 to 79.87) | 69.38× (66.32 to 69.64) | 34.1, 42.7, 42.4 MiB | slower |
+| stylesheets::Owl.append_row[Rows=1000,Cells=3] | op us | 2,085 µs | 2,745 µs | 2,243 µs | 1.21× (1.20 to 1.33) | 0.98× (0.97 to 1.08) | 34.2, 42.8, 42.3 MiB | similar |
+| stylesheets::Zebra.create[Rows=1000,Cells=3] | op us | 18,908 µs | 336,816 µs | 268,898 µs | 17.81× (14.37 to 18.57) | 13.93× (12.00 to 14.44) | 39.2, 42.8, 42.3 MiB | slower |
+| stylesheets::Zebra.idle[Rows=1000,Cells=3] | op us | 0.398 µs | 0.076 µs | 0.061 µs | 0.19× (0.19 to 0.20) | 0.17× (0.16 to 0.40) | 34.1, 43.0, 42.3 MiB | faster |
+| stylesheets::Zebra.theme[Rows=1000,Cells=3] | op us | 3,618 µs | 361,419 µs | 282,863 µs | 91.71× (87.70 to 98.60) | 76.83× (75.40 to 77.50) | 34.0, 42.8, 42.3 MiB | slower |
+| stylesheets::Zebra.append_row[Rows=1000,Cells=3] | op us | 2,289 µs | 2,738 µs | 2,108 µs | 1.19× (1.09 to 1.23) | 0.88× (0.82 to 0.93) | 34.3, 42.7, 42.4 MiB | faster |
+| stylesheets::Tailwind.has_class[Rows=1000,Cells=3] | op us | 162.0 µs | 1,820 µs | 1,433 µs | 11.12× (10.22 to 11.47) | 8.85× (8.54 to 8.88) | 34.2, 42.8, 42.3 MiB | slower |
+| stylesheets::Tailwind.focus_within[Rows=1000,Cells=3] | op us | 946.3 µs | 2,364 µs | 2,010 µs | 2.48× (2.35 to 2.49) | 2.13× (2.11 to 2.18) | 34.6, 42.7, 42.3 MiB | slower |
+| stylesheets::Tailwind.display_class[Rows=1000,Cells=3] | op us | 1,551 µs | 2,420 µs | 1,848 µs | 1.56× (1.46 to 1.81) | 1.15× (1.11 to 1.17) | 34.5, 42.8, 42.3 MiB | slower |
+| stylesheets::Tailwind.attribute[Rows=1000,Cells=3] | op us | 340.2 µs | 3,088 µs | 2,318 µs | 9.62× (9.19 to 9.99) | 7.25× (7.03 to 8.32) | 34.1, 42.9, 42.1 MiB | slower |
+| stylesheets::Tailwind.custom_property[Rows=1000,Cells=3] | op us | 231.3 µs | 1,905 µs | 1,485 µs | 8.23× (7.89 to 8.74) | 6.42× (5.93 to 7.41) | 34.1, 42.8, 42.3 MiB | slower |
+| trees::Lifetime.build[Tiles=2000] | op us | 12,855 µs | 2,816 µs | 1,934 µs | 0.22× (0.22 to 0.23) | 0.15× (0.15 to 0.16) | 28.4, 41.6, 41.7 MiB | faster |
+| trees::Lifetime.attach[Tiles=2000] | op us | 0.901 µs | 0.530 µs | 0.550 µs | 0.59× (0.57 to 0.70) | 0.61× (0.48 to 0.70) | 29.6, 42.0, 41.4 MiB | faster |
+| trees::Lifetime.attach_top_down[Tiles=2000] | op us | 15,623 µs | 3,094 µs | 1,923 µs | 0.20× (0.18 to 0.21) | 0.12× (0.12 to 0.13) | 29.7, 42.1, 41.6 MiB | faster |
+| trees::Lifetime.lay_out[Tiles=2000] | op us | 85,526 µs | 15,271 µs | 12,185 µs | 0.18× (0.18 to 0.18) | 0.14× (0.14 to 0.14) | 62.5, 43.7, 43.7 MiB | faster |
+| trees::Lifetime.detach[Tiles=2000] | op us | 2,008 µs | 6.356 µs | 5.333 µs | 0.00× (0.00 to 0.00) | 0.00× (0.00 to 0.00) | 63.6, 44.1, 43.7 MiB | faster |
+| trees::Lifetime.clear[Tiles=2000] | op us | 1,424 µs | 195.9 µs | 214.5 µs | 0.14× (0.12 to 0.14) | 0.14× (0.12 to 0.15) | 30.2, 42.0, 41.7 MiB | faster |
+| trees::Lifetime.first_frame[Tiles=2000] | op us | 87,705 µs | 18,086 µs | 16,140 µs | 0.18× (0.18 to 0.21) | 0.18× (0.17 to 0.19) | 79.3, 44.4, 43.9 MiB | faster |
+| trees::Propagation.font_family[Tiles=2000] | op us | 25,605 µs | 10,148 µs | 7,545 µs | 0.43× (0.38 to 0.45) | 0.31× (0.29 to 0.33) | 80.5, 44.5, 44.1 MiB | faster |
+| trees::Propagation.font_weight[Tiles=2000] | op us | 25,395 µs | 12,596 µs | 8,819 µs | 0.40× (0.39 to 0.50) | 0.35× (0.31 to 0.37) | 81.5, 44.4, 44.2 MiB | faster |
+| trees::Propagation.is_visible[Tiles=2000] | op us | 32,367 µs | 8,501 µs | 5,564 µs | 0.34× (0.27 to 0.35) | 0.20× (0.16 to 0.25) | 79.2, 43.4, 43.1 MiB | faster |
+| trees::Propagation.flow_direction[Tiles=2000] | op us | 33,775 µs | 6,709 µs | 5,173 µs | 0.20× (0.19 to 0.20) | 0.15× (0.15 to 0.15) | 81.1, 43.4, 43.2 MiB | faster |
+| trees::Propagation.font_size[Tiles=2000] | op us | 7,147 µs | 10,649 µs | 7,389 µs | 1.54× (1.48 to 1.71) | 1.06× (1.05 to 1.20) | 71.3, 44.4, 44.2 MiB | similar |
+| trees::Propagation.foreground[Tiles=2000] | op us | 2,553 µs | 5,943 µs | 6,232 µs | 2.52× (2.29 to 2.55) | 2.44× (2.21 to 2.45) | 68.4, 43.4, 43.3 MiB | slower |
+| trees::Text.create_and_measure[Labels=2000] | op us | 21,825 µs | 4,534 µs | 3,586 µs | 0.21× (0.21 to 0.21) | 0.17× (0.16 to 0.17) | 29.2, 43.7, 43.4 MiB | faster |
+| trees::Text.change_and_lay_out[Labels=2000] | op us | 5,627 µs | 3,371 µs | 2,650 µs | 0.60× (0.59 to 0.60) | 0.47× (0.46 to 0.47) | 31.9, 43.5, 43.3 MiB | faster |
+| trees::Text.narrow_and_lay_out[Labels=2000] | op us | 114.3 µs | 237.7 µs | 165.2 µs | 2.05× (1.84 to 2.11) | 1.44× (1.28 to 1.47) | 32.2, 42.5, 42.3 MiB | slower |
+| trees::Text.ellipsis_long_line[Bytes=360K] | op us | 19,181 µs | 258.0 µs | 248.3 µs | 0.01× (0.01 to 0.03) | 0.01× (0.01 to 0.01) | 57.2, 46.7, 46.3 MiB | faster |
+| trees::Cards.resize_one_row[Cards=200,Rows=40] | op us | 46.91 µs | 6,170 µs | 4,393 µs | 155.03× (136.84 to 155.24) | 108.66× (99.89 to 108.93) | 60.8, 42.1, 41.6 MiB | slower |
+| trees::Cards.resize_one_row[Cards=200,Rows=40,contain=strict] | op us | 32.79 µs | 21.77 µs | 15.29 µs | 0.70× (0.68 to 0.74) | 0.50× (0.48 to 0.54) | 62.8, 41.7, 41.6 MiB | faster |
+| layout_subsystem::PanelMeasureArrange.stack_vertical | op us | 154.4 µs | 257.4 µs | 193.5 µs | 1.67× (1.59 to 1.71) | 1.25× (1.15 to 1.37) | 19.8, 41.8, 41.5 MiB | slower |
+| layout_subsystem::PanelMeasureArrange.stack_horizontal | op us | 124.9 µs | 283.4 µs | 201.1 µs | 2.18× (2.14 to 2.35) | 1.49× (1.46 to 1.68) | 20.0, 41.9, 41.5 MiB | slower |
+| layout_subsystem::PanelMeasureArrange.grid | op us | 278.3 µs | 310.0 µs | 206.8 µs | 1.21× (1.12 to 1.28) | 0.76× (0.75 to 0.77) | 20.7, 41.8, 41.5 MiB | faster |
+| layout_subsystem::PanelMeasureArrange.wrap | op us | 107.2 µs | 271.0 µs | 191.9 µs | 2.46× (2.41 to 2.58) | 1.84× (1.79 to 1.89) | 20.6, 41.8, 41.6 MiB | slower |
+| layout_subsystem::PanelMeasureArrange.canvas | op us | 377.7 µs | 291.8 µs | 232.1 µs | 0.87× (0.82 to 0.89) | 0.61× (0.52 to 0.70) | 23.1, 42.0, 41.5 MiB | faster |
+| layout_subsystem::PanelMeasureArrange.uniform_grid | op us | 268.9 µs | 258.9 µs | 200.6 µs | 0.96× (0.86 to 0.97) | 0.74× (0.61 to 0.76) | 20.7, 42.0, 41.7 MiB | faster |
+| layout_subsystem::Invalidation.resize_one_leaf[Leaves=4000] | op us | 90.46 µs | 1,524 µs | 1,211 µs | 18.01× (15.30 to 18.96) | 13.46× (12.67 to 14.16) | 30.7, 41.7, 41.7 MiB | slower |
+| layout_subsystem::Invalidation.measure_every_leaf[Leaves=4000] | op us | 1,032 µs | 1,646 µs | 1,128 µs | 1.52× (1.40 to 1.57) | 1.13× (0.98 to 1.22) | 31.6, 41.8, 41.5 MiB | slower |
+| layout_subsystem::ScrollAnchoring.resize_above[Rows=2000] | op us | 615.9 µs | 595.8 µs | 543.8 µs | 1.03× (0.98 to 1.06) | 0.87× (0.82 to 0.88) | 21.8, 41.9, 41.6 MiB | faster |
+| layout_subsystem::ScrollAnchoring.scroll_by[Rows=2000] | op us | 0.096 µs | 9.118 µs | 8.587 µs | 96.18× (88.82 to 101.97) | 89.97× (83.34 to 91.39) | 21.3, 42.0, 41.5 MiB | slower |
+| layout_subsystem::NestedDepth.remeasure_rearrange[Depth=200] | op us | 267.6 µs | 198.8 µs | 192.3 µs | 0.84× (0.78 to 0.87) | 0.70× (0.68 to 0.78) | 23.2, 41.9, 41.5 MiB | faster |
+| layout_subsystem::NestedDepth.leaf_resized[Depth=200] | op us | 202.1 µs | 206.9 µs | 192.0 µs | 0.96× (0.77 to 1.08) | 0.87× (0.72 to 0.93) | 23.3, 42.2, 41.5 MiB | faster |
+| layout_subsystem::SizeChange.wrap | op us | 271.5 µs | 394.4 µs | 267.5 µs | 1.45× (1.26 to 1.94) | 1.00× (0.97 to 1.20) | 20.9, 41.9, 41.6 MiB | similar |
+| layout_subsystem::SizeChange.stretch_stack | op us | 254.2 µs | 246.4 µs | 185.5 µs | 1.02× (1.00 to 1.05) | 0.79× (0.76 to 0.81) | 21.1, 41.7, 41.5 MiB | faster |
+| layout_subsystem::SizeChange.star_grid | op us | 286.4 µs | 302.9 µs | 220.6 µs | 1.00× (0.97 to 1.04) | 0.75× (0.73 to 0.76) | 21.8, 41.9, 41.7 MiB | faster |
+| layout_subsystem::SizeChange.canvas | op us | 13.39 µs | 250.5 µs | 195.2 µs | 18.91× (18.27 to 19.38) | 14.57× (14.44 to 14.74) | 23.1, 42.0, 41.6 MiB | slower |
 
 Not run:
 
-* showcase, Tailwind, RegisteredTailwind, SpaceY, Owl and Zebra (40 scenarios): the Silk dev.119 release build of ui-bench stops with "a benchmark failed to run" on every scenario that adopts a precompiled .sheet fixture (showcase, Tailwind, RegisteredTailwind, SpaceY, Owl, Zebra), so there is no Silk baseline
+* showcase::animate: upstream's fixtures/showcase.sheet predates the compiled-sheet format and the repository has no generator for it, so Silk's ui-bench cannot run it
+* ui-text-bench: needs Inter-Regular.ttf (run the fonts suite first, which downloads it to build/differential/font-downloads) and the lib-fonts corpora
 
 ## SQLite
 
@@ -677,3 +742,36 @@ Run with `python3 benchmarks/differential/run.py ui_web`. Measured 2026-12-16 on
 | 1,000 rows and 200 selections | process CPU | 180.7 ms | 3.539 ms | 2.916 ms | 0.02× (0.02 to 0.02) | 0.02× (0.02 to 0.02) | 13.1, 13.1, 13.1 MiB | faster |
 
 * 1,000 rows and 200 selections: The Vel runtime has specialized keyed row updates; Silk runs its general diff.
+
+## Silk UI xbench scenes
+
+The windowless scenes of Silk's `silk-ui/xbench` (feed, wall, stream, churn; SCENES.md there), run by `silk-direct` and by its Vel port [vel-direct](../../silkui/xbench/). Both build every node themselves from the same corpus and stylesheet and run frames back to back on a fake 1/120 s clock. The `loom` cases run `silk-loom` against vel-loom: the same scenes as a Loom program (model, update, a view with lazy keyed regions) on each side's engine. A small driver stamps the apps' `XB` lines; the value is wall milliseconds per frame of each driver. Node counts and frame counts must match. vel-direct differs from silk-direct in ways its README lists (it cascades styles in the app, rasterizes glyphs at scale 1 and runs on one thread). The Silk build needs Dawn: set SILK_ARCHIVE_MIRROR if Silk cannot download it.
+
+Run with `python3 benchmarks/differential/run.py xbench`. Measured 2026-12-17 on Linux x86_64, Intel(R) Xeon(R) Processor @ 2.30GHz, logical CPU 2. Silk v0.1.0-dev.119+69cd26ea5991 with modules f87d615, Vel 690-18b32ddd7ddb with vel-modules b959562.
+
+| Workload | Metric | Silk | Vel Direct | Vel LLVM | Direct/Silk | LLVM/Silk | Peak RSS Silk, Direct, LLVM | Status |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| xbench feed: first paint | first paint ms | 1,297 ms | 522.0 ms | 434.2 ms | 0.40× (0.36 to 0.47) | 0.34× (0.30 to 0.35) | 363.0, 269.4, 269.1 MiB | faster |
+| xbench feed: scroll | scroll ms | 1.188 ms/frame | 0.120 ms/frame | 0.061 ms/frame | 0.09× (0.08 to 0.10) | 0.05× (0.04 to 0.05) | 363.0, 269.4, 269.1 MiB | faster |
+| xbench feed: sweep | sweep ms | 37.95 ms/frame | 1.839 ms/frame | 0.922 ms/frame | 0.05× (0.05 to 0.05) | 0.02× (0.02 to 0.03) | 363.0, 269.4, 269.1 MiB | faster |
+| xbench wall: first paint | first paint ms | 85.88 ms | 39.70 ms | 39.80 ms | 0.46× (0.40 to 0.46) | 0.39× (0.36 to 0.43) | 73.4, 29.3, 28.6 MiB | faster |
+| xbench wall: update | update ms | 11.30 ms/frame | 13.89 ms/frame | 7.759 ms/frame | 1.23× (1.09 to 1.29) | 0.60× (0.60 to 0.65) | 73.4, 29.3, 28.6 MiB | faster |
+| xbench wall: pan | pan ms | 0.012 ms/frame | 0.000 ms/frame | 0.000 ms/frame | 0.01× (0.01 to 0.02) | 0.01× (0.01 to 0.01) | 73.4, 29.3, 28.6 MiB | faster |
+| xbench stream: first paint | first paint ms | 447.4 ms | 226.4 ms | 148.8 ms | 0.46× (0.43 to 0.50) | 0.32× (0.31 to 0.36) | 162.3, 113.1, 112.9 MiB | faster |
+| xbench stream: stream | stream ms | 15.30 ms/frame | 14.97 ms/frame | 10.18 ms/frame | 0.98× (0.95 to 1.03) | 0.67× (0.60 to 0.74) | 162.3, 113.1, 112.9 MiB | faster |
+| xbench churn: first paint | first paint ms | 12.78 ms | 61.53 ms | 56.88 ms | 4.31× (3.52 to 4.60) | 4.49× (3.44 to 4.50) | 358.5, 284.8, 284.2 MiB | slower |
+| xbench churn: grow-1 | grow-1 ms | 318.0 ms/frame | 64.67 ms/frame | 44.60 ms/frame | 0.20× (0.19 to 0.21) | 0.13× (0.13 to 0.16) | 358.5, 284.8, 284.2 MiB | faster |
+| xbench churn: grow-2 | grow-2 ms | 335.6 ms/frame | 66.51 ms/frame | 57.49 ms/frame | 0.20× (0.18 to 0.20) | 0.17× (0.15 to 0.18) | 358.5, 284.8, 284.2 MiB | faster |
+| xbench churn: grow-3 | grow-3 ms | 322.0 ms/frame | 52.13 ms/frame | 48.99 ms/frame | 0.16× (0.15 to 0.19) | 0.15× (0.13 to 0.16) | 358.5, 284.8, 284.2 MiB | faster |
+| xbench loom feed: first paint | first paint ms | 1,360 ms | 633.9 ms | 543.2 ms | 0.47× (0.40 to 0.47) | 0.39× (0.35 to 0.40) | 388.1, 347.1, 345.8 MiB | faster |
+| xbench loom feed: scroll | scroll ms | 10.70 ms/frame | 4.990 ms/frame | 3.447 ms/frame | 0.45× (0.45 to 0.61) | 0.37× (0.35 to 0.39) | 388.1, 347.1, 345.8 MiB | faster |
+| xbench loom feed: sweep | sweep ms | 53.73 ms/frame | 8.408 ms/frame | 4.750 ms/frame | 0.16× (0.16 to 0.16) | 0.09× (0.09 to 0.09) | 388.1, 347.1, 345.8 MiB | faster |
+| xbench loom wall: first paint | first paint ms | 96.02 ms | 45.23 ms | 37.26 ms | 0.47× (0.47 to 0.51) | 0.37× (0.34 to 0.41) | 79.2, 33.5, 32.6 MiB | faster |
+| xbench loom wall: update | update ms | 10.31 ms/frame | 14.47 ms/frame | 7.778 ms/frame | 1.33× (1.27 to 1.41) | 0.75× (0.71 to 0.78) | 79.2, 33.5, 32.6 MiB | faster |
+| xbench loom wall: pan | pan ms | 0.220 ms/frame | 0.284 ms/frame | 0.334 ms/frame | 1.38× (1.29 to 1.42) | 1.51× (1.32 to 1.61) | 79.2, 33.5, 32.6 MiB | slower |
+| xbench loom stream: first paint | first paint ms | 464.5 ms | 204.2 ms | 185.3 ms | 0.44× (0.42 to 0.49) | 0.40× (0.38 to 0.40) | 172.2, 138.3, 137.5 MiB | faster |
+| xbench loom stream: stream | stream ms | 15.35 ms/frame | 17.49 ms/frame | 11.33 ms/frame | 1.08× (0.99 to 1.18) | 0.74× (0.64 to 0.82) | 172.2, 138.3, 137.5 MiB | faster |
+| xbench loom churn: first paint | first paint ms | 13.84 ms | 63.50 ms | 58.55 ms | 4.19× (3.86 to 4.45) | 4.34× (3.78 to 4.63) | 380.9, 367.6, 367.2 MiB | slower |
+| xbench loom churn: grow-1 | grow-1 ms | 324.6 ms/frame | 75.08 ms/frame | 64.69 ms/frame | 0.20× (0.20 to 0.23) | 0.21× (0.19 to 0.21) | 380.9, 367.6, 367.2 MiB | faster |
+| xbench loom churn: grow-2 | grow-2 ms | 336.0 ms/frame | 66.31 ms/frame | 60.32 ms/frame | 0.19× (0.18 to 0.22) | 0.18× (0.18 to 0.18) | 380.9, 367.6, 367.2 MiB | faster |
+| xbench loom churn: grow-3 | grow-3 ms | 340.4 ms/frame | 76.57 ms/frame | 60.55 ms/frame | 0.22× (0.20 to 0.25) | 0.18× (0.17 to 0.20) | 380.9, 367.6, 367.2 MiB | faster |

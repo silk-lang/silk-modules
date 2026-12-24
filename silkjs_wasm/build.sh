@@ -19,7 +19,7 @@ build_guest() {
         wasi)
             objects=$(mktemp -d "$out/guest.XXXXXX")
             trap 'rm -rf "$objects"' EXIT
-            "$vel" --root silkjs --backend=llvm --target wasm32-unknown-unknown -O3 -c -o "$objects/main.o" "$source"
+            "$vel" --root silkjs --backend=llvm --no-cache --target wasm32-unknown-unknown -O3 -c -o "$objects/main.o" "$source"
             # The .units directory includes the entry unit as well.
             "$zig" cc -target wasm32-wasi -O3 -Wl,-z,stack-size=8388608 -Wl,--strip-all \
                 silkjs_wasm/host.c "$objects"/main.o.units/*.o -o "$target.wasm"

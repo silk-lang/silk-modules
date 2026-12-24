@@ -25,7 +25,6 @@ def emit(name, data):
     for start in range(0, len(data), 32):
         chunk = ''.join(f'\\x{b:02x}' for b in data[start:start + 32])
         out.append(f'  "{chunk}"')
-    out[-1] += ';'
     out.append('')
 
 

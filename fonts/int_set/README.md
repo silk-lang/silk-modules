@@ -8,14 +8,14 @@ import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
 fn roundTrip(a: AllocRef) -> Result<bool, AllocError> {
-  ids := U32Set.empty(a);
-  try ids.insertRange(0, 17);
-  bytes := try encode(a, &ids);
-  result := try decode(a, bytes.asBytes(), 0, 65535, 128);
+  var ids = U32Set.empty(a)
+  try ids.insertRange(0, 17)
+  var bytes = try encode(a, &ids)
+  var result = try decode(a, bytes.asBytes(), 0, 65535, 128)
   return .Ok(match result {
     .Some(v) => v.remaining.len == 0 && ids.equals(&v.set),
     .None => false,
-  });
+  })
 }
 ```
 

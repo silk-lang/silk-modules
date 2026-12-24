@@ -1,0 +1,858 @@
+// Port of src/npm/install_tests.silk, which tests npm/commands.silk too.
+//
+// The Silk tests tell a CommandError from a ResolveError or an InstallError by its kind. Here
+// all of them are a `Fail`, so the tests look at the message or the subject instead.
+import npm.commands { Outcome, addDependencies, executeCommand, installProject, packageDirectory, removeDependencies, runPackage, runScript,
+  scriptList, scriptedPackages }
+import npm.install { Done, Downloader, Job, Summary, install, unpacker }
+import npm.manifest { Manifest, PRODUCTION }
+import npm.registry { Fetched, Registry, RegistryError, RegistryErrorKind }
+import npm.resolve { Graph, Host, resolve }
+import npm.workspace { Workspace }
+import host.pool { Pool }
+import pkg.fail { Fail, failure, isMemory, ok }
+import pkg.files { Listed, linkTo, list, makeDirectories, readOptional, removeTree, writeFile }
+import pkg.names { Names }
+import pkg.store { Store }
+import pkg.sys as sys
+import pkg.test_archive { ARCHIVE, SOURCE }
+import pkg.test_refs { REFS }
+import pkg.text { same }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.os.fs { OsStat }
+import std.io
+import std.testing { expect, testAlloc }
+
+const DEMO: str<'static> = "{\"name\":\"demo\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"name\":\"demo\",\"version\":\"1.0.0\",\"bin\":{\"demo\":\"lib/index.js\",\"cli\":\"./bin/cli.js\"},\"dependencies\":{\"@scope/dep\":\"1\"},\"dist\":{\"tarball\":\"https://r.example/demo.tgz\",\"integrity\":\"sha512-Q/ma7OddxE2COC3caOkW8g7m94kfckjmKJHsLvy3Q9OOfplMyfA5U9ZjmglR1a10u3lqc7A63wxeWNiIx7r1gA==\"}}}}"
+const DEP: str<'static> = "{\"name\":\"@scope/dep\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"name\":\"@scope/dep\",\"version\":\"1.0.0\",\"dependencies\":{\"demo\":\"1\"},\"dist\":{\"tarball\":\"https://r.example/dep.tgz\",\"integrity\":\"sha512-Q/ma7OddxE2COC3caOkW8g7m94kfckjmKJHsLvy3Q9OOfplMyfA5U9ZjmglR1a10u3lqc7A63wxeWNiIx7r1gA==\"}}}}"
+const BAD: str<'static> = "{\"name\":\"bad\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"name\":\"bad\",\"version\":\"1.0.0\",\"dist\":{\"tarball\":\"https://r.example/bad.tgz\",\"integrity\":\"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\"}}}}"
+const NATIVE: str<'static> = "{\"name\":\"native\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"name\":\"native\",\"version\":\"1.0.0\",\"hasInstallScript\":true,\"dist\":{\"tarball\":\"https://r.example/native.tgz\",\"integrity\":\"sha512-Q/ma7OddxE2COC3caOkW8g7m94kfckjmKJHsLvy3Q9OOfplMyfA5U9ZjmglR1a10u3lqc7A63wxeWNiIx7r1gA==\"}}}}"
+const WINONLY: str<'static> = "{\"name\":\"winonly\",\"dist-tags\":{\"latest\":\"1.0.0\"},\"versions\":{\"1.0.0\":{\"name\":\"winonly\",\"version\":\"1.0.0\",\"os\":[\"win32\"],\"dist\":{\"tarball\":\"https://r.example/win.tgz\",\"integrity\":\"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==\"}}}}"
+
+fn holds(text: str, part: str) -> bool {
+  var start: usize = 0
+  while (start + part.len <= text.len) {
+    if (same(text[start..start + part.len], part)) return true
+    start = start + 1
+  }
+  return false
+}
+
+// A registry where every tarball is the test archive.
+struct Canned {
+  // How many tarballs were asked for.
+  downloads: usize,
+}
+
+impl Canned {
+  fn documents(self: &mut Self, a: AllocRef, names: &Names, ids: &[usize]) -> Result<Vec<Result<ByteBuf, RegistryError>>, Fail> {
+    var answers = Vec<Result<ByteBuf, RegistryError>>.new(a)
+    for (var index: usize = 0; index < ids.len; index++) {
+      var name = names.bytes(ids[index])
+      var document: str<'static> = ""
+      if (same(name, "demo")) document = DEMO
+      if (same(name, "@scope/dep")) document = DEP
+      if (same(name, "native")) document = NATIVE
+      if (same(name, "winonly")) document = WINONLY
+      if (same(name, "bad")) document = BAD
+      if (document.len == 0) {
+        var missing: RegistryError = { RegistryErrorKind.NotFound, 404, "no such package" }
+        try ok(a, answers.push(.Err(missing)))
+      } else {
+        try ok(a, answers.push(.Ok(try ok(a, ByteBuf.fromStr(a, document)))))
+      }
+    }
+    return .Ok(answers)
+  }
+
+  fn tarballs(self: &mut Self, a: AllocRef, urls: &[ByteBuf]) -> Result<Vec<Result<ByteBuf, RegistryError>>, Fail> {
+    var answers = Vec<Result<ByteBuf, RegistryError>>.new(a)
+    for (var index: usize = 0; index < urls.len; index++) {
+      var url = urls[index].asStr()
+      if (holds(url, "/info/refs?")) {
+        // What a git host says the refs of a repository are.
+        try ok(a, answers.push(.Ok(try ok(a, ByteBuf.fromStr(a, REFS)))))
+      } else if (holds(url, "codeload.github.com/acme/built/")) {
+        // A repository with sources that have to be built.
+        self.downloads = self.downloads + 1
+        try ok(a, answers.push(.Ok(try ok(a, ByteBuf.fromStr(a, SOURCE)))))
+      } else {
+        self.downloads = self.downloads + 1
+        try ok(a, answers.push(.Ok(try ok(a, ByteBuf.fromStr(a, ARCHIVE)))))
+      }
+    }
+    return .Ok(answers)
+  }
+}
+
+impl Registry for Canned {
+  fn fetch(self: &mut Self, a: AllocRef, names: &Names, ids: &[usize], tarballs: &[ByteBuf]) -> Result<Fetched, Fail> {
+    var documents = try self.documents(a, names, ids)
+    var fetched = try self.tarballs(a, tarballs)
+    var made: Fetched = { documents, fetched }
+    return .Ok(made)
+  }
+}
+
+const APP: str<'static> = "{\"dependencies\":{\"demo\":\"^1\"},\"optionalDependencies\":{\"winonly\":\"1\"}}"
+
+fn linux() -> Host {
+  var host: Host = { "linux", "x64", "glibc" }
+  return host
+}
+
+fn path(a: AllocRef, directory: str, rest: str) -> Result<ByteBuf, Fail> {
+  var joined = try ok(a, ByteBuf.fromStr(a, directory))
+  try ok(a, joined.pushStr(rest))
+  return .Ok(joined)
+}
+
+fn temporary(a: AllocRef, template: str, buffer: &mut [u8]) -> Result<usize, Fail> {
+  return match sys.makeTemporaryDirectory(template, buffer) {
+    .Ok(value) => .Ok(value),
+    .Err(code) => .Err(sys.failed(a, code, template)),
+  }
+}
+
+fn single(a: AllocRef, directory: str, source: str) -> Result<Workspace, Fail> {
+  return match try Manifest.parse(a, source) {
+    .Some(value) => Workspace.single(a, directory, value),
+    .None => .Err(failure(a, "the project manifest does not parse", source)),
+  }
+}
+
+// The status of `directory` + `rest`, following links when `follow`; none when it is not there.
+fn statusOf(a: AllocRef, directory: str, rest: str, follow: bool) -> Result<Option<OsStat>, Fail> {
+  var full = try path(a, directory, rest)
+  var found: OsStat = {}
+  if (sys.status(full.asStr(), follow, &mut found) != 0) return .Ok(.None)
+  return .Ok(.Some(found))
+}
+
+// Whether following links from `directory` + `rest` reaches a file of `size` bytes.
+fn reaches(a: AllocRef, directory: str, rest: str, size: u64) -> Result<bool, Fail> {
+  return match try statusOf(a, directory, rest, true) { .Some(status) => .Ok(status.size == size), .None => .Ok(false) }
+}
+
+fn exists(a: AllocRef, directory: str, rest: str) -> Result<bool, Fail> {
+  return match try statusOf(a, directory, rest, false) { .Some(_) => .Ok(true), .None => .Ok(false) }
+}
+
+fn installsTwice(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  var everything: [1]bool = { true }
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-install-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  var storeRoot = try path(a, directory, "/store")
+  var project = try path(a, directory, "/project")
+  var store = try Store.open(a, storeRoot.asStr())
+  var root = try single(a, project.asStr(), APP)
+  var none = Vec<ByteBuf>.new(a)
+  // The resolution hands the downloader each package as it enters the graph.
+  var early = Downloader.make(a, &store, pool, linux(), try ok(a, ByteBuf.fromStr(a, project.asStr())), true)
+  var graph = try resolve(a, &root, .None, none.asSlice(), registry, &mut early)
+  var first = try install(a, &root, &graph, early, everything[..], registry)
+  expect(first.packages == 2 && first.downloaded == 2 && first.linked == 2, "two packages are downloaded and linked")
+
+  var here = project.asStr()
+  expect(try reaches(a, here, "/node_modules/demo/lib/index.js", 19), "the project reaches its dependency")
+  expect(try reaches(a, here, "/node_modules/demo/../@scope/dep/lib/index.js", 19), "a package has its scoped dependency beside it")
+  expect(try reaches(a, here, "/node_modules/.sjs/@scope+dep@1.0.0/node_modules/demo/package.json", 34), "a dependency cycle is two links")
+  expect(!try reaches(a, here, "/node_modules/@scope/dep/package.json", 34), "what the project does not depend on is not in its node_modules")
+  expect(graph.count() == 3, "the package for another platform is in the graph")
+  expect(!try exists(a, here, "/node_modules/winonly"), "a package for another platform is not installed")
+  expect(try reaches(a, here, "/node_modules/.bin/demo", 19), "a command is linked into .bin")
+
+  // lib/index.js is not executable in the archive, but it is a command of the package.
+  var binary = match try statusOf(a, here, "/node_modules/.bin/demo", true) {
+    .Some(status) => status,
+    .None => { return .Err(failure(a, "the command is not there", here)) },
+  }
+  expect((binary.mode & 73u32) != 0, "the file of a command is executable")
+
+  var second = try install(a, &root, &graph, Downloader.make(a, &store, pool, linux(), try ok(a, ByteBuf.fromStr(a, here)), true), everything[..], registry)
+  expect(second.downloaded == 0 && second.linked == 0, "a second install has nothing to do")
+
+  // A package directory that was linked for another graph is linked again: what was beside
+  // the package then goes, what the graph gives it now comes.
+  var marker = try path(a, here, "/node_modules/.sjs/demo@1.0.0/.linked")
+  try writeFile(a, marker.asStr(), "gone .sjs/gone@1.0.0\n")
+  var stale = try path(a, here, "/node_modules/.sjs/demo@1.0.0/node_modules/gone")
+  try linkTo(a, "../../gone@1.0.0/node_modules/gone", stale.asStr())
+  var relinked = try install(a, &root, &graph, Downloader.make(a, &store, pool, linux(), try ok(a, ByteBuf.fromStr(a, here)), true), everything[..], registry)
+  expect(relinked.linked == 1, "one package directory is linked again")
+  var left = try exists(a, stale.asStr(), "")
+  var kept = try reaches(a, here, "/node_modules/demo/../@scope/dep/lib/index.js", 19)
+  expect(!left && kept, "the stale link is gone and the dependency is still there")
+
+  // Another project gets the packages from the store.
+  var other = try path(a, directory, "/other")
+  var elsewhere = try single(a, other.asStr(), APP)
+  var third = try install(a, &elsewhere, &graph, Downloader.make(a, &store, pool, linux(), try ok(a, ByteBuf.fromStr(a, here)), true), everything[..], registry)
+  expect(third.downloaded == 0 && third.linked == 2, "the store serves the next project")
+  return .Ok(true)
+}
+
+test "installsFromTheStore" {
+  var a = testAlloc()
+  var registry: Canned = { 0 }
+  var pool = match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts")
+    return }, }
+  expect(match installsTwice(a, &pool, &mut registry) { .Ok(v) => v, .Err(_) => false }, "no failure")
+  expect(registry.downloads == 2, "each tarball is downloaded once")
+}
+
+fn wrongDigest(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  var everything: [1]bool = { true }
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-install-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  var storeRoot = try path(a, directory, "/store")
+  var store = try Store.open(a, storeRoot.asStr())
+  var root = try single(a, directory, "{\"dependencies\":{\"bad\":\"1\"}}")
+  var none = Vec<ByteBuf>.new(a)
+  var early = Downloader.make(a, &store, pool, linux(), try ok(a, ByteBuf.fromStr(a, directory)), true)
+  var graph = try resolve(a, &root, .None, none.asSlice(), registry, &mut early)
+  var refused = match install(a, &root, &graph, early, everything[..], registry) {
+    .Ok(_) => false,
+    .Err(error) => {
+      if (isMemory(&error)) return .Err(error)
+      same(error.subject.asStr(), "bad@1.0.0")
+    },
+  }
+  expect(refused, "a tarball with another digest is not installed")
+  expect(!try reaches(a, directory, "/node_modules/bad/package.json", 34), "nothing of it is linked")
+  return .Ok(true)
+}
+
+test "refusesATarballWithAnotherDigest" {
+  var a = testAlloc()
+  var registry: Canned = { 0 }
+  var pool = match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts")
+    return }, }
+  expect(match wrongDigest(a, &pool, &mut registry) { .Ok(v) => v, .Err(_) => false }, "no failure")
+}
+
+// Writes `content` to the `package.json` of the directory `directory` + `rest`.
+fn package(a: AllocRef, directory: str, rest: str, content: str) -> Result<bool, Fail> {
+  var home = try path(a, directory, rest)
+  try makeDirectories(a, home.asStr())
+  var file = try path(a, home.asStr(), "/package.json")
+  return writeFile(a, file.asStr(), content)
+}
+
+// Installs the project in `here` as its package.json is now.
+fn installHere(a: AllocRef, here: str, store: &Store, pool: &Pool<Job, Done>, registry: &mut Canned, frozen: bool) -> Result<Summary, Fail> {
+  var none = Vec<ByteBuf>.new(a)
+  var outcome = try installProject(a, here, store, pool, linux(), frozen, none.asSlice(), registry)
+  return .Ok(outcome.summary)
+}
+
+// The inode of `directory` + `rest`, following links; 0 when it is not there.
+fn inode(a: AllocRef, directory: str, rest: str) -> Result<u64, Fail> {
+  return match try statusOf(a, directory, rest, true) { .Some(status) => .Ok(status.ino), .None => .Ok(0) }
+}
+
+fn buildsWhatIsAllowed(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-build-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  var storeRoot = try path(a, directory, "/store")
+  var store = try Store.open(a, storeRoot.asStr())
+  var project = try path(a, directory, "/project")
+  var here = project.asStr()
+
+  try package(a, here, "", "{\"dependencies\":{\"native\":\"1\",\"demo\":\"1\"}}")
+  var first = try installHere(a, here, &store, pool, registry, false)
+  expect(first.built == 0 && same(first.blocked.asStr(), "native@1.0.0\n"), "a package that is not allowed is named and not built")
+  // Both packages are the test archive: linked, they share the store's files.
+  var shared = try inode(a, here, "/node_modules/native/package.json")
+  expect(shared != 0 && shared == try inode(a, here, "/node_modules/demo/package.json"), "its files are links to the store")
+
+  try package(a, here, "", "{\"dependencies\":{\"native\":\"1\",\"demo\":\"1\"},\"allowBuilds\":{\"native\":true,\"demo\":true}}")
+  var second = try installHere(a, here, &store, pool, registry, false)
+  expect(second.built == 1 && second.linked == 1, "allowing it puts it in place again and builds it")
+  expect(second.blocked.len() == 0, "and nothing is left to name")
+  var own = try inode(a, here, "/node_modules/native/package.json")
+  expect(own != 0 && own != try inode(a, here, "/node_modules/demo/package.json"), "its files are its own now")
+  var marked = try exists(a, here, "/node_modules/.sjs/native@1.0.0/.built")
+  var unmarked = try exists(a, here, "/node_modules/.sjs/demo@1.0.0/.built")
+  expect(marked && !unmarked, "only a package with install scripts is built")
+
+  var third = try installHere(a, here, &store, pool, registry, true)
+  expect(third.built == 0 && third.linked == 0, "a built package is left alone")
+  return .Ok(true)
+}
+
+test "buildsAllowedPackages" {
+  var a = testAlloc()
+  var registry: Canned = { 0 }
+  var pool = match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts")
+    return }, }
+  expect(match buildsWhatIsAllowed(a, &pool, &mut registry) { .Ok(v) => v, .Err(_) => false }, "no failure")
+}
+
+// Whether `result` is a success; a failure is printed, for the person who reads the test run.
+fn passes(result: Result<bool, Fail>) -> bool {
+  return match result {
+    .Ok(value) => value,
+    .Err(error) => {
+      io.eprint("failed: ")
+      io.eprint(error.message)
+      io.eprint(" ")
+      io.eprintln(error.subject.asStr())
+      false
+    },
+  }
+}
+
+// Whether the file at `directory` + `rest` holds `expected`.
+fn fileIs(a: AllocRef, directory: str, rest: str, expected: str) -> Result<bool, Fail> {
+  var full = try path(a, directory, rest)
+  return match try readOptional(a, full.asStr()) {
+    .Some(value) => .Ok(same(value.asStr(), expected)),
+    .None => .Ok(false),
+  }
+}
+
+// The text of the file at `directory` + `rest`, or nothing.
+fn textOf(a: AllocRef, directory: str, rest: str) -> Result<ByteBuf, Fail> {
+  var full = try path(a, directory, rest)
+  return match try readOptional(a, full.asStr()) {
+    .Some(value) => .Ok(value),
+    .None => .Ok(ByteBuf.new(a)),
+  }
+}
+
+fn words(a: AllocRef, first: str) -> Result<Vec<ByteBuf>, Fail> {
+  var list = Vec<ByteBuf>.new(a)
+  try ok(a, list.push(try ok(a, ByteBuf.fromStr(a, first))))
+  return .Ok(list)
+}
+
+// Whether `outcome` failed with `message`; memory running out is passed on.
+fn failedWith<T>(outcome: Result<T, Fail>, message: str) -> Result<bool, Fail> {
+  return match outcome {
+    .Ok(_) => .Ok(false),
+    .Err(error) => {
+      if (isMemory(&error)) return .Err(error)
+      return .Ok(same(error.message, message))
+    },
+  }
+}
+
+// Whether `outcome` failed about `subject`; memory running out is passed on.
+fn failedAbout<T>(outcome: Result<T, Fail>, subject: str) -> Result<bool, Fail> {
+  return match outcome {
+    .Ok(_) => .Ok(false),
+    .Err(error) => {
+      if (isMemory(&error)) return .Err(error)
+      return .Ok(same(error.subject.asStr(), subject))
+    },
+  }
+}
+
+const NO_LOCK: str<'static> = "the lockfile does not match package.json"
+
+fn changesDependencies(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-commands-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  var storeRoot = try path(a, directory, "/store")
+  var store = try Store.open(a, storeRoot.asStr())
+  var manifest = try path(a, directory, "/package.json")
+  try writeFile(a, manifest.asStr(), "{\n  \"name\": \"app\"\n}\n")
+  var none = Vec<ByteBuf>.new(a)
+
+  var wanted = try words(a, "demo")
+  var added = try addDependencies(a, directory, &store, pool, linux(), wanted.asSlice(), PRODUCTION, false, registry)
+  expect(same(added.changes.asStr(), "+ demo ^1.0.0\n"), "a name alone takes the latest version, as a caret range")
+  expect(added.lockfile && added.summary.linked == 2, "the lockfile is written and the packages are linked")
+  var written = try fileIs(a, directory, "/package.json", "{\n  \"name\": \"app\",\n  \"dependencies\": {\n    \"demo\": \"^1.0.0\"\n  }\n}\n")
+  expect(written, "package.json gains the dependency and keeps its shape")
+  expect(try reaches(a, directory, "/node_modules/demo/package.json", 34), "the new dependency is installed")
+
+  var again = try installProject(a, directory, &store, pool, linux(), true, none.asSlice(), registry)
+  expect(!again.lockfile && again.summary.linked == 0, "a frozen install agrees with the lockfile and has nothing to do")
+
+  var removed = try removeDependencies(a, directory, &store, pool, linux(), wanted.asSlice(), registry)
+  expect(same(removed.changes.asStr(), "- demo\n") && removed.summary.packages == 0, "the dependency goes")
+  expect(try fileIs(a, directory, "/package.json", "{\n  \"name\": \"app\"\n}\n"), "package.json is as it was")
+  var link = try exists(a, directory, "/node_modules/demo")
+  var home = try exists(a, directory, "/node_modules/.sjs/demo@1.0.0")
+  var other = try exists(a, directory, "/node_modules/.sjs/@scope+dep@1.0.0")
+  var command = try exists(a, directory, "/node_modules/.bin/demo")
+  expect(!link && !home && !other && !command, "and with it its link, its directory, what only it needed, and its command")
+
+  var twice = try failedAbout(removeDependencies(a, directory, &store, pool, linux(), wanted.asSlice(), registry), "demo")
+  expect(twice, "removing what is not a dependency is an error")
+
+  // A frozen install refuses a package.json the lockfile does not cover.
+  try writeFile(a, manifest.asStr(), "{\"dependencies\":{\"demo\":\"^1\"}}")
+  var frozen = try failedWith(installProject(a, directory, &store, pool, linux(), true, none.asSlice(), registry), NO_LOCK)
+  expect(frozen, "a frozen install fails when the lockfile is behind package.json")
+  return .Ok(true)
+}
+
+test "addsAndRemovesDependencies" {
+  var a = testAlloc()
+  var registry: Canned = { 0 }
+  var pool = match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts")
+    return }, }
+  expect(passes(changesDependencies(a, &pool, &mut registry)), "no failure")
+}
+
+fn tarballDependencies(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-tarballs-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  var storeRoot = try path(a, directory, "/store")
+  var store = try Store.open(a, storeRoot.asStr())
+  var vendor = try path(a, directory, "/vendor")
+  try makeDirectories(a, vendor.asStr())
+  var archive = try path(a, directory, "/vendor/demo.tgz")
+  try writeFile(a, archive.asStr(), ARCHIVE)
+  try package(a, directory, "", "{\"dependencies\":{\"thing\":\"https://t.example/thing.tgz\",\"near\":\"file:./vendor/../vendor/demo.tgz\"}}")
+  var none = Vec<ByteBuf>.new(a)
+
+  var first = try installProject(a, directory, &store, pool, linux(), false, none.asSlice(), registry)
+  expect(first.lockfile && first.summary.packages == 1 && first.summary.linked == 1, "the same bytes by URL and by path are one package")
+  var byUrl = try reaches(a, directory, "/node_modules/thing/package.json", 34)
+  var byPath = try reaches(a, directory, "/node_modules/near/lib/index.js", 19)
+  expect(byUrl && byPath, "a tarball dependency is installed under the name the project gives it")
+  var locked = try textOf(a, directory, "/sjs.lock")
+  expect(holds(locked.asStr(), "\"demo@1.0.0+"), "the package has the name and version of its package.json, and a mark of its digest")
+  expect(holds(locked.asStr(), "\"resolved\":\"https://t.example/thing.tgz\""), "the lockfile says where the tarball is")
+
+  var again = try installProject(a, directory, &store, pool, linux(), true, none.asSlice(), registry)
+  expect(!again.lockfile && again.summary.linked == 0, "a frozen install agrees with the lockfile")
+
+  // A git repository is the tarball its host serves of the commit that the branch or tag is at.
+  try package(a, directory, "", "{\"dependencies\":{\"repo\":\"github:someone/demo#v1.0.0\"}}")
+  var hosted = try installProject(a, directory, &store, pool, linux(), false, none.asSlice(), registry)
+  var cloned = try reaches(a, directory, "/node_modules/repo/package.json", 34)
+  expect(hosted.summary.packages == 1 && cloned, "a repository is installed")
+  var pinned = try textOf(a, directory, "/sjs.lock")
+  expect(holds(pinned.asStr(), "\"resolved\":\"https://codeload.github.com/someone/demo/tar.gz/4444444444444444444444444444444444444444\""), "the lockfile has the commit of the tag")
+  try package(a, directory, "", "{\"dependencies\":{\"range\":\"someone/other#semver:^1.1\"}}")
+  _ = try installProject(a, directory, &store, pool, linux(), false, none.asSlice(), registry)
+  var ranged = try textOf(a, directory, "/sjs.lock")
+  expect(holds(ranged.asStr(), "\"resolved\":\"https://codeload.github.com/someone/other/tar.gz/5555555555555555555555555555555555555555\""), "or of the highest tag a range allows")
+
+  // Added without a name, it takes the one its package.json has.
+  try package(a, directory, "", "{}")
+  var wanted = try words(a, "someone/demo#next")
+  var added = try addDependencies(a, directory, &store, pool, linux(), wanted.asSlice(), PRODUCTION, false, registry)
+  expect(same(added.changes.asStr(), "+ demo someone/demo#next\n"), "a repository added without a name is named by its package.json")
+  var named = try reaches(a, directory, "/node_modules/demo/package.json", 34)
+  var written = try fileIs(a, directory, "/package.json", "{\n  \"dependencies\": {\n    \"demo\": \"someone/demo#next\"\n  }\n}")
+  expect(named && written, "and is installed and written under that name")
+  var settled = try installProject(a, directory, &store, pool, linux(), true, none.asSlice(), registry)
+  expect(!settled.lockfile, "with a lockfile that agrees")
+
+  // From the lockfile alone, with an empty store, a tarball of the project is read from disk.
+  try package(a, directory, "", "{\"dependencies\":{\"near\":\"file:vendor/demo.tgz\"}}")
+  var narrowed = try installProject(a, directory, &store, pool, linux(), false, none.asSlice(), registry)
+  var relocked = try textOf(a, directory, "/sjs.lock")
+  expect(narrowed.summary.packages == 1 && holds(relocked.asStr(), "\"resolved\":\"file:vendor/demo.tgz\""), "the lockfile has the path as seen from the root")
+  var modules = try path(a, directory, "/node_modules")
+  try removeTree(a, modules.asStr())
+  var emptyRoot = try path(a, directory, "/store2")
+  var empty = try Store.open(a, emptyRoot.asStr())
+  var fresh = try installProject(a, directory, &empty, pool, linux(), true, none.asSlice(), registry)
+  expect(fresh.summary.downloaded == 1 && fresh.summary.linked == 1, "the lockfile and the file are enough to install")
+  expect(try reaches(a, directory, "/node_modules/near/package.json", 34), "and the package is in place")
+
+  // A tarball that is not there is an error that names the dependency.
+  try package(a, directory, "", "{\"dependencies\":{\"gone\":\"file:vendor/gone.tgz\"}}")
+  var missing = try failedAbout(installProject(a, directory, &store, pool, linux(), false, none.asSlice(), registry), "gone@file:vendor/gone.tgz")
+  expect(missing, "a tarball that cannot be read fails the resolution")
+  return .Ok(true)
+}
+
+test "installsTarballDependencies" {
+  var a = testAlloc()
+  var registry: Canned = { 0 }
+  var pool = match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts")
+    return }, }
+  expect(passes(tarballDependencies(a, &pool, &mut registry)), "no failure")
+  expect(registry.downloads == 4, "the tarball by URL and each repository are downloaded once, and the tarball by path never")
+}
+
+fn ownScripts(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-lifecycle-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  var storeRoot = try path(a, directory, "/store")
+  var store = try Store.open(a, storeRoot.asStr())
+  var repo = try path(a, directory, "/repo")
+  var here = repo.asStr()
+  var none = Vec<ByteBuf>.new(a)
+  try package(a, here, "", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"],\"scripts\":{\"postinstall\":\"read made < packages/app/made.txt; printf %s $made > seen.txt\"}}")
+  try package(a, here, "/packages/lib", "{\"name\":\"lib\",\"scripts\":{\"prepare\":\"printf lib > ../made.txt\"}}")
+  try package(a, here, "/packages/app", "{\"name\":\"app\",\"dependencies\":{\"lib\":\"workspace:*\",\"demo\":\"1\"},\"scripts\":{\"preinstall\":\"read made < ../made.txt; printf %s $made > made.txt\",\"prepare\":\"printf %s -$npm_lifecycle_event-$npm_package_name >> made.txt\"}}")
+  _ = try installProject(a, here, &store, pool, linux(), false, none.asSlice(), registry)
+  expect(try fileIs(a, here, "/seen.txt", "lib-prepare-app"), "the scripts of a package run after those of the packages it depends on, and the root last")
+
+  try package(a, here, "", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"],\"scripts\":{\"install\":\"exit 3\"}}")
+  var failed = match installProject(a, here, &store, pool, linux(), false, none.asSlice(), registry) {
+    .Ok(_) => false,
+    .Err(error) => {
+      if (isMemory(&error)) return .Err(error)
+      holds(error.subject.asStr(), "install in ")
+    },
+  }
+  expect(failed, "a script that fails fails the install")
+  return .Ok(true)
+}
+
+test "runsTheScriptsOfTheProject" {
+  var a = testAlloc()
+  var registry: Canned = { 0 }
+  var pool = match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts")
+    return }, }
+  expect(passes(ownScripts(a, &pool, &mut registry)), "no failure")
+}
+
+const BUILT_REPO: str<'static> = "{\"dependencies\":{\"built\":\"github:acme/built#0123456789abcdef0123456789abcdef01234567\"}}"
+const BUILT_ALLOWED: str<'static> = "{\"dependencies\":{\"built\":\"github:acme/built#0123456789abcdef0123456789abcdef01234567\"},\"allowBuilds\":{\"built\":true}}"
+
+fn builtRepositories(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-prepare-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  var storeRoot = try path(a, directory, "/store")
+  var store = try Store.open(a, storeRoot.asStr())
+  var app = try path(a, directory, "/app")
+  var here = app.asStr()
+  var none = Vec<ByteBuf>.new(a)
+  try package(a, here, "", BUILT_REPO)
+  var first = try installProject(a, here, &store, pool, linux(), false, none.asSlice(), registry)
+  var source = try fileIs(a, here, "/node_modules/built/index.js", "module.exports = 1;\n")
+  var unmade = try exists(a, here, "/node_modules/built/made.txt")
+  expect(source && !unmade, "a repository nothing allows is installed as it is")
+  expect(holds(first.summary.blocked.asStr(), "built@1.2.0+"), "and named among the packages whose scripts did not run")
+  var locked = try textOf(a, here, "/sjs.lock")
+  expect(holds(locked.asStr(), "\"hasPrepare\":true"), "the lockfile says that it has to be built")
+
+  try package(a, here, "", BUILT_ALLOWED)
+  var second = try installProject(a, here, &store, pool, linux(), true, none.asSlice(), registry)
+  var made = try fileIs(a, here, "/node_modules/built/made.txt", "made")
+  expect(made && second.summary.blocked.len() == 0, "once it is allowed, its prepare script runs with its development dependencies installed")
+  var own = try exists(a, here, "/node_modules/built/node_modules")
+  var lock = try exists(a, here, "/node_modules/built/sjs.lock")
+  var beside = try exists(a, here, "/node_modules/demo")
+  expect(!own && !lock && !beside, "and what the build installed for itself is not part of the package")
+  var stage = try path(a, directory, "/store/staging")
+  var left = match try list(a, stage.asStr()) { .Some(entries) => entries.len(), .None => 1 }
+  expect(left == 0, "the directory it was built in is gone")
+
+  // Another project gets the build from the store.
+  var other = try path(a, directory, "/other")
+  try package(a, other.asStr(), "", BUILT_ALLOWED)
+  _ = try installProject(a, other.asStr(), &store, pool, linux(), false, none.asSlice(), registry)
+  expect(try fileIs(a, other.asStr(), "/node_modules/built/made.txt", "made"), "a build is kept in the store")
+  return .Ok(true)
+}
+
+test "buildsRepositories" {
+  var a = testAlloc()
+  var registry: Canned = { 0 }
+  var pool = match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts")
+    return }, }
+  expect(passes(builtRepositories(a, &pool, &mut registry)), "no failure")
+  expect(registry.downloads == 4, "the repository is downloaded for each of the two resolutions, and the two packages its build needs once")
+}
+
+fn copiedDirectories(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-directories-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  var storeRoot = try path(a, directory, "/store")
+  var store = try Store.open(a, storeRoot.asStr())
+  var app = try path(a, directory, "/app")
+  var here = app.asStr()
+  var none = Vec<ByteBuf>.new(a)
+  try package(a, directory, "/lib", "{\"name\":\"lib\",\"version\":\"2.0.0\",\"dependencies\":{\"demo\":\"1\"}}")
+  var source = try path(a, directory, "/lib/src/index.js")
+  var below = try path(a, directory, "/lib/src")
+  try makeDirectories(a, below.asStr())
+  try writeFile(a, source.asStr(), "one\n")
+  // What the directory installed for itself is not part of it.
+  var own = try path(a, directory, "/lib/node_modules/x")
+  try makeDirectories(a, own.asStr())
+  var stray = try path(a, directory, "/lib/node_modules/x/index.js")
+  try writeFile(a, stray.asStr(), "x\n")
+  try package(a, here, "", "{\"dependencies\":{\"lib\":\"file:../lib\"}}")
+
+  var first = try installProject(a, here, &store, pool, linux(), false, none.asSlice(), registry)
+  expect(first.lockfile && first.summary.packages == 3, "the directory is a package, and its dependencies are installed")
+  var copied = try fileIs(a, here, "/node_modules/lib/src/index.js", "one\n")
+  var needs = try reaches(a, here, "/node_modules/lib/../demo/package.json", 34)
+  var left = try exists(a, here, "/node_modules/lib/node_modules")
+  expect(copied && needs && !left, "its files are in the project with its dependencies beside them, and not its node_modules")
+  var locked = try textOf(a, here, "/sjs.lock")
+  expect(holds(locked.asStr(), "\"lib@2.0.0+") && holds(locked.asStr(), "\"resolved\":\"file:../lib\""), "the lockfile has the directory and a digest of its files")
+
+  var again = try installProject(a, here, &store, pool, linux(), true, none.asSlice(), registry)
+  expect(!again.lockfile && again.summary.linked == 0, "a frozen install agrees while the directory is as it was")
+
+  // A change to the directory is a change to the lockfile.
+  try writeFile(a, source.asStr(), "two\n")
+  var frozen = try failedWith(installProject(a, here, &store, pool, linux(), true, none.asSlice(), registry), NO_LOCK)
+  expect(frozen, "a frozen install refuses a directory that changed")
+  var moved = try installProject(a, here, &store, pool, linux(), false, none.asSlice(), registry)
+  var fresh = try fileIs(a, here, "/node_modules/lib/src/index.js", "two\n")
+  var kept = try fileIs(a, directory, "/lib/src/index.js", "two\n")
+  expect(moved.lockfile && moved.summary.linked == 1 && fresh && kept, "an install takes the files as they are now")
+  return .Ok(true)
+}
+
+test "copiesDirectories" {
+  var a = testAlloc()
+  var registry: Canned = { 0 }
+  var pool = match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts")
+    return }, }
+  expect(passes(copiedDirectories(a, &pool, &mut registry)), "no failure")
+}
+
+fn linkedDirectories(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-links-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  var storeRoot = try path(a, directory, "/store")
+  var store = try Store.open(a, storeRoot.asStr())
+  var app = try path(a, directory, "/app")
+  var here = app.asStr()
+  var none = Vec<ByteBuf>.new(a)
+  try package(a, directory, "/tool", "{\"name\":\"tool\",\"bin\":\"run.js\",\"dependencies\":{\"demo\":\"1\"}}")
+  var script = try path(a, directory, "/tool/run.js")
+  try writeFile(a, script.asStr(), "#!/bin/sh\n")
+  try package(a, here, "", "{\"dependencies\":{\"@my/tool\":\"link:../tool\"}}")
+
+  var first = try installProject(a, here, &store, pool, linux(), false, none.asSlice(), registry)
+  expect(first.lockfile && first.summary.packages == 0, "nothing of a linked directory is installed")
+  var linked = try reaches(a, here, "/node_modules/@my/tool/run.js", 10)
+  var command = try reaches(a, here, "/node_modules/.bin/tool", 10)
+  expect(linked && command, "the directory is linked under the name the project gives it, with its command")
+  var locked = try textOf(a, here, "/sjs.lock")
+  expect(holds(locked.asStr(), "\"links\":{\"@my/tool\":\"link:../tool\"}"), "the lockfile has the path as seen from the root")
+
+  var modules = try path(a, here, "/node_modules")
+  try removeTree(a, modules.asStr())
+  var again = try installProject(a, here, &store, pool, linux(), true, none.asSlice(), registry)
+  var back = try reaches(a, here, "/node_modules/@my/tool/run.js", 10)
+  expect(!again.lockfile && back, "a frozen install links it from the lockfile")
+
+  try package(a, here, "", "{}")
+  _ = try installProject(a, here, &store, pool, linux(), false, none.asSlice(), registry)
+  var gone = try exists(a, here, "/node_modules/@my/tool")
+  var kept = try exists(a, directory, "/tool/run.js")
+  expect(!gone && kept, "dropping the dependency takes the link away and leaves the directory")
+  return .Ok(true)
+}
+
+test "linksDirectories" {
+  var a = testAlloc()
+  var registry: Canned = { 0 }
+  var pool = match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts")
+    return }, }
+  expect(passes(linkedDirectories(a, &pool, &mut registry)), "no failure")
+  expect(registry.downloads == 0, "and nothing is downloaded for it")
+}
+
+fn sharesAWorkspace(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-workspace-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  var storeRoot = try path(a, directory, "/store")
+  var store = try Store.open(a, storeRoot.asStr())
+  var root = try path(a, directory, "/repo")
+  var here = root.asStr()
+  var none = Vec<ByteBuf>.new(a)
+  try package(a, here, "", "{\"name\":\"repo\",\"workspaces\":{\"packages\":[\"packages/*\",\"./tools/**/\",\"!packages/skipped\"]}}")
+  try package(a, here, "/packages/app", "{\n  \"name\": \"app\",\n  \"dependencies\": {\n    \"@repo/lib\": \"workspace:*\"\n  }\n}\n")
+  try package(a, here, "/packages/lib", "{\"name\":\"@repo/lib\",\"version\":\"0.1.0\",\"bin\":{\"lib\":\"cli.js\"},\"dependencies\":{\"demo\":\"^1\"}}")
+  try package(a, here, "/packages/skipped", "{\"name\":\"skipped\"}")
+  try package(a, here, "/packages/lib/node_modules/hidden", "{\"name\":\"hidden\"}")
+  try package(a, here, "/tools/build/deep", "{\"name\":\"deep\"}")
+  try package(a, here, "/elsewhere", "{\"name\":\"elsewhere\"}")
+  var cli = try path(a, here, "/packages/lib/cli.js")
+  try writeFile(a, cli.asStr(), "#!/usr/bin/env silkjs\n")
+  var empty = try path(a, here, "/packages/empty")
+  try makeDirectories(a, empty.asStr())
+
+  {
+    var workspace = try Workspace.load(a, here)
+    var members = workspace.all()
+    expect(members.len == 4, "the root and the three packages the patterns name")
+    expect(same(members[0].path.asStr(), ".") && same(members[1].path.asStr(), "packages/app"), "the root first, then by path")
+    expect(same(members[2].path.asStr(), "packages/lib") && same(members[3].path.asStr(), "tools/build/deep"), "a double star reaches any depth")
+  }
+  var app = try path(a, here, "/packages/app")
+  {
+    var found = try Workspace.locate(a, app.asStr())
+    expect(found.member == 1 && same(found.workspace.root(), here), "a package finds the workspace above it")
+    var outside = try path(a, here, "/elsewhere")
+    var alone = try Workspace.locate(a, outside.asStr())
+    expect(alone.member == 0 && alone.workspace.all().len == 1, "a directory the patterns leave out is a project of its own")
+  }
+
+  // An install that names a package installs for that one alone.
+  var filters = try words(a, "app")
+  var narrow = try installProject(a, here, &store, pool, linux(), false, filters.asSlice(), registry)
+  expect(narrow.lockfile && narrow.summary.packages == 0 && narrow.summary.downloaded == 0, "the lockfile is whole, and nothing app does not use is fetched")
+  var near = try exists(a, here, "/packages/app/node_modules/@repo/lib/package.json")
+  var far = try exists(a, here, "/packages/lib/node_modules/demo")
+  expect(near && !far, "the named package gets its links and the others get none")
+  // With dots after the name, the packages of the workspace it depends on are installed too.
+  var dotted = try words(a, "app...")
+  var deep = try installProject(a, here, &store, pool, linux(), false, dotted.asSlice(), registry)
+  var reached = try exists(a, here, "/packages/lib/node_modules/demo")
+  expect(!deep.lockfile && deep.summary.packages == 2 && deep.summary.downloaded == 2 && reached, "what they use is fetched then")
+  var nobody = try words(a, "nobody")
+  var unknown = try failedWith(installProject(a, here, &store, pool, linux(), false, nobody.asSlice(), registry), "no package of the workspace has the name")
+  expect(unknown, "a name no package has is an error")
+
+  // An install from one package installs for all of them.
+  var first = try installProject(a, app.asStr(), &store, pool, linux(), false, none.asSlice(), registry)
+  expect(!first.lockfile && first.summary.packages == 2, "one graph and one lockfile")
+  var lock = try exists(a, here, "/sjs.lock")
+  var stray = try exists(a, here, "/packages/app/sjs.lock")
+  expect(lock && !stray, "the lockfile is at the root")
+  expect(try reaches(a, here, "/packages/lib/node_modules/demo/package.json", 34), "a package gets its dependencies in its own node_modules")
+  var shared = try exists(a, here, "/node_modules/.sjs/demo@1.0.0")
+  var own = try exists(a, here, "/packages/lib/node_modules/.sjs")
+  expect(shared && !own, "from the one hidden directory at the root")
+  var sibling = try fileIs(a, here, "/packages/app/node_modules/@repo/lib/package.json", "{\"name\":\"@repo/lib\",\"version\":\"0.1.0\",\"bin\":{\"lib\":\"cli.js\"},\"dependencies\":{\"demo\":\"^1\"}}")
+  expect(sibling, "a workspace dependency is a link to the package's directory")
+  var target: [256]u8 = {}
+  var command = try path(a, here, "/packages/app/node_modules/.bin/lib")
+  var size = match sys.readLink(command.asStr(), target[..]) { .Ok(value) => value, .Err(code) => { return .Err(sys.failed(a, code, command.asStr())) } }
+  expect(same(target[..size], "../@repo/lib/cli.js"), "with its commands")
+
+  var again = try installProject(a, here, &store, pool, linux(), true, none.asSlice(), registry)
+  expect(!again.lockfile && again.summary.linked == 0, "a frozen install from the root agrees")
+
+  // add changes the package it is run in, or the one a name picks.
+  var chosen = try packageDirectory(a, here, "app")
+  expect(same(chosen.asStr(), app.asStr()), "a package is found by its name")
+  var wanted = try words(a, "demo")
+  var added = try addDependencies(a, chosen.asStr(), &store, pool, linux(), wanted.asSlice(), PRODUCTION, false, registry)
+  expect(added.lockfile && added.summary.downloaded == 0, "the lockfile of the workspace is written")
+  var written = try fileIs(a, here, "/packages/app/package.json", "{\n  \"name\": \"app\",\n  \"dependencies\": {\n    \"@repo/lib\": \"workspace:*\",\n    \"demo\": \"^1.0.0\"\n  }\n}\n")
+  expect(written, "the package.json of that package gains the dependency")
+  var linked = try reaches(a, here, "/packages/app/node_modules/demo/package.json", 34)
+  var top = try exists(a, here, "/node_modules/demo")
+  expect(linked && !top, "and only that package gets the link")
+  var removed = try removeDependencies(a, app.asStr(), &store, pool, linux(), wanted.asSlice(), registry)
+  var unlinked = try exists(a, here, "/packages/app/node_modules/demo")
+  var kept = try exists(a, here, "/packages/app/node_modules/@repo/lib")
+  expect(removed.summary.packages == 2 && !unlinked && kept, "remove takes it out again and leaves the rest")
+
+  // app depends on @repo/lib, so a script of both runs in lib first; deep has no such script.
+  try package(a, here, "/packages/app", "{\"name\":\"app\",\"dependencies\":{\"@repo/lib\":\"workspace:*\",\"demo\":\"^1.0.0\"},\"scripts\":{\"build\":\"true\"}}")
+  try package(a, here, "/packages/lib", "{\"name\":\"@repo/lib\",\"version\":\"0.1.0\",\"bin\":{\"lib\":\"cli.js\"},\"dependencies\":{\"demo\":\"^1\"},\"scripts\":{\"build\":\"true\"}}")
+  var library = try path(a, here, "/packages/lib")
+  var scripted = try scriptedPackages(a, app.asStr(), "build")
+  var places = scripted.asSlice()
+  var libFirst = places.len == 2 && same(places[0].asStr(), library.asStr()) && same(places[1].asStr(), app.asStr())
+  expect(libFirst, "a script of the whole workspace runs in a package after its dependencies")
+  return .Ok(true)
+}
+
+test "installsAWorkspace" {
+  var a = testAlloc()
+  var registry: Canned = { 0 }
+  var pool = match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts")
+    return }, }
+  expect(passes(sharesAWorkspace(a, &pool, &mut registry)), "no failure")
+}
+
+const SCRIPTED: str<'static> = "{\"name\":\"app\",\"version\":\"2.0.0\",\"scripts\":{\"prebuild\":\"printf 'pre ' > log\",\"build\":\"printf '%s|' \\\"$npm_lifecycle_event $npm_package_name@$npm_package_version\\\" >> log; printf '%s|' >> log\",\"postbuild\":\"printf ' post' >> log\",\"prefail\":\"exit 7\",\"fail\":\"printf never > never\",\"tool\":\"tool from-a-script\"}}"
+
+fn runsScripts(a: AllocRef) -> Result<bool, Fail> {
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-run-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  try package(a, directory, "", SCRIPTED)
+  var storeRoot = try path(a, directory, "/store")
+  var store = try Store.open(a, storeRoot.asStr())
+  var none = Vec<ByteBuf>.new(a)
+  var listed = try scriptList(a, directory)
+  expect(listed.len() >= 31 && same(listed.asStr()[0..31], "prebuild: printf 'pre ' > log\nb"), "the scripts are listed as they are written")
+
+  var given = try words(a, "two words")
+  try ok(a, given.push(try ok(a, ByteBuf.fromStr(a, "it's $HOME"))))
+  var built = try runScript(a, directory, &store, directory, linux(), "build", given.asSlice())
+  var log = try fileIs(a, directory, "/log", "pre build app@2.0.0|two words|it's $HOME| post")
+  expect(built == 0 && log, "the script runs between its pre and post scripts, and its arguments reach it as they are")
+
+  var failed = try runScript(a, directory, &store, directory, linux(), "fail", none.asSlice())
+  var never = try exists(a, directory, "/never")
+  expect(failed == 7 && !never, "the exit code of a failed script ends the run")
+
+  var missing = try failedAbout(runScript(a, directory, &store, directory, linux(), "nothing", none.asSlice()), "nothing")
+  expect(missing, "a script the package does not have is an error")
+
+  // A command of a dependency is found by a script and by exec.
+  var commands = try path(a, directory, "/node_modules/.bin")
+  try makeDirectories(a, commands.asStr())
+  var tool = try path(a, directory, "/node_modules/.bin/tool")
+  var fd = match sys.open(tool.asStr(), sys.OPEN_WRITE_ONLY | sys.OPEN_CREATE | sys.OPEN_TRUNCATE, 493u32) {
+    .Ok(value) => value,
+    .Err(code) => { return .Err(sys.failed(a, code, tool.asStr())) },
+  }
+  _ = sys.writeAll(fd, "#!/bin/sh\nprintf '%s,' \"$@\" >> \"$INIT_CWD/tool.log\"\nexit 3\n")
+  _ = sys.close(fd)
+  var scripted = try runScript(a, directory, &store, directory, linux(), "tool", none.asSlice())
+  var line = try words(a, "tool")
+  try ok(a, line.push(try ok(a, ByteBuf.fromStr(a, "a b"))))
+  try ok(a, line.push(try ok(a, ByteBuf.fromStr(a, "--flag"))))
+  var executed = try executeCommand(a, directory, &store, directory, linux(), line.asSlice())
+  var calls = try fileIs(a, directory, "/tool.log", "from-a-script,a b,--flag,")
+  expect(scripted == 3 && executed == 3 && calls, "the commands of the dependencies are on the path, and their exit code comes back")
+  return .Ok(true)
+}
+
+test "runsScriptsAndCommands" {
+  var a = testAlloc()
+  expect(passes(runsScripts(a)), "no failure")
+}
+
+fn fetchesToRun(a: AllocRef, pool: &Pool<Job, Done>, registry: &mut Canned) -> Result<bool, Fail> {
+  var buffer: [64]u8 = {}
+  var length = try temporary(a, "/tmp/pm-dlx-XXXXXX", buffer[..])
+  var directory = buffer[..length]
+  var storeRoot = try path(a, directory, "/store")
+  var store = try Store.open(a, storeRoot.asStr())
+  var scoped = try words(a, "@scope/dep@1.0.0")
+  // The package has no command, which is found out once it is installed.
+  var refused = try failedAbout(runPackage(a, &store, pool, linux(), directory, scoped.asSlice(), registry), "@scope/dep@1.0.0")
+  expect(refused, "a package without a command cannot be run")
+  var kept = try reaches(a, directory, "/store/dlx/@scope+dep@1.0.0/node_modules/@scope/dep/package.json", 34)
+  expect(kept, "the package is installed in a project of its own in the store")
+
+  var unknown = try words(a, "nothing-by-this-name")
+  var missing = match runPackage(a, &store, pool, linux(), directory, unknown.asSlice(), registry) {
+    .Ok(_) => false,
+    .Err(error) => {
+      if (isMemory(&error)) return .Err(error)
+      // A failure of the resolution, and not one of the command.
+      !same(error.message, "this package could not be installed") && !same(error.message, "this package has no command of its name, and not one command alone")
+    },
+  }
+  var left = try exists(a, directory, "/store/dlx/nothing-by-this-name@latest")
+  expect(missing && !left, "a package that is not there leaves nothing behind")
+  return .Ok(true)
+}
+
+test "runsAPackageFromTheStore" {
+  var a = testAlloc()
+  var registry: Canned = { 0 }
+  var pool = match unpacker(a, 2) { .Ok(value) => value, .Err(_) => { expect(false, "the pool starts")
+    return }, }
+  expect(passes(fetchesToRun(a, &pool, &mut registry)), "no failure")
+}

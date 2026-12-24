@@ -1,0 +1,549 @@
+import std.mem.ops { swap }
+import silkui_edit.visual { Lines }
+// ui-protocol.editing and the text value, selection and history of ui-tree.edit.
+// All positions are UTF-8 byte offsets, including IME preedit selection.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.text
+import std.text.utf8
+import std.text.segmentation { GraphemeCursor, nextGrapheme, words }
+import silkui_edit.modifiers { MOD_SHIFT, MOD_CONTROL, MOD_META, MOD_ALT }
+
+pub enum EditOwnership : u8 { EngineOwned, Filtered, AppOwned }
+pub enum CaseTransform : u8 { None, Upper, Lower }
+pub enum AllowedChars : u8 { Any, Numeric, SignedDecimal, AsciiAlphanumeric, AsciiHex, CustomSet }
+pub enum Keymap : u8 { Standard, Mac }
+pub enum Outcome : u8 { Ignored, Invalid, SelectionChanged, BeforeInput, Input, Composition, Deferred, Reconcile }
+pub enum Unit : u8 { Grapheme, Word, Line, All }
+enum Group : u8 { None, Typing, Backward, Forward }
+
+pub struct Selection {
+  pub anchor: usize,
+  pub focus: usize,
+}
+
+impl Selection {
+  pub fn low(self: &Self) -> usize { return self.anchor < self.focus ? self.anchor : self.focus }
+  pub fn high(self: &Self) -> usize { return self.anchor > self.focus ? self.anchor : self.focus }
+}
+
+pub struct InputFilter {
+  pub maxLength: usize,
+  pub allowedChars: AllowedChars,
+  pub allowed: str,
+  pub caseTransform: CaseTransform,
+  pub rejectWhitespace: bool,
+}
+
+pub struct EditConfig {
+  pub ownership: EditOwnership,
+  pub filter: InputFilter,
+  pub multiline: bool,
+  pub readOnly: bool,
+  pub keymap: Keymap,
+}
+
+fn snap(value: str, offset: usize) -> usize {
+  if (offset >= value.len) return value.len
+  var i = offset
+  while (i > 0 && (value[i] & 0xc0) == 0x80) i--
+  return i
+}
+
+fn scalars(value: str) -> usize {
+  var count: usize = 0
+  for (var i: usize = 0; i < value.len; i++) if ((value[i] & 0xc0) != 0x80) count++
+  return count
+}
+
+fn allowed(filter: &InputFilter, scalar: str) -> bool {
+  var b = scalar[0]
+  if (filter.rejectWhitespace && (b == 32 || (b >= 9 && b <= 13))) return false
+  var digit = b >= '0' && b <= '9'
+  var lower = b | 32
+  return match filter.allowedChars {
+    .Any => true,
+    .Numeric => digit,
+    .SignedDecimal => digit || b == '+' || b == '-' || b == '.',
+    .AsciiAlphanumeric => digit || (lower >= 'a' && lower <= 'z'),
+    .AsciiHex => digit || (lower >= 'a' && lower <= 'f'),
+    .CustomSet => match text.findStr(filter.allowed, scalar, 0) { .Some(_) => true, .None => false },
+  }
+}
+
+fn hasBreak(value: str) -> bool {
+  for (var i: usize=0; i<value.len; i++) if (value[i]==10 || value[i]==13) return true
+  return false
+}
+
+// A rejected nonempty insertion leaves even a selected range intact.
+fn replacement(filter: &InputFilter, current: str, lo: usize, hi: usize, insert: str,
+    multiline: bool, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  var remaining = ~0usize
+  if (filter.maxLength > 0) {
+    var kept = scalars(current[..lo]) + scalars(current[hi..])
+    remaining = kept >= filter.maxLength ? 0 : filter.maxLength - kept
+  }
+  out.clear()
+  // The common unrestricted path can copy UTF-8 in one go. A single-line
+  // control still needs CR, LF and CRLF normalization.
+  if (filter.maxLength==0 && filter.allowedChars==.Any && !filter.rejectWhitespace &&
+      filter.caseTransform==.None && (multiline || !hasBreak(insert))) return out.pushStr(insert)
+  var i: usize = 0
+  while (i < insert.len && remaining > 0) {
+    var start = i
+    var b = insert[i++]
+    if (b >= 128) {
+      while (i < insert.len && (insert[i] & 0xc0) == 0x80) i++
+      if (!allowed(filter, insert[start..i])) continue
+      try out.pushStr(insert[start..i])
+    } else {
+      if (!multiline && (b == 10 || b == 13)) {
+        if (b == 13 && i < insert.len && insert[i] == 10) i++
+        b = 32
+      }
+      if (filter.caseTransform == CaseTransform.Upper && b >= 'a' && b <= 'z') b -= 32
+      if (filter.caseTransform == CaseTransform.Lower && b >= 'A' && b <= 'Z') b += 32
+      var single: [1]u8 = { b }
+      if (!allowed(filter, @cast<str>(single[..]))) continue
+      try out.push(b)
+    }
+    remaining--
+  }
+  return .Ok(out.len() > 0 || insert.len == 0)
+}
+
+pub fn applyFilter(filter: &InputFilter, current: str, lo: usize, hi: usize,
+    insert: str, out: &mut ByteBuf) -> Result<bool, AllocError> {
+  if (lo > hi || !utf8.isValid(current) || !utf8.isValid(insert) || !utf8.isValid(filter.allowed) ||
+      snap(current, lo) != lo || snap(current, hi) != hi) return .Ok(false)
+  return replacement(filter, current, lo, hi, insert, true, out)
+}
+
+pub fn previousGrapheme(value: str, offset: usize) -> usize {
+  var at = offset > value.len ? value.len : offset
+  if (at == 0) return 0
+  // A printable ASCII byte after another ASCII byte starts a new grapheme.
+  if (value[at - 1] >= 32 && value[at - 1] < 127 && (at == 1 || value[at - 2] < 128)) return at - 1
+  var cursor = GraphemeCursor.new()
+  var before: usize = 0
+  while (before < at) {
+    var next = cursor.next(value)
+    if (next >= at) break
+    before = next
+  }
+  return before
+}
+
+fn wordLike(value: str, at: usize) -> bool {
+  if (at >= value.len) return false
+  var b = value[at]
+  var c = b | 32
+  return b >= 128 || (b >= '0' && b <= '9') || b == '_' || (c >= 'a' && c <= 'z')
+}
+
+fn lineEdge(value: str, at: usize, forward: bool) -> usize {
+  var i = at
+  if (forward) {
+    while (i < value.len && value[i] != 10) i++
+  } else {
+    while (i > 0 && value[i - 1] != 10) i--
+  }
+  return i
+}
+
+owned struct Snapshot {
+  value: ByteBuf,
+  _selection: Selection,
+}
+
+pub owned struct Editor {
+  alloc: AllocRef,
+  pub config: EditConfig,
+  pub visual: Lines,
+  dragStart: usize,
+  dragEnd: usize,
+  value: ByteBuf,
+  _selection: Selection,
+  _revision: u64,
+  _inputType: str,
+  group: Group,
+  undo: Vec<Snapshot>,
+  redo: Vec<Snapshot>,
+  boundaries: Vec<usize>,
+  insertion: ByteBuf,
+  composition: ByteBuf,
+  ime: Selection,
+  pending: ByteBuf,
+  deferred: bool,
+  forced: bool,
+  base: u64,
+}
+
+impl Editor {
+  pub fn make(a: AllocRef) -> Self {
+    var editor: Editor = { .alloc = a, .visual = Lines.make(a), .value = ByteBuf.new(a), ._inputType = "",
+      .undo = Vec<Snapshot>.new(a), .redo = Vec<Snapshot>.new(a), .boundaries = Vec<usize>.new(a),
+      .insertion = ByteBuf.new(a), .composition = ByteBuf.new(a), .pending = ByteBuf.new(a) }
+    static if (Target.os == TargetOs.Darwin) { editor.config.keymap = Keymap.Mac }
+    return editor
+  }
+
+  pub fn text(self: &Self) -> str { return self.value.asStr() }
+  pub fn selection(self: &Self) -> Selection { return self._selection }
+  pub fn selected(self: &Self) -> str {
+    return self.value.asStr()[self._selection.low()..self._selection.high()]
+  }
+  pub fn revision(self: &Self) -> u64 { return self._revision }
+  pub fn inputType(self: &Self) -> str { return self._inputType }
+  pub fn composing(self: &Self) -> bool { return self.composition.len() != 0 }
+  pub fn preeditText(self: &Self) -> str { return self.composition.asStr() }
+  pub fn preeditRange(self: &Self) -> Selection { return self.ime }
+
+  pub fn display(self: &Self, out: &mut ByteBuf) -> Result<bool, AllocError> {
+    out.clear()
+    if (!self.composing()) return out.pushStr(self.value.asStr())
+    var at = self._selection.low()
+    try out.pushStr(self.value.asStr()[..at])
+    try out.pushStr(self.composition.asStr())
+    return out.pushStr(self.value.asStr()[at..])
+  }
+
+  fn select(self: &mut Self, anchor: usize, focus: usize) {
+    self.visual.forgetColumn()
+    self._selection.anchor = snap(self.value.asStr(), anchor)
+    self._selection.focus = anchor==focus ? self._selection.anchor : snap(self.value.asStr(), focus)
+    self.group = Group.None
+  }
+
+  pub fn setSelection(self: &mut Self, anchor: usize, focus: usize) -> Result<Outcome, AllocError> {
+    var prior = try self.endComposition()
+    self.select(anchor, focus)
+    return .Ok(prior == Outcome.Ignored ? Outcome.SelectionChanged : prior)
+  }
+
+  // Double-click selection uses the same Unicode word boundaries as
+  // keyboard movement. A drag extends by whole units in either direction.
+  pub fn pointerSelection(self: &mut Self, x: f32, y: f32, clicks: u32, shift: bool, drag: bool)
+      -> Result<bool, AllocError> {
+    if (self.composing() || !self.visual.valid(self._revision)) return .Ok(false)
+    var at = self.visual.hit(x,y)
+    var start = at
+    var end = at
+    if (clicks>=3) {
+      var span = self.visual.span(at)
+      start=span.start
+      end=span.end
+    } else if (clicks==2) {
+      self.boundaries.clear()
+      try words(self.value.asStr(),&mut self.boundaries)
+      var ends = self.boundaries.asSlice()
+      for (var i: usize=1; i<ends.len; i++) {
+        if (at<ends[i] || i+1==ends.len) {
+          start=ends[i-1]
+          end=ends[i]
+          break
+        }
+      }
+    }
+    var before = self._selection
+    if (!drag) {
+      self.dragStart=shift ? before.anchor : start
+      self.dragEnd=shift ? before.anchor : end
+    }
+    var backward = start<self.dragStart
+    var anchor = backward ? self.dragEnd : self.dragStart
+    self.select(anchor,backward ? start : end)
+    return .Ok(self._selection.anchor!=before.anchor || self._selection.focus!=before.focus)
+  }
+
+  fn snapshot(self: &Self) -> Result<Snapshot, AllocError> {
+    var copy = try self.value.clone(self.alloc)
+    var snapshot: Snapshot = { copy, self._selection }
+    return .Ok(snapshot)
+  }
+
+  fn remember(self: &mut Self, group: Group) -> Result<bool, AllocError> {
+    if (group == Group.None || self.group != group || self._selection.anchor != self._selection.focus) {
+      var snapshot = try self.snapshot()
+      try self.undo.push(snapshot)
+      if (self.undo.len() > 100) { _ = self.undo.remove(0) }
+    }
+    self.redo.clear()
+    self.group = group
+    return .Ok(true)
+  }
+
+  // SetText clears history. SetValue retains it and checks the caller's revision.
+  pub fn reset(self: &mut Self, value: str) -> Result<Outcome, AllocError> {
+    if (!utf8.isValid(value)) return .Ok(Outcome.Invalid)
+    self.deferred = false
+    self.pending.clear()
+    if (text.eq(value, self.text())) return .Ok(Outcome.Ignored)
+    self.value = try ByteBuf.fromStr(self.alloc, value)
+    self.composition.clear()
+    self.undo.clear()
+    self.redo.clear()
+    self.select(value.len, value.len)
+    self._revision++
+    return .Ok(Outcome.Input)
+  }
+
+  fn write(self: &mut Self, value: str, base: u64, force: bool) -> Result<Outcome, AllocError> {
+    if (!utf8.isValid(value)) return .Ok(Outcome.Invalid)
+    if (self.composing()) {
+      self.pending = try ByteBuf.fromStr(self.alloc, value)
+      self.deferred = true
+      self.forced = force
+      self.base = base
+      return .Ok(Outcome.Deferred)
+    }
+    if (!force && base != self._revision) {
+      self._inputType = "reconcile"
+      return .Ok(Outcome.Reconcile)
+    }
+    if (!force && text.eq(value, self.text())) return .Ok(Outcome.Ignored)
+    var updated = try ByteBuf.fromStr(self.alloc, value)
+    try self.remember(Group.None)
+    self.value = updated
+    var sel = self._selection
+    self.select(force ? value.len : sel.anchor, force ? value.len : sel.focus)
+    self._revision++
+    self._inputType = force ? "reconcile" : "setValue"
+    return .Ok(force ? Outcome.Reconcile : Outcome.Input)
+  }
+
+  pub fn setValue(self: &mut Self, value: str, base: u64) -> Result<Outcome, AllocError> {
+    return self.write(value, base, false)
+  }
+
+  pub fn forceValue(self: &mut Self, value: str) -> Result<Outcome, AllocError> {
+    return self.write(value, 0, true)
+  }
+
+  fn flush(self: &mut Self, outcome: Outcome) -> Result<Outcome, AllocError> {
+    if (!self.deferred) return .Ok(outcome)
+    self.deferred = false
+    var pending = try self.pending.clone(self.alloc)
+    self.pending.clear()
+    var base = self.base
+    var force = self.forced
+    var status = try self.write(pending.asStr(), base, force)
+    return .Ok(status == Outcome.Ignored ? outcome : status)
+  }
+
+  pub fn endComposition(self: &mut Self) -> Result<Outcome, AllocError> {
+    self.composition.clear()
+    return self.flush(Outcome.Ignored)
+  }
+
+  fn replace(self: &mut Self, lo: usize, hi: usize, insert: str, kind: str<'static>, group: Group) -> Result<Outcome, AllocError> {
+    if (self.config.readOnly || (lo == hi && insert.len == 0)) return .Ok(Outcome.Ignored)
+    // insert() validated the supplied text before clearing composition.
+    // The only other callers delete a range using an empty string.
+    self._inputType = kind
+    if (self.config.ownership == EditOwnership.AppOwned) return .Ok(Outcome.BeforeInput)
+    // Replacing a suffix with unchanged text needs no filter buffer or shift.
+    // Reserve before changing history so an allocation failure is atomic.
+    if (self.config.ownership==.EngineOwned && hi==self.value.len() &&
+        (self.config.multiline || !hasBreak(insert))) {
+      if (insert.len>hi-lo) try self.value.reserve(insert.len-(hi-lo))
+      try self.remember(group)
+      if (hi!=lo) self.value.truncate(lo)
+      try self.value.pushStr(insert)
+      self._selection.anchor=self.value.len()
+      self._selection.focus=self.value.len()
+      self._revision++
+      return .Ok(Outcome.Input)
+    }
+    var filter: InputFilter = {}
+    if (self.config.ownership == EditOwnership.Filtered) filter = self.config.filter
+    if (!utf8.isValid(filter.allowed)) return .Ok(Outcome.Invalid)
+    if (!(try replacement(&filter, self.value.asStr(), lo, hi, insert, self.config.multiline, &mut self.insertion))) return .Ok(Outcome.Ignored)
+    var n = self.insertion.len()
+    var end = self.value.len()
+    if (n > hi - lo) try self.value.reserve(n - (hi - lo))
+    try self.remember(group)
+    // Shift only the trailing bytes. Appending a run of keystrokes reuses both
+    // buffers and takes a single undo snapshot at the start of the group.
+    if (n > hi - lo) {
+      try self.value.pushRepeated(0, n - (hi - lo))
+      var bytes = self.value.asMutBytes()
+      for (var i = end; i > hi; i--) bytes[lo + n + i - hi - 1] = bytes[i - 1]
+    } else if (n < hi - lo) {
+      var bytes = self.value.asMutBytes()
+      for (var i = hi; i < end; i++) bytes[lo + n + i - hi] = bytes[i]
+      self.value.truncate(lo + n + end - hi)
+    }
+    var bytes = self.value.asMutBytes()
+    for (var i: usize = 0; i < n; i++) bytes[lo + i] = self.insertion.asBytes()[i]
+    self._selection.anchor = lo + n
+    self._selection.focus = lo + n
+    self._revision++
+    return .Ok(Outcome.Input)
+  }
+
+  pub fn preedit(self: &mut Self, value: str, start: usize, end: usize) -> Result<Outcome, AllocError> {
+    if (self.config.readOnly) return .Ok(Outcome.Ignored)
+    if (!utf8.isValid(value)) return .Ok(Outcome.Invalid)
+    if (value.len == 0) return self.endComposition()
+    if (!self.composing() && self.config.ownership != EditOwnership.AppOwned) {
+      var lo = self._selection.low()
+      var hi = self._selection.high()
+      if (lo != hi) try self.replace(lo, hi, "", "deleteByComposition", Group.None)
+    }
+    self.composition = try ByteBuf.fromStr(self.alloc, value)
+    self.ime.anchor = snap(value, start < end ? start : end)
+    self.ime.focus = snap(value, start < end ? end : start)
+    self.group = Group.None
+    return .Ok(Outcome.Composition)
+  }
+
+  fn insert(self: &mut Self, value: str, kind: str<'static>, group: Group) -> Result<Outcome, AllocError> {
+    if (!utf8.isValid(value)) return .Ok(Outcome.Invalid)
+    self.composition.clear()
+    var lo = self._selection.low()
+    var hi = self._selection.high()
+    var status = try self.replace(lo, hi, value, kind, group)
+    return self.flush(status)
+  }
+
+  pub fn typeText(self: &mut Self, value: str) -> Result<Outcome, AllocError> {
+    if (value.len == 0) return self.endComposition()
+    return self.insert(value, "insertText", Group.Typing)
+  }
+  pub fn paste(self: &mut Self, value: str) -> Result<Outcome, AllocError> {
+    return self.insert(value, "insertFromPaste", Group.None)
+  }
+  pub fn cut(self: &mut Self) -> Result<Outcome, AllocError> {
+    return self.insert("", "deleteByCut", Group.None)
+  }
+
+  pub fn history(self: &mut Self, redo: bool) -> Result<Outcome, AllocError> {
+    if (self.config.readOnly) return .Ok(Outcome.Ignored)
+    try self.endComposition()
+    self._inputType = redo ? "historyRedo" : "historyUndo"
+    if (self.config.ownership == EditOwnership.AppOwned) return .Ok(Outcome.BeforeInput)
+    if ((redo ? self.redo.len() : self.undo.len()) == 0) return .Ok(Outcome.Ignored)
+    if (redo) {
+      try self.undo.reserve(1)
+      var previous = self.redo.asMutSlice()
+      var last = previous.len - 1
+      swap(&mut self.value, &mut previous[last].value)
+      swap(&mut self._selection, &mut previous[last]._selection)
+      match self.redo.pop() {
+        .Some(snapshot) => { _ = try self.undo.push(snapshot) },
+        .None => { return .Ok(Outcome.Invalid) },
+      }
+    } else {
+      try self.redo.reserve(1)
+      var previous = self.undo.asMutSlice()
+      var last = previous.len - 1
+      swap(&mut self.value, &mut previous[last].value)
+      swap(&mut self._selection, &mut previous[last]._selection)
+      match self.undo.pop() {
+        .Some(snapshot) => { _ = try self.redo.push(snapshot) },
+        .None => { return .Ok(Outcome.Invalid) },
+      }
+    }
+    self.group = Group.None
+    self._revision++
+    return .Ok(Outcome.Input)
+  }
+
+  fn target(self: &mut Self, unit: Unit, forward: bool) -> Result<usize, AllocError> {
+    var at = self._selection.focus
+    var value = self.value.asStr()
+    if (unit == Unit.Grapheme) {
+      if (!forward) return .Ok(previousGrapheme(value, at))
+      // A following non-ASCII byte might begin a combining mark or a ZWJ.
+      if (at<value.len && value[at]>=32 && value[at]<127 &&
+          (at+1==value.len || value[at+1]<128)) return .Ok(at+1)
+      return .Ok(nextGrapheme(value, at))
+    }
+    if (unit == Unit.Line) {
+      if (self.visual.valid(self._revision)) {
+        var span = self.visual.span(at)
+        return .Ok(forward ? span.end : span.start)
+      }
+      return .Ok(lineEdge(value, at, forward))
+    }
+    if (unit == Unit.Word) {
+      self.boundaries.clear()
+      try words(value, &mut self.boundaries)
+      var ends = self.boundaries.asSlice()
+      for (var n: usize = 1; n < ends.len; n++) {
+        var i = forward ? n : ends.len - n
+        if ((forward ? ends[i] > at : ends[i - 1] < at) && wordLike(value, ends[i - 1])) {
+          return .Ok(forward ? ends[i] : ends[i - 1])
+        }
+      }
+    }
+    return .Ok(forward ? value.len : 0)
+  }
+
+  pub fn moveBy(self: &mut Self, unit: Unit, forward: bool, extend: bool) -> Result<Outcome, AllocError> {
+    if (self.composing()) return .Ok(Outcome.Ignored)
+    var sel = self._selection
+    var at: usize = 0
+    if (!extend && unit == Unit.Grapheme && sel.anchor != sel.focus) {
+      at = forward ? sel.high() : sel.low()
+    } else {
+      at = try self.target(unit, forward)
+    }
+    self.select(extend ? sel.anchor : at, at)
+    return .Ok(Outcome.SelectionChanged)
+  }
+
+  pub fn delete(self: &mut Self, unit: Unit, forward: bool) -> Result<Outcome, AllocError> {
+    if (self.composing() || self.config.readOnly) return .Ok(Outcome.Ignored)
+    var lo = self._selection.low()
+    var hi = self._selection.high()
+    var group = Group.None
+    if (lo == hi) {
+      var at = try self.target(unit, forward)
+      if (forward) hi = at
+      else lo = at
+      if (unit == Unit.Grapheme) group = forward ? Group.Forward : Group.Backward
+    }
+    if (unit == Unit.Word) return self.replace(lo, hi, "", forward ? "deleteWordForward" : "deleteWordBackward", group)
+    if (unit == Unit.Line) return self.replace(lo, hi, "", forward ? "deleteSoftLineForward" : "deleteSoftLineBackward", group)
+    return self.replace(lo, hi, "", forward ? "deleteContentForward" : "deleteContentBackward", group)
+  }
+
+  pub fn keyDown(self: &mut Self, key: str, modifiers: u32, preventInput: bool) -> Result<Outcome, AllocError> {
+    if (self.composing()) {
+      if (text.eq(key, "Escape")) return self.endComposition()
+      return .Ok(Outcome.Ignored)
+    }
+    var mac = self.config.keymap == Keymap.Mac
+    var primary = (modifiers & (mac ? MOD_META : MOD_CONTROL)) != 0
+    var word = (modifiers & (mac ? MOD_ALT : MOD_CONTROL)) != 0
+    var shift = (modifiers & MOD_SHIFT) != 0
+    var unit = mac && primary ? Unit.Line : (word ? Unit.Word : Unit.Grapheme)
+    if (primary && text.eqIgnoreAsciiCase(key, "a")) { var end = self.value.len()
+      return self.setSelection(0, end) }
+    if (text.eq(key, "ArrowLeft") || text.eq(key, "ArrowRight")) {
+      return self.moveBy(unit, text.eq(key, "ArrowRight"), shift)
+    }
+    if (self.config.multiline && self.visual.valid(self._revision) &&
+        (text.eq(key, "ArrowDown") || text.eq(key, "ArrowUp"))) {
+      var next = self.visual.step(self._selection.focus, text.eq(key, "ArrowDown"))
+      self._selection.focus = snap(self.value.asStr(), next)
+      if (!shift) self._selection.anchor = self._selection.focus
+      self.group = Group.None
+      return .Ok(Outcome.SelectionChanged)
+    }
+    if (text.eq(key, "Home") || text.eq(key, "End")) {
+      return self.moveBy(primary ? Unit.All : Unit.Line, text.eq(key, "End"), shift)
+    }
+    if (preventInput) return .Ok(Outcome.Ignored)
+    if (primary && text.eqIgnoreAsciiCase(key, "z")) return self.history(shift)
+    if (primary && !mac && text.eqIgnoreAsciiCase(key, "y")) return self.history(true)
+    if (text.eq(key, "Backspace") || text.eq(key, "Delete")) return self.delete(unit, text.eq(key, "Delete"))
+    if (text.eq(key, "Enter") && self.config.multiline) return self.insert("\n", "insertLineBreak", Group.None)
+    return .Ok(Outcome.Ignored)
+  }
+}

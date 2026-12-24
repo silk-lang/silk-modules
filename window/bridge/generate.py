@@ -40,18 +40,18 @@ def main():
               '  pub kind: u32, pub window: u32, pub code: u32, pub named: u32,',
               '  pub modifiers: u32, pub flags: u32, pub count: u32, pub phase: u32,',
               '  pub x: f64, pub y: f64, pub dx: f64, pub dy: f64, pub value: f64,',
-              '  pub start: u64, pub end: u64,', '}', 'static assert(sizeof(RawEvent) == 88);',
+              '  pub start: u64, pub end: u64,', '}', 'static assert(Type.sizeOf<RawEvent>() == 88)',
               'pub struct LayerState {',
               '  pub x: f64, pub y: f64, pub width: f64, pub height: f64,',
               '  pub clipX: f64, pub clipY: f64, pub clipWidth: f64, pub clipHeight: f64,',
               '  pub cornerRadius: f64, pub opacity: f64, pub scale: f64,',
               '  pub opaque: u32, pub hidden: u32, pub masks: u32,', '}',
-              'static if (Target.os == TargetOs.Darwin) {', '  static assert(sizeof(LayerState) == 104);']
+              'static if (Target.os == TargetOs.Darwin) {', '  static assert(Type.sizeOf<LayerState>() == 104)']
     for name, sig in apple.items():
-        output.append('  pub extern '+decl(name,*sig)+';')
+        output.append('  pub extern '+decl(name,*sig))
     output.append('} else {')
     for name, sig in portable.items():
-        output.append('  pub extern '+decl(name,*sig)+';')
+        output.append('  pub extern '+decl(name,*sig))
     output.append('}')
     (ROOT/'imports.txt').write_text('\n'.join(portable)+'\n')
     # Keep one shared caller for APIs with identical signatures.
@@ -62,7 +62,7 @@ def main():
         native = apple.get(mac_name)
         if not native or (ret, list(args.values())) != (native[0], list(native[1].values())):
             continue
-        call = '(' + ', '.join(args) + ');'
+        call = '(' + ', '.join(args) + ')'
         keyword = '' if ret == 'void' else 'return '
         output.extend(['', 'pub unsafe ' + decl(name,ret,args) + ' {',
                        '  static if (Target.os == TargetOs.Darwin) { ' + keyword + mac_name + call + ' }',

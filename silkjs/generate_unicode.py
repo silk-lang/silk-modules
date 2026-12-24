@@ -21,7 +21,7 @@ def generate(source):
     tables = re.findall(r'^(pub const [^\n]+|pub fn \w+\(.*?^})', source_text, re.M | re.S)
     for table in tables:
         if table.startswith('pub const'):
-            yield table + ';'
+            yield table
             continue
         decl = table.splitlines()[0].replace("&'static [u8]", "str<'static>")
         yield decl
@@ -30,17 +30,17 @@ def generate(source):
             for case in re.findall(r'^    \d+ => .*$', table, re.M):
                 yield case + ','
             yield '    _ => "",'
-            yield '  };'
+            yield '  }'
         else:
             data = re.search(r'b"((?:\\x[0-9a-f]{2})+)"', table)[1]
             if 'index: usize' in decl:
                 width = int(re.search(r'index \* (\d+)', table)[1])
-                yield f'  data: str = "{data}";'
-                yield f'  i := index * {width};'
-                terms = ['(u32)data[i]'] + [f'((u32)data[i+{j}] << {8*j})' for j in range(1, width)]
-                yield '  return ' + ' | '.join(terms) + ';'
+                yield f'  var data: str = "{data}"'
+                yield f'  var i = index * {width}'
+                terms = ['@cast<u32>(data[i])'] + [f'(@cast<u32>(data[i+{j}]) << {8*j})' for j in range(1, width)]
+                yield '  return ' + ' | '.join(terms)
             else:
-                yield f'  return "{data}";'
+                yield f'  return "{data}"'
         yield '}'
         yield ''
 

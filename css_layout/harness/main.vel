@@ -1,0 +1,1072 @@
+// Port of layout-test-harness/src/main.silk: one JSON request on stdin, schema-4 geometry
+// on stdout, the same protocol and output as the Silk executable.
+//
+// Silk serializes through `Writer` effects into a 64 KiB buffered stdout. Here `Out`
+// collects the whole document in a `ByteBuf`, written to stdout once the request succeeded;
+// Silk drains its buffer only then too, so a failed request prints at most what passed the
+// buffer, and the exit status is 1 in both.
+// Build from the repository root: `vel --root . --backend=llvm -O2 -o build/css-layout-harness
+// css_layout/harness/main.vel`.
+import css_layout {
+  BaselineSet, BoxKind, FragmentKind, Layout, LayoutError, LayoutTree, List, Measurement, NaturalDimensions, NodeId, OptionalSize, Point, Rect, ResolvedEdges, ScrollbarMetrics, Size, String, TextFragmentKind, TextOrientation, Tree, USIZE_MAX, Unit, WritingMode, FontMetrics
+}
+import css_layout as Engine
+import std.json { JsonDoc, JsonId }
+import std.collections { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import std.io.reader { stdin, readAll }
+import std.io
+import std.time { Instant }
+import css_layout.harness.protocol as P
+import css_layout.harness.styles as Styles
+import css_layout.harness.grid_styles as GridStyles
+import css_layout.harness.measurement as FixtureMeasurement
+import css_layout.harness.measurement { Fixture, Fixtures }
+import css_layout.harness.fragment_input as FragmentInput
+
+extern fn snprintf(buf: *u8, size: usize, fmt: *const char, ...) -> i32
+extern fn strtof(text: *const char, end: **char) -> f32
+extern fn atoi(text: *const char) -> i32
+
+fn pushByte(text: &mut ByteBuf, byte: u8) -> Result<Unit, LayoutError> {
+  match text.push(byte) {
+    .Ok(_) => {},
+    .Err(_) => { return .Err(LayoutError.OutOfMemory) },
+  }
+  return .Ok({})
+}
+
+fn exponentDigits(order: i64) -> usize {
+  var magnitude = (order < 0) ? -order : order
+  var count: usize = 1
+  while (magnitude >= 10) {
+    magnitude = magnitude / 10
+    count = count + 1
+  }
+  return count
+}
+
+fn hexDigit(value: u8) -> u8 {
+  return (value < 10) ? @cast<u8>(48 + value) : @cast<u8>(55 + value)
+}
+
+// Silk's `Writer` with `Json.serialize` of the compact options. A failed write is an
+// allocation failure; a nonfinite f32 is Silk's `JsonError` (InvalidNumber).
+struct Out { bytes: ByteBuf }
+
+impl Out {
+  fn string(self: &mut Self, value: str) -> Result<Unit, LayoutError> {
+    match self.bytes.pushStr(value) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(LayoutError.OutOfMemory) },
+    }
+    return .Ok({})
+  }
+
+  fn real(self: &mut Self, value: f32) -> Result<Unit, LayoutError> {
+    if (value - value != 0.0f) {
+      return .Err(P.invalid("JSON output: a number is not finite"))
+    }
+    // Silk's `Format.display` of an f32 (format.silk floatDisplay): the fewest significant
+    // digits that read back as the same f32, fixed when that is no longer than scientific.
+    // The digits: try precisions upward until strtof gives the value again.
+    var scratch: [64]u8 = {}
+    var precision: i32 = 1
+    var magnitude = (value < 0.0f || (value == 0.0f && 1.0f / value < 0.0f)) ? -value : value
+    while (precision < 9) {
+      _ = unsafe { snprintf(&mut scratch[0], 64, "%.*e", precision - 1, @cast<f64>(magnitude)) }
+      if (unsafe { strtof(@cast<*const char>(&scratch[0]), nullptr) } == magnitude) {
+        break
+      }
+      precision = precision + 1
+    }
+    _ = unsafe { snprintf(&mut scratch[0], 64, "%.*e", precision - 1, @cast<f64>(magnitude)) }
+    // "d.ddde[+-]xx": the digits without the point, then the exponent.
+    var digits: [16]u8 = {}
+    var count: usize = 0
+    var at: usize = 0
+    while (scratch[at] != 101) {
+      if (scratch[at] != 46) {
+        digits[count] = scratch[at]
+        count = count + 1
+      }
+      at = at + 1
+    }
+    var order = @cast<i64>(unsafe { atoi(@cast<*const char>(&scratch[at + 1])) })
+    while (count > 1 && digits[count - 1] == 48) {
+      count = count - 1
+    }
+    if (magnitude == 0.0f) {
+      count = 1
+      order = 0
+    }
+    if (magnitude != value || (value == 0.0f && 1.0f / value < 0.0f)) {
+      try pushByte(&mut self.bytes, 45)
+    }
+    var signedCount = @cast<i64>(count)
+    if (order >= 0 && order < signedCount - 1) {
+      // A point inside the digits.
+      var i: usize = 0
+      while (i < count) {
+        if (@cast<i64>(i) == order + 1) {
+          try pushByte(&mut self.bytes, 46)
+        }
+        try pushByte(&mut self.bytes, digits[i])
+        i = i + 1
+      }
+      return .Ok({})
+    }
+    var scientificLength = count
+    if (count > 1) {
+      scientificLength = scientificLength + 1
+    }
+    if (order != 0) {
+      scientificLength = scientificLength + 1 + exponentDigits(order)
+      if (order < 0) {
+        scientificLength = scientificLength + 1
+      }
+    }
+    if (order >= signedCount - 1) {
+      if (order < 32 && @cast<usize>(order) + 1 <= scientificLength) {
+        var fixedLength = @cast<usize>(order) + 1
+        var i: usize = 0
+        while (i < fixedLength) {
+          try pushByte(&mut self.bytes, (i < count) ? digits[i] : 48)
+          i = i + 1
+        }
+        return .Ok({})
+      }
+    } else if (order > -30) {
+      var fixedLength = 2 + @cast<usize>(-order - 1) + count
+      if (fixedLength <= scientificLength) {
+        try pushByte(&mut self.bytes, 48)
+        try pushByte(&mut self.bytes, 46)
+        var i: usize = 0
+        while (i < @cast<usize>(-order - 1)) {
+          try pushByte(&mut self.bytes, 48)
+          i = i + 1
+        }
+        i = 0
+        while (i < count) {
+          try pushByte(&mut self.bytes, digits[i])
+          i = i + 1
+        }
+        return .Ok({})
+      }
+    }
+    try pushByte(&mut self.bytes, digits[0])
+    if (count > 1) {
+      try pushByte(&mut self.bytes, 46)
+      var i: usize = 1
+      while (i < count) {
+        try pushByte(&mut self.bytes, digits[i])
+        i = i + 1
+      }
+    }
+    if (order != 0) {
+      try pushByte(&mut self.bytes, 101)
+      if (order < 0) {
+        try pushByte(&mut self.bytes, 45)
+      }
+      var exponent = (order < 0) ? -order : order
+      match self.bytes.pushU64(@cast<u64>(exponent)) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(LayoutError.OutOfMemory) },
+      }
+    }
+    return .Ok({})
+  }
+
+  fn natural(self: &mut Self, value: usize) -> Result<Unit, LayoutError> {
+    match self.bytes.pushU64(@cast<u64>(value)) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(LayoutError.OutOfMemory) },
+    }
+    return .Ok({})
+  }
+
+  fn whole(self: &mut Self, value: i64) -> Result<Unit, LayoutError> {
+    match self.bytes.pushI64(value) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(LayoutError.OutOfMemory) },
+    }
+    return .Ok({})
+  }
+
+  fn boolean(self: &mut Self, value: bool) -> Result<Unit, LayoutError> {
+    return self.string(value ? "true" : "false")
+  }
+
+  // A JSON string as Silk's JsonOutput writes it: `\"`, `\\`, the short escapes of
+  // control characters that have one, `\u00xx` for the others.
+  fn quoted(self: &mut Self, value: str) -> Result<Unit, LayoutError> {
+    try self.string("\"")
+    var bytes: &[u8] = { .ptr = @cast<*const u8>(value.ptr), .len = value.len }
+    var index: usize = 0
+    while (index < bytes.len) {
+      var byte = bytes[index]
+      if (byte == 34) {
+        try self.string("\\\"")
+      } else if (byte == 92) {
+        try self.string("\\\\")
+      } else if (byte == 8) {
+        try self.string("\\b")
+      } else if (byte == 12) {
+        try self.string("\\f")
+      } else if (byte == 10) {
+        try self.string("\\n")
+      } else if (byte == 13) {
+        try self.string("\\r")
+      } else if (byte == 9) {
+        try self.string("\\t")
+      } else if (byte < 32) {
+        try self.string("\\u00")
+        var pair: [2]u8 = { hexDigit(byte >> 4), hexDigit(byte & 15) }
+        match self.bytes.pushBytes(pair[..]) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(LayoutError.OutOfMemory) },
+        }
+      } else {
+        match self.bytes.push(byte) {
+          .Ok(_) => {},
+          .Err(_) => { return .Err(LayoutError.OutOfMemory) },
+        }
+      }
+      index = index + 1
+    }
+    return self.string("\"")
+  }
+
+  fn key(self: &mut Self, name: str) -> Result<Unit, LayoutError> {
+    try self.string(",\"")
+    try self.string(name)
+    return self.string("\":")
+  }
+
+  // Silk `field` for each serialized type.
+  fn floatField(self: &mut Self, name: str, value: f32) -> Result<Unit, LayoutError> {
+    try self.key(name)
+    return self.real(value)
+  }
+
+  fn boolField(self: &mut Self, name: str, value: bool) -> Result<Unit, LayoutError> {
+    try self.key(name)
+    return self.boolean(value)
+  }
+
+  fn unsignedField(self: &mut Self, name: str, value: usize) -> Result<Unit, LayoutError> {
+    try self.key(name)
+    return self.natural(value)
+  }
+
+  fn stringField(self: &mut Self, name: str, value: str) -> Result<Unit, LayoutError> {
+    try self.key(name)
+    return self.quoted(value)
+  }
+}
+
+fn indexField(out: &mut Out, name: str, value: usize) -> Result<Unit, LayoutError> {
+  try out.string(",\"")
+  try out.string(name)
+  try out.string("\":")
+  if (value == USIZE_MAX) {
+    try out.string("null")
+  } else {
+    try out.natural(value)
+  }
+  return .Ok({})
+}
+
+fn writeRect(out: &mut Out, rect: Rect) -> Result<Unit, LayoutError> {
+  try out.string("{\"x\":")
+  try out.real(rect.x)
+  try out.floatField("y", rect.y)
+  try out.floatField("width", rect.width)
+  try out.floatField("height", rect.height)
+  try out.string("}")
+  return .Ok({})
+}
+
+fn geometryKey(out: &mut Out, name: str) -> Result<Unit, LayoutError> {
+  try out.string(",\"")
+  try out.string(name)
+  try out.string("\":")
+  return .Ok({})
+}
+
+fn rectField(out: &mut Out, name: str, rect: Rect) -> Result<Unit, LayoutError> {
+  try geometryKey(out, name)
+  try writeRect(out, rect)
+  return .Ok({})
+}
+
+fn pointField(out: &mut Out, name: str, point: Point) -> Result<Unit, LayoutError> {
+  try geometryKey(out, name)
+  try out.string("{\"x\":")
+  try out.real(point.x)
+  try out.floatField("y", point.y)
+  try out.string("}")
+  return .Ok({})
+}
+
+fn sizeField(out: &mut Out, name: str, size: Size) -> Result<Unit, LayoutError> {
+  try geometryKey(out, name)
+  try out.string("{\"width\":")
+  try out.real(size.width)
+  try out.floatField("height", size.height)
+  try out.string("}")
+  return .Ok({})
+}
+
+fn edgesField(out: &mut Out, name: str, edges: ResolvedEdges) -> Result<Unit, LayoutError> {
+  try geometryKey(out, name)
+  try out.string("{\"top\":")
+  try out.real(edges.top)
+  try out.floatField("right", edges.right)
+  try out.floatField("bottom", edges.bottom)
+  try out.floatField("left", edges.left)
+  try out.string("}")
+  return .Ok({})
+}
+
+fn baselinesField(out: &mut Out, name: str, baselines: BaselineSet) -> Result<Unit, LayoutError> {
+  try geometryKey(out, name)
+  try out.string("{\"alphabetic\":")
+  try out.real(baselines.alphabetic)
+  try out.floatField("ideographic", baselines.ideographic)
+  try out.floatField("central", baselines.central)
+  try out.floatField("mathematical", baselines.mathematical)
+  try out.floatField("xMiddle", baselines.xMiddle)
+  try out.floatField("textOver", baselines.textOver)
+  try out.floatField("textUnder", baselines.textUnder)
+  try out.string("}")
+  return .Ok({})
+}
+
+fn scrollbarField(out: &mut Out, metrics: ScrollbarMetrics) -> Result<Unit, LayoutError> {
+  try geometryKey(out, "scrollbarMetrics")
+  try out.string("{\"horizontal\":")
+  try out.real(metrics.horizontal)
+  try out.floatField("vertical", metrics.vertical)
+  try out.boolField("overlay", metrics.overlay)
+  try out.boolField("horizontalOnTop", metrics.horizontalOnTop)
+  try out.boolField("verticalOnLeft", metrics.verticalOnLeft)
+  try out.string("}")
+  return .Ok({})
+}
+
+fn writeUsed(out: &mut Out, box: &Layout) -> Result<Unit, LayoutError> {
+  try out.floatField("contentWidth", box.contentSize.width)
+  try out.floatField("contentHeight", box.contentSize.height)
+  try out.floatField("scrollbarGutterTop", box.scrollbarGutter.top)
+  try out.floatField("scrollbarGutterRight", box.scrollbarGutter.right)
+  try out.floatField("scrollbarGutterBottom", box.scrollbarGutter.bottom)
+  try out.floatField("scrollbarGutterLeft", box.scrollbarGutter.left)
+  try out.boolField("horizontalScrollbar", box.horizontalScrollbar)
+  try out.boolField("verticalScrollbar", box.verticalScrollbar)
+  try out.floatField("measurementOffsetX", box.measurementOffset.x)
+  try out.floatField("measurementOffsetY", box.measurementOffset.y)
+  try out.floatField("scrollableOverflowX", box.scrollableOverflow.x)
+  try out.floatField("scrollableOverflowY", box.scrollableOverflow.y)
+  try out.floatField("scrollableOverflowWidth", box.scrollableOverflow.width)
+  try out.floatField("scrollableOverflowHeight", box.scrollableOverflow.height)
+  try out.boolField("hasFirstBaseline", box.hasFirstBaseline)
+  try out.boolField("hasLastBaseline", box.hasLastBaseline)
+  return .Ok({})
+}
+
+fn writeSourceUsed(out: &mut Out, box: &Layout, mode: WritingMode, orientation: TextOrientation) -> Result<Unit, LayoutError> {
+  try writeUsed(out, box)
+  try out.floatField("firstBaseline", box.firstBaselines.forContext(mode, orientation))
+  try out.floatField("lastBaseline", box.lastBaselines.forContext(mode, orientation))
+  return .Ok({})
+}
+
+fn boxKind(kind: BoxKind) -> str<'static> {
+  if (kind == BoxKind.Block) {
+    return "block"
+  }
+  if (kind == BoxKind.Flex) {
+    return "flex"
+  }
+  if (kind == BoxKind.Grid) {
+    return "grid"
+  }
+  if (kind == BoxKind.Inline) {
+    return "inline"
+  }
+  if (kind == BoxKind.Text) {
+    return "text"
+  }
+  return "inline-formatting"
+}
+
+fn measurementKind(kind: Measurement) -> str<'static> {
+  if (kind == Measurement.Content) {
+    return "content"
+  }
+  if (kind == Measurement.Natural) {
+    return "natural"
+  }
+  return "none"
+}
+
+fn fragmentKind(kind: FragmentKind) -> str<'static> {
+  if (kind == FragmentKind.Box) {
+    return "box"
+  }
+  if (kind == FragmentKind.Inline) {
+    return "inline"
+  }
+  if (kind == FragmentKind.Text) {
+    return "text"
+  }
+  return "line"
+}
+
+fn writeOutput(out: &mut Out, tree: &Tree, output: &LayoutTree) -> Result<Unit, LayoutError> {
+  var fragments = output.fragments.values.asSlice()
+  var nodes = output.boxNodes.asSlice()
+  var boxes = output.boxes.asSlice()
+  try out.string("{\"schemaVersion\":4,\"sources\":[")
+  var source: usize = 0
+  while (source < tree.nodes.length()) {
+    if (source != 0) {
+      try out.string(",")
+    }
+    var first = output.firstBySource.get(source)
+    var bounds = try output.sourceBounds(NodeId { .index = source })
+    var parent = tree.nodes.asSlice()[source].parent
+    while (parent != USIZE_MAX && output.firstBySource.get(parent) == USIZE_MAX) {
+      parent = tree.nodes.asSlice()[parent].parent
+    }
+    if (first != USIZE_MAX && parent != USIZE_MAX) {
+      var origin = try output.sourceBounds(NodeId { .index = parent })
+      bounds.x = bounds.x - origin.x
+      bounds.y = bounds.y - origin.y
+    }
+    try out.string("{\"x\":")
+    try out.real(bounds.x)
+    try out.floatField("y", bounds.y)
+    try out.floatField("width", bounds.width)
+    try out.floatField("height", bounds.height)
+    var sourceNode = &tree.nodes.asSlice()[source]
+    var kind = "element"
+    match sourceNode.text() {
+      .Some(value) => {
+        kind = "text"
+        _ = try out.stringField("text", value)
+      },
+      .None => {},
+    }
+    try out.stringField("kind", kind)
+    try indexField(out, "firstBox", first)
+    try out.string(",\"rects\":[")
+    var rects = try output.sourceRects(NodeId { .index = source })
+    var count: usize = 0
+    while (true) {
+      var rect = match rects.next() {
+        .Some(value) => value,
+        .None => {
+          break
+        },
+      }
+      if (count != 0) {
+        try out.string(",")
+      }
+      try writeRect(out, rect)
+      count = count + 1
+    }
+    try out.string("]")
+    if (first == USIZE_MAX) {
+      var empty = Layout.zero()
+      var style = &tree.styles.asSlice()[sourceNode.styleIndex]
+      try writeSourceUsed(out, &empty, style.writingMode, style.textOrientation)
+    } else if (nodes[first].nextContinuation() == USIZE_MAX && count == 1
+      && (nodes[first].kind == BoxKind.Block || nodes[first].kind == BoxKind.Flex
+      || nodes[first].kind == BoxKind.Grid)) {
+      var node = &nodes[first]
+      var style = &tree.styles.asSlice()[tree.nodes.asSlice()[node.styleOwner()].styleIndex]
+      var mode = style.writingMode
+      var orientation = style.textOrientation
+      if (node.anonymousStyle() != USIZE_MAX) {
+        mode = output.anonymousStyles.asSlice()[node.anonymousStyle()].writingMode
+        orientation = output.anonymousStyles.asSlice()[node.anonymousStyle()].textOrientation
+      }
+      try writeSourceUsed(out, &boxes[first], mode, orientation)
+    }
+    try out.string("}")
+    source = source + 1
+  }
+  try out.string("],\"boxes\":[")
+  var index: usize = 0
+  while (index < boxes.len) {
+    if (index != 0) {
+      try out.string(",")
+    }
+    var box = &boxes[index]
+    var node = &nodes[index]
+    try out.string("{\"x\":")
+    try out.real(box.location.x)
+    try out.floatField("y", box.location.y)
+    try out.floatField("width", box.size.width)
+    try out.floatField("height", box.size.height)
+    try out.stringField("kind", boxKind(node.kind))
+    try indexField(out, "source", node.source())
+    try indexField(out, "styleOwner", node.styleOwner())
+    try indexField(out, "anonymousStyle", node.anonymousStyle())
+    try indexField(out, "parent", node.parent())
+    try indexField(out, "firstChild", node.firstChild())
+    try indexField(out, "lastChild", node.lastChild())
+    try indexField(out, "nextSibling", node.nextSibling())
+    try indexField(out, "previousContinuation", node.previousContinuation())
+    try indexField(out, "nextContinuation", node.nextContinuation())
+    try indexField(out, "firstFragment", output.fragments.first(index))
+    try indexField(out, "lastFragment", output.fragments.last(index))
+    try out.boolField("firstForSource", node.firstForSource)
+    try out.boolField("lastForSource", node.lastForSource)
+    try out.boolField("anonymousBlock", node.anonymousBlock)
+    try out.boolField("blockify", node.blockify)
+    try out.boolField("independentRoot", node.independentRoot)
+    try out.stringField("measurement", measurementKind(node.measurement))
+    try out.unsignedField("measureKey", node.measureKey)
+    try pointField(out, "scrollOffset", node.scrollOffset)
+    try writeUsed(out, box)
+    try baselinesField(out, "firstBaselines", box.firstBaselines)
+    try baselinesField(out, "lastBaselines", box.lastBaselines)
+    try out.boolField("widthDefinite", box.widthDefinite)
+    try out.boolField("heightDefinite", box.heightDefinite)
+    try out.floatField("preferredRatio", box.preferredRatio)
+    try out.boolField("ratioBorderBox", box.ratioBorderBox)
+    try edgesField(out, "usedMargin", box.usedMargin)
+    try out.floatField("marginTopPositive", box.marginTopPositive)
+    try out.floatField("marginTopNegative", box.marginTopNegative)
+    try out.floatField("marginBottomPositive", box.marginBottomPositive)
+    try out.floatField("marginBottomNegative", box.marginBottomNegative)
+    try out.boolField("collapsesThrough", box.collapsesThrough)
+    try out.boolField("hasClearance", box.hasClearance)
+    try rectField(out, "contentRect", box.contentRect())
+    try rectField(out, "paddingRect", box.paddingRect())
+    try rectField(out, "flowOverflow", box.normalFlowOverflow())
+    try out.boolField("hasBox", box.hasBox())
+    try out.boolField("acceptsScrollbars", box.acceptsScrollbars())
+    try scrollbarField(out, box.getScrollbarMetrics())
+    try out.string("}")
+    index = index + 1
+  }
+  try out.string("],\"fragments\":[")
+  index = 0
+  while (index < fragments.len) {
+    if (index != 0) {
+      try out.string(",")
+    }
+    var fragment = &fragments[index]
+    try out.string("{\"kind\":")
+    try out.quoted(fragmentKind(fragment.kind))
+    try indexField(out, "source", fragment.source)
+    try indexField(out, "box", fragment.box)
+    try indexField(out, "fragmentainer", fragment.fragmentainer)
+    try indexField(out, "parent", fragment.parent)
+    try indexField(out, "firstChild", fragment.firstChild)
+    try indexField(out, "lastChild", fragment.lastChild)
+    try indexField(out, "previousSibling", fragment.previousSibling)
+    try indexField(out, "nextSibling", fragment.nextSibling)
+    try indexField(out, "previousForBox", fragment.previousForBox)
+    try indexField(out, "nextForBox", fragment.nextForBox)
+    try pointField(out, "location", fragment.location)
+    try pointField(out, "visualOffset", fragment.visualOffset)
+    try pointField(out, "worldLocation", fragment.worldLocation)
+    try sizeField(out, "size", fragment.size)
+    try rectField(out, "contentRect", fragment.contentRect)
+    try rectField(out, "paddingRect", fragment.paddingRect)
+    try rectField(out, "layoutBounds", fragment.layoutBounds)
+    try rectField(out, "scrollableOverflow", fragment.scrollableOverflow)
+    try baselinesField(out, "firstBaselines", fragment.firstBaselines)
+    try baselinesField(out, "lastBaselines", fragment.lastBaselines)
+    try out.boolField("hasFirstBaseline", fragment.hasFirstBaseline)
+    try out.boolField("hasLastBaseline", fragment.hasLastBaseline)
+    try edgesField(out, "usedMargin", fragment.usedMargin)
+    try out.unsignedField("decorationEdges", @cast<usize>(fragment.decorationEdges))
+    try out.boolField("first", fragment.first)
+    try out.boolField("last", fragment.last)
+    try out.boolField("phantom", fragment.phantom)
+    try out.boolField("nonpainting", fragment.nonpainting)
+    try out.boolField("repeated", fragment.repeated)
+    try out.boolField("overflowOnly", fragment.overflowOnly)
+    try out.boolField("positioningShell", fragment.positioningShell)
+    try indexField(out, "textData", fragment.textData)
+    try out.unsignedField("textCount", @cast<usize>(fragment.textCount))
+    try out.unsignedField("fontKey", @cast<usize>(fragment.fontKey))
+    try out.string("}")
+    index = index + 1
+  }
+  try out.string("],\"texts\":[")
+  index = 0
+  while (index < output.fragments.texts.length()) {
+    if (index != 0) {
+      try out.string(",")
+    }
+    var text = output.fragments.texts.get(index)
+    try out.string("{\"sourceStart\":")
+    try out.natural(@cast<usize>(text.sourceStart))
+    try out.unsignedField("sourceEnd", @cast<usize>(text.sourceEnd))
+    try out.unsignedField("shapeKey", @cast<usize>(text.shapeKey))
+    try out.unsignedField("bidiLevel", @cast<usize>(text.bidiLevel))
+    var kind = match text.kind {
+      TextFragmentKind.Glyphs => "glyphs",
+      TextFragmentKind.Tab => "tab",
+      TextFragmentKind.SegmentBreak => "segment-break",
+    }
+    try out.stringField("kind", kind)
+    // 0 a run of text; 1 a line box, 2 one an earlier fragment began, 3 a line's overflow.
+    try out.unsignedField("part", @cast<usize>(text.part))
+    try pointField(out, "location", text.location)
+    try sizeField(out, "size", text.size)
+    try out.string("}")
+    index = index + 1
+  }
+  try out.string("],\"viewportOverflow\":")
+  try writeRect(out, output.viewportOverflow)
+  try out.string("}\n")
+  return .Ok({})
+}
+
+fn parseScrollOffset(d: &JsonDoc, value: JsonId) -> Result<Point, LayoutError> {
+  try P.fields(d, value, [2]str { "x", "y" }[..])
+  var x = try P.number(d, try P.required(d, value, "x"))
+  var y = try P.number(d, try P.required(d, value, "y"))
+  if (x - x != 0.0f || y - y != 0.0f) {
+    return .Err(P.invalid("expected finite scroll offsets"))
+  }
+  return .Ok(Point { .x = x, .y = y })
+}
+
+// Work summed over the timed computes of a benchmark run.
+struct Work {
+  computes: usize, passes: usize, fullLayouts: usize, sizeProbes: usize, cacheHits: usize, reused: usize,
+  // Computes that patched the kept boxes and that could not, so far.
+  patches: usize, patchFallbacks: usize,
+}
+
+fn addWork(work: &mut Work, output: &LayoutTree) {
+  work.computes = work.computes + 1
+  work.passes = work.passes + output.stats.passes
+  work.fullLayouts = work.fullLayouts + output.stats.fullLayouts
+  work.sizeProbes = work.sizeProbes + output.stats.sizeProbes
+  work.cacheHits = work.cacheHits + output.stats.cacheHits
+  work.reused = work.reused + output.stats.reusedLayouts
+  work.patches = output.patches
+  work.patchFallbacks = output.patchFallbacks
+}
+
+fn noWork() -> Work {
+  return Work {
+    .computes = 0, .passes = 0, .fullLayouts = 0, .sizeProbes = 0, .cacheHits = 0, .reused = 0, .patches = 0, .patchFallbacks = 0
+  }
+}
+
+// Benchmark mode: one line on stderr with every compute duration in
+// nanoseconds and the average work per timed compute.
+fn reportSamples(alloc: AllocRef, samples: &List<i64>, work: &Work, fixtures: &Fixtures) -> Result<Unit, LayoutError> {
+  var stderr = Out { .bytes = ByteBuf.new(alloc) }
+  var computes = work.computes
+  var passes = work.passes / computes
+  var fullLayouts = work.fullLayouts / computes
+  var sizeProbes = work.sizeProbes / computes
+  var cacheHits = work.cacheHits / computes
+  var reused = work.reused / computes
+  var measures = fixtures.measureCalls / computes
+  var analyses = fixtures.analyzeCalls / computes
+  var shapes = fixtures.shapeCalls / computes
+  try stderr.string("{\"passes\":")
+  try stderr.natural(passes)
+  try stderr.unsignedField("fullLayouts", fullLayouts)
+  try stderr.unsignedField("sizeProbes", sizeProbes)
+  try stderr.unsignedField("cacheHits", cacheHits)
+  try stderr.unsignedField("reusedLayouts", reused)
+  try stderr.unsignedField("measureCalls", measures)
+  try stderr.unsignedField("analyzeCalls", analyses)
+  try stderr.unsignedField("shapeCalls", shapes)
+  try stderr.unsignedField("patches", work.patches)
+  try stderr.unsignedField("patchFallbacks", work.patchFallbacks)
+  try stderr.string(",\"layoutNs\":[")
+  var index: usize = 0
+  while (index < samples.length()) {
+    if (index > 0) {
+      try stderr.string(",")
+    }
+    try stderr.whole(samples.asSlice()[index])
+    index = index + 1
+  }
+  try stderr.string("]}\n")
+  io.writeStderr(stderr.bytes.asBytes())
+  return .Ok({})
+}
+
+fn resetCounters(fixtures: &mut Fixtures) {
+  fixtures.measureCalls = 0
+  fixtures.analyzeCalls = 0
+  fixtures.shapeCalls = 0
+}
+
+fn nodeField(d: &JsonDoc, value: JsonId, key: str) -> Result<NodeId, LayoutError> {
+  var index = try P.integer(d, try P.required(d, value, key))
+  if (index < 0) {
+    return .Err(P.invalidField("must be a node index", key))
+  }
+  return .Ok(NodeId { .index = @cast<usize>(index) })
+}
+
+fn beforeField(d: &JsonDoc, value: JsonId) -> Result<Option<NodeId>, LayoutError> {
+  if (!P.has(d, value, "before") || P.isNull(d, try P.required(d, value, "before"))) {
+    return .Ok(.None)
+  }
+  return .Ok(.Some(try nodeField(d, value, "before")))
+}
+
+// Structural edits, applied in order: `insert` creates an element (`style`)
+// or text node (`text`) and attaches it under `parent` before `before` (last
+// when null), or leaves it outside the tree without `parent`; `move`
+// attaches an existing `node` the same way; `remove` detaches `node`, which
+// a later `move` may attach again; `destroy` frees `node` with its subtree.
+fn applyOps(alloc: AllocRef, d: &JsonDoc, ops: P.Array, tree: &mut Tree, fonts: usize) -> Result<Unit, LayoutError> {
+  var index: usize = 0
+  while (index < ops.len) {
+    var op = ops.at(d, index)
+    var kind = try P.text(d, try P.required(d, op, "op"))
+    if (kind == "insert") {
+      try P.fields(d, op, [5]str { "op", "parent", "before", "style", "text" }[..])
+      var id = NodeId { .index = 0 }
+      if (P.has(d, op, "text")) {
+        id = try tree.createText(alloc, try String.copy(alloc, try P.text(d, try P.required(d, op, "text"))))
+      } else {
+        var style = try Styles.parse(d, try P.required(d, op, "style"))
+        if (style.fontKey >= fonts) {
+          return .Err(P.invalid("fontKey does not identify a supplied font"))
+        }
+        id = try tree.create(alloc, style)
+        try GridStyles.apply(alloc, d, try P.required(d, op, "style"), tree, id)
+        try Styles.applyShape(alloc, d, try P.required(d, op, "style"), tree, id)
+      }
+      if (P.has(d, op, "parent")) {
+        try tree.insertBefore(try nodeField(d, op, "parent"), id, try beforeField(d, op))
+      }
+    } else if (kind == "move") {
+      try P.fields(d, op, [4]str { "op", "node", "parent", "before" }[..])
+      try tree.insertBefore(
+        try nodeField(d, op, "parent"),
+        try nodeField(d, op, "node"),
+        try beforeField(d, op)
+      )
+    } else if (kind == "remove") {
+      try P.fields(d, op, [2]str { "op", "node" }[..])
+      try tree.remove(try nodeField(d, op, "node"))
+    } else if (kind == "destroy") {
+      try P.fields(d, op, [2]str { "op", "node" }[..])
+      try tree.destroy(alloc, try nodeField(d, op, "node"))
+    } else {
+      return .Err(P.invalid("ops[].op must be insert, move, remove or destroy"))
+    }
+    index = index + 1
+  }
+  return .Ok({})
+}
+
+// One step of an update benchmark: `viewport` replaces the viewport, `ops`
+// edits the tree's structure (see applyOps), and each `set` entry replaces
+// a node's whole style, a text node's text, or an element's scroll offset.
+fn applyStep(alloc: AllocRef, d: &JsonDoc, step: JsonId, tree: &mut Tree, current: OptionalSize, fonts: usize) -> Result<OptionalSize, LayoutError> {
+  var viewport = current
+  try P.fields(d, step, [3]str { "viewport", "ops", "set" }[..])
+  if (P.has(d, step, "ops")) {
+    try applyOps(alloc, d, try P.array(d, try P.required(d, step, "ops")), tree, fonts)
+  }
+  if (P.has(d, step, "viewport")) {
+    var value = try P.required(d, step, "viewport")
+    try P.fields(d, value, [2]str { "width", "height" }[..])
+    viewport = OptionalSize.definite(
+      try P.number(d, try P.required(d, value, "width")),
+      try P.number(d, try P.required(d, value, "height"))
+    )
+  }
+  if (!P.has(d, step, "set")) {
+    return .Ok(viewport)
+  }
+  var changes = try P.array(d, try P.required(d, step, "set"))
+  var index: usize = 0
+  while (index < changes.len) {
+    var change = changes.at(d, index)
+    try P.fields(d, change, [4]str { "node", "style", "text", "scrollOffset" }[..])
+    var node = try P.integer(d, try P.required(d, change, "node"))
+    if (node < 0) {
+      return .Err(P.invalid("set.node must be a node index"))
+    }
+    var id = NodeId { .index = @cast<usize>(node) }
+    if (P.has(d, change, "style")) {
+      var style = try Styles.parse(d, try P.required(d, change, "style"))
+      if (style.fontKey >= fonts) {
+        return .Err(P.invalid("fontKey does not identify a supplied font"))
+      }
+      try tree.setStyle(id, style)
+      try GridStyles.apply(alloc, d, try P.required(d, change, "style"), tree, id)
+      try Styles.applyShape(alloc, d, try P.required(d, change, "style"), tree, id)
+    }
+    if (P.has(d, change, "text")) {
+      var text = try String.copy(alloc, try P.text(d, try P.required(d, change, "text")))
+      try tree.setText(id, text)
+    }
+    if (P.has(d, change, "scrollOffset")) {
+      try tree.setScrollOffset(id, try parseScrollOffset(d, try P.required(d, change, "scrollOffset")))
+    }
+    index = index + 1
+  }
+  return .Ok(viewport)
+}
+
+fn elapsed(start: Instant, end: Instant) -> i64 {
+  return @cast<i64>(end.ns - start.ns)
+}
+
+fn execute(alloc: AllocRef, d: &JsonDoc, document: JsonId, out: &mut Out) -> Result<Unit, LayoutError> {
+  try P.fields(
+    d,
+    document,
+    [8]str {
+    "viewport",
+    "viewportScrollOffset",
+    "scrollbars",
+    "fonts",
+    "nodes",
+    "fragmentation",
+    "benchmark",
+    "updates",
+  }[..]
+  )
+  var viewportValue = try P.required(d, document, "viewport")
+  try P.fields(d, viewportValue, [2]str { "width", "height" }[..])
+  var viewport = OptionalSize.definite(
+    try P.nonnegative(d, try P.required(d, viewportValue, "width")),
+    try P.nonnegative(d, try P.required(d, viewportValue, "height"))
+  )
+  var nodes = try P.array(d, try P.required(d, document, "nodes"))
+  if (nodes.len == 0) {
+    return .Err(P.invalid("nodes must contain a root node"))
+  }
+  var root = nodes.at(d, 0)
+  try P.fields(d, root, [5]str { "parent", "style", "measure", "natural", "scrollOffset" }[..])
+  if (!P.isNull(d, try P.required(d, root, "parent"))) {
+    return .Err(P.invalid("nodes[0].parent must be null"))
+  }
+  var rootStyle = try Styles.parse(d, try P.required(d, root, "style"))
+  var tree = try Tree.make(alloc, rootStyle)
+  if (P.has(d, document, "viewportScrollOffset")) {
+    tree.viewportScrollOffset = try parseScrollOffset(d, try P.required(d, document, "viewportScrollOffset"))
+  }
+  var fixtures = Fixtures {
+    .values = List<Fixture>.make(),
+    .objects = List<NaturalDimensions>.make(),
+    .fonts = List<FontMetrics>.make(),
+    .autoScrollbars = ScrollbarMetrics.zero(),
+    .thinScrollbars = ScrollbarMetrics.zero(),
+    .measureCalls = 0,
+    .analyzeCalls = 0,
+    .shapeCalls = 0,
+  }
+  try fixtures.fonts.append(alloc, FontMetrics.zero())
+  if (P.has(d, document, "fonts")) {
+    var fonts = try P.array(d, try P.required(d, document, "fonts"))
+    var font: usize = 0
+    while (font < fonts.len) {
+      try fixtures.fonts.append(alloc, try FixtureMeasurement.parseFont(d, fonts.at(d, font)))
+      font = font + 1
+    }
+  }
+  if (P.has(d, document, "scrollbars")) {
+    var scrollbars = try P.required(d, document, "scrollbars")
+    try P.fields(d, scrollbars, [2]str { "auto", "thin" }[..])
+    fixtures.autoScrollbars = try FixtureMeasurement.parseScrollbars(d, try P.required(d, scrollbars, "auto"))
+    fixtures.thinScrollbars = try FixtureMeasurement.parseScrollbars(d, try P.required(d, scrollbars, "thin"))
+  }
+  var index: usize = 0
+  while (index < nodes.len) {
+    var node = nodes.at(d, index)
+    var isText = P.has(d, node, "text")
+    if (isText) {
+      try P.fields(d, node, [2]str { "parent", "text" }[..])
+      if (index == 0) {
+        return .Err(P.invalid("root must be an element"))
+      }
+    } else {
+      try P.fields(d, node, [5]str { "parent", "style", "measure", "natural", "scrollOffset" }[..])
+      if (P.has(d, node, "measure") && P.has(d, node, "natural")) {
+        return .Err(P.invalid("measure and natural are mutually exclusive"))
+      }
+    }
+    if (index > 0) {
+      var parentIndex = try P.integer(d, try P.required(d, node, "parent"))
+      if (parentIndex < 0) {
+        return .Err(P.invalid("parent must be a preceding node index"))
+      }
+      var parent = @cast<usize>(parentIndex)
+      if (parent >= index) {
+        return .Err(P.invalid("parent must be a preceding node index"))
+      }
+      if (isText) {
+        var text = try String.copy(alloc, try P.text(d, try P.required(d, node, "text")))
+        _ = try tree.appendText(alloc, NodeId { .index = parent }, text)
+      } else {
+        var style = try Styles.parse(d, try P.required(d, node, "style"))
+        _ = try tree.append(alloc, NodeId { .index = parent }, style)
+      }
+    }
+    if (!isText) {
+      try GridStyles.apply(alloc, d, try P.required(d, node, "style"), &mut tree, NodeId { .index = index })
+      try Styles.applyShape(alloc, d, try P.required(d, node, "style"), &mut tree, NodeId { .index = index })
+    }
+    if (tree.styles.asSlice()[tree.nodes.asSlice()[index].styleIndex].fontKey >= fixtures.fonts.length()) {
+      return .Err(P.invalid("fontKey does not identify a supplied font"))
+    }
+    if (P.has(d, node, "scrollOffset")) {
+      try tree.setScrollOffset(
+        NodeId { .index = index },
+        try parseScrollOffset(d, try P.required(d, node, "scrollOffset"))
+      )
+    }
+    if (P.has(d, node, "measure")) {
+      var fixture = try FixtureMeasurement.parse(d, try P.required(d, node, "measure"))
+      var key = fixtures.values.length()
+      try fixtures.values.append(alloc, fixture)
+      try tree.setMeasurement(NodeId { .index = index }, key)
+    }
+    if (P.has(d, node, "natural")) {
+      var natural = try FixtureMeasurement.parseNatural(d, try P.required(d, node, "natural"))
+      var key = fixtures.objects.length()
+      try fixtures.objects.append(alloc, natural)
+      try tree.setNaturalMeasurement(NodeId { .index = index }, key)
+    }
+    index = index + 1
+  }
+  var output = LayoutTree.make()
+  if (P.has(d, document, "fragmentation")) {
+    var request = try FragmentInput.parse(alloc, d, try P.required(d, document, "fragmentation"))
+    try Engine.computeFragmented(alloc, &tree, &mut output, &mut fixtures, viewport, request.view())
+  } else {
+    try Engine.compute(alloc, &tree, &mut output, &mut fixtures, viewport)
+  }
+  if (P.has(d, document, "benchmark")) {
+    var benchmark = try P.required(d, document, "benchmark")
+    try P.fields(d, benchmark, [1]str { "iterations" }[..])
+    var iterations = try P.integer(d, try P.required(d, benchmark, "iterations"))
+    if (iterations < 1) {
+      return .Err(P.invalid("benchmark.iterations must be positive"))
+    }
+    var samples = List<i64>.make()
+    var work = noWork()
+    resetCounters(&mut fixtures)
+    var iteration: i32 = 0
+    while (iteration < iterations) {
+      // Each sample is a full layout, like the taffy and yoga harnesses.
+      output.invalidate()
+      var start = Instant.now()
+      try Engine.compute(alloc, &tree, &mut output, &mut fixtures, viewport)
+      var end = Instant.now()
+      try samples.append(alloc, elapsed(start, end))
+      addWork(&mut work, &output)
+      iteration = iteration + 1
+    }
+    try reportSamples(alloc, &samples, &work, &fixtures)
+  }
+
+  // Update benchmark: apply cycle steps in turn, timing only each compute.
+  // The final output is the geometry after the last step.
+  if (P.has(d, document, "updates")) {
+    var updates = try P.required(d, document, "updates")
+    try P.fields(d, updates, [3]str { "iterations", "cycle", "retain" }[..])
+    // How each step's layout may use the one before it: "in-place" (the
+    // default) as an application's does; "copy" reusing results but writing
+    // the output afresh; "fresh" with nothing kept, a new LayoutTree a step.
+    // The last two are for finding where a retained layout departs from a
+    // fresh one (see the update tasks' --keep).
+    var retainFresh = false
+    if (P.has(d, updates, "retain")) {
+      var retain = try P.text(d, try P.required(d, updates, "retain"))
+      if (retain != "in-place" && retain != "copy" && retain != "fresh") {
+        return .Err(P.invalid("updates.retain must be in-place, copy or fresh"))
+      }
+      output.inPlaceOff = retain == "copy"
+      retainFresh = retain == "fresh"
+    }
+    var iterations = try P.integer(d, try P.required(d, updates, "iterations"))
+    if (iterations < 1) {
+      return .Err(P.invalid("updates.iterations must be positive"))
+    }
+    var cycle = try P.array(d, try P.required(d, updates, "cycle"))
+    if (cycle.len == 0) {
+      return .Err(P.invalid("updates.cycle must not be empty"))
+    }
+    var samples = List<i64>.make()
+    var work = noWork()
+    resetCounters(&mut fixtures)
+    var iteration: usize = 0
+    while (iteration < @cast<usize>(iterations)) {
+      viewport = try applyStep(alloc, d, cycle.at(d, iteration % cycle.len), &mut tree, viewport, fixtures.fonts.length())
+      if (retainFresh) {
+        output = LayoutTree.make()
+      }
+      var start = Instant.now()
+      try Engine.compute(alloc, &tree, &mut output, &mut fixtures, viewport)
+      var end = Instant.now()
+      try samples.append(alloc, elapsed(start, end))
+      addWork(&mut work, &output)
+      iteration = iteration + 1
+    }
+    try reportSamples(alloc, &samples, &work, &fixtures)
+  }
+  output.fragments.resolveLocations()
+  try writeOutput(out, &tree, &output)
+  return .Ok({})
+}
+
+fn main() -> i32 {
+  var system = SystemAllocator.new()
+  var alloc = AllocRef.from(&mut system)
+  var failure = "request failed: malformed JSON, invalid protocol, unsupported text, allocation, or I/O failure"
+  var input = ByteBuf.new(alloc)
+  var stream = stdin()
+  match readAll(&mut stream, &mut input) {
+    .Ok(_) => {},
+    .Err(_) => {
+      _ = P.invalid(failure)
+      return 1
+    },
+  }
+  var document = match JsonDoc.parse(alloc, input.asStr()) {
+    .Ok(value) => value,
+    .Err(_) => {
+      _ = P.invalid(failure)
+      return 1
+    },
+  }
+  var out = Out { .bytes = ByteBuf.new(alloc) }
+  match execute(alloc, &document, document.root(), &mut out) {
+    .Ok(_) => {},
+    .Err(error) => {
+      match error {
+        .Fragmentation(fragmentation) => {
+          io.eprint("silk-layout: FragmentationError at frame ")
+          P.writeUsize(fragmentation.frame)
+          io.eprint(": ")
+          io.eprint(fragmentation.message)
+          io.eprint("\n")
+        },
+        _ => {
+          _ = P.invalid(failure)
+        },
+      }
+      return 1
+    },
+  }
+  io.writeStdout(out.bytes.asBytes())
+  return 0
+}

@@ -18,7 +18,7 @@ case "$backend" in
   llvm)
     units=$(mktemp -d "$out/$guest.XXXXXX")
     trap 'rm -rf "$units"' EXIT
-    "$vel" --root . --backend=llvm --target wasm32-unknown-unknown -O3 -c \
+    "$vel" --root . --backend=llvm --no-cache --target wasm32-unknown-unknown -O3 -c \
       -o "$units/entry.o" "$entry"
     "${WASM_LD:-wasm-ld}" --no-entry --export=sample_start --export=sample_poll --export=sample_drop --export-if-defined=golden_start \
       --allow-undefined-file=fonts/wasm/imports.txt --strip-all -z stack-size=16777216 \

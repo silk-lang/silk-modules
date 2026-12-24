@@ -19,49 +19,49 @@ def exercise(tag, body):
     if "pub fn minByteRange(" not in body:
         # Valid headers are exercised separately in table_tests.vel. All
         # selectors must reject an incomplete header or unknown feature tag.
-        yield f'if (match {call}(""{args}) {{ .Err(_)=>false, _=>true }}) return 10;'
+        yield f'if (match {call}(""{args}) {{ .Err(_)=>false, _=>true }}) return 10'
         return
     minimum = re.search(r"pub fn minSize\(\).*?return (\d+)",body)
     if minimum and int(minimum[1]):
         short = int(minimum[1])-1
-        yield f"if (match {call}(bytes[..{short}]{args}) {{ .Err(e)=>e.reason!=.OutOfBounds, _=>true }}) return 11;"
+        yield f"if (match {call}(bytes[..{short}]{args}) {{ .Err(e)=>e.reason!=.OutOfBounds, _=>true }}) return 11"
     at = "pub fn readAt(" in body
     if at:
-        yield f"if (match {tag}.readAt(bytes,~@cast<usize>(0){args}) {{ .Err(e)=>e.reason!=.OutOfBounds, _=>true }}) return 12;"
+        yield f"if (match {tag}.readAt(bytes,~@cast<usize>(0){args}) {{ .Err(e)=>e.reason!=.OutOfBounds, _=>true }}) return 12"
         sample = f"{tag}.readAt(bytes,7{args})"
     else:
         sample = f"{call}(bytes{args})"
-    yield f"item := match {sample} {{ .Ok(m)=>m, _=>{{return 13;}} }};"
-    yield f"if (item.offsetData().len!=bytes.len || item.minByteRange().start!={7 if at else 0}) return 14;"
+    yield f"var item = match {sample} {{ .Ok(m)=>m, _=>{{return 13}} }}"
+    yield f"if (item.offsetData().len!=bytes.len || item.minByteRange().start!={7 if at else 0}) return 14"
     if not minimum and not at:
         return
-    yield "end := item.minByteRange().start;"
+    yield "var end = item.minByteRange().start"
     for field in re.findall(r"pub fn (\w+)ByteRange\(",body):
         if field == "min":
             continue
         span = f"item.{field}ByteRange()"
         op = "<" if at else "!="  # Reserved record bytes may have no accessor.
-        yield f"if ({span}.start{op}end || {span}.end<{span}.start) return 15;"
-        yield f"end = {span}.end;"
+        yield f"if ({span}.start{op}end || {span}.end<{span}.start) return 15"
+        yield f"end = {span}.end"
         typed = re.search(r"pub fn "+field+r"\(self: &Self\) -> (\S+)",body)
         if not typed:
             continue
         val = f"item.{field}()"
         if typed[1].startswith("Option<"):
             test = "v.len!=0" if "str" in typed[1] else "v!=0"
-            yield f"if (match {val} {{ .Some(v)=>{test}, _=>false }}) return 16;"
+            yield f"if (match {val} {{ .Some(v)=>{test}, _=>false }}) return 16"
         elif "str" in typed[1]:
-            yield f"if ({val}.len!=({span}.valid(bytes) ? end-{span}.start : 0)) return 17;"
+            yield f"if ({val}.len!=({span}.valid(bytes) ? end-{span}.start : 0)) return 17"
         else:
-            yield f"if ({val}!=0) return 18;"
+            yield f"if ({val}!=0) return 18"
     op = ">" if at else "!="
-    yield f"if (end{op}item.minByteRange().end) return 19;"
-    yield "if (item.minTableBytes().len!=item.minByteRange().end-item.minByteRange().start) return 20;"
+    yield f"if (end{op}item.minByteRange().end) return 19"
+    yield "if (item.minTableBytes().len!=item.minByteRange().end-item.minByteRange().start) return 20"
 
 
 def driver(modules):
     imports = ["import fonts.table_tests"]
-    main = ["fn main() -> i32 {", "  bytes: [8320]u8 = {};"]
+    main = ["fn main() -> i32 {", "  var bytes: [8320]u8 = {}"]
     cases = []
     count = 0
     for i, (path, code) in enumerate(modules.items()):
@@ -73,9 +73,9 @@ def driver(modules):
             cases.extend("    "+line for line in exercise(f"{alias}.{name}",body))
             cases.append("  }")
             count += 1
-        cases.extend(["  return 0;", "}"])
-        main.append(f"  if (check{i}(bytes[..])!=0) return {30+i};")
-    main.extend(["  return table_tests.check();", "}"])
+        cases.extend(["  return 0", "}"])
+        main.append(f"  if (check{i}(bytes[..])!=0) return {30+i}")
+    main.extend(["  return table_tests.check()", "}"])
     return "\n".join(imports+cases+main)+"\n", count
 
 

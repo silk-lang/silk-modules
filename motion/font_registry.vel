@@ -1,74 +1,153 @@
 // Runtime font registry from gfx/modules/motion/src/font_registry.silk.
 // It owns validated copies of every registered font and counts a font epoch.
-// Hosts take the base sources once with lockBase. Fonts registered after that
-// stay out of the base set, bump the epoch, and are picked up by each host
-// from fontSources before its next bake.
+// Fonts registered before the base locks also join the base database: the
+// parsed faces a host's TextSystem starts from. baseRef locks the base and
+// hands out that face slice. Fonts registered after that stay out of the
+// base, bump the epoch, and are picked up by each host from fontSources,
+// starting at baseFontCount, before its next bake.
 import std.collections.vec { Vec }
 import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
-import fonts { parse }
+import fonts { parse, Font }
+import fonts.system { Collection, Options as CollectionOptions }
+import std.mem.layout { AllocError }
+
+fn failed<T>(r: Result<T,AllocError>) -> bool { return match r { .Ok(_) => false, .Err(_) => true } }
 
 pub enum FontRegistryError { EmptyData, InvalidFont, OutOfMemory }
 
+// Faces of a TTC beyond this index are not probed.
+const MAX_COLLECTION_FACES: usize = 256
+
 pub owned struct FontRegistry {
   alloc: AllocRef,
-  shared: usize,
+  shared: &'static [Font<'static>],
   baseLocked: bool,
   baseSourceCount: usize,
   registered: Vec<ByteBuf>,
+  // Views of the registered buffers. A buffer's heap block never moves:
+  // buffers are only appended and live as long as the registry.
+  sources: Vec<str<'static>>,
+  base: Vec<Font<'static>>,
   epoch: u64,
+  // Collection whose sources back the base, shared with no copies.
+  collection: Vec<Collection>,
 }
+
+const NO_FACES: [0]Font<'static> = {}
 
 impl FontRegistry {
   pub fn make(a: AllocRef) -> Self {
-    r: Self = { a, 0, false, 0, Vec<ByteBuf>.new(a), 0 };
-    return r;
+    var r: Self = { a, NO_FACES[..], false, 0, Vec<ByteBuf>.new(a), Vec<str<'static>>.new(a), Vec<Font<'static>>.new(a), 0, Vec<Collection>.new(a) }
+    return r
   }
 
-  // Starts from a base set owned by the caller. The base is locked from the
-  // start, and the epoch begins at 1 when that base holds a face.
-  pub fn fromShared(a: AllocRef, sharedFaces: usize) -> Self {
-    first: u64 = sharedFaces > 0 ? 1 : 0;
-    r: Self = { a, sharedFaces, true, 0, Vec<ByteBuf>.new(a), first };
-    return r;
+  // Shares a base face set owned by the caller with no copies. The base is
+  // locked from the start, and the epoch begins at 1 when it holds a face.
+  pub fn fromShared(a: AllocRef, faces: &'static [Font<'static>]) -> Self {
+    var first: u64 = faces.len > 0 ? 1 : 0
+    var r: Self = { a, faces, true, 0, Vec<ByteBuf>.new(a), Vec<str<'static>>.new(a), Vec<Font<'static>>.new(a), first, Vec<Collection>.new(a) }
+    return r
   }
 
-  pub fn hasFonts(self: &Self) -> bool { return self.shared > 0 || self.registered.len() > 0; }
-  pub fn fontEpoch(self: &Self) -> u64 { return self.epoch; }
-  pub fn fontCount(self: &Self) -> usize { return self.registered.len(); }
-  pub fn baseFontCount(self: &Self) -> usize { return self.baseSourceCount; }
-  pub fn baseIsLocked(self: &Self) -> bool { return self.baseLocked; }
+  // Silk's FontRegistry.fromCollection: the base is every loaded face of
+  // `col`, sharing its reference-counted sources (sourceIdentity matches).
+  // Cold lazy sources stay unopened and add no faces. The base is locked.
+  pub fn fromCollection(a: AllocRef, col: &Collection) -> Result<Self,FontRegistryError> {
+    var r = FontRegistry.make(a)
+    var own = Collection.new(a,CollectionOptions.defaults())
+    if (failed(own.appendFrom(col))) return .Err(FontRegistryError.OutOfMemory)
+    if (failed(r.collection.push(own))) return .Err(FontRegistryError.OutOfMemory)
+    var held = &r.collection.asSlice()[0]
+    for (var i: usize = 0; i < held.len(); i++) {
+      var meta = match held.metadata(i) { .Some(m) => m, .None => { continue } }
+      if (!held.sourceReady(meta.file)) continue
+      // Source bytes live in the shared Arc, which outlives the registry.
+      var data = @cast<str<'static>>(held.data(i))
+      if let .Some(face) = parse(data, meta.index) {
+        if (failed(r.base.push(face))) return .Err(FontRegistryError.OutOfMemory)
+      }
+    }
+    r.baseLocked = true
+    r.epoch = r.base.len() > 0 ? 1 : 0
+    return .Ok(r)
+  }
 
+  // The collection behind the base, when built with fromCollection.
+  pub fn sourceDatabase(self: &Self) -> Option<&Collection> {
+    if (self.collection.len() == 0) return .None
+    return .Some(&self.collection.asSlice()[0])
+  }
+
+  // The parsed faces of the base set.
+  pub fn baseDatabase(self: &Self) -> &[Font<'static>] {
+    if (self.shared.len > 0) return self.shared
+    return self.base.asSlice()
+  }
+  pub fn baseFaceCount(self: &Self) -> usize { return self.baseDatabase().len }
+
+  pub fn hasFonts(self: &Self) -> bool { return self.baseDatabase().len > 0 || self.registered.len() > 0 }
+  pub fn fontEpoch(self: &Self) -> u64 { return self.epoch }
+  pub fn fontCount(self: &Self) -> usize { return self.registered.len() }
+  // Number of registered fonts already in the base before it locked.
+  pub fn baseFontCount(self: &Self) -> usize { return self.baseSourceCount }
+  pub fn baseIsLocked(self: &Self) -> bool { return self.baseLocked }
+
+  // Bytes of every registered font, in registration order. A host syncs
+  // fontSources()[baseFontCount()..] into its tree.
+  pub fn fontSources(self: &Self) -> &[str<'static>] { return self.sources.asSlice() }
   // Bytes of the font with the given zero-based registration index.
-  // The bytes stay at one address until the registry is dropped.
-  pub fn fontSource(self: &Self, index: usize) -> str { return self.registered.asSlice()[index].asStr(); }
+  pub fn fontSource(self: &Self, index: usize) -> str { return self.sources.asSlice()[index] }
 
   // Validates and copies a TTF, OTF or TTC font and returns its 1-based ID.
   // A rejected font changes nothing and does not bump the epoch.
   pub fn registerFont(self: &mut Self, bytes: str) -> Result<u32,FontRegistryError> {
-    if (bytes.len == 0) return .Err(FontRegistryError.EmptyData);
+    if (bytes.len == 0) return .Err(FontRegistryError.EmptyData)
     match parse(bytes, 0) {
       .Some(_) => {},
-      .None => { return .Err(FontRegistryError.InvalidFont); },
+      .None => { return .Err(FontRegistryError.InvalidFont) },
     }
-    stored := ByteBuf.new(self.alloc);
+    if (failed(self.registered.reserve(1)) || failed(self.sources.reserve(1))) return .Err(FontRegistryError.OutOfMemory)
+    var stored = ByteBuf.new(self.alloc)
     match stored.pushStr(bytes) {
       .Ok(_) => {},
-      .Err(_) => { return .Err(FontRegistryError.OutOfMemory); },
+      .Err(_) => { return .Err(FontRegistryError.OutOfMemory) },
     }
     match self.registered.push(stored) {
       .Ok(_) => {},
-      .Err(_) => { return .Err(FontRegistryError.OutOfMemory); },
+      .Err(_) => { return .Err(FontRegistryError.OutOfMemory) },
     }
-    if (!self.baseLocked) self.baseSourceCount += 1;
-    self.epoch += 1;
-    return .Ok(@cast<u32>(self.registered.len()));
+    var view = @cast<str<'static>>(self.registered.asSlice()[self.registered.len() - 1].asStr())
+    if (!self.baseLocked) {
+      for (var i: usize = 0; i < MAX_COLLECTION_FACES; i++) {
+        match parse(view, i) {
+          .Some(face) => { if (failed(self.base.push(face))) return .Err(FontRegistryError.OutOfMemory) },
+          .None => { break },
+        }
+      }
+    }
+    match self.sources.push(view) {
+      .Ok(_) => {},
+      .Err(_) => { return .Err(FontRegistryError.OutOfMemory) },
+    }
+    if (!self.baseLocked) self.baseSourceCount += 1
+    self.epoch += 1
+    return .Ok(@cast<u32>(self.registered.len()))
+  }
+
+  // Locks the base for good and returns its faces for a host's TextSystem.
+  // Later registrations no longer touch the base, so the slice stays valid
+  // until the registry is dropped; drop every host first.
+  pub fn baseRef(self: &mut Self) -> &'static [Font<'static>] {
+    self.baseLocked = true
+    var s = self.baseDatabase()
+    var out: &'static [Font<'static>] = { .ptr = @cast<*const Font<'static>>(s.ptr), .len = s.len }
+    return out
   }
 
   // Freezes the base set and returns how many registered fonts it holds.
-  // Fonts 0..count are the base. Later fonts are epoch-synced additions.
   pub fn lockBase(self: &mut Self) -> usize {
-    self.baseLocked = true;
-    return self.baseSourceCount;
+    self.baseLocked = true
+    return self.baseSourceCount
   }
 }

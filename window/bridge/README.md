@@ -47,6 +47,22 @@ Use stable nonzero IDs, parent zero for roots and the public Silk UI role ordina
 Read `actionText` for a `ReplaceText` action before polling again.
 Other platforms return false from `supported()` and an empty action from `poll`.
 
+### Present an RGBA bitmap on macOS
+
+After `openWindow`, call `BitmapLayer.attach(windowId)` on the main thread.
+It returns `.None` if the layer cannot be created or the platform is not
+AppKit. Drop the layer before closing its window.
+
+`layer.presentPremultipliedRgba(width, height, pixels)` copies a top-left
+origin, tightly packed RGBA8 image with premultiplied alpha. You can reuse
+the buffer after the call. The layer fills the current content area, so
+choose pixel dimensions matching the window's aspect ratio and scale.
+The call returns false for invalid dimensions or byte length, an unavailable
+content area, or image creation failure.
+
+Link CoreFoundation and CoreGraphics in addition to the native window
+bridge.
+
 ## Linux
 
 Run from the repository root with Vel, Python 3, a C compiler, Xvfb and

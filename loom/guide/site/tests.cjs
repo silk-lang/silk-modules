@@ -93,6 +93,8 @@ async function check(browser) {
   const hello = p.locator('[data-shot="native-hello"]');
   await hello.scrollIntoViewIfNeeded();
   await hello.locator("iframe").waitFor();
+  assert.equal(await hello.locator("iframe").getAttribute("src"),"/live/window.html?app=hello");
+  await p.waitForFunction(() => document.querySelector('[data-shot="native-hello"] img')?.hidden);
   assert.equal(await hello.locator("img").isVisible(),false);
   await p.goto(origin+"/can-i-use/");
   assert.equal(await p.locator("table.support tbody tr").count(),374);

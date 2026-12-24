@@ -222,8 +222,8 @@ def table(name, items):
     for item in items:
         offsets.append(offsets[-1] + len(item))
     raw = b''.join(struct.pack('<I', o) for o in offsets)
-    return (f'const {name}_DATA: str = {literal(data)};\n'
-            f'const {name}_OFFSETS: str = {literal(raw)};\n')
+    return (f'const {name}_DATA: str = {literal(data)}\n'
+            f'const {name}_OFFSETS: str = {literal(raw)}\n')
 
 
 def main():
@@ -245,33 +245,33 @@ def main():
            f'// IANA tzdata {release}: zone and alias names of the original engine\n',
            '// (temporal_timezone_data.silk) and rules from the TZif files of the\n',
            '// Silk standard library bundle. IANA time zone data is in the public domain.\n',
-           f'pub const RELEASE: str = "{release}";\n',
-           f'pub const ZONE_COUNT: usize = {len(zones)};\n',
-           f'pub const NAME_COUNT: usize = {len(names)};\n',
-           f'pub const REGION_COUNT: usize = {len(regions)};\n',
+           f'pub const RELEASE: str = "{release}"\n',
+           f'pub const ZONE_COUNT: usize = {len(zones)}\n',
+           f'pub const NAME_COUNT: usize = {len(names)}\n',
+           f'pub const REGION_COUNT: usize = {len(regions)}\n',
            table('NAME', [n.encode() for n in names]),
-           f'const NAME_TARGETS: str = {literal(target_bytes)};\n',
+           f'const NAME_TARGETS: str = {literal(target_bytes)}\n',
            table('RULE', rules),
            table('REGION', [r.encode() for r in regions]),
            table('REGION_ZONES', [z.encode() for z in region_zones]),
            '''
 fn read32(data: str<'static>, at: usize) -> usize {
-  return @cast<usize>(data[at]) | (@cast<usize>(data[at+1]) << 8) | (@cast<usize>(data[at+2]) << 16) | (@cast<usize>(data[at+3]) << 24);
+  return @cast<usize>(data[at]) | (@cast<usize>(data[at+1]) << 8) | (@cast<usize>(data[at+2]) << 16) | (@cast<usize>(data[at+3]) << 24)
 }
 fn slice(data: str<'static>, offsets: str<'static>, index: usize) -> str<'static> {
-  return data[read32(offsets, index*4)..read32(offsets, index*4+4)];
+  return data[read32(offsets, index*4)..read32(offsets, index*4+4)]
 }
 /// The name with table index `index`. Zones come first, then aliases.
-pub fn name(index: usize) -> str<'static> { return slice(NAME_DATA, NAME_OFFSETS, index); }
+pub fn name(index: usize) -> str<'static> { return slice(NAME_DATA, NAME_OFFSETS, index) }
 /// The zone that name `index` denotes.
 pub fn target(index: usize) -> usize {
-  return @cast<usize>(NAME_TARGETS[index*2]) | (@cast<usize>(NAME_TARGETS[index*2+1]) << 8);
+  return @cast<usize>(NAME_TARGETS[index*2]) | (@cast<usize>(NAME_TARGETS[index*2+1]) << 8)
 }
 /// The encoded rules of zone `zone`.
-pub fn rules(zone: usize) -> str<'static> { return slice(RULE_DATA, RULE_OFFSETS, zone); }
+pub fn rules(zone: usize) -> str<'static> { return slice(RULE_DATA, RULE_OFFSETS, zone) }
 /// A region code and the zone names it uses, separated by spaces.
-pub fn region(index: usize) -> str<'static> { return slice(REGION_DATA, REGION_OFFSETS, index); }
-pub fn regionZones(index: usize) -> str<'static> { return slice(REGION_ZONES_DATA, REGION_ZONES_OFFSETS, index); }
+pub fn region(index: usize) -> str<'static> { return slice(REGION_DATA, REGION_OFFSETS, index) }
+pub fn regionZones(index: usize) -> str<'static> { return slice(REGION_ZONES_DATA, REGION_ZONES_OFFSETS, index) }
 '''.lstrip('\n')]
     (ROOT / 'time_zone_data.vel').write_text(''.join(out))
     print('zones', len(zones), 'names', len(names), 'rule bytes', sum(len(r) for r in rules))

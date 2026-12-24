@@ -4,10 +4,10 @@ Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87
 
 ## Quick start
 
-Use Vel release [690-18b32ddd7ddb](https://releases.silklang.org/releases.json) or newer. It is the first release whose standard library builds the freestanding Wasm guests. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use Vel release [867-cb2d44d5b252](https://releases.silklang.org/releases.json) or newer. Vel statements end at line breaks. Keep both semicolons in classic `for` headers. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
-curl -fsSL https://releases.silklang.org/install.sh | sh -s -- --release 690-18b32ddd7ddb
+curl -fsSL https://raw.githubusercontent.com/silk-lang/vel/f89417835/install.sh | sh -s -- --release 867-cb2d44d5b252
 export PATH="$HOME/.vel/bin:$PATH"
 vel task example > build-example.html
 vel task render svg
@@ -20,8 +20,6 @@ vel task check all both
 ## Local packages
 
 Vel’s [local package system](https://github.com/silk-lang/vel/blob/45dbae8/docs/package-build-plan.md) resolves dependencies from `vel.toml` and exposes each package through `lib.vel`. The [root facade](lib.vel) exports namespaces for the main libraries. Applications can also depend directly on the packages listed in the [root manifest](vel.toml), [gfx textures](gfx/textures/), [frame DAG](gfx/frame_dag/) and [shader graph](gfx/shader_graph/). The CRDT core, text, persistent tree, sync and storage packages share types. An in-memory editor can omit SQLite and its native link flags.
-
-The patch to the self-hosted compiler adds manifest resolution, scoped imports and replayable package plans. The unmodified 363 seed can bootstrap the compiler. Use the resulting compiler for package commands.
 
 ```sh
 vel run --target preview
@@ -55,16 +53,18 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
 
 fn main() -> i32 {
-  sys := SystemAllocator.new();
-  html := ui.loom.Html.make(AllocRef.from(&mut sys));
-  ui.components.paragraph(&mut html, "Hello from Vel");
-  if (!html.finish()) return 1;
-  io.println(html.markup());
-  return 0;
+  var sys = SystemAllocator.new()
+  var html = ui.loom.Html.make(AllocRef.from(&mut sys))
+  ui.components.paragraph(&mut html, "Hello from Vel")
+  if (!html.finish()) return 1
+  io.println(html.markup())
+  return 0
 }
 ```
 
 Only the bare dependency alias belongs in an import. Access the exported namespaces through that alias. Direct-file examples in each library use the checkout as their import root, except `window` and `silkjs`, which use their own directories. Direct-file compilation with `--root` bypasses manifests.
+
+For text editing without a UI host or native terminal dependencies, use `modules = { path = "../vel-modules/silkui_edit" }` instead of the root package. The [standalone example](silkui_edit/example/main.vel) uses `import modules { edit }` and the same `edit.Editor` as the root facade.
 
 ## Optional hosts
 

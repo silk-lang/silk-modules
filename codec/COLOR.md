@@ -14,14 +14,14 @@ import codec.icc
 import graphics.png
 
 fn main() -> i32 {
-  src: [2]u32 = { 0xff0000ffU, 0x40201080U };
-  data: [90]u8 = {};
-  dst: [2]u32 = {};
-  scratch: [9]u8 = {};
-  if (!png.encodePixels(2, 1, src, data)) return 1;
-  if (!icc.decodeSrgb(data, dst, scratch)) return 2;
-  if (dst[0] != src[0] || dst[1] != src[1]) return 3;
-  return 0;
+  var src: [2]u32 = { 0xff0000ffU, 0x40201080U }
+  var data: [90]u8 = {}
+  var dst: [2]u32 = {}
+  var scratch: [9]u8 = {}
+  if (!png.encodePixels(2, 1, src, data)) return 1
+  if (!icc.decodeSrgb(data, dst, scratch)) return 2
+  if (dst[0] != src[0] || dst[1] != src[1]) return 3
+  return 0
 }
 ```
 
@@ -38,10 +38,10 @@ import codec.jpeg_decode
 
 fn display(data: &[u8], pixels: &mut [u32], scratch: &mut [i32],
            profile: &mut [u8], frame: &mut [u32]) -> bool {
-  h := match jpeg.inspect(data) { .Some(v) => v, .None => { return false; }, };
-  words := match jpeg_decode.scratchWords(data) { .Some(v) => v, .None => { return false; }, };
-  if (pixels.len != h.width * h.height || scratch.len < words) return false;
-  return icc.decodeJpegSrgb(data, pixels, scratch, profile, frame);
+  var h = match jpeg.inspect(data) { .Some(v) => v, .None => { return false }, }
+  var words = match jpeg_decode.scratchWords(data) { .Some(v) => v, .None => { return false }, }
+  if (pixels.len != h.width * h.height || scratch.len < words) return false
+  return icc.decodeJpegSrgb(data, pixels, scratch, profile, frame)
 }
 ```
 
@@ -73,7 +73,7 @@ Profile coverage matches Silk's [icc.silk](https://github.com/silk-lang/modules/
 
 | Input | Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |
 |---|---:|---:|---:|
-| JPEG, matrix profile | 16.355 | 9.934 | 12.148 |
-| PNG, matrix profile | 17.953 | 14.505 | 15.249 |
-| JPEG, CLUT profile | 51.227 | 31.559 | 44.006 |
-| PNG, CLUT profile | 53.162 | 44.323 | 46.906 |
+| JPEG, matrix profile | 19.719 | 11.983 | 13.543 |
+| PNG, matrix profile | 20.717 | 15.927 | 16.764 |
+| JPEG, CLUT profile | 59.371 | 37.030 | 37.693 |
+| PNG, CLUT profile | 62.024 | 38.934 | 40.392 |

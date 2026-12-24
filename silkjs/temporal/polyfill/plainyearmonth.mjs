@@ -1,12 +1,19 @@
 import { TypeError as TypeErrorCtor } from './primordials.mjs';
 
 import * as ES from './ecmascript.mjs';
+import * as EngineIntl from '../engine_intl.mjs';
 import { CreateDateTimeFormat } from './intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 import { CALENDAR, GetSlot, ISO_DATE } from './slots.mjs';
+import { installNative, nativeFunction, setLength } from '../native.mjs';
+
+const initYearMonth = nativeFunction(499, () => false);
 
 export class PlainYearMonth {
-  constructor(isoYear, isoMonth, calendar = 'iso8601', referenceISODay = 1) {
+  constructor(isoYear, isoMonth, calendar, referenceISODay) {
+    if (initYearMonth(this, isoYear, isoMonth, calendar, referenceISODay)) return;
+    if (calendar === undefined) calendar = 'iso8601';
+    if (referenceISODay === undefined) referenceISODay = 1;
     const year = ES.SnapToInteger(isoYear, 'truncate', 'isoYear');
     const month = ES.SnapToInteger(isoMonth, 'truncate', 'isoMonth');
     calendar = ES.RequireString(calendar);
@@ -121,6 +128,7 @@ export class PlainYearMonth {
   }
   toLocaleString(locales = undefined, options = undefined) {
     if (!ES.IsTemporalYearMonth(this)) throw new TypeErrorCtor('invalid receiver');
+    if (EngineIntl.available()) return EngineIntl.localeString(this, locales, options);
     return CreateDateTimeFormat(locales, options, 'date').format(this);
   }
   valueOf() {
@@ -154,4 +162,15 @@ export class PlainYearMonth {
   }
 }
 
+setLength(PlainYearMonth, 2);
 MakeIntrinsicClass(PlainYearMonth, 'Temporal.PlainYearMonth');
+installNative(
+  PlainYearMonth.prototype,
+  {
+    year: 400, month: 401, monthCode: 402, calendarId: 403, toString: 404, toJSON: 405, add: 406, subtract: 407,
+    equals: 408, era: 409, eraYear: 410, daysInMonth: 411, daysInYear: 412, monthsInYear: 413, inLeapYear: 414,
+    with: 415
+  },
+  PlainYearMonth.prototype
+);
+installNative(PlainYearMonth, { compare: 490, from: 491 }, PlainYearMonth.prototype);

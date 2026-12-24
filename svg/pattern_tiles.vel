@@ -1,7 +1,7 @@
 // Device-resolution pattern cells. Store coverage separately from the cell
 // so differently shaped subjects can share a single user-space pattern.
 import svg.edges { Edge }
-import svg.raster { CoverageRaster }
+import svg.vector
 import graphics.projective { Homography }
 import graphics.paint_image { ImagePattern, SAMPLE_BILINEAR, EXTEND_REPEAT }
 import graphics.paint_shader { Shader }
@@ -9,6 +9,8 @@ import std.num { f64IsFinite }
 import graphics.geometry as g { Transform }
 import graphics.color
 import std.mem { AllocRef }
+import std.collections.vec { Vec }
+import graphics.filter { Region }
 import std.math { floor }
 
 pub struct Key {
@@ -20,7 +22,7 @@ pub struct Key {
 }
 
 fn same(a: Transform, b: Transform) -> bool {
-  return a.xx == b.xx && a.xy == b.xy && a.yx == b.yx && a.yy == b.yy && a.dx == b.dx && a.dy == b.dy;
+  return a.xx == b.xx && a.xy == b.xy && a.yx == b.yx && a.yy == b.yy && a.dx == b.dx && a.dy == b.dy
 }
 
 impl Key {
@@ -31,13 +33,13 @@ impl Key {
       same(self.content,other.content) && self.inverse.xx == other.inverse.xx && self.inverse.xy == other.inverse.xy &&
       self.inverse.xw == other.inverse.xw && self.inverse.yx == other.inverse.yx && self.inverse.yy == other.inverse.yy &&
       self.inverse.yw == other.inverse.yw && self.inverse.wx == other.inverse.wx && self.inverse.wy == other.inverse.wy &&
-      self.inverse.ww == other.inverse.ww;
+      self.inverse.ww == other.inverse.ww
   }
 
   pub fn valid(self: &Self, pixels: usize) -> bool {
     return self.width != 0 && self.height != 0 && self.width <= 16777216/self.height &&
       self.width*self.height == pixels && self.cellWidth > 0 && self.cellHeight > 0 &&
-      f64IsFinite(self.cellWidth) && f64IsFinite(self.cellHeight) && self.inverse.isFinite() && g.isFiniteTransform(self.content);
+      f64IsFinite(self.cellWidth) && f64IsFinite(self.cellHeight) && self.inverse.isFinite() && g.isFiniteTransform(self.content)
   }
 }
 
@@ -46,37 +48,84 @@ impl Key {
 // tile pixels. Scan one coverage row at a time.
 pub fn draw(a: AllocRef, pixels: &mut [u32], width: usize, height: usize, edges: &[Edge], evenOdd: bool,
     opacity: u8, key: &Key, data: &[u32]) -> bool {
-  if (!key.valid(data.len) || width == 0 || height > pixels.len/width) return false;
-  f := &key.forward;
-  pixelToTile := g.matrix(key.cellWidth/@cast<f64>(key.width),0.0,0.0,key.cellHeight/@cast<f64>(key.height),0.0,0.0);
-  shader: ImagePattern = {};
+  if (!key.valid(data.len) || width == 0 || height > pixels.len/width) return false
+  var f = &key.forward
+  var pixelToTile = g.matrix(key.cellWidth/@cast<f64>(key.width),0.0,0.0,key.cellHeight/@cast<f64>(key.height),0.0,0.0)
+  var shader: ImagePattern = {}
   if (f.wx == 0 && f.wy == 0 && f.ww == 1) {
-    placed := g.matrix(f.xx,f.yx,f.xy,f.yy,f.xw,f.yw);
-    shader = ImagePattern.make(data,@cast<u32>(key.width),g.multiply(placed,pixelToTile),SAMPLE_BILINEAR,EXTEND_REPEAT);
+    var placed = g.matrix(f.xx,f.yx,f.xy,f.yy,f.xw,f.yw)
+    shader = ImagePattern.make(data,@cast<u32>(key.width),g.multiply(placed,pixelToTile),SAMPLE_BILINEAR,EXTEND_REPEAT)
   } else {
-    matrix := match f.compose(&Homography.fromAffine(pixelToTile)) { .Ok(v) => v, .Err(_) => { return true; } };
+    var matrix = match f.compose(&Homography.fromAffine(pixelToTile)) { .Ok(v) => v, .Err(_) => { return true } }
     shader = match ImagePattern.makeProjective(data,@cast<u32>(key.width),&matrix,SAMPLE_BILINEAR,EXTEND_REPEAT) {
-      .Ok(v) => v, .Err(_) => { return true; }
-    };
-  }
-  if (!shader.isPaintable()) return true;
-  raster := CoverageRaster.make(a);
-  if (!raster.begin(width,height,edges)) return false;
-  colors: [128]u32 = {};
-  for (y := raster.top; y < raster.bottom; y++) {
-    if (!raster.scan(edges,evenOdd,y)) return false;
-    coverage := raster.alpha();
-    for (x := raster.left; x < raster.right; x += 128) {
-      count := raster.right-x < 128 ? raster.right-x : 128;
-      shader.shadeSpan(@cast<u32>(x),@cast<u32>(y),count,&mut colors);
-      for (k: usize = 0; k < count; k++) {
-        mask := coverage[x+k-raster.left];
-        if (mask == 0) continue;
-        alpha := @cast<u8>(color.opacity(@cast<u32>(opacity),mask));
-        i := y*width+x+k;
-        pixels[i] = color.over(color.opacity(colors[k],alpha),pixels[i]);
-      }
+      .Ok(v) => v, .Err(_) => { return true }
     }
   }
-  return true;
+  if (!shader.isPaintable()) return true
+  return vector.paintShader(a,pixels,width,height,edges,evenOdd,&shader,opacity)
+}
+
+// Pattern cells already rendered in one document, so that every shape
+// painted with the same pattern at the same device scale reuses its cell,
+// as raster/cpu.silk prepareBrush keeps one texture per pattern and size.
+// A fingerprint holds the bytes of everything the cell rendering reads;
+// consumed and touched replay its effects on the traversal budget and on
+// the dirty extent of the layer.
+owned struct TileEntry {
+  fingerprint: Vec<u8>,
+  pixels: Vec<u32>,
+  consumed: usize,
+  deficit: usize,
+  touched: Region,
+}
+
+pub owned struct TileCache {
+  entries: Vec<TileEntry>,
+  pixels: usize,
+}
+
+// Cells kept for one document, and their total size in pixels.
+const MAX_TILES: usize = 64
+const MAX_TILE_PIXELS: usize = 4194304
+
+pub struct Hit<'a> { pub pixels: &'a [u32], pub consumed: usize, pub deficit: usize, pub touched: Region }
+
+impl TileCache {
+  pub fn make(a: AllocRef) -> Self {
+    var value: Self = { Vec<TileEntry>.new(a), 0 }
+    return value
+  }
+
+  pub fn find(self: &Self, fingerprint: &[u8]) -> Option<Hit> {
+    var list = self.entries.asSlice()
+    for (var i: usize = 0; i < list.len; i++) {
+      var e = &list[i]
+      var stored = e.fingerprint.asSlice()
+      if (stored.len != fingerprint.len) continue
+      var same = unsafe { @memcmp(@cast<*const void>(stored.ptr), @cast<*const void>(fingerprint.ptr), stored.len) } == 0
+      if (same) {
+        var hit: Hit = { e.pixels.asSlice(), e.consumed, e.deficit, e.touched }
+        return .Some(hit)
+      }
+    }
+    return .None
+  }
+
+  // Keep a rendered cell when there is room. The cell stays borrowed by the
+  // caller only through find.
+  pub fn store(self: &mut Self, a: AllocRef, fingerprint: &[u8], pixels: &[u32], consumed: usize, deficit: usize,
+      touched: Region) {
+    if (self.entries.len() >= MAX_TILES || pixels.len > MAX_TILE_PIXELS - self.pixels) return
+    var entry: TileEntry = { Vec<u8>.new(a), Vec<u32>.new(a), consumed, deficit, touched }
+    if let .Err(_) = entry.fingerprint.pushSlice(fingerprint) { return }
+    if let .Err(_) = entry.pixels.pushSlice(pixels) { return }
+    if let .Err(_) = self.entries.push(entry) { return }
+    self.pixels += pixels.len
+  }
+}
+
+// Appends the bytes of value to a fingerprint.
+pub fn appendBytes<T>(out: &mut Vec<u8>, value: &T) -> bool {
+  var view: &[u8] = { .ptr = @cast<*const u8>(value), .len = Type.sizeOf<T>() }
+  return match out.pushSlice(view) { .Ok(_) => true, .Err(_) => false }
 }

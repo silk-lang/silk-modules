@@ -24,21 +24,22 @@ import std.io
 import std.mem.allocator { AllocRef }
 
 fn inspect(a: AllocRef, source: str) -> bool {
-  p := match js.parse(a, source, LexicalContext.moduleSource()) {
+  var p = match js.parse(a, source, LexicalContext.moduleSource()) {
     .Ok(v) => v,
-    .Err(e) => { io.eprintln(e.message()); return false; },
-  };
-  tree := p.tree();
-  root := tree[tree.len - 1];
-  id := root.firstChild;
-  while (id != js.NO_NODE) {
-    io.println(p.span(id));
-    id = tree[id].nextSibling;
+    .Err(e) => { io.eprintln(e.message())
+      return false },
   }
-  info := match ScopeInfo.build(a, tree) {
-    .Ok(v) => v, .Err(_) => { return false; },
-  };
-  return info.sites().len == tree.len;
+  var tree = p.tree()
+  var root = tree[tree.len - 1]
+  var id = root.firstChild
+  while (id != js.NO_NODE) {
+    io.println(p.span(id))
+    id = tree[id].nextSibling
+  }
+  var info = match ScopeInfo.build(a, tree) {
+    .Ok(v) => v, .Err(_) => { return false },
+  }
+  return info.sites().len == tree.len
 }
 ```
 
@@ -213,7 +214,7 @@ Use `vm.initBuffer(owner, bytes, maximum, resizable)` to move a ByteBuf into a f
 
 ## ES modules
 
-[The linker](modules.vel) works entirely with registered source units. Start with `bc := js.Bytecode.bundle(a)`. For every module, parse with `LexicalContext.moduleSource()`, then call `bc.addModule(name, &parser)` and retain the returned module index. Parsers can be dropped after registration. Call `bc.link(entryIndex)` once all sources are registered and before moving the bytecode to `VM.new`. Handle `LinkError` before evaluation. Discard a bundle on registration or link errors. A VM can also automatically link the first registered module at startup. On success, `vm.moduleExport(index, "name")` reads a live binding after evaluation.
+[The linker](modules.vel) works entirely with registered source units. Start with `var bc = js.Bytecode.bundle(a)`. For every module, parse with `LexicalContext.moduleSource()`, then call `bc.addModule(name, &parser)` and retain the returned module index. Parsers can be dropped after registration. Call `bc.link(entryIndex)` once all sources are registered and before moving the bytecode to `VM.new`. Handle `LinkError` before evaluation. Discard a bundle on registration or link errors. A VM can also automatically link the first registered module at startup. On success, `vm.moduleExport(index, "name")` reads a live binding after evaluation.
 
 Names use lexical path normalization. Relative requests resolve against the referring unit. Bare names refer to explicitly registered names. The library never fetches files or packages. [The command line runner](module_runner.vel) reads only the paths supplied on the command line. The first path is the entry.
 

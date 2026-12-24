@@ -1,0 +1,213 @@
+// The host side of loom.ui_windows: opens and closes the windows a model
+// declares, renders each one's view into its own tree, and routes platform
+// events to the window they belong to. Adapted from the root handling in
+// loom/src/runtime.silk (OpenRoot/CloseRoot) for platforms with real windows.
+import loom.ui_windows { Windows, WindowEvent, WindowRecord }
+import loom.tree { Surface, Failure, allocated }
+import loom.host { Host, Window, WindowTurn }
+import silkui as ui { Tree }
+import silkui.event { KeyRule }
+import silkui.host { windowId }
+import window as win { Event, WindowOptions, Size }
+import layout { Node }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
+import std.mem.ops
+
+static noKeys: [1]KeyRule = {}
+pub fn noRules() -> &'static [KeyRule] { return unsafe { noKeys[..0] } }
+
+// One open window: its platform window, view surface and tree.
+pub owned struct Opened<A, M> {
+  pub key: u64,
+  pub window: Window<A, M>,
+  pub tree: Tree<'static>,
+  // The tree's node storage: heap memory, so it stays put as this moves.
+  pub nodes: *Vec<ui.Node>,
+  pub alloc: AllocRef,
+}
+
+impl<A, M> Drop for Opened<A, M> {
+  fn drop(self: &mut Self) {
+    if (self.nodes == nullptr) return
+    unsafe {
+      @dropInPlace<Vec<ui.Node>>(self.nodes)
+      freeRawArray<Vec<ui.Node>>(self.alloc, self.nodes, 1)
+    }
+    self.nodes = nullptr
+  }
+}
+
+
+pub owned struct WindowSet<A, M> {
+  pub alloc: AllocRef,
+  // The node capacity of every window tree: ids come from one pool.
+  pub capacity: usize,
+  pub opened: Vec<Opened<A, M>>,
+  // Keys whose window could not be shown: not opened again until the model
+  // stops declaring them.
+  pub failed: Vec<u64>,
+  pub builder: Windows<M>,
+}
+
+impl<A, M> WindowSet<A, M> {
+  pub fn make(a: AllocRef, capacity: usize) -> Self {
+    var s: Self = { a, capacity, Vec<Opened<A, M>>.new(a), Vec<u64>.new(a), Windows<M>.make(a) }
+    return s
+  }
+
+  pub fn find(self: &Self, key: u64) -> Option<&Opened<A, M>> {
+    for (var i: usize = 0; i < self.opened.len(); i++) {
+      if (self.opened.asSlice()[i].key == key) return .Some(&self.opened.asSlice()[i])
+    }
+    return .None
+  }
+  pub fn findMut(self: &mut Self, key: u64) -> Option<&mut Opened<A, M>> {
+    for (var i: usize = 0; i < self.opened.len(); i++) {
+      if (self.opened.asSlice()[i].key == key) return .Some(&mut self.opened.asMutSlice()[i])
+    }
+    return .None
+  }
+
+  pub fn at(self: &Self, id: u32) -> usize {
+    var k: usize = 0
+    while (k < self.opened.len() && (id == 0 || self.opened.asSlice()[k].window.id != id)) k++
+    return k
+  }
+
+  // Every window shows the one model: after its messages all views render.
+  pub fn touch(self: &mut Self) {
+    for (var i: usize = 0; i < self.opened.len(); i++) self.opened.asMutSlice()[i].window.surface.dirty = true
+  }
+
+  // The messages the handlers of window `key` give for a close request
+  // (`closing`) or `event`, sent to the model.
+  pub fn deliver(self: &mut Self, host: &mut Host<A, M>, key: u64, closing: bool, event: WindowEvent) -> Result<usize, Failure> {
+    var hook = host.driver.windows
+    self.builder.beginDelivery(key, closing, event)
+    hook(host.driver.runtime.model(), &mut self.builder)
+    if (self.builder.failed()) return .Err(.OutOfMemory)
+    var sent: usize = 0
+    while (self.builder.messages.len() != 0) {
+      var msg = match self.builder.messages.remove(0) { .Some(m) => m, .None => { break } }
+      sent += try host.driver.send(msg)
+    }
+    if (sent != 0) self.touch()
+    return .Ok(sent)
+  }
+
+  pub fn tree(self: &Self) -> Result<Opened<A, M>, Failure> {
+    var nodes = try allocated<*Vec<ui.Node>>(allocRawArray<Vec<ui.Node>>(self.alloc, 1))
+    unsafe { *nodes = Vec<ui.Node>.new(self.alloc) }
+    var o: Opened<A, M> = {
+      .key = 0, .window = Window<A, M>.make(self.alloc, Surface<A, M>.window(self.alloc, 0, 0), 0, 0, 0),
+      .tree = unsafe { Tree.make((*nodes).asMutSlice(), noRules()) }, .nodes = nodes, .alloc = self.alloc,
+    }
+    unsafe {
+      try allocated<bool>((*nodes).reserve(self.capacity))
+      var blank: ui.Node = {}
+      for (var i: usize = 0; i < self.capacity; i++) try allocated<bool>((*nodes).push(blank))
+      o.tree = Tree.make((*nodes).asMutSlice(), noRules())
+    }
+    return .Ok(o)
+  }
+
+  // Opens the windows the model declares and closes those it no longer
+  // does. Returns the number of messages that came of it (Failed windows).
+  pub fn sync<P>(self: &mut Self, host: &mut Host<A, M>, platform: &mut P) -> Result<usize, Failure> {
+    var messages: usize = 0
+    for (var round: usize = 0; round < 4; round++) {
+      var hook = host.driver.windows
+      self.builder.beginCollect()
+      hook(host.driver.runtime.model(), &mut self.builder)
+      if (self.builder.failed()) return .Err(.OutOfMemory)
+      var k: usize = 0
+      while (k < self.opened.len()) {
+        var o = &self.opened.asSlice()[k]
+        if let .Some(_) = self.builder.find(o.key) { k++
+          continue }
+        platform.closeWindow(o.window.id)
+        _ = self.opened.remove(k)
+      }
+      k = 0
+      while (k < self.failed.len()) {
+        if let .Some(_) = self.builder.find(self.failed.asSlice()[k]) { k++
+          continue }
+        _ = self.failed.swapRemove(k)
+      }
+      var failing: u64 = 0
+      var failure = false
+      for (var i: usize = 0; i < self.builder.list().len; i++) {
+        var r = self.builder.list()[i]
+        if let .Some(_) = self.find(r.key) { continue }
+        var skip = false
+        for (var j: usize = 0; j < self.failed.len(); j++) if (self.failed.asSlice()[j] == r.key) skip = true
+        if (skip) continue
+        var w = r.width > 0 ? r.width : 640
+        var h = r.height > 0 ? r.height : 480
+        var options = WindowOptions.make(self.builder.title(r), @cast<f64>(w), @cast<f64>(h))
+        options.resizable = r.resizable
+        var id = match platform.openWindow(options) { .Ok(v) => v, .Err(_) => 0u32 }
+        if (id == 0) {
+          try allocated<bool>(self.failed.push(r.key))
+          failing = r.key
+          failure = true
+          break
+        }
+        var o = try self.tree()
+        o.key = r.key
+        o.window = Window<A, M>.make(self.alloc, Surface<A, M>.window(self.alloc, self.capacity, r.key), id, w, h)
+        try allocated<bool>(self.opened.push(o))
+      }
+      if (!failure) return .Ok(messages)
+      messages += try self.deliver(host, failing, false, WindowEvent.Failed)
+    }
+    return .Ok(messages)
+  }
+
+  // Feeds `ev` to the window it belongs to: the first through `host`, a
+  // declared one through its own surface. Close requests and window
+  // changes go to the model's handlers.
+  pub fn feed(self: &mut Self, host: &mut Host<A, M>, first: &mut Tree, ev: &Event, scratch: &mut [Node]) -> Result<WindowTurn, Failure> {
+    var k = self.at(windowId(ev))
+    if (k == self.opened.len()) {
+      var turn = try host.feed(first, ev, scratch)
+      if (turn.messages != 0) self.touch()
+      return .Ok(turn)
+    }
+    var key = self.opened.asSlice()[k].key
+    match ev {
+      .CloseRequested(_) => {
+        var out: WindowTurn = { .matched = true }
+        out.messages = try self.deliver(host, key, true, WindowEvent.Failed)
+        out.redraw = out.messages != 0
+        return .Ok(out)
+      },
+      _ => {},
+    }
+    var o = &mut self.opened.asMutSlice()[k]
+    var turn = try o.window.feed(host, &mut o.tree, ev, scratch)
+    var width = o.window.width
+    var height = o.window.height
+    if (turn.messages != 0) self.touch()
+    match ev {
+      .Resized(_, _, _) => { turn.messages += try self.deliver(host, key, false, WindowEvent.Resized(width, height)) },
+      .Focused(_, focus) => { turn.messages += try self.deliver(host, key, false, *focus ? WindowEvent.Focused : WindowEvent.Blurred) },
+      _ => {},
+    }
+    return .Ok(turn)
+  }
+
+  // `feed` on a platform: opens and closes windows after the turn and asks
+  // every window for a frame when the model changed.
+  pub fn run<P>(self: &mut Self, host: &mut Host<A, M>, first: &mut Tree, platform: &mut P, ev: &Event, scratch: &mut [Node]) -> Result<WindowTurn, Failure> {
+    var turn = try self.feed(host, first, ev, scratch)
+    if (!turn.matched) return .Ok(turn)
+    turn.messages += try self.sync(host, platform)
+    if (turn.messages != 0 || turn.redraw) {
+      platform.requestFrame(host.id)
+      for (var i: usize = 0; i < self.opened.len(); i++) platform.requestFrame(self.opened.asSlice()[i].window.id)
+    }
+    return .Ok(turn)
+  }
+}

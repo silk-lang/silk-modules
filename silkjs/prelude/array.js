@@ -218,6 +218,44 @@ const generic={
   put(O,'length',len+n);return len+n
  }
 };
+// Array.from and Array.of with a constructor other than %Array% as this.
+generic.from=function(items){
+ const C=this,mapper=optionalArg(arguments,1),thisArg=optionalArg(arguments,2);
+ if(mapper!==undefined)callable(mapper);
+ const method=items===undefined||items===null?undefined:items[Symbol.iterator];
+ if(method!==undefined&&method!==null){
+  callable(method);
+  const A=isConstructor(C)?reflectConstruct(C,[]):arrayCreate(0);
+  const it=reflectApply(method,items,[]);
+  if(it===null||typeof it!=='object'&&typeof it!=='function')throw new TypeError('Result of the iterator method is not an object');
+  const next=it.next;
+  for(let k=0;;k++){
+   const r=reflectApply(next,it,[]);
+   if(r===null||typeof r!=='object'&&typeof r!=='function')throw new TypeError('Iterator result is not an object');
+   if(r.done){put(A,'length',k);return A}
+   let v=r.value;
+   try{
+    if(k>=MAX)throw new TypeError('Array too long');
+    if(mapper!==undefined)v=reflectApply(mapper,thisArg,[v,k]);
+    create(A,k,v)
+   }catch(e){const ret=it.return;if(ret!==undefined&&ret!==null)try{reflectApply(ret,it,[])}catch(_){}throw e}
+  }
+ }
+ const O=toObject(items),len=lengthOf(O);
+ const A=isConstructor(C)?reflectConstruct(C,[len]):arrayCreate(len);
+ for(let k=0;k<len;k++){
+  let v=O[k];
+  if(mapper!==undefined)v=reflectApply(mapper,thisArg,[v,k]);
+  create(A,k,v)
+ }
+ put(A,'length',len);return A
+};
+generic.of=function(){
+ const len=arguments.length,C=this;
+ const A=isConstructor(C)?reflectConstruct(C,[len]):arrayCreate(len);
+ for(let k=0;k<len;k++)create(A,k,arguments[k]);
+ put(A,'length',len);return A
+};
 defineProperty(globalThis,'__silkArrayGeneric',{value:(name,receiver,args)=>reflectApply(generic[name],receiver,args)});
 async function closeAsync(it){const ret=it.return;if(ret!==undefined&&ret!==null)await reflectApply(ret,it,[])}
 const statics={

@@ -1,0 +1,379 @@
+// Port of src/npm/registry.silk.
+//
+// Talks to an npm registry: fetches the metadata of packages and their tarballs.
+//
+// [`Registry`] is the service the resolver and the installer ask. [`NetworkRegistry`] provides
+// it over HTTP: requests of one call run at the same time, metadata is asked for compressed and
+// in the abbreviated install format, which leaves out everything an install does not need, and
+// credentials come from the [`Npmrc`] and go only to URLs below the path they were set for.
+//
+// Metadata is kept between runs, in [`Documents`]. A document that was fetched in the last
+// five minutes is used without asking; an older one is sent back to the registry by the name
+// the registry gave it, and the registry answers with the new document or, in a few bytes,
+// that the old one still holds.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.ops { swap }
+import std.text.utf8 { isValid }
+import host.http { Http, HttpError, Request, Response }
+import npm.npmrc { Npmrc }
+import pkg.documents { Documents, Kept }
+import pkg.fail { Fail, ok, isMemory }
+import pkg.names { Names }
+import pkg.store { gunzip }
+
+/// What a registry request failed with, apart from the transport errors of the HTTP client.
+pub enum RegistryErrorKind {
+  /// The registry has no such package or file.
+  NotFound,
+  /// The registry refused the credentials, or wants some.
+  Unauthorized,
+  /// Another status that is not a success.
+  Status,
+  /// The URL is not valid text.
+  Url,
+  /// The request did not get an answer: the network, TLS, a timeout.
+  Transport,
+}
+
+/// A failed registry request.
+pub struct RegistryError {
+  pub kind: RegistryErrorKind,
+  /// The response status, or 0 when there was no response.
+  pub status: u16,
+  /// A short description for people.
+  pub message: str<'static>,
+}
+
+/// The largest metadata document that is accepted.
+const METADATA_LIMIT: usize = 268435456
+/// The largest tarball that is accepted.
+const TARBALL_LIMIT: usize = 2147483648
+/// For how many seconds a metadata document is used without asking the registry again. It is
+/// what the npm registry tells caches to do, and what npm and Bun do.
+pub const FRESH: u64 = 300
+
+/// The metadata URL of the package `name` on `registry`. The `/` of a scoped name is encoded, as
+/// registries expect.
+pub fn packumentUrl(a: AllocRef, registry: str, name: str) -> Result<ByteBuf, Fail> {
+  var url = try ok(a, ByteBuf.fromStr(a, registry))
+  if (registry.len == 0 || registry[registry.len - 1] != 47) try ok(a, url.pushStr("/"))
+  var plain: usize = 0
+  for (var index: usize = 0; index < name.len; index++) {
+    if (name[index] == 47) {
+      try ok(a, url.pushStr(name[plain..index]))
+      try ok(a, url.pushStr("%2f"))
+      plain = index + 1
+    }
+  }
+  try ok(a, url.pushStr(name[plain..]))
+  return .Ok(url)
+}
+
+/// What one round of requests brought back.
+pub owned struct Fetched {
+  /// The metadata documents, in the order they were asked for.
+  pub documents: Vec<Result<ByteBuf, RegistryError>>,
+  /// The tarballs, in the order they were asked for.
+  pub tarballs: Vec<Result<ByteBuf, RegistryError>>,
+}
+
+/// Where package metadata and tarballs come from.
+pub interface Registry {
+  /// Fetches, in one round, the metadata documents of the packages `ids` names in `names` and
+  /// the tarballs at `tarballs`. Asking for both at once lets downloads run while a resolution
+  /// still waits for metadata. The bytes of a tarball are not checked; the caller holds the
+  /// integrity values.
+  ///
+  /// # Errors
+  ///
+  /// - `Fail` (out of memory) if the allocator fails. The failure of one fetch is its result.
+  fn fetch(self: &mut Self, a: AllocRef, names: &Names, ids: &[usize], tarballs: &[ByteBuf]) -> Result<Fetched, Fail>
+}
+
+/// The [`Registry`] over HTTP, with the registries and credentials of an [`Npmrc`].
+pub owned struct NetworkRegistry<'c> {
+  config: Npmrc,
+  http: &'c mut dyn Http,
+  kept: Documents,
+  // The time of this run, in seconds since 1970.
+  now: u64,
+}
+
+// What a request brought back.
+owned struct Answer {
+  body: ByteBuf,
+  // The name the server gave this version of the document, or nothing.
+  validator: ByteBuf,
+  // The server said that the version it was asked about still holds, and sent no body.
+  unchanged: bool,
+}
+
+const METADATA_ACCEPT: str<'static> = "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8"
+
+fn failure(kind: RegistryErrorKind, message: str<'static>) -> RegistryError {
+  var made: RegistryError = { kind, 0, message }
+  return made
+}
+
+fn statusError(kind: RegistryErrorKind, status: u16, message: str<'static>) -> RegistryError {
+  var made: RegistryError = { kind, status, message }
+  return made
+}
+
+// Turns one HTTP result into the answer or a registry error.
+fn settle(a: AllocRef, result: Result<Response, HttpError>) -> Result<Result<Answer, RegistryError>, Fail> {
+  var response = match result {
+    .Err(error) => { return .Ok(.Err(failure(RegistryErrorKind.Transport, error.message))) },
+    .Ok(v) => v,
+  }
+  var status = response.status()
+  if ((status >= 200 && status <= 299) || status == 304) {
+    var validator = match response.header("etag") {
+      .Some(value) => try ok(a, ByteBuf.fromStr(a, value)),
+      .None => ByteBuf.new(a),
+    }
+    var answer: Answer = { response.intoBody(), validator, status == 304 }
+    return .Ok(.Ok(answer))
+  }
+  if (status == 404) return .Ok(.Err(statusError(RegistryErrorKind.NotFound, status, "the registry has no such package")))
+  if (status == 401 || status == 403) return .Ok(.Err(statusError(RegistryErrorKind.Unauthorized, status, "the registry refused the credentials")))
+  return .Ok(.Err(statusError(RegistryErrorKind.Status, status, "the registry answered with an error status")))
+}
+
+// The same results in the opposite order.
+fn turned<T>(a: AllocRef, list: Vec<Result<T, RegistryError>>) -> Result<Vec<Result<T, RegistryError>>, Fail> {
+  var from = list
+  var ordered = Vec<Result<T, RegistryError>>.new(a)
+  while (true) {
+    match from.pop() {
+      .None => { break },
+      .Some(value) => { _ = try ok(a, ordered.push(value)) },
+    }
+  }
+  return .Ok(ordered)
+}
+
+// Sends one GET per URL at the same time. `metadata` says, per URL, whether it is a metadata
+// document or a tarball, and `validators` the name of the version that is at hand, or nothing:
+// the registry then answers that this version still holds in place of sending it again. A URL
+// that is not valid text fails alone.
+fn getOnce(a: AllocRef, http: &mut dyn Http, config: &Npmrc, urls: &[ByteBuf], metadata: &[bool], validators: &[ByteBuf])
+    -> Result<Vec<Result<Answer, RegistryError>>, Fail> {
+  var credentials = Vec<ByteBuf>.new(a)
+  for (var index: usize = 0; index < urls.len; index++) {
+    match try config.authorization(a, urls[index].asStr()) {
+      .None => { _ = try ok(a, credentials.push(ByteBuf.new(a))) },
+      .Some(value) => { _ = try ok(a, credentials.push(value)) },
+    }
+  }
+  var headers = credentials.asSlice()
+  var requests = Vec<Request>.new(a)
+  // Which URL each request is for; the others failed before being sent.
+  var sent = Vec<usize>.new(a)
+  for (var index: usize = 0; index < urls.len; index++) {
+    var url = urls[index].asStr()
+    if (!isValid(url)) continue
+    var request = try Request.get(a, url)
+    request.maxBodyBytes(metadata[index] ? METADATA_LIMIT : TARBALL_LIMIT)
+    if (metadata[index]) {
+      try request.header(a, "accept", METADATA_ACCEPT)
+      // Metadata compresses five to one. The client leaves the body as sent.
+      try request.header(a, "accept-encoding", "gzip")
+    } else {
+      try request.header(a, "accept", "*/*")
+    }
+    if (validators[index].len() > 0 && isValid(validators[index].asStr())) {
+      try request.header(a, "if-none-match", validators[index].asStr())
+    }
+    if (headers[index].len() > 0 && isValid(headers[index].asStr())) {
+      try request.header(a, "authorization", headers[index].asStr())
+    }
+    try ok(a, requests.push(request))
+    try ok(a, sent.push(index))
+  }
+  var answers = try http.sendAll(a, requests)
+  // Results come back in request order; put them back in URL order, from the end.
+  var reversed = Vec<Result<Answer, RegistryError>>.new(a)
+  var index = urls.len
+  while (index > 0) {
+    index = index - 1
+    var last = sent.len()
+    if (last > 0 && sent.asSlice()[last - 1] == index) {
+      _ = sent.pop()
+      match answers.pop() {
+        .Some(value) => { _ = try ok(a, reversed.push(try settle(a, value))) },
+        .None => { _ = try ok(a, reversed.push(.Err(failure(RegistryErrorKind.Transport, "the request was not sent")))) },
+      }
+    } else {
+      try ok(a, reversed.push(.Err(failure(RegistryErrorKind.Url, "the URL is not valid text"))))
+    }
+  }
+  return turned<Answer>(a, reversed)
+}
+
+// Whether asking again can help: the request got no answer, or the registry was busy.
+fn transient(error: &RegistryError) -> bool {
+  return match error.kind {
+    .Transport => true,
+    .Status => error.status == 429 || error.status >= 500,
+    _ => false,
+  }
+}
+
+// Sends one GET per URL at the same time, and asks again, up to three more times, for the ones
+// that failed in a way that can pass.
+fn getAll(a: AllocRef, http: &mut dyn Http, config: &Npmrc, urls: &[ByteBuf], metadata: &[bool], validators: &[ByteBuf])
+    -> Result<Vec<Result<Answer, RegistryError>>, Fail> {
+  var results = try getOnce(a, http, config, urls, metadata, validators)
+  var attempt: u8 = 0
+  while (attempt < 3) {
+    attempt = attempt + 1
+    var again = Vec<ByteBuf>.new(a)
+    var kinds = Vec<bool>.new(a)
+    var versions = Vec<ByteBuf>.new(a)
+    var which = Vec<usize>.new(a)
+    var current = results.asSlice()
+    for (var index: usize = 0; index < current.len; index++) {
+      match &current[index] {
+        .Ok(_) => {},
+        .Err(error) => {
+          if (transient(error)) {
+            try ok(a, again.push(try ok(a, ByteBuf.fromStr(a, urls[index].asStr()))))
+            try ok(a, kinds.push(metadata[index]))
+            try ok(a, versions.push(try ok(a, ByteBuf.fromStr(a, validators[index].asStr()))))
+            try ok(a, which.push(index))
+          }
+        },
+      }
+    }
+    if (which.len() == 0) break
+    var answers = try getOnce(a, http, config, again.asSlice(), kinds.asSlice(), versions.asSlice())
+    var index = which.len()
+    while (index > 0) {
+      index = index - 1
+      match answers.pop() {
+        .None => {},
+        .Some(value) => {
+          var slot = which.asSlice()[index]
+          var moved = value
+          swap<Result<Answer, RegistryError>>(&mut results.asMutSlice()[slot], &mut moved)
+        },
+      }
+    }
+  }
+  return .Ok(results)
+}
+
+// A metadata body as JSON: decompressed when the registry sent it as gzip.
+fn plain(a: AllocRef, body: ByteBuf) -> Result<Result<ByteBuf, RegistryError>, Fail> {
+  var bytes = body.asStr()
+  if (bytes.len < 2 || bytes[0] != 31 || bytes[1] != 139) return .Ok(.Ok(body))
+  return match gunzip(a, bytes) {
+    .Ok(value) => .Ok(.Ok(value)),
+    .Err(error) => {
+      if (isMemory(&error)) return .Err(error)
+      Result<Result<ByteBuf, RegistryError>, Fail>.Ok(.Err(failure(RegistryErrorKind.Transport, "the registry sent metadata that cannot be decompressed")))
+    },
+  }
+}
+
+impl<'c> NetworkRegistry<'c> {
+  /// A registry client with these settings, sending through `http`. Metadata is kept in `kept`
+  /// between runs; `now` is the time, in seconds since 1970.
+  pub fn make(config: Npmrc, http: &'c mut dyn Http, kept: Documents, now: u64) -> NetworkRegistry<'c> {
+    var made: NetworkRegistry<'c> = { config, http, kept, now }
+    return made
+  }
+
+  // The document of one answer to a metadata request for `url`, for which `old` was at hand,
+  // or an empty body when nothing was. What the registry sent or confirmed is kept.
+  fn document(a: AllocRef, kept: &Documents, now: u64, url: str, answer: Result<Answer, RegistryError>, old: Kept)
+      -> Result<Result<ByteBuf, RegistryError>, Fail> {
+    var got = match answer {
+      .Ok(value) => value,
+      .Err(error) => { return .Ok(.Err(error)) },
+    }
+    if (got.unchanged) {
+      if (old.body.len() == 0) {
+        return .Ok(.Err(failure(RegistryErrorKind.Transport, "the registry answered without the metadata")))
+      }
+      try kept.confirm(a, url, &old, now)
+      return .Ok(.Ok(old.body))
+    }
+    var body = match try plain(a, got.body) {
+      .Ok(value) => value,
+      .Err(error) => { return .Ok(.Err(error)) },
+    }
+    try kept.write(a, url, got.validator.asStr(), now, body.asStr())
+    return .Ok(.Ok(body))
+  }
+}
+
+fn nothing(a: AllocRef) -> Kept {
+  var empty: Kept = { ByteBuf.new(a), ByteBuf.new(a), 0 }
+  return empty
+}
+
+impl<'c> Registry for NetworkRegistry<'c> {
+  fn fetch(self: &mut Self, a: AllocRef, names: &Names, ids: &[usize], tarballs: &[ByteBuf]) -> Result<Fetched, Fail> {
+    var urls = Vec<ByteBuf>.new(a)
+    var metadata = Vec<bool>.new(a)
+    var validators = Vec<ByteBuf>.new(a)
+    // The documents, with a stand-in where the registry is asked, and the place of each.
+    var documents = Vec<Result<ByteBuf, RegistryError>>.new(a)
+    var asked = Vec<usize>.new(a)
+    // What was at hand for each one that is asked for.
+    var old = Vec<Kept>.new(a)
+    for (var index: usize = 0; index < ids.len; index++) {
+      var name = names.bytes(ids[index])
+      var url = try packumentUrl(a, self.config.registryFor(name), name)
+      var found = match try self.kept.read(a, url.asStr()) {
+        .Some(value) => value,
+        .None => nothing(a),
+      }
+      // A time in the future is a clock that was set back; it does not make a document young.
+      if (found.body.len() > 0 && found.stored <= self.now && self.now - found.stored < FRESH) {
+        try ok(a, documents.push(.Ok(found.body)))
+      } else {
+        try ok(a, documents.push(.Err(failure(RegistryErrorKind.Transport, "the request was not sent"))))
+        try ok(a, asked.push(index))
+        try ok(a, validators.push(try ok(a, ByteBuf.fromStr(a, found.validator.asStr()))))
+        try ok(a, old.push(found))
+        try ok(a, urls.push(url))
+        try ok(a, metadata.push(true))
+      }
+    }
+    for (var index: usize = 0; index < tarballs.len; index++) {
+      try ok(a, urls.push(try ok(a, ByteBuf.fromStr(a, tarballs[index].asStr()))))
+      try ok(a, metadata.push(false))
+      try ok(a, validators.push(ByteBuf.new(a)))
+    }
+    if (urls.len() == 0) {
+      var done: Fetched = { documents, Vec<Result<ByteBuf, RegistryError>>.new(a) }
+      return .Ok(done)
+    }
+    var answers = try getAll(a, self.http, &self.config, urls.asSlice(), metadata.asSlice(), validators.asSlice())
+    // The tarballs are the tail; take both parts from the end.
+    var tail = Vec<Result<ByteBuf, RegistryError>>.new(a)
+    while (true) {
+      var value = match answers.pop() { .None => { break }, .Some(v) => v }
+      if (tail.len() < tarballs.len) {
+        try ok(a, tail.push(match value {
+          .Ok(answer) => .Ok(answer.body),
+          .Err(error) => .Err(error),
+        }))
+      } else {
+        var at = answers.len()
+        var before = match old.pop() { .Some(kept) => kept, .None => nothing(a) }
+        var document = try NetworkRegistry.document(a, &self.kept, self.now, urls.asSlice()[at].asStr(), value, before)
+        var slot = asked.asSlice()[at]
+        var moved = document
+        swap<Result<ByteBuf, RegistryError>>(&mut documents.asMutSlice()[slot], &mut moved)
+      }
+    }
+    var done: Fetched = { documents, try turned<ByteBuf>(a, tail) }
+    return .Ok(done)
+  }
+}

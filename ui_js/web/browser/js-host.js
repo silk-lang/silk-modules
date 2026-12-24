@@ -181,8 +181,60 @@ export class JsHost {
       memoryUsage: () => this.guest?.memory.buffer.byteLength ?? 0,
     };
     const read = (ptr, length) => decoder.decode(new Uint8Array(this.guest.memory.buffer, ptr, length));
+    // The guest's C allocator: css_layout lists allocate. Size-binned free
+    // lists over a top that grows linear memory.
+    const live = new Map(), bins = new Map();
+    let top = -1;
+    const malloc = (size, alignment = 16) => {
+      const memory = this.guest.memory;
+      if (top < 0) top = memory.buffer.byteLength;
+      size = Math.max(16, Math.ceil((size >>> 0) / 16) * 16);
+      const list = alignment === 16 && bins.get(size);
+      if (list?.length) { const ptr = list.pop(); live.set(ptr, size); return ptr; }
+      const ptr = Math.ceil(top / alignment) * alignment, end = ptr + size;
+      if (end > 0x7fffffff) return 0;
+      const extra = end - memory.buffer.byteLength;
+      if (extra > 0) { try { memory.grow(Math.ceil(extra / 65536)); } catch { return 0; } }
+      top = end;
+      live.set(ptr, size);
+      return ptr;
+    };
+    const free = ptr => {
+      const size = ptr && live.get(ptr);
+      if (!size) return;
+      live.delete(ptr);
+      if (ptr + size === top) top = ptr;
+      else { let list = bins.get(size); if (!list) bins.set(size, list = []); list.push(ptr); }
+    };
+    const heap = {
+      malloc: size => malloc(size), free,
+      calloc: (n, size) => {
+        const bytes = (n >>> 0) * (size >>> 0);
+        if (bytes > 0x7fffffff) return 0;
+        const ptr = malloc(bytes);
+        if (ptr) new Uint8Array(this.guest.memory.buffer, ptr, bytes).fill(0);
+        return ptr;
+      },
+      realloc: (ptr, size) => {
+        if (!ptr) return malloc(size);
+        if (!size) { free(ptr); return 0; }
+        const old = live.get(ptr) ?? 0;
+        if (old >= (size >>> 0)) return ptr;
+        const next = malloc(size);
+        if (next) { new Uint8Array(this.guest.memory.buffer).copyWithin(next, ptr, ptr + old); free(ptr); }
+        return next;
+      },
+      posix_memalign: (slot, align, size) => {
+        if (align < 4 || (align & (align - 1))) return 22;
+        const ptr = malloc(size, Math.max(align, 16));
+        if (!ptr) return 12;
+        new DataView(this.guest.memory.buffer).setUint32(slot, ptr, true);
+        return 0;
+      },
+    };
     this.imports = {
-      floor:Math.floor, sqrt:Math.sqrt, cbrt:Math.cbrt, sin:Math.sin, cos:Math.cos, atan2:Math.atan2, pow:Math.pow,
+      floor:Math.floor,
+      ...heap, sqrt:Math.sqrt, cbrt:Math.cbrt, sin:Math.sin, cos:Math.cos, atan2:Math.atan2, pow:Math.pow,
       silkui_take: (ptr, length) => {
         if (length !== calls.length) return 0;
         new Uint8Array(this.guest.memory.buffer, ptr, length).set(calls.bytes.subarray(0, length));
@@ -224,6 +276,20 @@ export class JsHost {
         this.ctx.font = size + 'px sans-serif';
         return this.ctx.measureText(record.text).width;
       },
+      // Canvas paint draws one line, so text keeps its unwrapped size.
+      silkui_min_content: (slot, size) => this.imports.silkui_measure(slot, size),
+      silkui_lines: () => 1,
+      // Text laid out by the guest (its text_layout export, off here): the
+      // canvas measures runs; metrics are left to the guest's estimates.
+      silkui_advance: (key, size, ptr, len) => {
+        const text = read(ptr, len);
+        if (!this.ctx) return text.length * size / 2;
+        this.ctx.font = size + 'px sans-serif';
+        return this.ctx.measureText(text).width;
+      },
+      silkui_face: () => 0,
+      silkui_link: () => {},
+      silkui_run: () => {},
       silkui_style: (slot, state, ptr, len) => {
         const record = this.records.get(slot);
         if (record) record.rules[state] = declarations(read(ptr, len));

@@ -1,5 +1,7 @@
 # Gfx math and retained scenes
 
+The [WebGL 2 backend](webgl/README.md) renders indexed meshes and fullscreen passes from Vel WebAssembly. The [meshopt decoder](meshopt/README.md) unpacks compressed vertex and triangle streams into caller-provided buffers.
+
 The CPU math layer from [Silk gfx/math](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/gfx/modules/math/src), using [graphics.math](../graphics/math.vel) for square roots and angles. The timeline lives in [motion](../motion). Math uses value types and stack storage. Scenes and views reuse growable buffers backed by a caller-supplied allocator.
 
 The [standalone math package](../gfx_math/) includes these CPU types and the owned keyframe timeline. The [scene](../gfx_scene/) and [render](../gfx_render/) packages share these types. Existing `gfx` imports stay available.
@@ -10,18 +12,18 @@ The [standalone math package](../gfx_math/) includes these CPU types and the own
 import gfx as g { Vec3, Vec4, Ray, Aabb }
 
 fn main() -> i32 {
-  eye := Vec3.new(0.0, 0.0, 5.0);
-  view := g.lookAtRh(eye, Vec3.zero(), Vec3.new(0.0, 1.0, 0.0));
-  vp := g.mat4Mul(g.perspectiveRhZo(0.8, 1.0, 0.5, 50.0), view);
-  clip := g.mat4MulVec4(vp, Vec4.new(0.0, 0.0, 0.0, 1.0));
-  if (clip.z < 0.0 || clip.z > clip.w) return 1;
+  var eye = Vec3.new(0.0, 0.0, 5.0)
+  var view = g.lookAtRh(eye, Vec3.zero(), Vec3.new(0.0, 1.0, 0.0))
+  var vp = g.mat4Mul(g.perspectiveRhZo(0.8, 1.0, 0.5, 50.0), view)
+  var clip = g.mat4MulVec4(vp, Vec4.new(0.0, 0.0, 0.0, 1.0))
+  if (clip.z < 0.0 || clip.z > clip.w) return 1
 
-  inv := match g.mat4Inverse(vp) { .Some(v) => v, .None => { return 2; } };
-  ray := match Ray.fromScreenNdc(0.0, 0.0, inv, false) {
-    .Some(v) => v, .None => { return 3; }
-  };
-  box := Aabb.new(Vec3.splat(-1.0), Vec3.one());
-  return match ray.intersectAabb(box) { .Some(_) => 0, .None => 4 };
+  var inv = match g.mat4Inverse(vp) { .Some(v) => v, .None => { return 2 } }
+  var ray = match Ray.fromScreenNdc(0.0, 0.0, inv, false) {
+    .Some(v) => v, .None => { return 3 }
+  }
+  var box = Aabb.new(Vec3.splat(-1.0), Vec3.one())
+  return match ray.intersectAabb(box) { .Some(_) => 0, .None => 4 }
 }
 ```
 

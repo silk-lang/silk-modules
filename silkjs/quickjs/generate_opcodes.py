@@ -29,10 +29,9 @@ def table(text, prefix):
 
 def emit(name, data):
     yield f"pub fn {name}() -> str<'static> " + "{"
-    yield "  return"
     for i in range(0, len(data), 24):
         row = "".join(f"\\x{byte:02x}" for byte in data[i:i+24])
-        yield f'    "{row}"' + (";" if i + 24 >= len(data) else "")
+        yield ('  return ' if i == 0 else '    ') + f'"{row}"'
     yield "}"
 
 
@@ -45,7 +44,7 @@ def generate(root):
     yield "// QuickJS 7d1c13c by Fabrice Bellard and Charlie Gordon. See ../LICENSE.quickjs."
     for line in op.splitlines():
         if line.startswith("pub const "):
-            yield line + ";"
+            yield line
     yield from emit("parserTable", table(op, r"const OPCODES: &\[u8\]"))
     yield from emit("finalTable", table(op, r"const SHORT_OPCODES: &\[u8\]"))
     yield from emit("nameOffsets", table(op, "let offsets"))

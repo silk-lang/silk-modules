@@ -123,7 +123,7 @@ def reader(name, kind, size, offset):
     if optional:
         rt = f"Option<{rt}>"
         expr = f"self.{name}ByteRange().valid(self.wire) && self.{name}ByteRange().end > {offset} ? .Some({expr}) : .None"
-    return f"  pub fn {name}(self: &Self) -> {rt} {{ return {expr}; }}"
+    return f"  pub fn {name}(self: &Self) -> {rt} {{ return {expr} }}"
 
 
 def record(family, name, body):
@@ -141,34 +141,34 @@ def record(family, name, body):
     out = [f"pub struct {name}<'a> {{ wire: str<'a>, position: usize{extra} }}",
            f"impl<'a> {name}<'a> {{"]
     if size:
-        out.append(f"  pub fn size() -> usize {{ return {size}; }}")
+        out.append(f"  pub fn size() -> usize {{ return {size} }}")
     out.append(f"  pub fn readAt(data: str<'a>, position: usize{signature}) -> Result<Self,ReadError> {{")
     if size:
-        out.append(f"    if (position > data.len || {size} > data.len-position) return .Err(field.invalid());")
-    out.append("    out: Self = { .wire = data, .position = position };")
+        out.append(f"    if (position > data.len || {size} > data.len-position) return .Err(field.invalid())")
+    out.append("    var out: Self = { .wire = data, .position = position }")
     if not size:
         for arg in args:
-            out.append(f"    {arg}Value := {arg};")
-        out.append("    end := position;")
+            out.append(f"    var {arg}Value = {arg}")
+        out.append("    var end = position")
         for i, (key, expr) in enumerate(rows):
             assert int(key) == i
-            out.append(f"    end = field.add(end,{length(family,expr)});")
-            out.append(f"    out.ends[{i}] = end;")
+            out.append(f"    end = field.add(end,{length(family,expr)})")
+            out.append(f"    out.ends[{i}] = end")
         # A ValueRecord borrows any available prefix. Its individual fields
         # validate the extent on access. The leading secondGlyph is mandatory.
         if name in ("PairValueRecord","PairValueRecord2"):
-            out.append("    if (out.ends[0] > data.len) return .Err(field.invalid());")
+            out.append("    if (out.ends[0] > data.len) return .Err(field.invalid())")
         elif name == "Class2Record":
-            out.append("    if (position > data.len) return .Err(field.invalid());")
+            out.append("    if (position > data.len) return .Err(field.invalid())")
         else:
-            out.append("    if (end > data.len) return .Err(field.invalid());")
+            out.append("    if (end > data.len) return .Err(field.invalid())")
     stop = f"self.position+{size}" if size else f"self.ends[{len(methods)-1}]"
-    out.extend(["    return .Ok(out);", "  }",
+    out.extend(["    return .Ok(out)", "  }",
                 f"  pub fn read(data: str<'a>{signature}) -> Result<Self,ReadError> {{",
-                f"    return Self.readAt(data,0{callers});","  }",
-                "  pub fn offsetData(self: &Self) -> str<'a> { return self.wire; }",
-                f"  pub fn minByteRange(self: &Self) -> ByteRange {{ return field.span(self.position,{stop}); }}",
-                "  pub fn minTableBytes(self: &Self) -> str<'a> { return self.minByteRange().bytes(self.wire); }"])
+                f"    return Self.readAt(data,0{callers})","  }",
+                "  pub fn offsetData(self: &Self) -> str<'a> { return self.wire }",
+                f"  pub fn minByteRange(self: &Self) -> ByteRange {{ return field.span(self.position,{stop}) }}",
+                "  pub fn minTableBytes(self: &Self) -> str<'a> { return self.minByteRange().bytes(self.wire) }"])
     for i, (label, kind, getter) in enumerate(methods):
         kind = "".join(kind.split())
         if size:
@@ -181,7 +181,7 @@ def record(family, name, body):
             width = 3 if kind == "GlyphId24" else 2 if kind == "GlyphId16" else None
             start = f"self.ends[{i-1}]" if i else "self.position"
             end = f"self.ends[{i}]"
-        out.append(f"  pub fn {label}ByteRange(self: &Self) -> ByteRange {{ return field.span({start},{end}); }}")
+        out.append(f"  pub fn {label}ByteRange(self: &Self) -> ByteRange {{ return field.span({start},{end}) }}")
         out.append(reader(label,kind,width,start))
     return "\n".join(out+["}"])
 
@@ -206,60 +206,60 @@ def table(family, name, body):
         check = version(condition)
         if not dynamic and (fixed is None or check):
             dynamic = len(rows)-i
-            setup.append(f"    end: usize = {offset};")
+            setup.append(f"    var end: usize = {offset}")
         start = str(offset)
         if dynamic:
-            value = f"end = field.add(end,{width});"
+            value = f"end = field.add(end,{width})"
             setup.append(f"    if ({check}) {value}" if check else f"    {value}")
-            setup.append(f"    out.ends[{i-len(rows)+dynamic}] = end;")
+            setup.append(f"    out.ends[{i-len(rows)+dynamic}] = end")
             stop = f"self.ends[{i-len(rows)+dynamic}]"
         else:
             stop = str(offset+fixed)
-        methods.append(f"  pub fn {label}ByteRange(self: &Self) -> ByteRange {{ return field.span({start},{stop}); }}")
+        methods.append(f"  pub fn {label}ByteRange(self: &Self) -> ByteRange {{ return field.span({start},{stop}) }}")
         result = re.search(r"pub fn "+label+r"\(self: &Self\) -> (.*?) \{",body,re.S)
         if result:
             methods.append(reader(label,"".join(result[1].split()),fixed,start))
         elif label == "lookupVariationRecords":
             methods.append("""  pub fn lookupVariationRecords(self: &Self) -> Option<str<'a>> {
-    range := self.lookupVariationRecordsByteRange();
-    if (self.lookupVariationRecordCountByteRange().start == range.start || !range.valid(self.wire)) return .None;
-    return .Some(range.bytes(self.wire));
+    var range = self.lookupVariationRecordsByteRange()
+    if (self.lookupVariationRecordCountByteRange().start == range.start || !range.valid(self.wire)) return .None
+    return .Some(range.bytes(self.wire))
   }""")
         elif label == "sharedTuplesOffset":
             methods.append(reader(label,"Offset32",fixed,start))
         elif label in ("peakTuple","intermediateStartTuple","intermediateEndTuple"):
             bit = 32768 if label == "peakTuple" else 16384
             methods.append(f"""  pub fn {label}(self: &Self) -> Option<str<'a>> {{
-    range := self.{label}ByteRange();
-    if ((self.tupleIndex() & {bit}) == 0 || !range.valid(self.wire)) return .None;
-    return .Some(range.bytes(self.wire));
+    var range = self.{label}ByteRange()
+    if ((self.tupleIndex() & {bit}) == 0 || !range.valid(self.wire)) return .None
+    return .Some(range.bytes(self.wire))
   }}""")
         for val in re.findall(r"let (\w+Value) = scalarOr<\w+>\(data, ranges\["+key+r"\].start,",read[2]):
             if fixed and read[2].count(val)>1:
-                setup.append(f"    {val} := field.scalar(data,{start.replace('self.', 'out.')},{fixed});")
+                setup.append(f"    var {val} = field.scalar(data,{start.replace('self.', 'out.')},{fixed})")
         offset = stop if dynamic else int(stop)
     out = [f"pub struct {name}<'a> {{ wire: str<'a>" +
            (f", ends: [{dynamic}]usize" if dynamic else "") + " }",
            f"impl<'a> {name}<'a> {{",
-           f"  pub fn minSize() -> usize {{ return {size}; }}"]
+           f"  pub fn minSize() -> usize {{ return {size} }}"]
     tag = re.search(r"pub fn tag\(\) -> Tag \{\s*return Tag.fromU32\((\d+)\)",body)
     if tag:
-        out.append(f"  pub fn tag() -> usize {{ return 0x{int(tag[1]):08x}; }}")
+        out.append(f"  pub fn tag() -> usize {{ return 0x{int(tag[1]):08x} }}")
     out.append(f"  pub fn read(data: str<'a>{signature}) -> Result<Self,ReadError> {{")
     if size:
-        out.append(f"    if (data.len < {size}) return .Err(field.invalid());")
-    out.append("    out: Self = { .wire = data };")
+        out.append(f"    if (data.len < {size}) return .Err(field.invalid())")
+    out.append("    var out: Self = { .wire = data }")
     for arg in args:
         if read[2].count(arg+"Value") > 1:
-            out.append(f"    {arg}Value := {arg};")
+            out.append(f"    var {arg}Value = {arg}")
     out.extend(setup)
-    out.extend(["    return .Ok(out);", "  }"])
+    out.extend(["    return .Ok(out)", "  }"])
     if tag:
         out.extend([f"  pub fn open(font: &FontRef<'a>{signature}) -> Result<Self,ReadError> {{",
-                    f"    return Self.read(try font.required(Self.tag(),Self.minSize()){callers});","  }"])
-    out.extend(["  pub fn offsetData(self: &Self) -> str<'a> { return self.wire; }",
-                f"  pub fn minByteRange(self: &Self) -> ByteRange {{ return field.span(0,{offset}); }}",
-                "  pub fn minTableBytes(self: &Self) -> str<'a> { return self.minByteRange().bytes(self.wire); }"])
+                    f"    return Self.read(try font.required(Self.tag(),Self.minSize()){callers})","  }"])
+    out.extend(["  pub fn offsetData(self: &Self) -> str<'a> { return self.wire }",
+                f"  pub fn minByteRange(self: &Self) -> ByteRange {{ return field.span(0,{offset}) }}",
+                "  pub fn minTableBytes(self: &Self) -> str<'a> { return self.minByteRange().bytes(self.wire) }"])
     return "\n".join(out+methods+["}"])
 
 
@@ -302,18 +302,18 @@ def dispatch(name, body):
     lines.extend(["}", f"impl<'a> {name}<'a> {{",
                   f"  pub fn read(data: str<'a>{signature}) -> Result<Self,ReadError> {{"])
     if name != "FeatureParams":
-        lines.append(f"    if (data.len < {offset+width}) return .Err(field.invalid());")
-        lines.append(f"    format := field.scalar(data,{offset},{width});")
+        lines.append(f"    if (data.len < {offset+width}) return .Err(field.invalid())")
+        lines.append(f"    var format = field.scalar(data,{offset},{width})")
     for test, typ, args, label in tests:
         condition = f"if ({test}) " if test else ""
-        lines.append(f"    {condition}return .Ok(.{label}(try {typ}.read(data{args})));")
+        lines.append(f"    {condition}return .Ok(.{label}(try {typ}.read(data{args})))")
     if tests[-1][0]:
         bad = "57005" if name == "FeatureParams" else "format"
-        lines.append(f"    return .Err(field.badFormat({bad}));")
+        lines.append(f"    return .Err(field.badFormat({bad}))")
     lines.extend(["  }", "  pub fn offsetData(self: &Self) -> str<'a> {", "    return match *self {"])
     for _, _, _, label in tests:
         lines.append(f"      .{label}(v) => v.offsetData(),")
-    lines.extend(["    };", "  }", "}"])
+    lines.extend(["    }", "  }", "}"])
     return "\n".join(lines)
 
 
@@ -322,30 +322,30 @@ SPECIAL = {
     "SegmentMaps": """pub struct SegmentMaps<'a> { wire: str<'a>, end: usize }
 impl<'a> SegmentMaps<'a> {
   pub fn read(data: str<'a>) -> Result<Self,ReadError> {
-    if (data.len < 2) return .Err(field.invalid());
-    end := 2+field.scalar(data,0,2)*4;
-    if (end > data.len) return .Err(field.invalid());
-    out: Self = {data,end};
-    return .Ok(out);
+    if (data.len < 2) return .Err(field.invalid())
+    var end = 2+field.scalar(data,0,2)*4
+    if (end > data.len) return .Err(field.invalid())
+    var out: Self = {data,end}
+    return .Ok(out)
   }
-  pub fn positionMapCount(self: &Self) -> u16 { return @cast<u16>((self.end-2)/4); }
-  pub fn axisValueMaps(self: &Self) -> str<'a> { return self.wire[2..self.end]; }
-  pub fn offsetData(self: &Self) -> str<'a> { return self.wire; }
-  pub fn minByteRange(self: &Self) -> ByteRange { return field.span(0,self.end); }
+  pub fn positionMapCount(self: &Self) -> u16 { return @cast<u16>((self.end-2)/4) }
+  pub fn axisValueMaps(self: &Self) -> str<'a> { return self.wire[2..self.end] }
+  pub fn offsetData(self: &Self) -> str<'a> { return self.wire }
+  pub fn minByteRange(self: &Self) -> ByteRange { return field.span(0,self.end) }
 }""",
     "DeviceRecord": """pub struct DeviceRecord<'a> { wire: str<'a>, end: usize }
 impl<'a> DeviceRecord<'a> {
   pub fn read(data: str<'a>, numGlyphs: usize, sizeDeviceRecord: usize) -> Result<Self,ReadError> {
     // The device record stride includes padding. Only glyph widths are required.
-    if (data.len < 2 || numGlyphs > data.len-2) return .Err(field.invalid());
-    out: Self = {data,2+numGlyphs};
-    return .Ok(out);
+    if (data.len < 2 || numGlyphs > data.len-2) return .Err(field.invalid())
+    var out: Self = {data,2+numGlyphs}
+    return .Ok(out)
   }
-  pub fn pixelSize(self: &Self) -> u8 { return self.wire[0]; }
-  pub fn maxWidth(self: &Self) -> u8 { return self.wire[1]; }
-  pub fn widths(self: &Self) -> str<'a> { return self.wire[2..self.end]; }
-  pub fn offsetData(self: &Self) -> str<'a> { return self.wire; }
-  pub fn minByteRange(self: &Self) -> ByteRange { return field.span(0,self.end); }
+  pub fn pixelSize(self: &Self) -> u8 { return self.wire[0] }
+  pub fn maxWidth(self: &Self) -> u8 { return self.wire[1] }
+  pub fn widths(self: &Self) -> str<'a> { return self.wire[2..self.end] }
+  pub fn offsetData(self: &Self) -> str<'a> { return self.wire }
+  pub fn minByteRange(self: &Self) -> ByteRange { return field.span(0,self.end) }
 }""",
 }
 

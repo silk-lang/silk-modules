@@ -1,5 +1,6 @@
 import {
   // constructors and similar
+  Number as NumberCtor,
   String as StringCtor,
   Symbol as SymbolCtor,
 
@@ -34,6 +35,7 @@ import {
 } from './primordials.mjs';
 import { assert, assertNotReached } from './assert.mjs';
 import * as ES from './ecmascript.mjs';
+import * as EngineIntl from '../engine_intl.mjs';
 import { MakeIntrinsicClass } from './intrinsicclass.mjs';
 import {
   CreateSlots,
@@ -120,7 +122,7 @@ function adjustRenderedWeekday(polyfilledFormatter, realFormatter, originalEpoch
   // The weekday, if present, needs to be adjusted as well. Use ZonedDateTime as
   // a convenient way to get the ordinal weekday.
   const options = ES.Call(IntlDateTimeFormatPrototypeResolvedOptions, realFormatter, []);
-  const zdt = ES.CreateTemporalZonedDateTime(bigInt(originalEpochMs).multiply(1e6), options.timeZone);
+  const zdt = ES.CreateTemporalZonedDateTime(bigInt(originalEpochMs) * 1000000n, options.timeZone);
   options.timeZone = 'UTC';
   const weekdayFormatter = new IntlDateTimeFormat(GetSlot(polyfilledFormatter, LOCALE), options);
   // Weekday of 1970-01-01 is 4 (Thursday)
@@ -800,11 +802,11 @@ function getAdjustedEpochNanoseconds(isoDateTime) {
     ES.ValidateEpochNanoseconds(epochNs);
   } catch (e) {
     if (!(e instanceof RangeErrorCtor)) throw e;
-    const minAdjust = MathCeil(epochNs.abs().subtract(ES.NS_MAX).toJSNumber() / ES.NANOSECONDS_PER_DAY);
-    const dayAdjust = minAdjust * (epochNs.geq(0) ? -1 : 1);
+    const minAdjust = MathCeil(NumberCtor(bigInt.abs(epochNs) - ES.NS_MAX) / ES.NANOSECONDS_PER_DAY);
+    const dayAdjust = minAdjust * (epochNs >= 0n ? -1 : 1);
     return {
       dayAdjust,
-      epochNs: epochNs.add(dayAdjust * ES.NANOSECONDS_PER_DAY)
+      epochNs: epochNs + bigInt(dayAdjust) * 86400000000000n
     };
   }
   return { dayAdjust: 0, epochNs };
@@ -934,7 +936,8 @@ export function ModifiedIntlDurationFormatPrototypeFormat(durationLike) {
   return ES.Call(IntlDurationFormatPrototypeFormat, this, [record]);
 }
 
-if (IntlDurationFormatPrototype) {
+// The engine's DurationFormat reads Temporal.Duration itself.
+if (IntlDurationFormatPrototype && !EngineIntl.present()) {
   IntlDurationFormatPrototype.format = ModifiedIntlDurationFormatPrototypeFormat;
   IntlDurationFormatPrototype.formatToParts = function formatToParts(durationLike) {
     ES.Call(IntlDurationFormatPrototypeResolvedOptions, this); // brand check

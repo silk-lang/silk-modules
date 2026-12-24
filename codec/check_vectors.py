@@ -33,7 +33,7 @@ def vectors(directory):
         if name == "apngDefaultPartial":
             body, helper = body.split("effect fn allTruncations()")
             truncated, = re.findall(BYTES, helper)
-            if f"data: str = {truncated};" not in source:
+            if f"var data: str = {truncated}" not in source:
                 raise ValueError("Different truncation fixture")
         image, = re.findall(BYTES, body)
         if embedded.pop(name) != f"invalid({image})":
@@ -44,9 +44,9 @@ def vectors(directory):
     # large profile-limit test out of the normal incremental suite.
     return source + f"""
 fn main() -> i32 {{
-  status := check();
-  if (status != 0) return status;
-  return invalid({limit}) ? 0 : 152;
+  var status = check()
+  if (status != 0) return status
+  return invalid({limit}) ? 0 : 152
 }}
 """
 

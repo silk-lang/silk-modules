@@ -335,8 +335,8 @@ def vel_statement(line: str) -> str:
     """One program statement from `program_text` in Vel."""
     line = line.replace("labels[", "labels.asSlice()[")
     if line.startswith("run "):
-        return f"try allocated({vel_call(line[4:])});"
-    return f"{vel_call(line)};"
+        return f"try allocated({vel_call(line[4:])})"
+    return f"{vel_call(line)}"
 
 
 def hex_bytes(data: bytes) -> str:
@@ -360,80 +360,80 @@ def render_vel(groups: dict[str, list[tuple[str, bytes, str]]],
         "import std.mem.allocator { AllocRef }",
         "import std.mem.layout { AllocError }",
         "",
-        "const ALLOC_FAILED: i32 = 100001;",
-        "const ASM_FAILED: i32 = 100002;",
+        "const ALLOC_FAILED: i32 = 100001",
+        "const ASM_FAILED: i32 = 100002",
         "",
         "/// Whether the bytes emitted since offset `at` are exactly `expected`; moves `at` past them.",
         "fn emitted(a: &Assembler, at: &mut usize, expected: &[u8]) -> bool {",
-        "  bytes := a.bytes();",
-        "  start := *at;",
-        "  *at = bytes.len;",
-        "  if (bytes.len - start != expected.len) return false;",
-        "  index: usize = 0;",
+        "  var bytes = a.bytes()",
+        "  var start = *at",
+        "  *at = bytes.len",
+        "  if (bytes.len - start != expected.len) return false",
+        "  var index: usize = 0",
         "  while (index < expected.len) {",
-        "    if (bytes[start + index] != expected[index]) return false;",
-        "    index = index + 1;",
+        "    if (bytes[start + index] != expected[index]) return false",
+        "    index = index + 1",
         "  }",
-        "  return true;",
+        "  return true",
         "}",
         "",
         "fn sameBytes(actual: &[u8], expected: &[u8]) -> bool {",
-        "  if (actual.len != expected.len) return false;",
-        "  index: usize = 0;",
+        "  if (actual.len != expected.len) return false",
+        "  var index: usize = 0",
         "  while (index < expected.len) {",
-        "    if (actual[index] != expected[index]) return false;",
-        "    index = index + 1;",
+        "    if (actual[index] != expected[index]) return false",
+        "    index = index + 1",
         "  }",
-        "  return true;",
+        "  return true",
         "}",
     ]
     number = 0
     for name, group in groups.items():
         out += ["", f"fn {name}Cases(a: &mut Assembler) -> Result<i32, AllocError> {{",
-                "  at: usize = 0;"]
+                "  var at: usize = 0"]
         for call, data, text in group:
             number += 1
-            out.append(f"  try {vel_call(call)};")
-            out.append(f'  if (!emitted(a, &mut at, "{hex_bytes(data)}")) return .Ok({number}); // {text}')
-        out += ["  return .Ok(0);", "}", "",
+            out.append(f"  try {vel_call(call)}")
+            out.append(f'  if (!emitted(a, &mut at, "{hex_bytes(data)}")) return .Ok({number}) // {text}')
+        out += ["  return .Ok(0)", "}", "",
                 f"fn {name}MatchLlvm(alloc: AllocRef) -> Result<i32, AllocError> {{",
-                "  a := Assembler.make(alloc);",
-                f"  return {name}Cases(&mut a);",
+                "  var a = Assembler.make(alloc)",
+                f"  return {name}Cases(&mut a)",
                 "}"]
     out += ["", "fn nops(a: &mut Assembler, count: usize) -> Result<bool, AllocError> {",
-            "  index: usize = 0;",
-            "  while (index < count) { try a.nop(); index = index + 1; }",
-            "  return .Ok(true);",
+            "  var index: usize = 0",
+            "  while (index < count) { try a.nop()\n    index = index + 1 }",
+            "  return .Ok(true)",
             "}"]
     for name, (count, lines, data) in programs.items():
         number += 1
         out += ["", f"fn {name}Program(alloc: AllocRef) -> Result<Code, AsmError> {{",
-                "  a := Assembler.make(alloc);",
-                "  labels := Vec<Label>.new(alloc);",
-                f"  while (labels.len() < {count}) {{ label := try allocated(a.label()); try allocated(labels.push(label)); }}"]
+                "  var a = Assembler.make(alloc)",
+                "  var labels = Vec<Label>.new(alloc)",
+                f"  while (labels.len() < {count}) {{ var label = try allocated(a.label())\n    try allocated(labels.push(label)) }}"]
         out += [f"  {vel_statement(line)}" for line in lines]
-        out += ["  return a.finish();", "}", "",
+        out += ["  return a.finish()", "}", "",
                 f"fn {name}MatchesLlvm(alloc: AllocRef) -> Result<i32, AsmError> {{",
-                f"  code := try {name}Program(alloc);",
-                f'  if (!sameBytes(code.bytes.asSlice(), "{hex_bytes(data)}")) return .Ok({number}); // {name}: the bytes llvm-mc assembles',
-                "  return .Ok(0);",
+                f"  var code = try {name}Program(alloc)",
+                f'  if (!sameBytes(code.bytes.asSlice(), "{hex_bytes(data)}")) return .Ok({number}) // {name}: the bytes llvm-mc assembles',
+                "  return .Ok(0)",
                 "}"]
     out += ["", "fn fromAlloc(result: Result<i32, AllocError>) -> i32 {",
-            "  return match result { .Ok(code) => code, .Err(_) => ALLOC_FAILED };",
+            "  return match result { .Ok(code) => code, .Err(_) => ALLOC_FAILED }",
             "}",
             "",
             "fn fromAsm(result: Result<i32, AsmError>) -> i32 {",
-            "  return match result { .Ok(code) => code, .Err(_) => ASM_FAILED };",
+            "  return match result { .Ok(code) => code, .Err(_) => ASM_FAILED }",
             "}",
             "",
             "/// 0 when every case and program matches llvm-mc, else the first failure's number.",
             "pub fn check(alloc: AllocRef) -> i32 {",
-            "  code: i32 = 0;"]
+            "  var code: i32 = 0"]
     for name in groups:
-        out.append(f"  if (code == 0) code = fromAlloc({name}MatchLlvm(alloc));")
+        out.append(f"  if (code == 0) code = fromAlloc({name}MatchLlvm(alloc))")
     for name in programs:
-        out.append(f"  if (code == 0) code = fromAsm({name}MatchesLlvm(alloc));")
-    out += ["  return code;", "}"]
+        out.append(f"  if (code == 0) code = fromAsm({name}MatchesLlvm(alloc))")
+    out += ["  return code", "}"]
     return "\n".join(out) + "\n"
 
 

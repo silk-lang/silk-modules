@@ -32,6 +32,22 @@ const variable = shaper.font(fixture('RobotoFlex.subset.ttf'))
 const weight = variable.info.axes.findIndex(a => a.tag === 'wght')
 assert.ok(weight >= 0)
 assert.ok(variable.shape('W', { variations: { wght: 800 } }).coordinates[weight] > 0)
+assert.deepEqual(variable.shape('W').coordinates, variable.info.axes.map(() => 0))
+// More than 64 axes and settings. Advances match the Silk shape harness.
+const settings = (count, value) => Object.fromEntries(Array.from({ length: count },
+  (_, i) => ['a' + String(i).padStart(3, '0'), value]))
+const wide = shaper.font(readFileSync('fonts/fixtures/axes/wide-129.ttf'))
+assert.equal(wide.info.axes.length, 129)
+const varied = wide.shape('AB', { variations: settings(129, 1), outlines: true })
+assert.equal(varied.coordinates.length, 129)
+assert.ok(varied.coordinates.every(value => value === 1))
+assert.deepEqual(varied.glyphs.map(g => [g.glyphId, g.xAdvance]), [[1, 640], [1, 640]])
+assert.match(varied.outlines.get(1), /^M100 0/)
+assert.deepEqual(wide.shape('AB').coordinates, wide.info.axes.map(() => 0))
+const moved = shaper.font(readFileSync('fonts/fixtures/axes/wide-65.ttf')).shape('AB')
+assert.equal(moved.coordinates.length, 65)
+assert.ok(moved.coordinates[64] > 0)
+assert.deepEqual(moved.glyphs.map(g => g.xAdvance), [527, 595])
 assert.deepEqual(latin.shape('AVA', options), result)
 const raw = await instantiate(bytes)
 const empty = new Uint8Array()
@@ -40,4 +56,24 @@ const status = (text, features) => raw('hr_shape', [noto, text, features, empty,
   [noto.length, 0, text.length, features.length, 0, 0, 0, 0, 0]).status
 assert.equal(status(malformed, empty), 2)
 assert.equal(status(empty, malformed), 3)
+// Like main.silk: direction by first letter, unknown directions and scripts
+// fall back, trailing variation bytes, NaN and odd tags are ignored, and
+// features and language have no length limit.
+assert.equal(latin.shape('A', { direction: 'Right' }).direction, 'rtl')
+assert.equal(latin.shape('A', { direction: 'up' }).direction, 'ltr')
+assert.equal(latin.shape('A', { script: 'arabic' }).script, 'Arab')
+assert.equal(latin.shape('A', { script: 'La' }).script, 'Zzzz')
+assert.equal(latin.shape('A', { language: 'en-' + 'abcdefgh-'.repeat(9) + 'x' }).glyphs.length, 1)
+const many = Array.from({ length: 69 }, (_, i) => 'zz' + String(i).padStart(2, '0'))
+assert.deepEqual(latin.shape('AVA', { features: [...many, '-kern'] }).glyphs,
+  latin.shape('AVA', { features: ['-kern'] }).glyphs)
+const odd = new Uint8Array(21)
+new DataView(odd.buffer).setFloat32(4, NaN, true)
+new DataView(odd.buffer).setUint32(8, 0x77676874, true)
+new DataView(odd.buffer).setFloat32(12, Infinity, true)
+const flex = fixture('RobotoFlex.subset.ttf')
+const axes = raw('hr_shape', [flex, Uint8Array.of(87), empty, odd, empty, empty, empty],
+  [flex.length, 0, 1, 0, odd.length, 0, 0, 0, 0])
+assert.equal(axes.status, 0)
+assert.equal(variable.shape('W', { variations: { wght: Infinity } }).coordinates[weight], 1)
 console.log('Shaping, outlines, clusters, axes, language, direction and malformed inputs passed')

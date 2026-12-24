@@ -161,12 +161,17 @@ const observer = new IntersectionObserver(entries => {
     if (!app) continue;
     const frame = document.createElement("iframe");
     frame.title = "Interactive example · " + app;
-    frame.src = "/live/?app=" + app;
-    frame.hidden = true;
+    // The example on a WebGPU canvas, as the original draws it; a browser
+    // without WebGPU or JSPI is sent on to the DOM guest at /live/?app=.
+    frame.src = "/live/window.html?app=" + app;
+    // Laid out but unseen until it is ready: a canvas takes its size from
+    // the frame. It is as wide as the picture, as the original's frames are.
+    frame.className = "starting";
     const image = target.querySelector("img");
     const fallback = image || target.querySelector(":scope > a");
     const height = image ? Number(image.height) : 180;
     frame.height = String(height || 180);
+    if (image?.width) frame.style.width = image.width + "px";
     fallback.before(frame);
     frames.set(frame.contentWindow, {frame, app, fallback, image, height});
   }
@@ -179,14 +184,16 @@ addEventListener("message", event => {
   const spare = app === "swatches" && document.querySelector('[data-shot="native-swatches-preview"]');
   switch (event.data.silkLive) {
     case "ready": {
-      frame.hidden = false;
+      frame.className = "";
       fallback.hidden = true;
       if (spare) spare.hidden = true;
+      // The DOM guest is as tall as its content; a canvas fills the frame,
+      // which keeps the picture's height.
       const main = frame.contentDocument.querySelector("main");
       const size = () => {
-        frame.height = String(Math.max(image ? image.naturalHeight/2 : 72, main.scrollHeight + 4));
+        frame.height = String(Math.max(image ? image.naturalHeight/2 : 72, main ? main.scrollHeight + 4 : height));
       };
-      if (!image) {
+      if (!image && main) {
         entry.resize = new ResizeObserver(size);
         entry.resize.observe(main);
       }

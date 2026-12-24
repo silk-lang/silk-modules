@@ -34,7 +34,7 @@ names and the same comments, so a reader can diff a module against its Silk orig
   and the same with `--backend=llvm` (`vel task check silkjs_jit both` once wired in).
 - Declare before use: a free function, const or enum used by an earlier item fails with
   C0070 "use of undeclared identifier" (methods are fine). Order helpers first, or
-  forward-declare them (`fn f(x: u32) -> bool;`).
+  forward-declare them (`fn f(x: u32) -> bool`).
 - Names the compiler takes: the prelude's `Exit<T, E>` hides a module's own `Exit`, so
   ssa's deoptimization exit struct is `DeoptExit`; `signed` and `owned` are keywords, so
   `ssa.signed` is `signedNumber` (avoid `owned` as a local name too).
