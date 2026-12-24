@@ -114,6 +114,7 @@ are separate from the offline suite.
 | [ecs](ecs/) | Entities made of components: queries, a tree, states, messages, waiting changes and saving as JSON |
 | [audio](audio/) | Mixer with 3D sound and rooms, sounds made from a description, tunes written as text, WAV files and sound cards |
 | [nav](nav/) | Ways over ground with storeys, stairs and obstacles, flows to a shared goal, and crowds |
+| [scenery](scenery/) | Generated land worn by rain, trees, rocks, grass and flowers, and places to put them |
 | [crdt](crdt/) | Lamport clocks, causal graphs, encoding and replicated add-wins maps |
 | [crdt_btree](crdt_btree/) | Persistent B+ tree with shared roots, summaries and seeks |
 | [crdt_text](crdt_text/) | YATA text, tombstones, stable carets, rich formatting and snapshots |
