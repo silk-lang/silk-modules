@@ -43,6 +43,9 @@ struct Material {
   scatter: vec4f, uv: vec4f, custom: vec4f,
   mode: u32, bits: u32, shader: u32, thin: f32,
   pad1: vec4u, pad2: vec4u,
+  // Threads: colour and width of the band of light. Cloth: threads per metre, share of the warp, creases, holes.
+  // Yarn: share of light that goes every way, how far threads bow, grain, gloss.
+  warp: vec4f, weft: vec4f, cloth: vec4f, yarn: vec4f,
 }
 
 fn saturate1(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }
@@ -50,6 +53,11 @@ fn luma(c: vec3f) -> f32 { return dot(c, vec3f(0.2126, 0.7152, 0.0722)); }
 // Even noise that changes every frame and averages out over time.
 fn noiseAt(p: vec2f, n: f32) -> f32 {
   return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715))) + (n % 1024.0) * 0.61803399);
+}
+fn hash12(p: vec2f) -> f32 {
+  var q = fract(p.xyx * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
 }
 fn hash13(p: vec3f) -> f32 {
   var q = fract(p * 0.1031);
@@ -67,6 +75,18 @@ fn valueNoise(p: vec3f) -> f32 {
   let u = f * f * (3.0 - 2.0 * f);
   return mix(mix(mix(hash13(i), hash13(i + vec3f(1, 0, 0)), u.x), mix(hash13(i + vec3f(0, 1, 0)), hash13(i + vec3f(1, 1, 0)), u.x), u.y),
     mix(mix(hash13(i + vec3f(0, 0, 1)), hash13(i + vec3f(1, 0, 1)), u.x), mix(hash13(i + vec3f(0, 1, 1)), hash13(i + vec3f(1, 1, 1)), u.x), u.y), u.z);
+}
+// Noise and its slope.
+fn slopeNoise(p: vec2f) -> vec3f {
+  let i = floor(p);
+  let f = p - i;
+  let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  let d = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  let a = hash12(i);
+  let b = hash12(i + vec2f(1.0, 0.0));
+  let c = hash12(i + vec2f(0.0, 1.0));
+  let e = a - b - c + hash12(i + vec2f(1.0, 1.0));
+  return vec3f(a + (b - a) * u.x + (c - a) * u.y + e * u.x * u.y, d * (vec2f(b, c) - a + e * u.yx));
 }
 fn fbm(p: vec3f, octaves: i32) -> f32 {
   var q = p;
