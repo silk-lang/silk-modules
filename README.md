@@ -115,6 +115,8 @@ are separate from the offline suite.
 | [audio](audio/) | Mixer with 3D sound and rooms, sounds made from a description, tunes written as text, WAV files and sound cards |
 | [physics](physics/) | Rigid bodies, joints, queries, characters, cars, ragdolls, cloth, ropes, jelly, water and wind, on several threads with exact replays |
 | [nav](nav/) | Ways over ground with storeys, stairs and obstacles, flows to a shared goal, and crowds |
+| [polygon](polygon/) | Closed outlines with holes and crossings, cut into triangles |
+| [lettering](lettering/) | Text from any font and SVG pictures as solid 3D shapes |
 | [scenery](scenery/) | Generated land worn by rain, trees, rocks, grass and flowers, and places to put them |
 | [crdt](crdt/) | Lamport clocks, causal graphs, encoding and replicated add-wins maps |
 | [crdt_btree](crdt_btree/) | Persistent B+ tree with shared roots, summaries and seeks |

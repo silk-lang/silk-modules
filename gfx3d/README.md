@@ -84,6 +84,19 @@ fn custom(s: ptr<function, Surface>, params: vec4f) {
 
 **Sky, air and lens**: `scene.sky = g.Sky.timeOfDay(17.5)`, or `.gradient(top, horizon, ground) .studio(color) .picture(hdrTexture)`. `scene.fog = g.Fog.height(0.02, 0.3).volumetric(1.0)` gives light shafts. `scene.effects` is a plain struct: `exposure autoExposure tone bloom occlusion reflections bounce motionBlur contrast saturation warmth vignette grain aberration sharpen quality`. `Effects.plain()` keeps colours exactly as given.
 
+**Flat shapes made solid**: an `Outline` has curves and holes, and `extrude` gives it depth and round edges.
+
+```silk
+var gear = g.Outline.star(a, 12, 1.0, 0.8).without(g.Outline.circle(a, 0.3), 0.0, 0.0)
+var solid = scene.mesh(g.extrude(a, &gear, 0.3, 0.04))          // 0.3 m deep, edges with a radius of 0.04 m
+scene.add(solid, g.chrome())
+var heart = g.Outline.path(a, "M12 21C5 15 2 12 2 8a5 5 0 0110-2 5 5 0 0110 2c0 4-3 7-10 13z").fit(1.0)   // SVG path, 1 m high
+```
+
+There are also `Outline.rectangle circle polygon`, or `move line quad cubic close` by hand. Text and whole SVG pictures are in [lettering](../lettering/).
+
+**Cloth**: `g.silk("#c81030")` has stretched highlights and lets light through. `material.translucent(0.4)` does that for any thin sheet: paper, leaves, lampshades.
+
 ## Fire, smoke, rain and marks
 
 ```silk
@@ -214,7 +227,7 @@ Clustered lights without a fixed limit, sun shadows in four cascades, soft shado
 
 ## Not there yet
 
-Text and SVG shapes are being added. Until then use [gfx](../gfx/) for those. The pictures above were drawn by a software GPU, and frame times on real graphics cards have not been measured.
+The pictures above were drawn by a software GPU, and frame times on real graphics cards have not been measured.
 
 ## Checks
 

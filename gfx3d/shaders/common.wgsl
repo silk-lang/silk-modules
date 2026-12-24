@@ -40,7 +40,7 @@ struct Material {
   sheen: vec4f, absorb: vec4f,
   film: f32, filmThickness: f32, brushed: f32, brushedTurn: f32,
   scatter: vec4f, uv: vec4f, custom: vec4f,
-  mode: u32, bits: u32, shader: u32, pad0: u32,
+  mode: u32, bits: u32, shader: u32, thin: f32,
   pad1: vec4u, pad2: vec4u,
 }
 
