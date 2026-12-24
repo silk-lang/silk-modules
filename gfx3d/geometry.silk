@@ -1,0 +1,349 @@
+// Triangles you can build, edit and combine on the CPU.
+import gfx_math { Vec2, Vec3, Vec4, Quat, Transform, Aabb }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.math.single as math
+
+pub const PI: f32 = 3.14159265358979
+pub const TAU: f32 = 6.28318530717959
+
+// 52 bytes, the layout that the renderer uploads.
+pub struct Vertex {
+  pub position: Vec3,
+  pub normal: Vec3,
+  pub uv: Vec2,
+  // xyz points along +U. w is 1 or -1, the side of the bitangent.
+  pub tangent: Vec4,
+  // Linear colour that multiplies the material, 0xAABBGGRR.
+  pub color: u32,
+}
+
+// Up to four joints per vertex. Weights add up to 1.
+pub struct Influence { pub joints: [4]u16, pub weights: [4]f32 }
+
+pub struct MorphDelta { pub position: Vec3, pub normal: Vec3 }
+
+pub owned struct Geometry {
+  pub vertices: Vec<Vertex>,
+  pub indices: Vec<u32>,
+  // Empty, or one per vertex.
+  pub influences: Vec<Influence>,
+  // One run of vertices.len() deltas per morph target.
+  pub morphs: Vec<MorphDelta>,
+  pub morphCount: usize,
+  // Set once memory ran out while building. The renderer skips such a mesh.
+  pub failed: bool,
+  alloc: AllocRef,
+}
+
+// Memory failures while building are remembered, not returned.
+pub fn ok<T>(r: Result<T, AllocError>) -> bool { return match r { .Ok(_) => true, .Err(_) => false } }
+
+const WHITE: u32 = 0xffffffff
+
+pub fn vertex(position: Vec3, normal: Vec3, u: f32, v: f32) -> Vertex {
+  return { position, normal, { u, v }, { 0.0, 0.0, 0.0, 0.0 }, WHITE }
+}
+
+fn unorm(v: f32) -> u32 { return @cast<u32>(math.min(math.max(v, 0.0f), 1.0f) * 255.0f + 0.5f) }
+fn cell(x: f32) -> u32 { return @bitcast<u32>(@cast<i32>(math.floor(x * 4096.0f + 0.5f))) }
+
+pub fn packColor(r: f32, g: f32, b: f32, a: f32) -> u32 {
+  return unorm(r) | (unorm(g) << 8) | (unorm(b) << 16) | (unorm(a) << 24)
+}
+
+fn middle(a: Vertex, b: Vertex) -> Vertex {
+  var t = Vec4.lerp(a.tangent, b.tangent, 0.5)
+  t.w = a.tangent.w
+  return { Vec3.lerp(a.position, b.position, 0.5), Vec3.lerp(a.normal, b.normal, 0.5).normalized(),
+    Vec2.lerp(a.uv, b.uv, 0.5), t, a.color }
+}
+
+impl Geometry {
+  pub fn new(a: AllocRef) -> Self {
+    return { Vec<Vertex>.new(a), Vec<u32>.new(a), Vec<Influence>.new(a), Vec<MorphDelta>.new(a), 0, false, a }
+  }
+
+  // Positions and triangle indices. Without indices, every three positions are a triangle.
+  // Computes smooth normals.
+  pub fn from(a: AllocRef, positions: &[Vec3], indices: &[u32]) -> Self {
+    var g = Geometry.new(a)
+    for (var i: usize = 0; i < positions.len; i++) g.push(vertex(positions[i], Vec3.zero(), 0.0, 0.0))
+    if (indices.len == 0) for (var i: usize = 0; i < positions.len / 3 * 3; i++) g.index(@cast<u32>(i))
+    else for (var i: usize = 0; i < indices.len; i++) g.index(indices[i])
+    g.computeNormals()
+    return g
+  }
+
+  pub fn copy(self: &Self, a: AllocRef) -> Self {
+    var g = Geometry.new(a)
+    if (!ok(g.vertices.pushSlice(self.vertices.asSlice()))) g.failed = true
+    if (!ok(g.indices.pushSlice(self.indices.asSlice()))) g.failed = true
+    if (!ok(g.influences.pushSlice(self.influences.asSlice()))) g.failed = true
+    if (!ok(g.morphs.pushSlice(self.morphs.asSlice()))) g.failed = true
+    g.morphCount = self.morphCount
+    return g
+  }
+
+  pub fn push(self: &mut Self, v: Vertex) { if (!ok(self.vertices.push(v))) self.failed = true }
+  pub fn index(self: &mut Self, i: u32) { if (!ok(self.indices.push(i))) self.failed = true }
+  pub fn triangle(self: &mut Self, a: u32, b: u32, c: u32) {
+    self.index(a)
+    self.index(b)
+    self.index(c)
+  }
+  pub fn count(self: &Self) -> u32 { return @cast<u32>(self.vertices.len()) }
+  pub fn triangleCount(self: &Self) -> usize { return self.indices.len() / 3 }
+
+  // Whether every index is in range and every position finite.
+  pub fn isValid(self: &Self) -> bool {
+    var n = self.vertices.len()
+    if (self.failed || self.indices.len() % 3 != 0) return false
+    if (self.influences.len() != 0 && self.influences.len() != n) return false
+    if (self.morphs.len() != n * self.morphCount) return false
+    var ids = self.indices.asSlice()
+    for (var i: usize = 0; i < ids.len; i++) if (ids[i] >= n) return false
+    var vs = self.vertices.asSlice()
+    for (var i: usize = 0; i < n; i++) if (!vs[i].position.isFinite()) return false
+    return true
+  }
+
+  pub fn bounds(self: &Self) -> Aabb {
+    var box = Aabb.empty()
+    var vs = self.vertices.asSlice()
+    for (var i: usize = 0; i < vs.len; i++) box = box.expandPoint(vs[i].position)
+    return box
+  }
+
+  // Smooth normals, weighted by the area of each triangle.
+  pub fn computeNormals(self: &mut Self) {
+    var vs = self.vertices.asMutSlice()
+    var ids = self.indices.asSlice()
+    for (var i: usize = 0; i < vs.len; i++) vs[i].normal = Vec3.zero()
+    for (var i: usize = 0; i + 2 < ids.len; i += 3) {
+      var a = ids[i]
+      var b = ids[i + 1]
+      var c = ids[i + 2]
+      var n = vs[b].position.sub(vs[a].position).cross(vs[c].position.sub(vs[a].position))
+      vs[a].normal = vs[a].normal.add(n)
+      vs[b].normal = vs[b].normal.add(n)
+      vs[c].normal = vs[c].normal.add(n)
+    }
+    for (var i: usize = 0; i < vs.len; i++) {
+      vs[i].normal = vs[i].normal.normalized()
+      if (vs[i].normal.lengthSquared() == 0.0) vs[i].normal = Vec3.up()
+    }
+  }
+
+  // Tangents from the UVs, for normal maps and anisotropy. Vertices without
+  // a usable UV direction get any tangent at a right angle to the normal.
+  pub fn computeTangents(self: &mut Self) {
+    var vs = self.vertices.asMutSlice()
+    var ids = self.indices.asSlice()
+    for (var i: usize = 0; i < vs.len; i++) vs[i].tangent = Vec4.zero()
+    for (var i: usize = 0; i + 2 < ids.len; i += 3) {
+      var a = &vs[ids[i]]
+      var b = &vs[ids[i + 1]]
+      var c = &vs[ids[i + 2]]
+      var e1 = b.position.sub(a.position)
+      var e2 = c.position.sub(a.position)
+      var d1 = b.uv.sub(a.uv)
+      var d2 = c.uv.sub(a.uv)
+      var det = d1.x * d2.y - d2.x * d1.y
+      if (math.abs(det) < 1e-12f) continue
+      // The size of the UV triangle must not weigh in, only its direction.
+      var s: f32 = det > 0.0 ? 1.0 : -1.0
+      var t = e1.scale(d2.y).sub(e2.scale(d1.y)).scale(s).normalized().scale(e1.cross(e2).length())
+      for (var k: usize = 0; k < 3; k++) {
+        var v = &mut vs[ids[i + k]]
+        v.tangent = Vec4.new(v.tangent.x + t.x, v.tangent.y + t.y, v.tangent.z + t.z, v.tangent.w + s)
+      }
+    }
+    for (var i: usize = 0; i < vs.len; i++) {
+      var n = vs[i].normal
+      var t = vs[i].tangent.xyz()
+      t = t.sub(n.scale(n.dot(t))).normalized()
+      if (t.lengthSquared() == 0.0) t = n.anyPerpendicular()
+      vs[i].tangent = Vec4.new(t.x, t.y, t.z, vs[i].tangent.w < 0.0 ? -1.0f : 1.0f)
+    }
+  }
+
+  // Gives every triangle its own three vertices and one flat normal, for a faceted look.
+  pub fn flat(self: Self) -> Self {
+    var g = self
+    var old = g.vertices.asSlice()
+    var ids = g.indices.asSlice()
+    var out = Vec<Vertex>.new(g.alloc)
+    var fine = ok(out.reserveExact(ids.len))
+    for (var i: usize = 0; fine && i + 2 < ids.len; i += 3) {
+      var a = old[ids[i]]
+      var b = old[ids[i + 1]]
+      var c = old[ids[i + 2]]
+      var n = b.position.sub(a.position).cross(c.position.sub(a.position)).normalized()
+      a.normal = n
+      b.normal = n
+      c.normal = n
+      fine = ok(out.push(a)) && ok(out.push(b)) && ok(out.push(c))
+    }
+    if (!fine) g.failed = true
+    g.vertices = out
+    var at = g.indices.asMutSlice()
+    for (var i: usize = 0; i < at.len; i++) at[i] = @cast<u32>(i)
+    g.influences.clear()
+    g.morphs.clear()
+    g.morphCount = 0
+    return g
+  }
+
+  pub fn transform(self: Self, t: Transform) -> Self {
+    var g = self
+    var vs = g.vertices.asMutSlice()
+    var inv = Vec3.one().div(t.scale)
+    for (var i: usize = 0; i < vs.len; i++) {
+      vs[i].position = t.apply(vs[i].position)
+      vs[i].normal = t.rotation.rotate(vs[i].normal.mul(inv)).normalized()
+      var d = t.rotation.rotate(vs[i].tangent.xyz().mul(t.scale)).normalized()
+      vs[i].tangent = Vec4.new(d.x, d.y, d.z, vs[i].tangent.w)
+    }
+    // A mirror turns every triangle inside out.
+    if (t.scale.x * t.scale.y * t.scale.z < 0.0) g.flipWinding()
+    return g
+  }
+  pub fn translate(self: Self, x: f32, y: f32, z: f32) -> Self {
+    return self.transform(Transform.fromTranslation(Vec3.new(x, y, z)))
+  }
+  pub fn rotate(self: Self, x: f32, y: f32, z: f32) -> Self {
+    return self.transform(Transform.fromPose(Vec3.zero(), Quat.fromEuler(x, y, z)))
+  }
+  pub fn scale(self: Self, x: f32, y: f32, z: f32) -> Self {
+    var t: Transform = { Vec3.zero(), Quat.identity(), { x, y, z } }
+    return self.transform(t)
+  }
+  // Moves the middle of the bounds to the origin.
+  pub fn center(self: Self) -> Self {
+    var c = self.bounds().center()
+    return self.translate(-c.x, -c.y, -c.z)
+  }
+
+  fn flipWinding(self: &mut Self) {
+    var ids = self.indices.asMutSlice()
+    for (var i: usize = 0; i + 2 < ids.len; i += 3) {
+      var t = ids[i + 1]
+      ids[i + 1] = ids[i + 2]
+      ids[i + 2] = t
+    }
+  }
+
+  // Turns the surface inside out, for example for a room seen from inside.
+  pub fn inverted(self: Self) -> Self {
+    var g = self
+    g.flipWinding()
+    var vs = g.vertices.asMutSlice()
+    for (var i: usize = 0; i < vs.len; i++) vs[i].normal = vs[i].normal.neg()
+    return g
+  }
+
+  // Multiplies every vertex colour, so that merged parts keep their own.
+  pub fn tinted(self: Self, r: f32, g: f32, b: f32) -> Self {
+    var out = self
+    var vs = out.vertices.asMutSlice()
+    for (var i: usize = 0; i < vs.len; i++) vs[i].color = packColor(r, g, b, 1.0)
+    return out
+  }
+
+  // Appends a copy of another geometry. Skins and morph targets are not merged.
+  pub fn append(self: &mut Self, other: &Geometry) {
+    var base = self.count()
+    if (!ok(self.vertices.pushSlice(other.vertices.asSlice()))) self.failed = true
+    var ids = other.indices.asSlice()
+    if (!ok(self.indices.reserve(ids.len))) self.failed = true
+    for (var i: usize = 0; i < ids.len; i++) self.index(base + ids[i])
+    if (other.failed) self.failed = true
+  }
+  pub fn with(self: Self, other: Geometry) -> Self {
+    var g = self
+    g.append(&other)
+    return g
+  }
+
+  // Moves every vertex through a function, then rebuilds the normals. The way to
+  // turn a sphere into a rock or a plane into a hill.
+  pub fn displace(self: Self, f: fn(Vertex) -> Vec3) -> Self {
+    var g = self
+    var vs = g.vertices.asMutSlice()
+    for (var i: usize = 0; i < vs.len; i++) vs[i].position = f(vs[i])
+    g.computeNormals()
+    g.weldNormals()
+    return g
+  }
+
+  // Averages the normals of vertices at the same place, so UV seams do not show.
+  pub fn weldNormals(self: &mut Self) {
+    var a = self.alloc
+    var n = self.vertices.len()
+    if (n == 0) return
+    var size: usize = 16
+    while (size < n * 2) size *= 2
+    // Slots hold the first vertex at a position plus one. `sum` collects there.
+    var slots = match Vec<u32>.zeroed(a, size) { .Ok(v) => v, .Err(_) => { return } }
+    var first = match Vec<u32>.zeroed(a, n) { .Ok(v) => v, .Err(_) => { return } }
+    var sum = Vec<Vec3>.new(a)
+    if (!ok(sum.pushRepeated(Vec3.zero(), n))) return
+    var vs = self.vertices.asMutSlice()
+    for (var i: usize = 0; i < n; i++) {
+      var p = vs[i].position
+      var h = cell(p.x) * 73856093u32 ^ cell(p.y) * 19349663u32 ^ cell(p.z) * 83492791u32
+      var at = @cast<usize>(h) & (size - 1)
+      while (true) {
+        var s = slots.asSlice()[at]
+        if (s == 0) {
+          slots.asMutSlice()[at] = @cast<u32>(i) + 1
+          first.asMutSlice()[i] = @cast<u32>(i)
+          break
+        }
+        if (vs[s - 1].position.distanceSquared(p) < 1e-10f) {
+          first.asMutSlice()[i] = s - 1
+          break
+        }
+        at = (at + 1) & (size - 1)
+      }
+      var f = first.asSlice()[i]
+      var all = sum.asMutSlice()
+      all[f] = all[f].add(vs[i].normal)
+    }
+    for (var i: usize = 0; i < n; i++) {
+      var m = sum.asSlice()[first.asSlice()[i]].normalized()
+      if (m.lengthSquared() != 0.0) vs[i].normal = m
+    }
+  }
+
+  // Splits every triangle into four. `rounds` of 2 give sixteen.
+  pub fn subdivide(self: Self, rounds: u32) -> Self {
+    var g = self
+    for (var r: u32 = 0; r < rounds; r++) {
+      var out = Geometry.new(g.alloc)
+      var vs = g.vertices.asSlice()
+      var ids = g.indices.asSlice()
+      for (var i: usize = 0; i + 2 < ids.len; i += 3) {
+        var a = vs[ids[i]]
+        var b = vs[ids[i + 1]]
+        var c = vs[ids[i + 2]]
+        var base = out.count()
+        out.push(a)
+        out.push(b)
+        out.push(c)
+        out.push(middle(a, b))
+        out.push(middle(b, c))
+        out.push(middle(c, a))
+        out.triangle(base, base + 3, base + 5)
+        out.triangle(base + 3, base + 1, base + 4)
+        out.triangle(base + 5, base + 4, base + 2)
+        out.triangle(base + 3, base + 4, base + 5)
+      }
+      out.failed = out.failed || g.failed
+      g = out
+    }
+    return g
+  }
+}

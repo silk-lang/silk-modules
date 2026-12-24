@@ -16,11 +16,12 @@ argument. For example, run `silk task graphics vector llvm`.
 | `check` | Verify embedded GPU scene shaders, run vector, meshopt and rounded box tests and six exact original Silk image checks, exercise the gfx example and Metal fallback |
 | `vector` | Vector tests and per-scene timing with the same six image checks |
 | `jpeg` | Generate four independent JPEGs with Pillow, check baseline and progressive agreement, write per-sample timings to `build/jpeg/{direct,llvm}.json` |
-| `native` | Run all four Dawn suites below |
+| `native` | Run all five Dawn suites below |
 | `pixels` | Native WebGPU RGBA and compute fixtures, shader graph, skinning, mapping and cancellation |
 | `scene` | GPU scene composition, filters and pixel checks |
 | `ui` | Native UI renderer in RGBA and BGRA against CPU output |
 | `gfx` | Native engine packet, Loom component tests and examples, SVG integration |
+| `gfx3d` | Embedded shaders, tests that draw and compare pixels, and the examples of [gfx3d](../gfx3d/) |
 | `x11` | Authenticated 24-bit Xvfb, independent RGBA capture, platform input and canvas tests, WebGPU swapchain readback and resize |
 | `demo-smoke` | Run all five 3D demo modes in Xvfb, read pixels from two presented frames per window and inject a click |
 | `browser` | All three Chromium suites below |
