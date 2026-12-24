@@ -1,0 +1,266 @@
+// A mixer and the sound card, safe to use while the card is playing.
+import device { CHUNK, Device }
+import mixer { Bus, Cue, Mixer, Playing, Spot }
+import patch { Patch }
+import sound { RATE, Sound }
+import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
+import std.mem.ops { take }
+import std.mem.system { SystemAllocator }
+import std.panic
+import std.sync.atomic { AtomicBool }
+import std.sync.locks { RawMutex }
+import std.thread { JoinHandle, spawnWith }
+
+static if (Target.os == TargetOs.Darwin) {
+  import device { Feed }
+}
+
+owned struct Shared {
+  lock: RawMutex,
+  mixer: Mixer,
+  stop: AtomicBool,
+  /// For the thread itself, which must not use the allocator of the program.
+  system: SystemAllocator,
+}
+
+struct Ticket { shared: *Shared, device: *Device }
+unsafe impl Send for Ticket {}
+
+fn fill(raw: *void, out: *f32, frames: usize) {
+  unsafe {
+    const shared = @cast<*Shared>(raw)
+    const samples: &mut [f32] = { .ptr = out, .len = frames * 2 }
+    (*shared).lock.lock()
+    (*shared).mixer.render(samples)
+    (*shared).lock.unlock()
+  }
+}
+
+static if (Target.os != TargetOs.Darwin) {
+  fn run(ticket: Ticket) -> bool {
+    var chunk: [1024]f32 = { 0.0 }
+    unsafe {
+      while (!(*ticket.shared).stop.load(.Acquire)) {
+        fill(@cast<*void>(ticket.shared), &mut chunk[0], CHUNK)
+        if (!(*ticket.device).play(chunk[..])) return false
+      }
+    }
+    return true
+  }
+}
+
+/// Plays sounds on the sound card. `Audio.silent` has no card and is asked for its samples instead,
+/// for tests and for sound that goes into a video.
+pub owned struct Audio {
+  alloc: AllocRef,
+  shared: *Shared,
+  device: *Device,
+  thread: Option<JoinHandle<bool>>,
+  static if (Target.os == TargetOs.Darwin) { feed: *Feed }
+}
+
+impl Drop for Audio {
+  fn drop(self: &mut Self) {
+    if (self.shared == nullptr) return
+    unsafe {
+      (*self.shared).stop.store(true, .Release)
+      static if (Target.os == TargetOs.Darwin) {
+        if (self.device != nullptr) (*self.device).finish()
+        if (self.feed != nullptr) freeRawArray(self.alloc, self.feed, 1)
+      } else {
+        if let .Some(handle) = take(&mut self.thread) { _ = handle.join() }
+        if (self.device != nullptr) (*self.device).finish()
+      }
+      if (self.device != nullptr) {
+        @dropInPlace<Device>(self.device)
+        freeRawArray(self.alloc, self.device, 1)
+      }
+      @dropInPlace<Shared>(self.shared)
+      freeRawArray(self.alloc, self.shared, 1)
+    }
+  }
+}
+
+impl Audio {
+  /// Opens the sound card. Without one everything still works and nothing is heard: see `hasCard`.
+  pub fn open(a: AllocRef) -> Self {
+    var audio = Audio.silent(a)
+    if (audio.shared != nullptr) audio.start()
+    return audio
+  }
+
+  pub fn silent(a: AllocRef) -> Self {
+    var audio: Audio = { .alloc = a, .shared = nullptr, .device = nullptr, .thread = .None }
+    const shared = match allocRawArray<Shared>(a, 1) {
+      .Ok(p) => p,
+      .Err(_) => { return audio },
+    }
+    const fresh: Shared = {
+      .lock = RawMutex.new(), .mixer = Mixer.new(a), .stop = AtomicBool.new(false), .system = SystemAllocator.new()
+    }
+    unsafe { *shared = fresh }
+    audio.shared = shared
+    return audio
+  }
+
+  fn start(self: &mut Self) {
+    static if (Target.os == TargetOs.Darwin) {
+      const feed = match allocRawArray<Feed>(self.alloc, 1) { .Ok(p) => p, .Err(_) => { return } }
+      self.feed = feed
+      const opened = Device.start(self.alloc, RATE, fill, @cast<*void>(self.shared), feed)
+    } else {
+      const opened = Device.open(self.alloc, RATE)
+    }
+    if let .Some(device) = opened {
+      match allocRawArray<Device>(self.alloc, 1) {
+        .Ok(place) => {
+          unsafe { *place = device }
+          self.device = place
+        },
+        .Err(_) => {
+          var lost = device
+          lost.finish()
+          return
+        },
+      }
+      static if (Target.os != TargetOs.Darwin) {
+        const ticket: Ticket = { .shared = self.shared, .device = self.device }
+        match spawnWith<Ticket, bool>(unsafe { (*self.shared).system.syncAllocRef() }, ticket, run) {
+          .Ok(handle) => { self.thread = .Some(handle) },
+          .Err(_) => {},
+        }
+      }
+    }
+  }
+
+  /// Whether sounds reach a sound card.
+  pub fn hasCard(self: &Self) -> bool { return self.device != nullptr }
+
+  /// The first thing that went wrong, or an empty text.
+  pub fn problem(self: &Self) -> str<'static> {
+    if (self.shared == nullptr) return "not enough memory for sound"
+    const trouble = self.hold().trouble
+    self.release()
+    return trouble
+  }
+
+  fn hold(self: &Self) -> &mut Mixer {
+    if (self.shared == nullptr) panic.die("not enough memory for sound")
+    unsafe {
+      (*self.shared).lock.lock()
+      return &mut (*self.shared).mixer
+    }
+  }
+  fn release(self: &Self) { unsafe { (*self.shared).lock.unlock() } }
+
+  /// Keeps a sound and returns what plays it. A sound that could not be read plays nothing, and
+  /// `problem` says why.
+  pub fn add(self: &Self, sound: Sound) -> Cue {
+    const mixer = self.hold()
+    const result = mixer.add(sound)
+    self.release()
+    return result
+  }
+
+  /// Starts a sound: `audio.play(laser.at(x, y, z).volume(0.5))`.
+  pub fn play(self: &Self, cue: Cue) -> Playing {
+    const mixer = self.hold()
+    const result = mixer.play(cue)
+    self.release()
+    return result
+  }
+
+  pub fn isPlaying(self: &Self, playing: Playing) -> bool {
+    const mixer = self.hold()
+    const result = mixer.isPlaying(playing)
+    self.release()
+    return result
+  }
+
+  /// Fades out over some seconds and is gone.
+  pub fn stop(self: &Self, playing: Playing, seconds: f32) {
+    self.hold().stop(playing, seconds)
+    self.release()
+  }
+
+  pub fn stopAll(self: &Self, seconds: f32) {
+    self.hold().stopAll(seconds)
+    self.release()
+  }
+
+  pub fn pause(self: &Self, playing: Playing, paused: bool) {
+    self.hold().pause(playing, paused)
+    self.release()
+  }
+
+  /// Moves a sound. The pitch follows its speed.
+  pub fn move (self: &Self, playing: Playing, x: f32, y: f32, z: f32) {
+    self.hold().move (playing, x, y, z)
+    self.release()
+  }
+
+  pub fn setVolume(self: &Self, playing: Playing, gain: f32) {
+    self.hold().setVolume(playing, gain)
+    self.release()
+  }
+
+  pub fn setPitch(self: &Self, playing: Playing, speed: f32) {
+    self.hold().setPitch(playing, speed)
+    self.release()
+  }
+
+  /// Removes what is above `hz`, as when a door closes. 0 turns it off.
+  pub fn setMuffled(self: &Self, playing: Playing, hz: f32) {
+    self.hold().setMuffled(playing, hz)
+    self.release()
+  }
+
+  /// Where the listener is and which way it looks, usually the camera.
+  pub fn listen(self: &Self, at: Spot, ahead: Spot, up: Spot) {
+    self.hold().listen(at, ahead, up)
+    self.release()
+  }
+
+  /// The volume of everything.
+  pub fn setMaster(self: &Self, gain: f32) {
+    self.hold().setMaster(gain)
+    self.release()
+  }
+
+  /// Moves the volume of a bus over some seconds.
+  pub fn setBus(self: &Self, bus: Bus, gain: f32, seconds: f32) {
+    self.hold().setBus(bus, gain, seconds)
+    self.release()
+  }
+
+  pub fn pauseBus(self: &Self, bus: Bus, paused: bool) {
+    self.hold().pauseBus(bus, paused)
+    self.release()
+  }
+
+  /// Removes what is above `hz` from a bus, as under water. 0 turns it off.
+  pub fn muffleBus(self: &Self, bus: Bus, hz: f32) {
+    self.hold().muffleBus(bus, hz)
+    self.release()
+  }
+
+  /// The room everything is in: how long it rings in seconds and how loud, from 0 to 1.
+  pub fn setRoom(self: &Self, seconds: f32, amount: f32) {
+    self.hold().setRoom(seconds, amount)
+    self.release()
+  }
+
+  /// Seconds that have been mixed so far.
+  pub fn seconds(self: &Self) -> f64 {
+    const mixer = self.hold()
+    const result = mixer.seconds()
+    self.release()
+    return result
+  }
+
+  /// Fills `out` with the next samples, left and right taking turns. Only without a sound card.
+  pub fn render(self: &Self, out: &mut [f32]) {
+    self.hold().render(out)
+    self.release()
+  }
+}
