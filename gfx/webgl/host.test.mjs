@@ -32,31 +32,31 @@ function recordingContext() {
 
 test('MSAA resolves each attachment once when leaving a dirty pass and rejects feedback', () => {
   const { env, gl, recorded } = recordingContext();
-  env.vel_gl_target(1, 64, 32, 2, 1, 1, 0, 4);
+  env.silk_gl_target(1, 64, 32, 2, 1, 1, 0, 4);
   const storage = recorded('renderbufferStorageMultisample');
   assert.deepEqual(storage.map(args => args[1]), [2, 2, 2]);
-  env.vel_gl_begin(1, 1);
-  assert.throws(() => env.vel_gl_texture(0, 0, 0, 1, 1), /active render target/);
+  env.silk_gl_begin(1, 1);
+  assert.throws(() => env.silk_gl_texture(0, 0, 0, 1, 1), /active render target/);
   assert.equal(recorded('blitFramebuffer').length, 0);
 
-  env.vel_gl_begin(0, 1);
+  env.silk_gl_begin(0, 1);
   const first = gl.COLOR_ATTACHMENT0;
   assert.deepEqual(recorded('readBuffer').slice(0, 2), [[first], [first + 1]]);
   assert.deepEqual(recorded('drawBuffers').slice(-3), [
     [[first, gl.NONE]], [[gl.NONE, first + 1]], [[first, first + 1]],
   ]);
   assert.deepEqual(recorded('viewport').at(-1), [0, 0, 800, 600]);
-  env.vel_gl_begin(1, 0);
-  env.vel_gl_begin(0, 0);
+  env.silk_gl_begin(1, 0);
+  env.silk_gl_begin(0, 0);
   const blit = [0, 0, 64, 32, 0, 0, 64, 32, gl.COLOR_BUFFER_BIT, gl.NEAREST];
   assert.deepEqual(recorded('blitFramebuffer'), [blit, blit]);
 });
 
 test('identical targets reuse storage; resizing an active target replaces it and updates the viewport', () => {
   const { env, recorded } = recordingContext();
-  const resize = width => env.vel_gl_target(3, width, 24, 1, 1, 0, 0, 4);
+  const resize = width => env.silk_gl_target(3, width, 24, 1, 1, 0, 0, 4);
   resize(32);
-  env.vel_gl_begin(3, 1);
+  env.silk_gl_begin(3, 1);
   resize(32);
   assert.equal(recorded('createTexture').length, 1);
   resize(96);
@@ -73,7 +73,7 @@ test('nested shader includes expand from the map and report cycles or missing fi
   shaders.set('vert', '#version 300 es\n#include "shared"');
   shaders.set('frag', 'void main() {}');
   shaders.set('shared', '  #include "body"');
-  const compile = () => env.vel_gl_program(1, 0, 4, 4, 4);
+  const compile = () => env.silk_gl_program(1, 0, 4, 4, 4);
   assert.throws(compile, /Missing shader: body/);
   shaders.set('body', '#include "shared"');
   assert.throws(compile, /shared -> body -> shared/);
@@ -86,7 +86,7 @@ test('invalid triangle indices cannot overwrite a previously uploaded mesh', () 
   const { env, memory, recorded } = recordingContext();
   const indices = new Uint32Array(memory.buffer, 120, 3);
   indices.set([0, 1, 2]);
-  const upload = () => env.vel_gl_mesh(7, 0, 30, 120, 3);
+  const upload = () => env.silk_gl_mesh(7, 0, 30, 120, 3);
   upload();
   indices[2] = 3;
   assert.throws(upload, /out of bounds/);

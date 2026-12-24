@@ -1,12 +1,12 @@
-# CSS for Vel
+# CSS for Silk
 
-This port follows Silk's [css-properties](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/properties) and [css-style](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/style). The [MIT license](LICENSE) from css-properties is included. The parser borrows the source text and stores matched declarations in a caller-supplied array. There is no heap allocation in the library.
+This port follows the original Silk's [css-properties](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/properties) and [css-style](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/style). The [MIT license](LICENSE) from css-properties is included. The parser borrows the source text and stores matched declarations in a caller-supplied array. There is no heap allocation in the library.
 
 ## Style an element
 
 Compile with the checkout as the import root. The optional `css.box` bridge produces a [layout](../layout/) style. Code that only needs the stylesheet engine can import `css` on its own.
 
-```vel
+```silk
 import css { Entry, Cascade, Element, Media, Origin, Priority, parseColor }
 import css.box
 
@@ -37,7 +37,7 @@ Supply ancestors in root-to-subject order. Keep the input strings alive while th
 
 Pass a complete element-only sibling slice, including the subject, and its zero-based index for sibling combinators and positional selectors. Leave these fields empty for selectors that only use the ancestor path. For `:has()`, supply the `children` of each node the selector needs to visit. Children can be built from the leaves up without parent links. Each visited child gets its sibling group and index from that traversal.
 
-```vel
+```silk
 import css
 
 fn main() -> i32 {
@@ -80,7 +80,7 @@ For embedded substitutions such as `width:calc(100% - var(--gap))`, use `c.resol
 | `parseColor`, `parseColorWithCurrent` | Straight-alpha sRGB as `0xRRGGBBAA`. All 148 named colors, transparent, 3/4/6/8-digit hex, RGB, HSL, HWB, `color(srgb …)` and nested `color-mix(in srgb, …)` with percentage weights and premultiplied interpolation. The second API takes a packed current color. |
 | `box.style`, `box.tracks`, `box.styleWithTracks` | Convert sizing, edges, positioning, flex, alignment and grid declarations. A single grid track or `repeat(n, track)` fits directly in the style. `minmax(auto, 2fr)` uses the same content minimum as `2fr`. For heterogeneous lists, including `repeat(2, 1fr 12px)`, parse into a `Track` slice, set `Template.range` and use `Tree.computeWithTracks`. |
 
-The optional [CSSOM and Typed OM modules](OM.md) add editable declaration blocks, rule lists, a property catalog, typed values and numeric conversions. [Their tests](om_tests.vel) run in the CSS suite.
+The optional [CSSOM and Typed OM modules](OM.md) add editable declaration blocks, rule lists, a property catalog, typed values and numeric conversions. [Their tests](om_tests.silk) run in the CSS suite.
 
 ## Feature queries and color
 
@@ -88,7 +88,7 @@ Use `evaluate` and `evaluateImport` to distinguish malformed input from a
 valid query that evaluates to false. `evaluateLimited` applies token,
 nesting and storage budgets. Storage is counted in bytes for token offsets.
 `evaluateExpanded` joins references into caller-provided scratch space.
-[Tests](supports_tests.vel) include invalid references and exhausted budgets.
+[Tests](supports_tests.silk) include invalid references and exhausted budgets.
 
 `parseComponents` retains the source color space and floating channels.
 `convertColor` transforms sRGB and its linear form, Display P3 and its
@@ -104,7 +104,7 @@ channel name per byte in authored order. Use `interpolationMethod` with a
 `css.style_cursor.Cursor` and an `Interpolation.absent()` output. It returns
 `.Some(true)` after consuming a valid method, `.Some(false)` when absent and
 `.None` on malformed input. The cursor and output stay unchanged on failure.
-See the [numerical and parser checks](space_tests.vel).
+See the [numerical and parser checks](space_tests.silk).
 
 ## Nested rules
 
@@ -114,7 +114,7 @@ The matcher supports `&` as a compound, prefix or suffix, including repeated anc
 
 ## Compiled sheets
 
-For repeated matches, `CompiledSheet.compile(source, &mut bytes)` builds a rule tree directly in caller storage. `sheet.encoded()` borrows that prefix of the buffer. `CompiledSheet.decode(bytes)` validates the version, lengths, nesting and counts before borrowing the encoded bytes. This is a Vel-specific format. It preserves rule names, declaration values and importance, omitting comments between rules. Inspect `sheet.stats` for rule, declaration and unknown at-rule counts.
+For repeated matches, `CompiledSheet.compile(source, &mut bytes)` builds a rule tree directly in caller storage. `sheet.encoded()` borrows that prefix of the buffer. `CompiledSheet.decode(bytes)` validates the version, lengths, nesting and counts before borrowing the encoded bytes. This is a Silk-specific format. It preserves rule names, declaration values and importance, omitting comments between rules. Inspect `sheet.stats` for rule, declaration and unknown at-rule counts.
 
 Use `sheet.nodes().next()` and `node.children()` to traverse the tree without copying. A node has a kind, name, body and absolute start and end byte offsets. Font face and palette descriptors survive as ordered children of extension nodes. Upstream prefixed aliases such as `-webkit-user-select` compile to their standard names.
 
@@ -150,7 +150,7 @@ For named lines and rectangular `grid-template-areas`, use
 `box.styleWithTracks` for the grid and load its cascade into a reusable
 `box.GridNames` index. After parsing each item, resolve it before appending.
 
-```vel
+```silk
 var names: box.GridNames = {}
 if (!names.load(&parent)) return false
 var s = box.style(&child, &metrics)
@@ -172,7 +172,7 @@ a copy when processing siblings. Local subgrid line names can use fixed
 repetition or `repeat(auto-fill, [name])`. Auto-fill consumes the available
 inherited lines after the other names, possibly zero repetitions.
 
-[Grid tests](grid_tests.vel) compare [107 adapted upstream fixtures](grid_cases.vel) from [css-layout](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/layout/tests/fixtures/spec) with parent-relative box geometry. They also check resizing, capacity limits and recovery.
+[Grid tests](grid_tests.silk) compare [107 adapted upstream fixtures](grid_cases.silk) from [css-layout](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/layout/tests/fixtures/spec) with parent-relative box geometry. They also check resizing, capacity limits and recovery.
 
 ## Boundaries
 
@@ -182,14 +182,14 @@ The scanner bounds grouping to 64 levels. Nested media blocks and math expressio
 
 ## Verification
 
-Run from the checkout root. [Fixture checks](fixture_tests.vel) use the upstream [stylesheets and Chromium references](fixtures/README.md).
+Run from the checkout root. [Fixture checks](fixture_tests.silk) use the upstream [stylesheets and Chromium references](fixtures/README.md).
 
 ```sh
-vel task check css both
-vel task bench css both
+silk task check css both
+silk task bench css both
 ```
 
-[Tests](tests.vel) adapt the original color, shorthand, cascade and media query cases and check a CSS-sized flex row in the layout engine. The [benchmark](bench.vel) parses and matches a responsive navigation stylesheet for 2,048 link subjects across 16 combinations of width, scheme, hover and active class. Each batch validates a checksum over colors, widths and padding. It reports the median of nine measured batches after one warm-up.
+[Tests](tests.silk) adapt the original color, shorthand, cascade and media query cases and check a CSS-sized flex row in the layout engine. The [benchmark](bench.silk) parses and matches a responsive navigation stylesheet for 2,048 link subjects across 16 combinations of width, scheme, hover and active class. Each batch validates a checksum over colors, widths and padding. It reports the median of nine measured batches after one warm-up.
 
 ## Computed declaration buffers
 
@@ -199,19 +199,19 @@ The [optional Chromium comparison](../ui_js/bench/stylesheets/) checks the compu
 
 `IndexedSheet.reset(compiled)` prepares a reusable index for large sheets. Call `apply` with the same arguments as `CompiledSheet.apply`. The table stores hints for up to 8,192 selectors. Subsequent selectors use ordinary matching. The filter rejects absent required classes, IDs and tags using the subject, its ancestors and earlier siblings. A collision still runs the matcher. Rebuild the index when replacing the borrowed stylesheet. `Cascade.declarationAt` exposes the matched declarations in source order for style diagnostics.
 
-For a top-down tree walk, [AncestorFilter](ancestor_filter.vel) tracks ancestor names in 4 KiB of counters. Call `clear` once, then push the element, ID and individual class keys before visiting children. Pop the same keys on the way back up. Use `ancestorKey(NameKind.Element, tag)` for a case-insensitive tag key. Classes and IDs are case-sensitive. Compute `ancestorKeys(selector)` once. If `keys.mayMatch(&filter)` is false, that selector cannot match the subject. Otherwise use the regular matcher. For comma-separated alternatives, `collectArmAncestors` writes separate hints into caller storage. Unknown and escaped names can cause extra matches to be checked.
+For a top-down tree walk, [AncestorFilter](ancestor_filter.silk) tracks ancestor names in 4 KiB of counters. Call `clear` once, then push the element, ID and individual class keys before visiting children. Pop the same keys on the way back up. Use `ancestorKey(NameKind.Element, tag)` for a case-insensitive tag key. Classes and IDs are case-sensitive. Compute `ancestorKeys(selector)` once. If `keys.mayMatch(&filter)` is false, that selector cannot match the subject. Otherwise use the regular matcher. For comma-separated alternatives, `collectArmAncestors` writes separate hints into caller storage. Unknown and escaped names can cause extra matches to be checked.
 
-The `:dir()` pseudo-class uses the closest explicit `dir=ltr` or `dir=rtl` in the path. As in Silk, `auto` defers to the parent and the root defaults to left-to-right.
+The `:dir()` pseudo-class uses the closest explicit `dir=ltr` or `dir=rtl` in the path. As in the original Silk, `auto` defers to the parent and the root defaults to left-to-right.
 
-`matchesTarget(selectors, path, target, states)` matches generated content and host parts. The final element in `path` is the origin. For `button:hover::before:active`, supply `hover` on the button and `active` in the target state string. `matches` continues to select the element itself. The [target tests](target_tests.vel) cover the two upstream pseudo-element groups, including mixed lists and specificity.
+`matchesTarget(selectors, path, target, states)` matches generated content and host parts. The final element in `path` is the origin. For `button:hover::before:active`, supply `hover` on the button and `active` in the target state string. `matches` continues to select the element itself. The [target tests](target_tests.silk) cover the two upstream pseudo-element groups, including mixed lists and specificity.
 
-Use `MatchContext.make(limit)` to share a step budget across calls. `matchElement` distinguishes `.Err(.MatchLimit)` from `.Ok(.None)`. `matchElementFiltered` takes an ancestor filter and the keys returned by `collectArmAncestors` for the same selector list. An excluded arm consumes one step. Fill `target` and `states` to select a host part. The exact charges for complex selectors depend on Vel's slice-based tree traversal. For example, the host supplies the index of a sibling directly.
+Use `MatchContext.make(limit)` to share a step budget across calls. `matchElement` distinguishes `.Err(.MatchLimit)` from `.Ok(.None)`. `matchElementFiltered` takes an ancestor filter and the keys returned by `collectArmAncestors` for the same selector list. An excluded arm consumes one step. Fill `target` and `states` to select a host part. The exact charges for complex selectors depend on Silk's slice-based tree traversal. For example, the host supplies the index of a sibling directly.
 
-[Sharing analysis](sharing.vel) summarizes which parts of the tree a selector may inspect. `analyzeSelector` returns the read flags and bounds on reuse between siblings in a single pass. Reuse still requires equivalent local state and a compatible ancestor chain.
+[Sharing analysis](sharing.silk) summarizes which parts of the tree a selector may inspect. `analyzeSelector` returns the read flags and bounds on reuse between siblings in a single pass. Reuse still requires equivalent local state and a compatible ancestor chain.
 
-For namespace-aware matching, set the `namespaceUri` field on elements and attributes, and set `MatchContext.namespaces` to a slice of `NamespaceBinding` values. The empty prefix defines a default for element selectors. It does not apply to unprefixed attributes. A logical pseudo-class such as `:is(.item)` has no implicit namespace restriction on its argument's subject, while `:is(*.item)` explicitly selects a type. The `id` field is the host's typed ID. An attribute named `id` can carry different text. [Selector tests](namespace_tests.vel) cover both cases.
+For namespace-aware matching, set the `namespaceUri` field on elements and attributes, and set `MatchContext.namespaces` to a slice of `NamespaceBinding` values. The empty prefix defines a default for element selectors. It does not apply to unprefixed attributes. A logical pseudo-class such as `:is(.item)` has no implicit namespace restriction on its argument's subject, while `:is(*.item)` explicitly selects a type. The `id` field is the host's typed ID. An attribute named `id` can carry different text. [Selector tests](namespace_tests.silk) cover both cases.
 
-[Invalidation dependencies](dependencies.vel) include names in failed logical arms. `subjectKeys` and `dependencies` write to caller-provided buffers. Short buffers return `.None`. A positive key match still needs full selector matching.
+[Invalidation dependencies](dependencies.silk) include names in failed logical arms. `subjectKeys` and `dependencies` write to caller-provided buffers. Short buffers return `.None`. A positive key match still needs full selector matching.
 
 Use `ctx.matchElementRecorded(sel, path, &mut trace)` with a zero-initialized
 `MatchTrace` and stable host `node` IDs to track dynamic selector reads.
@@ -234,13 +234,13 @@ values through `Cascade.priorityAt`. For compiled sheets, set
 `Conditions.target` and `targetStates` to resolve individual generated boxes
 and host parts separately from their origin. `CompiledSheet.sharing()`
 combines positional sharing bounds over the rule tree. With no embedding
-stylesheet host, implicit scopes follow the Silk root convention. This can
+stylesheet host, implicit scopes follow the original Silk root convention. This can
 differ from Chromium for embedded stylesheets.
 
 ## Standalone packages
 
 For a streaming parser without the full UI dependencies, add
-`css_syntax = { path = "../vel-modules/css_syntax" }` to your dependencies.
+`css_syntax = { path = "../silk-modules/css_syntax" }` to your dependencies.
 Use `import css_syntax { Rules, Declarations }` to parse borrowed text.
 [css_scan](../css_scan/) provides the lower-level scanner and
 [css_properties](../css_properties/) exposes property and keyword lookup,
@@ -251,7 +251,7 @@ dimensions across the main facade and standalone packages.
 
 ## Checked stylesheet compilation
 
-[Diagnostics](diagnostics.vel) uses the same validation pass as the
+[Diagnostics](diagnostics.silk) uses the same validation pass as the
 [WebAssembly compiler](../ui_js/packages/compiler/). Supply buffers for
 diagnostics, their labels, and edits (eight bytes per omission).
 A strict compile returns `.Rejected` on diagnostics. A permissive one
@@ -259,7 +259,7 @@ keeps supported declarations and selector arms. Insufficient capacity
 returns an error, including in permissive mode. Inspect `report.entries()`
 and `report.name(i)` before reusing the report.
 
-```vel
+```silk
 var items: [16]Diagnostic = {}
 var names: [512]u8 = {}
 var edits: [512]u8 = {}
@@ -276,12 +276,12 @@ and error recovery for malformed tokens are still open.
 ## Reading existing stylesheet assets
 
 Use `cssSheetLegacy.native(bytes,limits)` to borrow a compact VCS1 tree
-or its versioned VELCSS envelope. To migrate a compiler-produced SILKCSS
+or its versioned SILKSHT envelope. To migrate a compiler-produced SILKCSS
 sheet, call `cssSheetLegacy.stage(a,bytes,limits,storage)` and pass the
 returned byte range to `cssSheetLegacy.take(storage[..n])` for validation.
-Keep the compact result for subsequent loads. The [importer](sheet_legacy.vel)
+Keep the compact result for subsequent loads. The [importer](sheet_legacy.silk)
 checks the tables, reserializes the compiler's first token buffer and
-compiles it with Vel's supported CSS grammar. This requires the original
+compiles it with Silk's supported CSS grammar. This requires the original
 token stream and supports SILKCSS v9 and the two v8 catalogs shipped with
 the [UI benchmark fixtures](fixtures/silkcss). Hand-built tables without
 a source buffer and arbitrary catalog versions are unsupported.
@@ -306,11 +306,11 @@ folds constant mixes. `program.copy(storage)` creates an independent program
 in caller-provided space. `evaluateWithPalette` takes the host's colors indexed
 by `SystemColor`. Relative color channel expressions can use up to 64
 instructions each. Direct parsing tries 24 operations for short inputs and supports up to 272 operations. Compiled
-programs use caller storage. `encode` and `decode` use the Vel-specific
+programs use caller storage. `encode` and `decode` use the Silk-specific
 VCP1 format. Legacy SILKCSS color tables can be converted directly with
 `cssSheetColors.toPostfix` and `fromPostfix`. Both conversions take
 caller-owned storage. `ColorProgramStore.load` and `loadTree` retain an
-independent copy for later palette and current-color changes. VCP1 uses color space tags 13 and 14 for HSL and HWB in both literals and mixes. Existing VCP1 data remains readable. Older readers may reject programs using these tags. See the [round-trip examples](sheet_colors_tests.vel).
+independent copy for later palette and current-color changes. VCP1 uses color space tags 13 and 14 for HSL and HWB in both literals and mixes. Existing VCP1 data remains readable. Older readers may reject programs using these tags. See the [round-trip examples](sheet_colors_tests.silk).
 
 ## Computed property values
 
@@ -320,13 +320,13 @@ simple dimensions back to [written values](../css_properties/). Use
 `sizeIn` or `edge` with a caller-owned `Bounds` for comparisons that
 depend on an unknown percentage basis. Each bounds table holds up to
 three pairs of limits. Unrepresentable expressions return `None`.
-[Tests](bounds_tests.vel) compare deferred and eager evaluation.
+[Tests](bounds_tests.silk) compare deferred and eager evaluation.
 
 The length parser also evaluates `round`, `rem`, `mod`, `hypot`, `abs`
 and `sign`. Resolve the basis before applying a stepped operation to a
 percentage. `lineHeight` preserves unitless multiples. `blur` accepts
 one radius, and `fill` accepts a solid color or a linear gradient with
-an explicit angle and two colors. The [layout bridge](box.vel) keeps
+an explicit angle and two colors. The [layout bridge](box.silk) keeps
 display, alignment and scrollbar settings separate from these values.
 
 ## Parsing encoded stylesheets
@@ -342,4 +342,4 @@ half-open token ranges from this buffer. The standalone `css_syntax`
 package also exports them at its root. Pass a rule's body directly to
 `parseDeclarations`. The functions return the used length of the caller's
 output slice and report the source offset on capacity exhaustion.
-See [component tests](component_tests.vel) for examples.
+See [component tests](component_tests.silk) for examples.

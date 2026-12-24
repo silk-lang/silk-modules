@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Regenerates the Intl data tables (intl_table_*.vel, intl_tables.vel).
+"""Regenerates the Intl data tables (intl_table_*.silk, intl_tables.silk).
 
-  python3 silkjs/intl_gen/generate.py --quickjs QUICKJS --silk MODULES
+  python3 silkjs/intl_gen/generate.py --quickjs QUICKJS --original MODULES
 
 QUICKJS is a checkout of bellard/quickjs at 7d1c13c5 and MODULES one of
 silk-lang/modules at f87d615 (the original SilkJS engine). The tables hold
@@ -47,7 +47,7 @@ def quickjs_tables(quickjs: Path, out: dict):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--quickjs', type=Path, required=True)
-    parser.add_argument('--silk', type=Path, required=True)
+    parser.add_argument('--original', type=Path, required=True)
     args = parser.parse_args()
     out = {}
     quickjs_tables(args.quickjs, out)

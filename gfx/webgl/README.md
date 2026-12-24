@@ -1,6 +1,6 @@
-# WebGL2 for Vel WebAssembly
+# WebGL2 for Silk WebAssembly
 
-`gfx_webgl` submits indexed triangle meshes and fullscreen passes from a Vel `wasm32-unknown-unknown` guest. The browser binding owns one WebGL2 context. The guest owns draw order, resource IDs, shaders and scene data. No package manager, asset loader or scene framework is required.
+`gfx_webgl` submits indexed triangle meshes and fullscreen passes from a Silk `wasm32-unknown-unknown` guest. The browser binding owns one WebGL2 context. The guest owns draw order, resource IDs, shaders and scene data. No package manager, asset loader or scene framework is required.
 
 ## Connect a guest
 
@@ -26,7 +26,7 @@ guest.paint();
 
 `createGL` returns flat `env` imports. Merge other imports into `env` as needed. Call drawing functions only after the guest's exported memory is available. The binding reads strings, matrices and mesh data synchronously and never keeps pointers into Wasm memory. For a browser loop with input and resize handling see [browser.mjs](browser.mjs).
 
-```vel
+```silk
 import gl
 
 export fn init() {

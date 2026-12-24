@@ -1,10 +1,10 @@
 # CSS properties
 
-Add `css_properties = { path = "../vel-modules/css_properties" }` to a
-Vel package's dependencies. Consumers need only the two local scanner
+Add `css_properties = { path = "../silk-modules/css_properties" }` to a
+Silk package's dependencies. Consumers need only the two local scanner
 and syntax dependencies included with this checkout.
 
-```vel
+```silk
 import css_properties { lookup, longhand }
 
 fn main() -> i32 {
@@ -19,8 +19,8 @@ The catalog lists 464 properties. Use `item` for enumeration and
 `lookup` for ASCII case-insensitive names and aliases. Each property
 exposes initial text, inheritance, canonical spelling and ordered targets.
 `lookupKeyword` and `keywordName` round-trip all 337 distinct spellings
-in Silk's keyword enum at f87d615, including mixed-case SVG keywords.
-Silk's separate count constant says 334.
+in the original Silk's keyword enum at f87d615, including mixed-case SVG keywords.
+The original Silk's separate count constant says 334.
 
 `longhand` returns slices of the input or static defaults. An empty
 string means the target is unrelated, invalid or unsupported. All
@@ -32,8 +32,8 @@ outside this borrowed interface. The helpers split written values.
 Callers still need to validate individual longhands and resolve variables.
 
 The text-box and emphasis functions decode CSS strings and keywords.
-See [conversion checks](../css/text_value_tests.vel) and
-[shorthand examples](../css/property_tests.vel).
+See [conversion checks](../css/text_value_tests.silk) and
+[shorthand examples](../css/property_tests.silk).
 
 The code is derived from [Silk CSS](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules).
 The small forwarding files under `css_properties/` let checkout-root

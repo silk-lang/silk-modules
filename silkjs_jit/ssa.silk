@@ -1,0 +1,1733 @@
+//! The ownership-aware SSA form (docs/jit/ssa.md): data structures, builder, compaction and
+//! the textual printer.
+//!
+//! A `Function` is built by appending: `block` makes a block, `param` gives it parameters,
+//! `emit` and the terminator methods append instructions to the block named in their call, in
+//! any order across blocks. `compact` then puts the blocks in reverse postorder from the entry,
+//! drops unreachable blocks and `Removed` instructions, and renumbers blocks, values and exits
+//! densely, so the form the backend and the printer see is canonical. Passes rewrite in place
+//! and compact again.
+//!
+//! Everything is an index: nothing here holds a pointer, so a function can be stored and read
+//! back unchanged.
+//!
+//! Port notes: the original Silk's ambient allocator is the `a: AllocRef` that `Function.make` takes and
+//! the function keeps for its tables; the builder's fallible methods return
+//! `Result<_, AllocError>`. The original Silk's `Exit` is `DeoptExit` (the prelude's `Exit<T, E>` hides a
+//! module's own `Exit`) and the original Silk's `signed` is `signedNumber` (`signed` is a keyword); every
+//! other public name is the original Silk's. The free helpers come before `impl Function`, which uses them.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+/// The index that names nothing.
+pub const NONE: u32 = 4294967295
+/// In the sites a function's code left at, on a baseline frame (jit_runtime.noteLeft): bit
+/// 31 on a loop header's pc says the `check.array` in front of that loop failed
+/// (ssa_opt_hoist), so the loop's element accesses check their objects again.
+pub const SITE_ARRAY: u32 = 0x80000000
+/// Bit 30 on a loop header's pc: a `check.bound` in front of that loop failed
+/// (ssa_opt_bounds), so the loop's element accesses test their indexes again.
+pub const SITE_BOUND: u32 = 0x40000000
+/// GetElem's `k`: ELEM_STEP (a for-of step) exits where the element is not a fast Array's,
+/// instead of reading it through the engine.
+pub const ELEM_STEP: i32 = 1
+/// ELEM_TRY (a for-of step outside OSR code) leaves Uninitialized where the element is not a
+/// fast Array's, for a `tag.is` (k bit 2) to send the step to the engine; its exit is unused.
+pub const ELEM_TRY: i32 = 2
+/// unbox.i32's k for an entry guard that takes a Float64 holding an exact int32 too
+/// (ssa_opt_hoist, x64_backend).
+pub const UNBOX_EXACT: i32 = 1
+/// GetElem's `k` for a site that left compiled code before: on a baseline frame the
+/// interpreter steps what the inline test and the helper decline (past the end, a hole,
+/// another kind of object), and the code goes on. Its result is owned.
+pub const ELEM_STEPS: i32 = 8
+/// GetElem's `k` for a lazy arguments element read (`arguments[i]`) on a baseline frame.
+pub const ELEM_ARGUMENTS: i32 = 16
+/// GetLength's `k` for a lazy arguments length read (`arguments.length`) on a baseline frame.
+pub const LENGTH_ARGUMENTS: i32 = 1
+/// GetField's `k` bit 1, above the read that serves the site (ssa_translate.FIELD_KEYED or
+/// FIELD_CACHED in bit 0): the site left compiled code before. On a baseline frame the
+/// interpreter then runs the instruction where the helper declines, and the code goes on:
+/// its exit is the state before its own bytecode instruction, and its result is owned.
+pub const FIELD_STEPS: i32 = 2
+/// GetField's `k` bit 2 on a cached read (FIELD_CACHED) of the function's own code that had
+/// not run when it was compiled: nothing told of its shapes or its method, so the code leaves
+/// there, and the site, recorded by baseline code from then on, is compiled by what it read.
+/// A site that left before (FIELD_STEPS) never has it.
+pub const FIELD_LEARN: i32 = 4
+
+/// The type of a value. `Raw` is a machine word that is no value of the program: the elements
+/// of an Array (Op.Elements). No exit and no edge carries one.
+pub enum Type : u8 { I32, Bool, Value, F64, Raw }
+
+/// The ownership of a value. `Unboxed` is the only one an `i32`, `bool` or `f64` has; a `value` is
+/// `Owned` (one count, consumed exactly once on every path), `Borrowed` (no count, valid while
+/// its root is) or `Imm` (no heap reference, needs no count).
+pub enum Own : u8 { Unboxed, Owned, Borrowed, Imm }
+
+/// What a borrowed value borrows from: an argument cell (`root` is its index), an owned value
+/// (`root` is its value index) or a variable binding (no `root`; ssa_opt_borrow keeps calls
+/// and stores away from the borrow).
+pub enum RootKind : u8 { None, Argument, Value, Binding }
+
+/// The operation of an instruction. See docs/jit/ssa.md for each one's meaning.
+pub enum Op : u8 {
+  /// `arg k`: the bits of argument cell `k`, borrowed from it.
+  Arg,
+  /// `const.i32 k`.
+  ConstI32,
+  /// An immediate boxed constant; `k` is an `Imm` tag.
+  Imm,
+  /// `unbox.i32 a`: guard, exits unless `a` is an Int.
+  Unbox,
+  /// `unbox.bool a`: guard, exits unless `a` is a Bool.
+  UnboxBool,
+  /// `box.i32 a`.
+  BoxI32,
+  /// `box.bool a`.
+  BoxBool,
+  /// `add.i32 a, b`: guard, exits on overflow.
+  Add,
+  /// `sub.i32 a, b`: guard, exits on overflow.
+  Sub,
+  /// `mul.i32 a, b`: guard, exits on overflow and on a -0 result.
+  Mul,
+  /// `cmp.i32 a, b` with the `Cmp` in `k`: a bool.
+  Cmp,
+  /// `retain a`: a new owner of `a`'s bits.
+  Retain,
+  /// `release a`: consumes the owned `a`.
+  Release,
+  /// An interrupt safepoint on a loop back edge, with an exit at the loop target.
+  Poll,
+  /// Terminator: `jump` along `edge`.
+  Jump,
+  /// Terminator: `branch a`, along `edge` when true and `edge + 1` when false.
+  Branch,
+  /// Terminator: `return a`, transferring `a` to the caller.
+  Return,
+  // ---- objects (workstream J). None consumes an operand: a helper retains what it keeps.
+  /// `this`: the frame's receiver cell, borrowed (root: argument `argumentCount`).
+  This,
+  /// `check.tag a, k`: guard, exits unless `a`'s engine tag (ValueBits.tag) is `k`.
+  CheckTag,
+  /// `check.array a`: guard, exits unless `a` is a fast Array. ssa_opt_hoist puts it in front
+  /// of a loop whose element accesses of `a` then trust it (Inst.trusted).
+  CheckArray,
+  /// `check.bound a, b`: guard, exits unless the i32 `b` is an index below the element count
+  /// of `a`, a fast Array (a `check.array` of `a` comes before it). ssa_opt_bounds puts it in
+  /// front of a loop for the first and the last index a counted access reaches (Inst.proven).
+  CheckBound,
+  /// `grow.bound a, b, k`: guard in front of a loop that stores to every index from value
+  /// `k` to `b` of Array `a` and cannot leave before it has (ssa_opt_bounds): when `b` is
+  /// not below the count, the Array is grown to `b + 1` elements, the new ones undefined,
+  /// if no index would stay without a store (`k` is at most the count) and an append may
+  /// (js_native_functions.quickGrow); exits otherwise, with nothing changed. The last
+  /// instruction of its block that can exit.
+  GrowBound,
+  /// `elements a`: where the elements of `a` are, a fast Array (a `check.array` of `a` comes
+  /// before it); a raw word, no guard. ssa_opt_bounds puts it in front of a counted loop,
+  /// where nothing changes the Array's count, and the loop's proven accesses of `a` take it
+  /// for their first operand in place of `a` (Function.arrayOf).
+  Elements,
+  /// `tag.in a, k`: whether value `a`'s engine tag is one of the bits of `k` (bit tag + 9);
+  /// a bool, no guard.
+  TagIn,
+  /// `get.field a`: guard, the named property the instruction at `pc` reads from object `a`
+  /// (an owned value), through the interpreter's own site cache; exits on any miss.
+  GetField,
+  /// `put.field a, b`: guard, the named property store of the instruction at `pc` of value `b`
+  /// into object `a`, an existing own writable data property of the shape the site's key names;
+  /// exits on anything else. The object takes its own count of `b`.
+  /// k is 1 when the displaced value may lose its last reference, 0 when a field borrow spans the store.
+  PutField,
+  /// `atom.value k`: the string push_atom_value (k bit 0 clear) or push_empty_string (set)
+  /// at `pc` pushes, owned; exits for an integer atom. `k >> 1` is push_atom_value's atom
+  /// where it is a string's below 2^30 (else 0): frame mode's code links its cell
+  /// (Function.linkedAtoms).
+  AtomValue,
+  /// `get.var k`: the value of closure variable `k` (get_var, get_var_undef: globals), owned;
+  /// exits when it is uninitialized.
+  GetVar,
+  /// `put.var a, k`: stores `a` into closure variable `k` (put_var), which takes its own count;
+  /// exits for a const or uninitialized binding.
+  PutVar,
+  /// `get.scope k`: slot `k & 0xffff` of the function's own scope (get_scope0; bit 16:
+  /// get_scope0_check, exits when uninitialized), owned. Bit 17: captured operand `k & 0xffff`
+  /// instead (get_var_ref, get_var_ref_check), exits when uninitialized.
+  GetScope,
+  /// `put.scope a, k`: stores `a` into scope slot `k & 0xffff` (put_scope0, set_scope0; bit 16:
+  /// put_scope0_check, exits when uninitialized), which takes its own count. Bit 17: captured
+  /// operand `k & 0xffff` (put_var_ref, set_var_ref, put_var_ref_check), exits when uninitialized.
+  PutScope,
+  /// `get.elem a, b`: guard, element `b` (an i32) of `a` (get_array_el and its fused forms):
+  /// a fast Array's below its length, a typed array's, a fast arguments object's; owned;
+  /// exits on anything else.
+  GetElem,
+  /// A property read with a boxed key, returning an owned value or exiting without effects.
+  GetKey,
+  /// Guard an in-bounds, unshared Float64Array and load a double.
+  GetElemF64,
+  /// `put.elem a, b, k`: guard, stores `b` over existing element `k` (a value: an i32) of the
+  /// fast Array `a`, which takes its own count; exits on anything else.
+  PutElem,
+  /// Guard an unshared Float64Array and store a double, dropping out-of-bounds stores.
+  PutElemF64,
+  /// `put.key a, b, k`: stores `b` into object `a` under the boxed key `k` (put_array_el on
+  /// a baseline frame, at a site that met a key other than an index): inline under a Symbol
+  /// the element site cache names, else through the engine where no code of the program
+  /// runs, else the interpreter steps the instruction on the frame. The object takes its own
+  /// count of `b`. It may run the program's code (a setter).
+  PutKey,
+  /// `get.length a`: guard, a string's or an Array's length (get_length), owned; exits on
+  /// anything else.
+  GetLength,
+  /// `truthy a`: ToBoolean of boxed `a` (every condition on a boxed value), from the tag
+  /// where that tells and through a helper otherwise; no exit.
+  Truthy,
+  /// `tag.is a, k`: whether boxed `a` is undefined (k bit 0), null (k bit 1) or
+  /// uninitialized (k bit 2); no exit.
+  TagIs,
+  /// `typeof a`: the atom typeof answers for boxed `a` (a helper call), as an i32; exits for a
+  /// proxy.
+  TypeofAtom,
+  /// `typeof.str a`: the string typeof answers for boxed `a` (a helper call), owned; exits for a
+  /// proxy.
+  Typeof,
+  /// `instanceof a, b`: whether boxed `a` is an instance of boxed `b` through the ordinary
+  /// @@hasInstance and a plain prototype chain (a helper call), as a bool; exits when the
+  /// operator could run JavaScript or meet a proxy.
+  InstanceOf,
+  /// `equals a, b, k`: `a === b` (k 1) or `a == b` (k 0) of boxed operands through a helper,
+  /// as a bool; exits when the operator would coerce (and could run JavaScript).
+  Equals,
+  // ---- calls (workstream H)
+  /// `call.arg a, k`: operand `a` is argument `k` of the `call` that follows (CallArgs come
+  /// right before their call, in order). Borrows `a` for the call; consumes nothing.
+  CallArg,
+  /// `call a, b, k`: calls function `a` with receiver `b` and the `k` preceding `call.arg`s;
+  /// an owned result. Its exit is the throw exit: the frame before the call (operands still on
+  /// the stack), taken when the callee threw (the exception is pending).
+  Call,
+  // ---- numbers beyond int32 and the remaining int32 operators (docs/jit/doubles.md) ----
+  /// `const.f64 k`: the double `Function.numbers[k]`.
+  ConstF64,
+  /// `const.val k`: non-numeric constant `FunctionBytecode.constants[k]` (frame mode, depth 0).
+  ConstVal,
+  /// `unbox.f64 a`: guard, exits unless `a` is a number (an Int converts exactly).
+  UnboxF64,
+  /// `box.f64 a`: a Float64.
+  BoxF64,
+  /// `f64 a`: the i32 `a` as a double (exact).
+  ToF64,
+  /// `add.f64`, `sub.f64`, `mul.f64`, `div.f64 a, b`: IEEE, no guard.
+  AddF64,
+  SubF64,
+  MulF64,
+  DivF64,
+  ModF64,
+  /// `cmp.f64 a, b` with the `Cmp` in `k`: a bool; every comparison with NaN is false but `ne`.
+  CmpF64,
+  /// `neg.f64 a`, `sqrt.f64 a`, `abs.f64 a`.
+  NegF64,
+  SqrtF64,
+  AbsF64,
+  /// `floor.f64 a`: Math.floor, no guard (NaN, infinities and -0 stay themselves).
+  FloorF64,
+  /// `toint32 a`: ToInt32 of the double `a`, no guard (NaN and the infinities give 0, huge
+  /// values wrap modulo 2^32).
+  ToInt32,
+  /// `int.f64 a`: the double `a` as an i32 when it is one exactly (not -0); guard otherwise.
+  ExactI32,
+  /// int32 bitwise operators, never failing: `and`, `or`, `xor`, `shl`, `sar` (count & 31).
+  BitAnd,
+  BitOr,
+  BitXor,
+  Shl,
+  Sar,
+  /// `shr a, b` (>>>): guard, exits when the unsigned result is not an int32.
+  Shr,
+  /// `mod.i32 a, b`: guard, exits unless b > 0 and the result is not -0.
+  Mod,
+  /// `neg.i32 a`: guard, exits on 0 (-0) and the minimum (overflow).
+  Neg,
+  /// `not.i32 a` (~a).
+  BitNot,
+  /// `not.bool a` (!a).
+  NotBool,
+  /// `imul.i32 a, b`: Math.imul, the low 32 bits of the product; never fails.
+  Imul,
+  // ---- inlining (docs/jit/inlining.md)
+  /// `check.callee a, k`: guard, exits unless `a` is a bytecode closure of inline target `k`
+  /// (`Function.inlineTargets[k]`; the code names it by relocation symbol `3k`), or, for a
+  /// target marked TARGET_EXACT, that target's one closure (symbol `3k + 2`).
+  CheckCallee,
+  /// `check.shape a, k`: guard, exits unless `a` is an object whose shape's version is `k`
+  /// (below 2^31): an arm of a call with several targets, for the one receiver shape its
+  /// method is known for (ssa_shapes), so what the body reads of the receiver is proved.
+  CheckShape,
+  /// `check.watched a`: guard, exits unless object `a` (a `check.shape` before it proved it
+  /// one) still has its watched bit (js_compiled_inline.cellRecord): what compiled code
+  /// took as constants of a watched record is still in its slots.
+  CheckWatched,
+  /// `check.chain k`: guard, exits unless every watched object that inline target `k / 4`'s
+  /// known method is read through for receivers of its shape `k % 4` (KnownShapes) still
+  /// has its watched bit. ssa_opt_hoist puts it in front of a loop that nothing in can end
+  /// a watch, so the loop's reads of known methods test nothing of it (ssa_shapes).
+  CheckChain,
+  /// `is.callee a, k`: whether `a` is a bytecode closure of inline target `k`, where
+  /// `check.callee` exits: the test of one arm of a call with several targets.
+  IsCallee,
+  /// `inline.frame a, k`: builds the CompiledFrame of inlined callee `k + 1` (closure `a`, the
+  /// one `check.callee a, k` passed) that instructions with `frame == k + 1` run for.
+  InlineFrame,
+  /// `call.result a, k`: an owned copy of value `k` (from 1) that the generic call `a` left
+  /// (calls.resultCount): read right after that call, which yields value 0.
+  CallResult,
+  /// `new.object a, b, k`: guard, validates construct descriptor `k` (`Function.constructTargets[k]`)
+  /// against function `a` and new.target `b` and allocates a fresh inline object from a spare cell
+  /// with uninitialized slots ready for `init.slot`; owned result, exits on miss.
+  NewObject,
+  /// `init.slot a, b, k`: writes value `b` (Value, F64, I32, or Bool) into slot `k` (0..7) of
+  /// fresh object `a`, retaining `b` if heap-tagged; no exit, no C call.
+  InitSlot,
+  /// `check.construct a, b, k`: guard-only validation of construct descriptor `k`
+  /// (`Function.constructTargets[k]`) against function `a` and new.target `b` for a
+  /// virtualized allocation; no result, exits on miss.
+  CheckConstruct,
+  /// `known.method k`: prototype-method guard + preset closure load without a receiver
+  /// (`k = (pair << 24) | target`, `pair: 0..3`, `target: inlineTargetIdx`); exits on miss.
+  KnownMethod,
+  /// `check.owner`: guard, in the entry block only, exits unless the function runs as the
+  /// closure it was compiled for (FunctionInput.ownerOwned; the code names that closure by
+  /// the symbol of Function.ownedCells' OWNER_CELL entry): past it, the function's own
+  /// variable reads of cells that closure owns for good are VAR_OWNED reads at frame 0.
+  CheckOwner,
+  /// Deleted by a pass; `compact` drops it.
+  Removed,
+}
+
+/// Comparisons, signed; stored in `Inst.k`.
+pub enum Cmp : u8 { Lt, Le, Gt, Ge, Eq, Ne }
+
+/// Immediate boxed constants; stored in `Inst.k`.
+pub enum Imm : u8 { Undefined, Null, False, True, Uninitialized }
+/// An `Op.Imm` whose `k` is at least this is the engine's `CatchOffset { offset: k - IMM_CATCH }`
+/// (the marker `catch` pushes; it holds no count).
+pub const IMM_CATCH: i32 = 8
+
+/// How a deoptimization exit writes a slot. See docs/jit/ssa.md.
+pub enum SlotMode : u8 { Int, Bool, Imm, Move, Dup, F64, Virtual }
+
+pub struct ValueInfo {
+  pub ty: Type,
+  pub own: Own,
+  pub rootKind: RootKind,
+  pub root: u32,
+  /// The block that defines it.
+  pub block: u32,
+  /// The defining instruction, or NONE for a block parameter.
+  pub def: u32,
+  /// A block parameter's place among its block's parameters when the translator made it:
+  /// the interpreter state slot (locals, then the operand stack) it stands for, which stays
+  /// true when passes remove other parameters. NONE for an instruction's result.
+  pub state: u32,
+}
+pub struct Inst {
+  pub op: Op,
+  /// The value it defines, or NONE.
+  pub result: u32,
+  pub a: u32,
+  pub b: u32,
+  /// Constant, argument index, `Cmp` or `Imm` tag.
+  pub k: i32,
+  /// A terminator's first edge, or NONE.
+  pub edge: u32,
+  /// The deoptimization exit of a guard or `poll`, or NONE.
+  pub exit: u32,
+  /// The bytecode offset of the instruction this came from.
+  pub pc: u32,
+  pub block: u32,
+  /// Position within the block; only `compact` reads it.
+  pub order: u32,
+  /// Whose CompiledFrame a frame-reading instruction (field sites, variables, scopes, atoms)
+  /// runs for: 0 the function's own, n the one `inline.frame` built for inlined callee n.
+  pub frame: u32,
+  /// A `get.elem` or `put.elem` whose object a `check.array` in front of its loop proved a
+  /// fast Array, in a loop where nothing makes it another kind of object (ssa_opt_hoist): it
+  /// tests only the index against the count, and leaves where that fails.
+  pub trusted: bool,
+  /// What the `check.bound`s in front of its loop proved (ssa_opt_bounds): a trusted
+  /// `get.elem` or `put.elem` whose index is below the count on every turn, which tests
+  /// nothing; an `add.i32` that cannot overflow, which has no use for its exit. On a
+  /// `mul.i32`: its one reader cannot tell a zero product from -0, so it tests for neither
+  /// (ssa_opt_unboxed.zeroProducts); its overflow exit stays. On a `check.array`: the front
+  /// block of a loop around its own checks the Array, and nothing in that loop makes it
+  /// another kind of object (ssa_opt_hoist), so it tests nothing.
+  pub proven: bool,
+}
+/// Whether `inst` is a read the interpreter may step (FIELD_STEPS on get.field or
+/// get.length, ELEM_STEPS on get.elem and get.key): its result is owned, and the step may run the program's code.
+pub fn steppedRead(inst: Inst) -> bool { return ((inst.op == Op.GetField || inst.op == Op.GetLength) && (inst.k & FIELD_STEPS) != 0) || ((inst.op == Op.GetElem || inst.op == Op.GetKey) && inst.k == ELEM_STEPS) }
+
+pub struct Block {
+  pub firstParam: u32,
+  pub paramCount: u32,
+  pub firstInst: u32,
+  pub instCount: u32,
+}
+pub struct Edge { pub target: u32, pub firstArg: u32, pub argCount: u32 }
+/// A deoptimization exit: resume the interpreter at `pc` with `localCount` local slots,
+/// `stackDepth` operand stack slots and `argumentSlots` parameter slots, in `Function.slots`
+/// from `firstSlot` (locals first, then the stack bottom first, then the parameters). After
+/// them come `drops` more slots the interpreter frame does not receive: values an inlined body
+/// holds when it leaves for the caller's state before the call. The exit releases those whose
+/// mode is `Move` and ignores the others.
+///
+/// An exit inside inlined bodies that leaves them part way through (after an effect, when
+/// the caller's call cannot be made again) has `frames` frames in `Function.exitFrames` from
+/// `firstFrame`, one per body around the guard, outermost first, and no drops: between the
+/// frame's slots and the drops stand `inner` slots, each such frame's locals and then its
+/// operands. The function's own frame is then at the outermost inlined call, whose callee
+/// goes on from the first of those frames (docs/jit/optimizer.md).
+pub struct DeoptExit { pub pc: u32, pub stackDepth: u32, pub firstSlot: u32, pub drops: u32, pub inner: u32, pub firstFrame: u32, pub frames: u32 }
+/// The activation of an inlined body at an exit that leaves it part way through: the call
+/// that began it has `argc` arguments (and a receiver when `method`) and the instruction
+/// after it is at `after` in its caller's code; the body has `locals` locals and `depth`
+/// operands and goes on at `pc` (for all but the innermost, with the call there that began
+/// the next frame).
+pub struct ExitFrame { pub after: u32, pub argc: u32, pub method: bool, pub locals: u32, pub depth: u32, pub pc: u32 }
+/// One slot of an exit. `root` is the argument index a `Dup` slot's value borrows from, or NONE.
+/// When `mode == SlotMode.Virtual`, `value` is the index into `Function.virtualObjs` and `root == NONE`.
+pub struct Slot { pub value: u32, pub mode: SlotMode, pub root: u32 }
+/// A virtualized object described in an exit slot (`SlotMode.Virtual`): constructed via
+/// `constructSite` (`Function.constructTargets[constructSite]`) with `slotCount` (1..8)
+/// own data slots whose SSA values are `fields[0..slotCount]`.
+pub struct VirtualObj { pub constructSite: u32, pub slotCount: u32, pub fields: [8]u32 }
+/// A call at `pc` that stayed a call: `why`, and the callee's opcode that stopped the attempt (or 0).
+pub struct InlineMiss { pub pc: u32, pub depth: u32, pub opcode: u8, pub why: str<'static> }
+/// In an inline target's identifier: the embedder knows the one closure object the site
+/// calls for this target and keeps it alive, so the callee is tested by its address and the
+/// body reads the closure's cells through it. Other targets are tested by their function,
+/// which any closure of it passes.
+pub const TARGET_EXACT: u32 = 0x80000000
+/// In an exact inline target's identifier: for some shapes the call's `get.field` site saw
+/// (`KnownShapes`), the embedder watches the objects the method is read through (the
+/// receivers' prototype, up to the prototype that holds it) and keeps them alive. While
+/// each has its watched bit set, an object of such a shape that is not exotic reads the
+/// target's closure there, so the read and the callee test are the tests of the shape and
+/// of the bits. Relocation symbols `3n + c + KNOWN_SYMBOLS * k` onwards are the watched
+/// objects of target k (n targets, c owned cells): KNOWN_CHAIN for each of its shapes,
+/// the first `lengths` of them set.
+pub const TARGET_KNOWN: u32 = 0x40000000
+/// The watched objects one known shape's read goes through at most, and the relocation
+/// symbols an inline target has for them (four shapes).
+pub const KNOWN_CHAIN: u32 = 3
+pub const KNOWN_SYMBOLS: u32 = 12
+/// The receivers' shapes an inline target's method is known for (TARGET_KNOWN): their
+/// versions, ended by 0, and for each how many watched objects the read goes through.
+pub struct KnownShapes { pub shapes: [4]u32, pub lengths: [4]u8 }
+impl KnownShapes {
+  pub fn none() -> Self { return Self { shapes: {0, 0, 0, 0}, lengths: {0, 0, 0, 0} } }
+}
+/// In an inline target's identifier: the callee is a known local function
+/// (`ValueBits.FunctionBytecode`, tag -2) whose FunctionBytecode cell is symbol `3k`.
+pub const TARGET_KNOWN_FN: u32 = 0x20000000
+/// The marks of an inline target's identifier.
+pub const TARGET_FLAGS: u32 = 0xe0000000
+/// In a `get.var`'s k, inside the body of an exact inline target, or at frame 0 past the
+/// entry's `check.owner`: the closure's variable cell owns an initialized value, as it will
+/// from then on (`CallTarget.owned`, FunctionInput.ownerOwned). The read is the cell's value,
+/// by the cell's address (a relocation symbol after the targets', in the order
+/// `Function.ownedCells` lists them), and never fails.
+pub const VAR_OWNED: i32 = 0x40000000
+/// The Function.ownedCells entry of the closure a `check.owner` compares the running one with
+/// (frame 0's cells are `0xffff << 16 | variable`).
+pub const OWNER_CELL: u32 = 0xffffffff
+/// A function that variable cell `cell` (its address) held at compile time, whose shape's
+/// `version` makes `instanceof` against it ordinary with its prototype at slot `index`
+/// (js_compiled_inline.cellConstructor). `word` is its value; the runtime keeps it while
+/// the code lives, so no other object takes its address.
+pub struct KnownCtor { pub cell: usize, pub word: u64, pub address: usize, pub version: u64, pub index: u32 }
+/// What a construct site's descriptor (jit_helpers.ConstructDesc) holds that stays as it
+/// is once the descriptor is made (all but its shape epoch), so the backend compiles it in.
+pub struct ConstructFacts {
+  pub ctor: usize, pub finalShapePtr: usize, pub emptyShape: usize, pub protoSlot: usize, pub holderSlot: usize,
+  pub applySlot: usize, pub stores: usize, pub tail: usize, pub forward: u8, pub checkInterrupt: u8, pub nestedKind: u8
+}
+pub owned struct Function {
+  /// The allocator of the function's tables (the original Silk's ambient allocator).
+  pub a: AllocRef,
+  /// FunctionInput.arrayShape: the version of a fresh array's shape in the function's
+  /// realm, for the push the backend makes in place (0: none).
+  pub arrayShape: u32,
+  /// Silk: the code's values carry no reference counts (the Silk engine traces, and collects
+  /// only between runs), so the verifier does not check that owned values are consumed
+  /// exactly once. The Silk SilkJS front end sets it.
+  pub uncounted: bool,
+  pub argumentCount: u32,
+  pub localCount: u32,
+  /// argumentCount when the function writes a parameter (put_arg, set_arg): every exit then
+  /// lists each parameter's value after the stack, for the interpreter's argument cells.
+  pub argumentSlots: u32,
+  pub blocks: Vec<Block>,
+  /// Block parameters, grouped by block once compacted.
+  pub params: Vec<u32>,
+  pub insts: Vec<Inst>,
+  pub values: Vec<ValueInfo>,
+  pub edges: Vec<Edge>,
+  pub edgeArgs: Vec<u32>,
+  pub exits: Vec<DeoptExit>,
+  /// The inlined activations of exits that leave bodies part way through (Exit.firstFrame).
+  pub exitFrames: Vec<ExitFrame>,
+  pub slots: Vec<Slot>,
+  /// Virtualized objects referenced by `SlotMode.Virtual` exit slots.
+  pub virtualObjs: Vec<VirtualObj>,
+  /// The bits of the doubles `const.f64` names, by index.
+  pub numbers: Vec<u64>,
+  /// The inline targets `check.callee` and `inline.frame` name, by index: each an identifier
+  /// the embedder gave (`ssa_translate.CallTarget.id`). Relocation symbol `3k` is target k's
+  /// FunctionBytecode cell, `3k + 1` the first byte of its code, `3k + 2` the closure of a
+  /// target marked TARGET_EXACT (anything otherwise).
+  pub inlineTargets: Vec<u32>,
+  /// For each inline target, the bytecode offset of the `get.field` (in the calling frame)
+  /// that read the method its call calls (`ssa_translate.CallTarget.pc`), or NONE for a
+  /// target named at the call itself.
+  pub inlineSites: Vec<u32>,
+  /// Per inline target: its body reads the scope it runs under, which is the scope of the
+  /// target's level on the frame's own chain (a known local function inlined into code on
+  /// that chain). `check.callee` then also tests that this scope is on the heap, so that
+  /// an exit inside the body can hand the engine a closure that holds it.
+  pub inlineScoped: Vec<bool>,
+  /// For each inline target, the receivers' shapes its method is known for
+  /// (`ssa_translate.CallTarget.known`): none unless it is marked TARGET_KNOWN.
+  pub inlineShapes: Vec<KnownShapes>,
+  /// The variable cells inlined bodies read without a test (VAR_OWNED), by where they are
+  /// read: `(frame << 16) | index` in cellCodes, the cell's address at the same place in
+  /// cellAddresses. Two bodies of one scope read one cell under two frames.
+  pub cellCodes: Vec<u32>,
+  pub cellAddresses: Vec<usize>,
+  /// The constructors `instanceof` sites test first (their k is 1 + an index here): the
+  /// function a cell read by address held when the code was compiled.
+  pub knownCtors: Vec<KnownCtor>,
+  /// Inlined construct descriptors named by `Op.NewObject` (embedder IDs in symbol order)
+  /// and each site's expected 31-bit final shape version (0: unknown).
+  pub constructTargets: Vec<u32>,
+  pub constructShapes: Vec<u32>,
+  /// Each construct site's plan kind (ssa_translate.CONSTRUCT_PLAN_STORES and the others).
+  pub constructKinds: Vec<u8>,
+  /// Each construct site's descriptor facts.
+  pub constructFacts: Vec<ConstructFacts>,
+  /// Calls translated as calls, with why they were not inlined (for --jit-dump only).
+  pub inlineMisses: Vec<InlineMiss>,
+  /// FunctionInput.elementKinds: pc << 8 | element kind, for the function's own element sites
+  /// (frame 0); the backend tries that kind's access first.
+  pub elementKinds: Vec<u32>,
+  /// The property each named read and store names (`nameField`): frame, pc and atom, three
+  /// entries a site. A function built by hand has none, and `fieldAtom` is 0 there.
+  fieldAtoms: Vec<u32>,
+  /// `Inst.frame` of the instructions `emit` appends (0 outside an inlined body).
+  pub frame: u32,
+  nextOrder: u32,
+  /// Instructions and exit slots the rewriting passes have walked so far (compact, and the
+  /// ownership pass's sweeps): compile cost in units that do not depend on the machine, for
+  /// the test that keeps it linear (ssa_tests.compileWorkStaysLinear).
+  pub work: u64,
+}
+
+/// Copies each exit's slots from the old table (`from`, at oldFirst[exit]) to their place in
+/// the new one, renumbering their values (Function.compact).
+fn copySlots(from: &[Slot], to: &mut Vec<Slot>, numbers: &[u32], exits: &Vec<DeoptExit>, oldFirst: &Vec<u32>, fixed: u32) -> Result<bool, AllocError> {
+  // The new exits' slots follow one another in the exits' order (Exit.firstSlot), so each
+  // exit's run goes on the end of `to`, which has the room for them all, in one copy; the
+  // values are renumbered after, in place.
+  var start = to.len()
+  var all = exits.asSlice()
+  var firsts = oldFirst.asSlice()
+  for (var x: usize = 0; x < all.len; x++) {
+    var exit = all[x]
+    var count: usize = fixed + exit.stackDepth + exit.inner + exit.drops
+    var at: usize = firsts[x]
+    try to.pushSlice(from[at..at + count])
+  }
+  var slots = to.asMutSlice()
+  for (var s = start; s < slots.len; s++) {
+    if (slots[s].mode != SlotMode.Virtual) slots[s].value = numbers[slots[s].value]
+  }
+  return .Ok(true)
+}
+
+/// A point in a function being built that `Function.rollback` returns to.
+pub struct Mark { insts: usize, values: usize, exits: usize, slots: usize, virtualObjs: usize, targets: usize, constructs: usize, order: u32,
+  blocks: usize, params: usize, edges: usize, edgeArgs: usize, frames: usize }
+
+pub fn ownOf(ty: Type) -> Own { if (ty == Type.Value) return Own.Owned
+  return Own.Unboxed }
+
+/// Whether an instruction may run JavaScript or reenter the engine. A borrow of an argument
+/// cell survives one (nothing writes the cells, compiled-entry.md 7.3); any other borrow ends.
+pub fn mayReenter(op: Op) -> bool { return op == Op.Call }
+
+pub fn isTerminator(op: Op) -> bool { return op == Op.Jump || op == Op.Branch || op == Op.Return }
+
+/// The number of successor edges a terminator has.
+pub fn edgeCount(op: Op) -> u32 {
+  if (op == Op.Jump) return 1
+  if (op == Op.Branch) return 2
+  return 0
+}
+
+/// A Vec of `count` copies of `value` (the original Silk's `List.make()` then `appendRepeated`).
+fn repeated<T>(a: AllocRef, value: T, count: usize) -> Result<Vec<T>, AllocError> {
+  var out = try Vec<T>.withCapacity(a, count)
+  try out.pushRepeated(value, count)
+  return .Ok(out)
+}
+
+pub fn immName(k: i32) -> str<'static> {
+  if (k == 0) return "undefined"
+  if (k == 1) return "null"
+  if (k == 2) return "false"
+  if (k == 3) return "true"
+  if (k >= IMM_CATCH) return "catch"
+  return "uninitialized"
+}
+pub fn cmpName(k: i32) -> str<'static> {
+  if (k == 0) return "lt"
+  if (k == 1) return "le"
+  if (k == 2) return "gt"
+  if (k == 3) return "ge"
+  if (k == 4) return "eq"
+  return "ne"
+}
+pub fn slotModeName(mode: SlotMode) -> str<'static> {
+  if (mode == SlotMode.Int) return "int"
+  if (mode == SlotMode.Bool) return "bool"
+  if (mode == SlotMode.Imm) return "imm"
+  if (mode == SlotMode.Move) return "move"
+  if (mode == SlotMode.F64) return "f64"
+  if (mode == SlotMode.Virtual) return "virtual"
+  return "dup"
+}
+
+pub fn text(out: &mut Vec<u8>, bytes: &[u8]) -> Result<bool, AllocError> { return out.pushSlice(bytes) }
+/// Appends `value` in decimal.
+pub fn number(out: &mut Vec<u8>, value: u32) -> Result<bool, AllocError> {
+  var digits: [10]u8 = {}
+  var count: usize = 0
+  var rest = value
+  while (count == 0 || rest > 0) { digits[count] = @cast<u8>(rest % 10) + 48
+    rest = rest / 10
+    count = count + 1 }
+  while (count > 0) { count = count - 1
+    try out.push(digits[count]) }
+  return .Ok(true)
+}
+fn operand(out: &mut Vec<u8>, v: u32) -> Result<bool, AllocError> { try text(out, "v")
+  return number(out, v) }
+/// Appends `value` in decimal with a sign when negative.
+pub fn signedNumber(out: &mut Vec<u8>, value: i32) -> Result<bool, AllocError> {
+  if (value < 0) {
+    try out.push(45)
+    // -2^31 has no positive i32; its magnitude still fits a u32.
+    return number(out, 0 - @cast<u32>(value))
+  }
+  return number(out, @cast<u32>(value))
+}
+
+/// Whether `op` reads a third value, whose number its `k` holds (put.elem's index).
+pub fn readsK(op: Op) -> bool { return op == Op.PutElem || op == Op.PutElemF64 || op == Op.PutKey || op == Op.GrowBound }
+/// The printed name of a K operation (docs/jit/doubles.md), or empty. `cmp.f64` prints its
+/// comparison after this prefix.
+pub fn numberOpName(op: Op) -> str<'static> {
+  if (op == Op.UnboxF64) return "unbox.f64"
+  if (op == Op.BoxF64) return "box.f64"
+  if (op == Op.ToF64) return "f64"
+  if (op == Op.AddF64) return "add.f64"
+  if (op == Op.SubF64) return "sub.f64"
+  if (op == Op.MulF64) return "mul.f64"
+  if (op == Op.DivF64) return "div.f64"
+  if (op == Op.ModF64) return "mod.f64"
+  if (op == Op.CmpF64) return ""
+  if (op == Op.NegF64) return "neg.f64"
+  if (op == Op.SqrtF64) return "sqrt.f64"
+  if (op == Op.AbsF64) return "abs.f64"
+  if (op == Op.FloorF64) return "floor.f64"
+  if (op == Op.ToInt32) return "toint32"
+  if (op == Op.ExactI32) return "int.f64"
+  if (op == Op.BitAnd) return "and.i32"
+  if (op == Op.BitOr) return "or.i32"
+  if (op == Op.BitXor) return "xor.i32"
+  if (op == Op.Shl) return "shl.i32"
+  if (op == Op.Sar) return "sar.i32"
+  if (op == Op.Shr) return "shr.i32"
+  if (op == Op.Mod) return "mod.i32"
+  if (op == Op.Neg) return "neg.i32"
+  if (op == Op.BitNot) return "not.i32"
+  if (op == Op.NotBool) return "not.bool"
+  if (op == Op.Imul) return "imul.i32"
+  return ""
+}
+/// Whether a K operation is one (numberOpName nonempty or `cmp.f64`).
+pub fn isNumberOp(op: Op) -> bool { return op == Op.CmpF64 || numberOpName(op).len > 0 }
+/// Whether a K operation reads operand `b`.
+pub fn numberOpReadsB(op: Op) -> bool {
+  return op == Op.AddF64 || op == Op.SubF64 || op == Op.MulF64 || op == Op.DivF64 || op == Op.ModF64 || op == Op.CmpF64 || op == Op.BitAnd
+    || op == Op.BitOr || op == Op.BitXor || op == Op.Shl || op == Op.Sar || op == Op.Shr || op == Op.Mod || op == Op.Imul
+}
+/// Whether a K operation is a guard (carries an exit).
+pub fn numberOpHasExit(op: Op) -> bool {
+  return op == Op.UnboxF64 || op == Op.ExactI32 || op == Op.Shr || op == Op.Mod || op == Op.Neg
+}
+
+impl Function {
+  pub fn make(a: AllocRef, argumentCount: u32, localCount: u32) -> Function {
+    return Function { a: a, arrayShape: 0, uncounted: false, argumentCount: argumentCount, localCount: localCount, argumentSlots: 0, blocks: Vec<Block>.new(a),
+      params: Vec<u32>.new(a), insts: Vec<Inst>.new(a), values: Vec<ValueInfo>.new(a),
+      edges: Vec<Edge>.new(a), edgeArgs: Vec<u32>.new(a), exits: Vec<DeoptExit>.new(a), exitFrames: Vec<ExitFrame>.new(a),
+      slots: Vec<Slot>.new(a), virtualObjs: Vec<VirtualObj>.new(a), numbers: Vec<u64>.new(a), inlineTargets: Vec<u32>.new(a), inlineSites: Vec<u32>.new(a), inlineScoped: Vec<bool>.new(a), inlineShapes: Vec<KnownShapes>.new(a), cellCodes: Vec<u32>.new(a), cellAddresses: Vec<usize>.new(a), knownCtors: Vec<KnownCtor>.new(a),
+      constructTargets: Vec<u32>.new(a), constructShapes: Vec<u32>.new(a), constructKinds: Vec<u8>.new(a), constructFacts: Vec<ConstructFacts>.new(a),
+      inlineMisses: Vec<InlineMiss>.new(a), elementKinds: Vec<u32>.new(a), fieldAtoms: Vec<u32>.new(a), frame: 0, nextOrder: 0, work: 0 }
+  }
+  /// Records that the `get.field` or `put.field` at `pc` of the frame being emitted names
+  /// the property `atom`.
+  pub fn nameField(self: &mut Self, pc: u32, atom: u32) -> Result<bool, AllocError> {
+    try self.fieldAtoms.push(self.frame)
+    try self.fieldAtoms.push(pc)
+    try self.fieldAtoms.push(atom)
+    return .Ok(true)
+  }
+  /// The atom of the property `inst` (a `get.field` or `put.field`) names, or 0 when
+  /// nothing recorded it. The last record of a site is the one that stands: an inlining
+  /// attempt that was rolled back may have left one for the same frame number.
+  pub fn fieldAtom(self: &Self, inst: Inst) -> u32 {
+    var atoms = self.fieldAtoms.asSlice()
+    var i = atoms.len
+    while (i >= 3) {
+      i = i - 3
+      if (atoms[i] == inst.frame && atoms[i + 1] == inst.pc) return atoms[i + 2]
+    }
+    return 0
+  }
+
+  /// The element kind recorded for the element site at pc of the function's own code, or 0.
+  pub fn elementKind(self: &Self, inst: &Inst) -> u32 {
+    if (inst.frame != 0) return 0
+    return self.elementKindAt(inst.pc)
+  }
+  pub fn elementKindAt(self: &Self, pc: u32) -> u32 {
+    var kinds = self.elementKinds.asSlice()
+    for (var i: usize = 0; i < kinds.len; i++) {
+      var entry = kinds[i]
+      if ((entry >> 8) == pc) return entry & 255
+    }
+    return 0
+  }
+  pub fn valueCount(self: &Self) -> u32 { return @cast<u32>(self.values.len()) }
+  pub fn blockCount(self: &Self) -> u32 { return @cast<u32>(self.blocks.len()) }
+  pub fn value(self: &Self, v: u32) -> ValueInfo { return self.values.asSlice()[v] }
+  pub fn inst(self: &Self, index: u32) -> Inst { return self.insts.asSlice()[index] }
+  /// Whether `v` is the elements of an Array (Op.Elements).
+  pub fn isElements(self: &Self, v: u32) -> bool {
+    if (v == NONE || v >= self.values.len()) return false
+    var def = self.value(v).def
+    return def != NONE && self.inst(def).op == Op.Elements
+  }
+  /// The Array of an element access whose first operand is `v`: `v`, or the Array `v` is
+  /// the elements of.
+  pub fn arrayOf(self: &Self, v: u32) -> u32 {
+    if (self.isElements(v)) return self.inst(self.value(v).def).a
+    return v
+  }
+  pub fn edge(self: &Self, index: u32) -> Edge { return self.edges.asSlice()[index] }
+  pub fn edgeArg(self: &Self, edge: Edge, index: u32) -> u32 { return self.edgeArgs.asSlice()[edge.firstArg + index] }
+  pub fn exit(self: &Self, index: u32) -> DeoptExit { return self.exits.asSlice()[index] }
+  pub fn slot(self: &Self, exit: DeoptExit, index: u32) -> Slot { return self.slots.asSlice()[exit.firstSlot + index] }
+  /// The number of slots `exit` lists: locals, its stack, then any parameters.
+  /// The slots an exit hands the interpreter: locals, stack, parameters (not its drops).
+  pub fn exitSlots(self: &Self, exit: DeoptExit) -> u32 { return self.localCount + exit.stackDepth + self.argumentSlots }
+  /// A compacted block's `index`th parameter.
+  pub fn paramAt(self: &Self, block: Block, index: u32) -> u32 { return self.params.asSlice()[block.firstParam + index] }
+  /// A compacted block's terminator.
+  pub fn terminator(self: &Self, block: Block) -> Inst { return self.insts.asSlice()[block.firstInst + block.instCount - 1] }
+
+  pub fn setOwnership(self: &mut Self, v: u32, own: Own, rootKind: RootKind, root: u32) {
+    var values = self.values.asMutSlice()
+    values[v].own = own
+    values[v].rootKind = rootKind
+    values[v].root = root
+  }
+  pub fn setType(self: &mut Self, v: u32, ty: Type) { self.values.asMutSlice()[v].ty = ty }
+  pub fn setInst(self: &mut Self, index: u32, inst: Inst) { self.insts.asMutSlice()[index] = inst }
+  pub fn setSlot(self: &mut Self, index: u32, slot: Slot) { self.slots.asMutSlice()[index] = slot }
+  pub fn setEdgeArg(self: &mut Self, index: u32, v: u32) { self.edgeArgs.asMutSlice()[index] = v }
+  /// Points edge `index` where edge `onward` goes, with the same arguments (the two share
+  /// them until the next compaction, when the block `onward` leaves is gone).
+  pub fn follow(self: &mut Self, index: u32, onward: u32) {
+    var edges = self.edges.asMutSlice()
+    edges[index] = edges[onward]
+  }
+  /// Points edge `index` at `target`, with no arguments (ssa_opt_hoist splits an edge).
+  pub fn retarget(self: &mut Self, index: u32, target: u32) {
+    var edges = self.edges.asMutSlice()
+    edges[index].target = target
+    edges[index].argCount = 0
+  }
+  /// Moves instruction `index` to `block`, at `order` among its instructions; `compact` puts
+  /// it there.
+  pub fn moveInst(self: &mut Self, index: u32, block: u32, order: u32) {
+    var insts = self.insts.asMutSlice()
+    insts[index].block = block
+    insts[index].order = order
+  }
+
+  // ---- building ----
+
+  /// A new block with no parameters and no instructions.
+  pub fn block(self: &mut Self) -> Result<u32, AllocError> {
+    try self.blocks.push(Block { firstParam: 0, paramCount: 0, firstInst: 0, instCount: 0 })
+    return .Ok(@cast<u32>(self.blocks.len() - 1))
+  }
+
+  fn newValue(self: &mut Self, ty: Type, own: Own, block: u32, def: u32) -> Result<u32, AllocError> {
+    try self.values.push(ValueInfo { ty: ty, own: own, rootKind: RootKind.None, root: NONE, block: block, def: def, state: NONE })
+    return .Ok(@cast<u32>(self.values.len() - 1))
+  }
+
+  /// Adds a parameter to `block`, after the ones it has.
+  pub fn addParam(self: &mut Self, block: u32, ty: Type, own: Own) -> Result<u32, AllocError> {
+    var v = try self.newValue(ty, own, block, NONE)
+    self.values.asMutSlice()[v].state = self.blocks.asSlice()[block].paramCount
+    // Before compact, a block's range is kept while its parameters arrive together (the
+    // translator adds each block's at once); paramsOf reads it.
+    var count = @cast<u32>(self.params.len())
+    var info = self.blocks.asSlice()[block]
+    if (info.paramCount == 0) info.firstParam = count
+    if (info.firstParam != NONE && info.firstParam + info.paramCount == count) info.paramCount = info.paramCount + 1
+    else { info.firstParam = NONE
+      info.paramCount = info.paramCount + 1 }
+    self.blocks.asMutSlice()[block] = info
+    try self.params.push(v)
+    return .Ok(v)
+  }
+
+  /// The parameters of `block` in order, for a function that is not compacted yet.
+  pub fn paramsOf(self: &Self, block: u32) -> Result<Vec<u32>, AllocError> {
+    var out = Vec<u32>.new(self.a)
+    var info = self.blocks.asSlice()[block]
+    var params = self.params.asSlice()
+    if (info.firstParam != NONE) {
+      try out.pushSlice(params[info.firstParam..info.firstParam + info.paramCount])
+      return .Ok(out)
+    }
+    var values = self.values.asSlice()
+    for (var i: usize = 0; i < params.len; i++) {
+      var v = params[i]
+      if (values[v].block == block) try out.push(v)
+    }
+    return .Ok(out)
+  }
+
+  /// Appends an instruction to `block`. When `ty` is not NONE-like (the `hasResult` flag), the
+  /// instruction defines a new value of that type and ownership, returned; else NONE.
+  pub fn emit(self: &mut Self, block: u32, op: Op, hasResult: bool, ty: Type, own: Own, a: u32, b: u32, k: i32, pc: u32) -> Result<u32, AllocError> {
+    var index = @cast<u32>(self.insts.len())
+    var result = NONE
+    if (hasResult) result = try self.newValue(ty, own, block, index)
+    try self.insts.push(Inst { op: op, result: result, a: a, b: b, k: k, edge: NONE, exit: NONE, pc: pc, block: block, order: self.nextOrder, frame: self.frame, trusted: false, proven: false })
+    self.nextOrder = self.nextOrder + 2
+    return .Ok(result)
+  }
+
+  /// Inserts an instruction just before instruction `before` (in the same block).
+  pub fn insertBefore(self: &mut Self, before: u32, op: Op, hasResult: bool, ty: Type, own: Own, a: u32, b: u32, k: i32) -> Result<u32, AllocError> {
+    var at = self.inst(before)
+    var index = @cast<u32>(self.insts.len())
+    var result = NONE
+    if (hasResult) result = try self.newValue(ty, own, at.block, index)
+    try self.insts.push(Inst { op: op, result: result, a: a, b: b, k: k, edge: NONE, exit: NONE, pc: at.pc, block: at.block, order: at.order - 1, frame: at.frame, trusted: false, proven: false })
+    return .Ok(result)
+  }
+
+  /// Gives the last instruction appended an exit. Returns the exit's index; its slots are added
+  /// with `slotAt`.
+  pub fn exitFor(self: &mut Self, inst: u32, pc: u32, stackDepth: u32) -> Result<u32, AllocError> {
+    var index = @cast<u32>(self.exits.len())
+    try self.exits.push(DeoptExit { pc: pc, stackDepth: stackDepth, firstSlot: @cast<u32>(self.slots.len()), drops: 0, inner: 0,
+      firstFrame: @cast<u32>(self.exitFrames.len()), frames: 0 })
+    self.insts.asMutSlice()[inst].exit = index
+    return .Ok(index)
+  }
+  /// Appends a slot to the exit made last.
+  pub fn slotAt(self: &mut Self, value: u32, mode: SlotMode, root: u32) -> Result<bool, AllocError> {
+    try self.slots.push(Slot { value: value, mode: mode, root: root })
+    return .Ok(true)
+  }
+  /// Appends a drop slot to the exit made last, after all its frame slots.
+  pub fn dropAt(self: &mut Self, value: u32, mode: SlotMode) -> Result<bool, AllocError> {
+    try self.slots.push(Slot { value: value, mode: mode, root: NONE })
+    var last = self.exits.len() - 1
+    var exits = self.exits.asMutSlice()
+    exits[last].drops = exits[last].drops + 1
+    return .Ok(true)
+  }
+  /// Appends a frame to the exit made last (Exit.frames); its slots follow with `innerAt`.
+  pub fn frameAt(self: &mut Self, frame: ExitFrame) -> Result<bool, AllocError> {
+    try self.exitFrames.push(frame)
+    var last = self.exits.len() - 1
+    var exits = self.exits.asMutSlice()
+    exits[last].frames = exits[last].frames + 1
+    return .Ok(true)
+  }
+  /// Appends a slot of an inlined frame to the exit made last, after its own frame's slots.
+  pub fn innerAt(self: &mut Self, value: u32, mode: SlotMode, root: u32) -> Result<bool, AllocError> {
+    try self.slots.push(Slot { value: value, mode: mode, root: root })
+    var last = self.exits.len() - 1
+    var exits = self.exits.asMutSlice()
+    exits[last].inner = exits[last].inner + 1
+    return .Ok(true)
+  }
+  /// The slots of `exit`: the frame's, those of the inlined frames it leaves, then its drops.
+  pub fn slotCount(self: &Self, exit: DeoptExit) -> u32 { return self.localCount + exit.stackDepth + self.argumentSlots + exit.inner + exit.drops }
+  /// The frame at `index` of those `exit` leaves part way through.
+  pub fn exitFrame(self: &Self, exit: DeoptExit, index: u32) -> ExitFrame { return self.exitFrames.asSlice()[exit.firstFrame + index] }
+  /// The index of the instruction appended last.
+  pub fn lastInst(self: &Self) -> u32 { return @cast<u32>(self.insts.len() - 1) }
+
+  /// Appends an edge to `target` with no arguments yet; arguments follow with `edgeArgument`.
+  pub fn newEdge(self: &mut Self, target: u32) -> Result<u32, AllocError> {
+    try self.edges.push(Edge { target: target, firstArg: @cast<u32>(self.edgeArgs.len()), argCount: 0 })
+    return .Ok(@cast<u32>(self.edges.len() - 1))
+  }
+  /// Adds an argument to the edge made last.
+  pub fn edgeArgument(self: &mut Self, v: u32) -> Result<bool, AllocError> {
+    try self.edgeArgs.push(v)
+    var last = self.edges.len() - 1
+    var edges = self.edges.asMutSlice()
+    edges[last].argCount = edges[last].argCount + 1
+    return .Ok(true)
+  }
+
+  /// Ends `block` with a terminator whose edges are `edge` and, for a branch, `edge + 1`.
+  pub fn terminate(self: &mut Self, block: u32, op: Op, a: u32, edge: u32, pc: u32) -> Result<bool, AllocError> {
+    try self.emit(block, op, false, Type.I32, Own.Unboxed, a, NONE, 0, pc)
+    var last = self.lastInst()
+    self.insts.asMutSlice()[last].edge = edge
+    return .Ok(true)
+  }
+
+  /// Where the function stands, for `rollback`.
+  /// The cells the function's owned variable reads (VAR_OWNED) name, each once, in
+  /// instruction order: (frame - 1) << 16 | variable (frame 0: 0xffff << 16 | variable), and
+  /// OWNER_CELL for a `check.owner`. The code's symbol for entry n follows the inline
+  /// targets' symbols.
+  /// The atoms whose string cells code on a baseline frame links for its atom.value
+  /// (k >> 1), in order of first use: their symbols follow the realm's array natives'.
+  pub fn linkedAtoms(self: &Self) -> Result<Vec<u32>, AllocError> {
+    var atoms = Vec<u32>.new(self.a)
+    var insts = self.insts.asSlice()
+    for (var i: usize = 0; i < insts.len; i++) {
+      var inst = insts[i]
+      if (inst.op != Op.AtomValue || (inst.k >> 1) == 0) continue
+      var atom = @cast<u32>(inst.k >> 1)
+      var known = false
+      var seen = atoms.asSlice()
+      for (var n: usize = 0; n < seen.len; n++) { if (seen[n] == atom) known = true }
+      if (!known) try atoms.push(atom)
+    }
+    return .Ok(atoms)
+  }
+  pub fn ownedCells(self: &Self) -> Result<Vec<u32>, AllocError> {
+    var cells = Vec<u32>.new(self.a)
+    var insts = self.insts.asSlice()
+    for (var i: usize = 0; i < insts.len; i++) {
+      var inst = insts[i]
+      var cell = OWNER_CELL
+      if (inst.op == Op.GetVar && (inst.k & VAR_OWNED) != 0) cell = ((inst.frame - 1) << 16) | @cast<u32>(inst.k & 0xffff)
+      else if (inst.op != Op.CheckOwner) continue
+      var known = false
+      var seen = cells.asSlice()
+      for (var n: usize = 0; n < seen.len; n++) { if (seen[n] == cell) known = true }
+      if (!known) try cells.push(cell)
+    }
+    return .Ok(cells)
+  }
+  pub fn mark(self: &Self) -> Mark {
+    return Mark { insts: self.insts.len(), values: self.values.len(), exits: self.exits.len(), slots: self.slots.len(),
+      virtualObjs: self.virtualObjs.len(), targets: self.inlineTargets.len(), constructs: self.constructTargets.len(), order: self.nextOrder, blocks: self.blocks.len(), params: self.params.len(),
+      edges: self.edges.len(), edgeArgs: self.edgeArgs.len(), frames: self.exitFrames.len() }
+  }
+  /// Forgets every instruction, value, exit, inline target, block, parameter and edge added
+  /// since `mark` (the blocks made before it got no parameter since).
+  pub fn rollback(self: &mut Self, mark: Mark) {
+    self.insts.truncate(mark.insts)
+    self.values.truncate(mark.values)
+    self.exits.truncate(mark.exits)
+    self.exitFrames.truncate(mark.frames)
+    self.slots.truncate(mark.slots)
+    self.virtualObjs.truncate(mark.virtualObjs)
+    self.inlineTargets.truncate(mark.targets)
+    self.inlineSites.truncate(mark.targets)
+    self.inlineScoped.truncate(mark.targets)
+    self.inlineShapes.truncate(mark.targets)
+    self.constructTargets.truncate(mark.constructs)
+    self.constructShapes.truncate(mark.constructs)
+    self.constructKinds.truncate(mark.constructs)
+    self.constructFacts.truncate(mark.constructs)
+    self.nextOrder = mark.order
+    self.blocks.truncate(mark.blocks)
+    self.params.truncate(mark.params)
+    self.edges.truncate(mark.edges)
+    self.edgeArgs.truncate(mark.edgeArgs)
+  }
+
+  // ---- compaction ----
+
+  /// Puts the blocks in reverse postorder from block 0, drops unreachable blocks and removed
+  /// instructions, and renumbers blocks, values and exits densely in that order.
+  /// A loop's back edges: bit e of a block's entry says that edge e of its terminator goes
+  /// to a block the search from block 0 is still inside. The order of the blocks does not
+  /// tell: a block a pass appended (a loop's front block, ssa_opt_hoist.split) comes after
+  /// the header it jumps to.
+  fn backEdges(self: &Self, term: &Vec<u32>) -> Result<Vec<u32>, AllocError> {
+    var blockCount = self.blocks.len()
+    var back = try repeated<u32>(self.a, 0, blockCount)
+    // 1: the search is inside the block; 2: it left it.
+    var state = try repeated<u8>(self.a, 0, blockCount)
+    var stack = try Vec<u32>.withCapacity(self.a, blockCount)
+    var next = try Vec<u32>.withCapacity(self.a, blockCount)
+    if (blockCount > 0) { try stack.push(0)
+      try next.push(0)
+      state.asMutSlice()[0] = 1 }
+    var terms = term.asSlice()
+    var insts = self.insts.asSlice()
+    var edges = self.edges.asSlice()
+    while (stack.len() > 0) {
+      var top = stack.len() - 1
+      var b: usize = stack.asSlice()[top]
+      var n = next.asSlice()[top]
+      var t = terms[b]
+      var count: u32 = 0
+      if (t != NONE) count = edgeCount(insts[t].op)
+      if (n < count) {
+        next.asMutSlice()[top] = n + 1
+        var target = edges[insts[t].edge + n].target
+        var seen = state.asSlice()[target]
+        if (seen == 1) { var had = back.asSlice()[b]
+          back.asMutSlice()[b] = had | (@cast<u32>(1) << n) }
+        else if (seen == 0) { state.asMutSlice()[target] = 1
+          try stack.push(target)
+          try next.push(0) }
+      } else {
+        state.asMutSlice()[b] = 2
+        drop(stack.pop())
+        drop(next.pop())
+      }
+    }
+    return .Ok(back)
+  }
+  /// How many loops each block is in: for each back edge u -> v (backEdges), v and the
+  /// blocks that reach u without passing v. term holds each block's terminator.
+  fn loopDepths(self: &Self, term: &Vec<u32>) -> Result<Vec<u32>, AllocError> {
+    var blockCount = self.blocks.len()
+    var back = try self.backEdges(term)
+    var depth = try repeated<u32>(self.a, 0, blockCount)
+    var terms = term.asSlice()
+    var insts = self.insts.asSlice()
+    var edges = self.edges.asSlice()
+    var backs = back.asSlice()
+    // The edges into each block, as their source blocks (first[b] .. first[b + 1]).
+    var first = try repeated<u32>(self.a, 0, blockCount + 1)
+    for (var b: usize = 0; b < blockCount; b++) {
+      var t = terms[b]
+      if (t != NONE) {
+        var inst = insts[t]
+        for (var e: u32 = 0; e < edgeCount(inst.op); e++) { var to: usize = edges[inst.edge + e].target + 1
+          var had = first.asSlice()[to]
+          first.asMutSlice()[to] = had + 1 }
+      }
+    }
+    for (var b: usize = 0; b < blockCount; b++) { var sum = first.asSlice()[b + 1] + first.asSlice()[b]
+      first.asMutSlice()[b + 1] = sum }
+    var fill = try Vec<u32>.fromSlice(self.a, first.asSlice())
+    var from = try repeated<u32>(self.a, 0, first.asSlice()[blockCount])
+    var any = false
+    for (var b: usize = 0; b < blockCount; b++) {
+      var t = terms[b]
+      if (t != NONE) {
+        var inst = insts[t]
+        for (var e: u32 = 0; e < edgeCount(inst.op); e++) {
+          var to = edges[inst.edge + e].target
+          var at = fill.asSlice()[to]
+          from.asMutSlice()[at] = @cast<u32>(b)
+          fill.asMutSlice()[to] = at + 1
+          if (((backs[b] >> e) & 1) != 0) any = true
+        }
+      }
+    }
+    if (!any) return .Ok(depth)
+    var mark = try repeated<u32>(self.a, NONE, blockCount)
+    var stack = Vec<u32>.new(self.a)
+    var serial: u32 = 0
+    var firsts = first.asSlice()
+    var froms = from.asSlice()
+    for (var b: usize = 0; b < blockCount; b++) {
+      var t = terms[b]
+      if (t != NONE) {
+        var inst = insts[t]
+        for (var e: u32 = 0; e < edgeCount(inst.op); e++) {
+          var header = edges[inst.edge + e].target
+          if (((backs[b] >> e) & 1) != 0) {
+            serial = serial + 1
+            var marks = mark.asMutSlice()
+            var depths = depth.asMutSlice()
+            marks[header] = serial
+            depths[header] = depths[header] + 1
+            stack.clear()
+            if (marks[b] != serial) { marks[b] = serial
+              depths[b] = depths[b] + 1
+              try stack.push(@cast<u32>(b)) }
+            while (stack.len() > 0) {
+              var x: usize = stack.asSlice()[stack.len() - 1]
+              drop(stack.pop())
+              for (var k = firsts[x]; k < firsts[x + 1]; k++) {
+                var p = froms[k]
+                if (marks[p] != serial) { marks[p] = serial
+                  depths[p] = depths[p] + 1
+                  try stack.push(p) }
+              }
+            }
+          }
+        }
+      }
+    }
+    return .Ok(depth)
+  }
+  pub fn compact(self: &mut Self) -> Result<bool, AllocError> {
+    self.work = self.work + @cast<u64>(self.insts.len() + self.slots.len())
+    var a = self.a
+    var blockCount = self.blocks.len()
+    // The terminator of each block, to walk its successors.
+    var term = try repeated<u32>(a, NONE, blockCount)
+    var insts = self.insts.asSlice()
+    var edges = self.edges.asSlice()
+    {
+      var terms = term.asMutSlice()
+      for (var i: usize = 0; i < insts.len; i++) {
+        if (isTerminator(insts[i].op)) terms[insts[i].block] = @cast<u32>(i)
+      }
+    }
+    // How many loops each block is in: a loop is a back edge u -> v and the blocks that
+    // reach u without passing v.
+    var depth = try self.loopDepths(&term)
+    var depths = depth.asSlice()
+    var terms = term.asSlice()
+    // Iterative depth-first search for the postorder. Of a branch's two successors the one
+    // in fewer loops (a loop's exit) is searched first, so it comes after the other in the
+    // reverse postorder: a loop's blocks follow its header with nothing between, and a
+    // value it carries lives over its blocks alone (x64_regalloc's intervals).
+    var state = try repeated<u8>(a, 0, blockCount)
+    var post = try Vec<u32>.withCapacity(a, blockCount)
+    var stack = try Vec<u32>.withCapacity(a, blockCount)
+    var next = try Vec<u32>.withCapacity(a, blockCount)
+    if (blockCount > 0) { try stack.push(0)
+      try next.push(0)
+      state.asMutSlice()[0] = 1 }
+    while (stack.len() > 0) {
+      var top = stack.len() - 1
+      var b = stack.asSlice()[top]
+      var n = next.asSlice()[top]
+      var t = terms[b]
+      var count: u32 = 0
+      if (t != NONE) count = edgeCount(insts[t].op)
+      if (n < count) {
+        next.asMutSlice()[top] = n + 1
+        var first = insts[t].edge
+        var e = n
+        if (count == 2) {
+          var zero = edges[first].target
+          var one = edges[first + 1].target
+          if (depths[one] < depths[zero]) e = 1 - n
+        }
+        var target = edges[first + e].target
+        if (state.asSlice()[target] == 0) {
+          state.asMutSlice()[target] = 1
+          try stack.push(target)
+          try next.push(0)
+        }
+      } else {
+        try post.push(b)
+        drop(stack.pop())
+        drop(next.pop())
+      }
+    }
+    // rank[old block] = new index, or NONE when unreachable.
+    var rank = try repeated<u32>(a, NONE, blockCount)
+    var order = try Vec<u32>.withCapacity(a, blockCount)
+    {
+      var posts = post.asSlice()
+      var p = posts.len
+      while (p > 0) { p = p - 1
+        rank.asMutSlice()[posts[p]] = @cast<u32>(order.len())
+        try order.push(posts[p]) }
+    }
+    var blocks = order.len()
+    var ranks = rank.asSlice()
+
+    // Instructions grouped by new block (a counting sort into one list: `sorted` from
+    // `first[b]` to `first[b + 1]`), then by order within it.
+    var first = try repeated<u32>(a, 0, blocks + 1)
+    {
+      var firsts = first.asMutSlice()
+      for (var i: usize = 0; i < insts.len; i++) {
+        var r = ranks[insts[i].block]
+        if (r != NONE && insts[i].op != Op.Removed) firsts[r + 1] = firsts[r + 1] + 1
+      }
+      for (var bi: usize = 0; bi < blocks; bi++) firsts[bi + 1] = firsts[bi + 1] + firsts[bi]
+    }
+    var cursor = try Vec<u32>.fromSlice(a, first.asSlice())
+    var sorted = try repeated<u32>(a, 0, first.asSlice()[blocks])
+    {
+      var cursors = cursor.asMutSlice()
+      var sorts = sorted.asMutSlice()
+      for (var i: usize = 0; i < insts.len; i++) {
+        var r = ranks[insts[i].block]
+        if (r != NONE && insts[i].op != Op.Removed) {
+          var at = cursors[r]
+          sorts[at] = @cast<u32>(i)
+          cursors[r] = at + 1
+        }
+      }
+      var bounds = first.asSlice()
+      for (var bi: usize = 0; bi < blocks; bi++) {
+        // Insertion sort by order: blocks are short and nearly sorted.
+        var low: usize = bounds[bi]
+        var high: usize = bounds[bi + 1]
+        for (var x: usize = low + 1; x < high; x++) {
+          var item = sorts[x]
+          var key = insts[item].order
+          var y = x
+          while (y > low && insts[sorts[y - 1]].order > key) { sorts[y] = sorts[y - 1]
+            y = y - 1 }
+          sorts[y] = item
+        }
+      }
+    }
+
+    // New value numbers: each block's parameters (in creation order), then its results.
+    var renumber = try repeated<u32>(a, NONE, self.values.len())
+    var newValues = try Vec<ValueInfo>.withCapacity(a, self.values.len())
+    var newParams = try Vec<u32>.withCapacity(a, self.params.len())
+    var newBlocks = try Vec<Block>.withCapacity(a, blockCount)
+    var newInsts = try Vec<Inst>.withCapacity(a, self.insts.len())
+    var values = self.values.asSlice()
+    var params = self.params.asSlice()
+    // Parameters grouped by new block, in creation order: paramStart[r] .. paramStart[r + 1]
+    // of grouped. One pass, where scanning them per block was quadratic.
+    var paramStart = try repeated<u32>(a, 0, blocks + 1)
+    {
+      var starts = paramStart.asMutSlice()
+      for (var q: usize = 0; q < params.len; q++) {
+        var r = ranks[values[params[q]].block]
+        if (r != NONE) starts[r + 1] = starts[r + 1] + 1
+      }
+      for (var bi: usize = 0; bi < blocks; bi++) starts[bi + 1] = starts[bi + 1] + starts[bi]
+    }
+    var fill = try Vec<u32>.fromSlice(a, paramStart.asSlice())
+    var grouped = try repeated<u32>(a, NONE, paramStart.asSlice()[blocks])
+    {
+      var fills = fill.asMutSlice()
+      var groups = grouped.asMutSlice()
+      for (var q: usize = 0; q < params.len; q++) {
+        var v = params[q]
+        var r = ranks[values[v].block]
+        if (r != NONE) { var slot = fills[r]
+          groups[slot] = v
+          fills[r] = slot + 1 }
+      }
+    }
+    {
+      var starts = paramStart.asSlice()
+      var groups = grouped.asSlice()
+      var bounds = first.asSlice()
+      var placed = sorted.asSlice()
+      var numbers = renumber.asMutSlice()
+      for (var bi: usize = 0; bi < blocks; bi++) {
+        var firstParam = @cast<u32>(newParams.len())
+        for (var g = starts[bi]; g < starts[bi + 1]; g++) {
+          var v = groups[g]
+          var moved = values[v]
+          numbers[v] = @cast<u32>(newValues.len())
+          try newParams.push(@cast<u32>(newValues.len()))
+          moved.block = @cast<u32>(bi)
+          try newValues.push(moved)
+        }
+        var firstInst = @cast<u32>(newInsts.len())
+        var low: usize = bounds[bi]
+        var high: usize = bounds[bi + 1]
+        for (var x = low; x < high; x++) {
+          // Copied once, then changed before it is stored.
+          var at = newInsts.len()
+          var inst = insts[placed[x]]
+          inst.block = @cast<u32>(bi)
+          // From 2, so insertBefore can still place an instruction before the first.
+          inst.order = @cast<u32>(x - low) * 2 + 2
+          if (inst.result != NONE) {
+            var info = values[inst.result]
+            info.block = @cast<u32>(bi)
+            info.def = @cast<u32>(at)
+            numbers[inst.result] = @cast<u32>(newValues.len())
+            inst.result = @cast<u32>(newValues.len())
+            try newValues.push(info)
+          }
+          try newInsts.push(inst)
+        }
+        try newBlocks.push(Block { firstParam: firstParam, paramCount: @cast<u32>(newParams.len()) - firstParam,
+          firstInst: firstInst, instCount: @cast<u32>(newInsts.len()) - firstInst })
+      }
+    }
+
+    // Edges and exits in the order the new instructions use them; operands renumbered.
+    var newEdges = try Vec<Edge>.withCapacity(a, self.edges.len())
+    var newArgs = try Vec<u32>.withCapacity(a, self.edgeArgs.len())
+    var newExits = try Vec<DeoptExit>.withCapacity(a, self.exits.len())
+    var newSlots = Vec<Slot>.new(a)
+    // Each new exit's first slot in the old table, and the slots counted so far.
+    var oldFirst = try Vec<u32>.withCapacity(a, self.exits.len())
+    var slotTotal: u32 = 0
+    {
+      var numbers = renumber.asSlice()
+      var args = self.edgeArgs.asSlice()
+      var exits = self.exits.asSlice()
+      var built = newInsts.asMutSlice()
+      for (var i: usize = 0; i < built.len; i++) {
+        // In place: a copy of the instruction would go through the stack.
+        var op = built[i].op
+        if (built[i].a != NONE && op != Op.Arg && op != Op.ConstI32 && op != Op.Imm && op != Op.ConstF64 && op != Op.This) built[i].a = numbers[built[i].a]
+        if (built[i].b != NONE) built[i].b = numbers[built[i].b]
+        if (readsK(op)) built[i].k = @cast<i32>(numbers[@cast<u32>(built[i].k)])
+        if (built[i].edge != NONE) {
+          var firstEdge = @cast<u32>(newEdges.len())
+          for (var e: u32 = 0; e < edgeCount(op); e++) {
+            var edge = edges[built[i].edge + e]
+            var firstArg = @cast<u32>(newArgs.len())
+            for (var g: u32 = 0; g < edge.argCount; g++) try newArgs.push(numbers[args[edge.firstArg + g]])
+            try newEdges.push(Edge { target: ranks[edge.target], firstArg: firstArg, argCount: edge.argCount })
+          }
+          built[i].edge = firstEdge
+        }
+        if (built[i].exit != NONE) {
+          var exit = exits[built[i].exit]
+          built[i].exit = @cast<u32>(newExits.len())
+          try oldFirst.push(exit.firstSlot)
+          try newExits.push(DeoptExit { pc: exit.pc, stackDepth: exit.stackDepth, firstSlot: slotTotal, drops: exit.drops, inner: exit.inner,
+            firstFrame: exit.firstFrame, frames: exit.frames })
+          slotTotal = slotTotal + self.slotCount(exit)
+        }
+      }
+    }
+    // The exit slots, by far the largest table (every exit names every local): sized once
+    // and filled in order.
+    try newSlots.reserveExact(slotTotal)
+    try copySlots(self.slots.asSlice(), &mut newSlots, renumber.asSlice(), &newExits, &oldFirst, self.localCount + self.argumentSlots)
+    // Prune unreferenced VirtualObjs, remap surviving fields through renumber, and rewrite
+    // Virtual slot indices densely.
+    var newVirtualObjs = Vec<VirtualObj>.new(a)
+    if (self.virtualObjs.len() > 0) {
+      var voMap = try repeated<u32>(a, NONE, self.virtualObjs.len())
+      var numbers = renumber.asSlice()
+      var objects = self.virtualObjs.asSlice()
+      var slotsSlice = newSlots.asMutSlice()
+      for (var si: usize = 0; si < slotsSlice.len; si++) {
+        if (slotsSlice[si].mode == SlotMode.Virtual) {
+          var oldIdx: usize = slotsSlice[si].value
+          var mapped = voMap.asSlice()[oldIdx]
+          if (mapped == NONE) {
+            var vo = objects[oldIdx]
+            for (var fk: u32 = 0; fk < vo.slotCount && fk < 8; fk++) vo.fields[fk] = numbers[vo.fields[fk]]
+            mapped = @cast<u32>(newVirtualObjs.len())
+            try newVirtualObjs.push(vo)
+            voMap.asMutSlice()[oldIdx] = mapped
+          }
+          slotsSlice[si].value = mapped
+        }
+      }
+    }
+    // Value roots name values too.
+    {
+      var numbers = renumber.asSlice()
+      var infos = newValues.asMutSlice()
+      for (var v: usize = 0; v < infos.len; v++) {
+        if (infos[v].rootKind == RootKind.Value) infos[v].root = numbers[infos[v].root]
+      }
+    }
+    self.blocks = newBlocks
+    self.params = newParams
+    self.insts = newInsts
+    self.values = newValues
+    self.edges = newEdges
+    self.edgeArgs = newArgs
+    self.exits = newExits
+    self.slots = newSlots
+    self.virtualObjs = newVirtualObjs
+    self.nextOrder = @cast<u32>(self.insts.len()) * 2 + 4
+    return .Ok(true)
+  }
+
+  // ---- printing ----
+
+  /// The textual form: one line per block header, instruction and exit.
+  pub fn print(self: &Self, out: &mut Vec<u8>) -> Result<bool, AllocError> {
+    for (var b: u32 = 0; b < self.blockCount(); b++) {
+      var block = self.blocks.asSlice()[b]
+      try text(out, "b")
+      try number(out, b)
+      if (block.paramCount > 0) {
+        try text(out, "(")
+        for (var p: u32 = 0; p < block.paramCount; p++) {
+          if (p > 0) try text(out, ", ")
+          var v = self.paramAt(block, p)
+          try self.typed(out, v)
+        }
+        try text(out, ")")
+      }
+      try text(out, ":\n")
+      for (var i: u32 = 0; i < block.instCount; i++) try self.printInst(out, self.inst(block.firstInst + i))
+    }
+    for (var e: u32 = 0; e < @cast<u32>(self.exits.len()); e++) {
+      var exit = self.exit(e)
+      try text(out, "e")
+      try number(out, e)
+      try text(out, ": pc ")
+      try number(out, exit.pc)
+      try text(out, " locals [")
+      for (var s: u32 = 0; s < self.localCount; s++) { if (s > 0) try text(out, ", ")
+        try self.printSlot(out, self.slot(exit, s)) }
+      try text(out, "] stack [")
+      for (var s: u32 = 0; s < exit.stackDepth; s++) { if (s > 0) try text(out, ", ")
+        try self.printSlot(out, self.slot(exit, self.localCount + s)) }
+      if (self.argumentSlots != 0) {
+        try text(out, "] arguments [")
+        for (var s: u32 = 0; s < self.argumentSlots; s++) { if (s > 0) try text(out, ", ")
+          try self.printSlot(out, self.slot(exit, self.localCount + exit.stackDepth + s)) }
+      }
+      try text(out, "]")
+      var at = self.exitSlots(exit)
+      for (var n: u32 = 0; n < exit.frames; n++) {
+        var frame = self.exitFrame(exit, n)
+        try text(out, " in ")
+        if (frame.method) try text(out, "method ")
+        try text(out, "call ")
+        try number(out, frame.argc)
+        try text(out, " then ")
+        try number(out, frame.after)
+        try text(out, ": pc ")
+        try number(out, frame.pc)
+        try text(out, " locals [")
+        for (var s: u32 = 0; s < frame.locals; s++) { if (s > 0) try text(out, ", ")
+          try self.printSlot(out, self.slot(exit, at + s)) }
+        try text(out, "] stack [")
+        at = at + frame.locals
+        for (var s: u32 = 0; s < frame.depth; s++) { if (s > 0) try text(out, ", ")
+          try self.printSlot(out, self.slot(exit, at + s)) }
+        at = at + frame.depth
+        try text(out, "]")
+      }
+      if (exit.drops > 0) {
+        try text(out, " drops [")
+        for (var s: u32 = 0; s < exit.drops; s++) { if (s > 0) try text(out, ", ")
+          try self.printSlot(out, self.slot(exit, at + s)) }
+        try text(out, "]")
+      }
+      try text(out, "\n")
+    }
+    return .Ok(true)
+  }
+
+  fn typed(self: &Self, out: &mut Vec<u8>, v: u32) -> Result<bool, AllocError> {
+    try text(out, "v")
+    try number(out, v)
+    try text(out, ": ")
+    var info = self.value(v)
+    if (info.ty == Type.I32) return text(out, "i32")
+    if (info.ty == Type.Bool) return text(out, "bool")
+    if (info.ty == Type.F64) return text(out, "f64")
+    if (info.ty == Type.Raw) return text(out, "raw")
+    try text(out, "value ")
+    if (info.own == Own.Owned) try text(out, "owned")
+    else if (info.own == Own.Imm) try text(out, "imm")
+    else if (info.own == Own.Borrowed) {
+      try text(out, "borrowed(")
+      if (info.rootKind == RootKind.Argument) { try text(out, "arg ")
+        try number(out, info.root) }
+      else if (info.rootKind == RootKind.Value) { try text(out, "v")
+        try number(out, info.root) }
+      else if (info.rootKind == RootKind.Binding) try text(out, "binding")
+      else try text(out, "?")
+      try text(out, ")")
+    } else try text(out, "unboxed?")
+    return .Ok(true)
+  }
+
+  fn printEdge(self: &Self, out: &mut Vec<u8>, index: u32) -> Result<bool, AllocError> {
+    var edge = self.edge(index)
+    try text(out, "b")
+    try number(out, edge.target)
+    try text(out, "(")
+    for (var g: u32 = 0; g < edge.argCount; g++) { if (g > 0) try text(out, ", ")
+      try text(out, "v")
+      try number(out, self.edgeArg(edge, g)) }
+    return text(out, ")")
+  }
+
+  fn printInst(self: &Self, out: &mut Vec<u8>, inst: Inst) -> Result<bool, AllocError> {
+    try text(out, "  ")
+    if (inst.result != NONE) { try self.typed(out, inst.result)
+      try text(out, " = ") }
+    var op = inst.op
+    if (op == Op.Arg) { try text(out, "arg ")
+      try number(out, @cast<u32>(inst.k)) }
+    else if (op == Op.ConstI32) { try text(out, "const.i32 ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.Imm) { try text(out, "imm ")
+      try text(out, immName(inst.k)) }
+    else if (op == Op.Unbox) { try text(out, "unbox.i32 ")
+      try operand(out, inst.a) }
+    else if (op == Op.UnboxBool) { try text(out, "unbox.bool ")
+      try operand(out, inst.a) }
+    else if (op == Op.BoxI32) { try text(out, "box.i32 ")
+      try operand(out, inst.a) }
+    else if (op == Op.BoxBool) { try text(out, "box.bool ")
+      try operand(out, inst.a) }
+    else if (op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.Cmp) {
+      if (op == Op.Add) try text(out, "add.i32 ")
+      else if (op == Op.Sub) try text(out, "sub.i32 ")
+      else if (op == Op.Mul) try text(out, "mul.i32 ")
+      else { try text(out, cmpName(inst.k))
+        try text(out, ".i32 ") }
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b)
+      if (inst.proven) try text(out, " proven")
+    }
+    else if (op == Op.ConstF64) { try text(out, "const.f64 #")
+      try number(out, @cast<u32>(inst.k)) }
+    else if (isNumberOp(op)) {
+      try text(out, numberOpName(op))
+      if (op == Op.CmpF64) { try text(out, cmpName(inst.k))
+        try text(out, ".f64") }
+      try text(out, " ")
+      try operand(out, inst.a)
+      if (numberOpReadsB(op)) { try text(out, ", ")
+        try operand(out, inst.b) }
+    }
+    else if (op == Op.Retain) { try text(out, "retain ")
+      try operand(out, inst.a) }
+    else if (op == Op.Release) { try text(out, "release ")
+      try operand(out, inst.a) }
+    else if (op == Op.Poll) try text(out, "poll")
+    else if (op == Op.Jump) { try text(out, "jump ")
+      try self.printEdge(out, inst.edge) }
+    else if (op == Op.Branch) {
+      try text(out, "branch ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try self.printEdge(out, inst.edge)
+      try text(out, ", ")
+      try self.printEdge(out, inst.edge + 1)
+    }
+    else if (op == Op.Return) { try text(out, "return ")
+      try operand(out, inst.a) }
+    else if (op == Op.This) try text(out, "this")
+    else if (op == Op.CheckTag) { try text(out, "check.tag ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.CheckArray) { try text(out, "check.array ")
+      try operand(out, inst.a)
+      if (inst.proven) try text(out, " proven") }
+    else if (op == Op.CheckBound) { try text(out, "check.bound ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b) }
+    else if (op == Op.GrowBound) { try text(out, "grow.bound ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b)
+      try text(out, ", ")
+      try operand(out, @cast<u32>(inst.k)) }
+    else if (op == Op.Elements) { try text(out, "elements ")
+      try operand(out, inst.a) }
+    else if (op == Op.TagIn) { try text(out, "tag.in ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.GetField) { try text(out, "get.field ")
+      try operand(out, inst.a) }
+    else if (op == Op.GetKey) { try text(out, "get.key ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b) }
+    else if (op == Op.GetElem || op == Op.GetElemF64) {
+      if (op == Op.GetElem) try text(out, "get.elem ")
+      else try text(out, "get.elem.f64 ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b)
+      if (inst.trusted) try text(out, " trusted")
+      if (inst.proven) try text(out, " proven")
+    }
+    else if (op == Op.PutElem || op == Op.PutElemF64 || op == Op.PutKey) {
+      if (op == Op.PutElem) try text(out, "put.elem ")
+      else if (op == Op.PutKey) try text(out, "put.key ")
+      else try text(out, "put.elem.f64 ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b)
+      try text(out, ", ")
+      try operand(out, @cast<u32>(inst.k))
+      if (inst.trusted) try text(out, " trusted")
+      if (inst.proven) try text(out, " proven")
+    }
+    else if (op == Op.GetLength) { try text(out, "get.length ")
+      try operand(out, inst.a) }
+    else if (op == Op.Truthy) { try text(out, "truthy ")
+      try operand(out, inst.a) }
+    else if (op == Op.TagIs) { try text(out, "tag.is ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.Equals) { try text(out, "equals ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.InstanceOf) { try text(out, "instanceof ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b)
+      if (inst.k != 0) { try text(out, " ctor ")
+      try signedNumber(out, inst.k - 1) } }
+    else if (op == Op.TypeofAtom) { try text(out, "typeof ")
+      try operand(out, inst.a) }
+    else if (op == Op.Typeof) { try text(out, "typeof.str ")
+      try operand(out, inst.a) }
+    else if (op == Op.GetScope) { try text(out, "get.scope ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.PutScope) { try text(out, "put.scope ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.GetVar) { try text(out, "get.var ")
+      try signedNumber(out, inst.k & (VAR_OWNED - 1))
+      if ((inst.k & VAR_OWNED) != 0) try text(out, " owned") }
+    else if (op == Op.PutVar) { try text(out, "put.var ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.AtomValue) { try text(out, "atom.value ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.ConstVal) { try text(out, "const.val ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.PutField) { try text(out, "put.field ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b) }
+    else if (op == Op.CallArg) { try text(out, "call.arg ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.Call) {
+      try text(out, "call ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b)
+      try text(out, ", ")
+      try signedNumber(out, inst.k)
+    }
+    else if (op == Op.CallResult) { try text(out, "call.result ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.CheckCallee) { try text(out, "check.callee ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.CheckShape) { try text(out, "check.shape ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.CheckWatched) { try text(out, "check.watched ")
+      try operand(out, inst.a) }
+    else if (op == Op.CheckChain) { try text(out, "check.chain ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.CheckOwner) try text(out, "check.owner")
+    else if (op == Op.IsCallee) { try text(out, "is.callee ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.InlineFrame) { try text(out, "inline.frame ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.NewObject) { try text(out, "new.object ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.InitSlot) { try text(out, "init.slot ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.CheckConstruct) { try text(out, "check.construct ")
+      try operand(out, inst.a)
+      try text(out, ", ")
+      try operand(out, inst.b)
+      try text(out, ", ")
+      try signedNumber(out, inst.k) }
+    else if (op == Op.KnownMethod) { try text(out, "known.method ")
+      try signedNumber(out, inst.k >> 24)
+      try text(out, ", ")
+      try signedNumber(out, inst.k & 0xffffff) }
+    else try text(out, "removed")
+    if (inst.frame != 0) { try text(out, " frame ")
+      try number(out, inst.frame) }
+    if (inst.exit != NONE) { try text(out, " exit e")
+      try number(out, inst.exit) }
+    try text(out, "   @")
+    try number(out, inst.pc)
+    return text(out, "\n")
+  }
+
+  fn printSlot(self: &Self, out: &mut Vec<u8>, slot: Slot) -> Result<bool, AllocError> {
+    if (slot.mode == SlotMode.Virtual) {
+      try text(out, "virtual #")
+      try number(out, slot.value)
+      if (slot.value < self.virtualObjs.len()) {
+        var vo = self.virtualObjs.asSlice()[slot.value]
+        try text(out, "(c")
+        try number(out, vo.constructSite)
+        try text(out, ": ")
+        for (var fk: u32 = 0; fk < vo.slotCount && fk < 8; fk++) {
+          if (fk > 0) try text(out, ", ")
+          try operand(out, vo.fields[fk])
+        }
+        try text(out, ")")
+      }
+      return .Ok(true)
+    }
+    try text(out, slotModeName(slot.mode))
+    try text(out, " ")
+    try operand(out, slot.value)
+    if (slot.root != NONE) { try text(out, " (arg ")
+      try number(out, slot.root)
+      try text(out, ")") }
+    return .Ok(true)
+  }
+}
+

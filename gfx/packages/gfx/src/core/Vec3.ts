@@ -87,28 +87,28 @@ export const lerp: {
   z: self.z + (that.z - self.z) * t,
 }))
 
-/** Single-precision (IEEE f32) subtraction matching Silk `Vec3.sub`. */
+/** Single-precision (IEEE f32) subtraction matching original Silk `Vec3.sub`. */
 export const subF32 = (self: Vec3, that: Vec3): Vec3 => ({
   x: Math.fround(self.x - that.x),
   y: Math.fround(self.y - that.y),
   z: Math.fround(self.z - that.z),
 })
 
-/** Single-precision cross product matching Silk `Vec3.cross`. */
+/** Single-precision cross product matching original Silk `Vec3.cross`. */
 export const crossF32 = (self: Vec3, that: Vec3): Vec3 => ({
   x: Math.fround(Math.fround(self.y * that.z) - Math.fround(self.z * that.y)),
   y: Math.fround(Math.fround(self.z * that.x) - Math.fround(self.x * that.z)),
   z: Math.fround(Math.fround(self.x * that.y) - Math.fround(self.y * that.x)),
 })
 
-/** Single-precision dot product matching Silk `Vec3.dot`. */
+/** Single-precision dot product matching original Silk `Vec3.dot`. */
 export const dotF32 = (self: Vec3, that: Vec3): number =>
   Math.fround(
     Math.fround(Math.fround(self.x * that.x) + Math.fround(self.y * that.y)) +
       Math.fround(self.z * that.z),
   )
 
-/** Single-precision vector length matching Silk `Vec3.length`. */
+/** Single-precision vector length matching original Silk `Vec3.length`. */
 export const lengthF32 = (v: Vec3): number =>
   Math.fround(
     Math.sqrt(
@@ -118,7 +118,7 @@ export const lengthF32 = (v: Vec3): number =>
     ),
   )
 
-/** Single-precision vector normalization matching Silk `Vec3.normalized`. */
+/** Single-precision vector normalization matching original Silk `Vec3.normalized`. */
 export const normalizeF32 = (v: Vec3): Vec3 => {
   const len = lengthF32(v)
   if (!Number.isFinite(len) || len <= 1e-12) return zero

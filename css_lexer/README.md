@@ -10,4 +10,4 @@ Tokenization skips one leading UTF-8 BOM. The CSS encoding selection algorithm
 is available separately in `web_encoding`. For predecoded input whose leading
 BOM has already been consumed, use `tokenizeDecoded`.
 
-See `css/lexer_tests.vel` for the upstream cases and resource limit examples.
+See `css/lexer_tests.silk` for the upstream cases and resource limit examples.

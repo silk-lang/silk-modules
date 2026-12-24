@@ -1,0 +1,369 @@
+// OpenType ItemVariationStore and normalized locations. Adapted from
+// font-parse's tables/{variations_impl,fvar_impl,avar_impl} (Fontations).
+import fonts.parse { Font }
+import fonts.view { word, signedWord, longWord, fits, tail }
+import std.num { f32IsFinite }
+import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
+import std.mem.layout { AllocError }
+import std.mem.system { makeSystemAllocator }
+
+pub struct Variation {
+  pub tag: usize,
+  pub value: f32,
+}
+
+// No borrowed state. Coordinates preserve the order of the fvar axes.
+// Each signed 2.14 value represents a normalized location in [-1, 1].
+// A Coords holds at most 64 axes. Readers take the coordinates as a slice,
+// so a Location can supply any number of axes to the same code.
+pub struct Coords {
+  pub count: usize,
+  pub values: [64]i32,
+}
+
+impl Coords {
+  pub fn axes(self: &Self) -> &[i32] {
+    return self.values[..self.count < 64 ? self.count : 64]
+  }
+}
+
+pub fn isDefaultAxes(axes: &[i32]) -> bool {
+  for (var i: usize = 0; i < axes.len; i++) if (axes[i] != 0) return false
+  return true
+}
+
+pub fn isDefault(c: &Coords) -> bool {
+  return isDefaultAxes(c.axes())
+}
+
+pub fn axis(axes: &[i32], index: usize) -> i32 {
+  if (index >= axes.len) return 0
+  var v = axes[index]
+  if (v < -16384) return -16384
+  if (v > 16384) return 16384
+  return v
+}
+
+pub fn coord(c: &Coords, index: usize) -> i32 {
+  return axis(c.axes(), index)
+}
+
+// A normalized location of any size. Up to 64 coordinates stay inline in
+// coords without allocation. A larger location keeps every coordinate in
+// storage owned by this value and leaves coords at the default.
+pub owned struct Location {
+  pub coords: Coords,
+  data: *i32,
+  len: usize,
+}
+
+impl Drop for Location {
+  fn drop(self: &mut Self) {
+    if (self.data == nullptr) return
+    var sys = makeSystemAllocator()
+    unsafe { freeRawArray<i32>(AllocRef.from(&mut sys), self.data, self.len) }
+    self.data = nullptr
+    self.len = 0
+  }
+}
+
+impl Location {
+  pub fn new() -> Location {
+    return unsafe { var l: Location = {}
+    l }
+  }
+
+  pub fn axes(self: &Self) -> &[i32] {
+    if (self.data == nullptr) return self.coords.axes()
+    return unsafe { var view: &[i32] = { .ptr = @cast<*const i32>(self.data), .len = self.len }
+    view }
+  }
+
+  pub fn fromAxes(values: &[i32]) -> Result<Location,AllocError> {
+    var l = Location.new()
+    if (values.len <= 64) {
+      l.coords.count = values.len
+      for (var i: usize = 0; i < values.len; i++) l.coords.values[i] = values[i]
+      return .Ok(l)
+    }
+    var sys = makeSystemAllocator()
+    l.data = try allocRawArray<i32>(AllocRef.from(&mut sys), values.len)
+    l.len = values.len
+    for (var i: usize = 0; i < values.len; i++) unsafe { *(l.data + i) = values[i] }
+    return .Ok(l)
+  }
+
+  pub fn clone(self: &Self) -> Result<Location,AllocError> {
+    return Location.fromAxes(self.axes())
+  }
+}
+
+pub fn clamp(x: i64) -> i32 {
+  if (x > 2147483647) return 2147483647
+  if (x < -2147483647 - 1) return -2147483647 - 1
+  return @cast<i32>(x)
+}
+
+pub fn roundFixed(x: i64) -> i32 {
+  // Half away from zero, as for the original Silk's floating point metric deltas.
+  return clamp((x + (x < 0 ? 32767 : 32768)) >> 16)
+}
+
+pub fn divRound(n: i64, d: i64) -> i64 {
+  if (d <= 0) return 0
+  return n < 0 ? (n - d / 2) / d : (n + d / 2) / d
+}
+
+pub fn signedLong(b: str, offset: usize) -> i64 {
+  return @cast<i64>(signedWord(b, offset)) * 65536 + @cast<i64>(word(b, offset + 2))
+}
+
+pub fn signedByte(byte: u8) -> i32 {
+  return byte < 128 ? @cast<i32>(byte) : @cast<i32>(byte) - 256
+}
+
+// The short and long maps differ only in the count field. A short map
+// can encode a run of identical final deltas by repeating its last entry.
+pub fn deltaIndex(map: str, id: usize) -> usize {
+  if (map.len < 4 || map[0] > 1) return 0xffffffff
+  var format = @cast<usize>(map[1])
+  var width = ((format >> 4) & 3) + 1
+  var low = (format & 15) + 1
+  var start: usize = map[0] == 0 ? 4 : 6
+  var n = map[0] == 0 ? word(map, 2) : longWord(map, 2)
+  if (!fits(map, start, n * width)) return 0xffffffff
+  if (n == 0) return id
+  var at = start + (id < n ? id : n - 1) * width
+  var value: usize = 0
+  for (var i: usize = 0; i < width; i++) value = (value << 8) | @cast<usize>(map[at + i])
+  if ((value >> low) > 65535) return 0xffffffff
+  return ((value >> low) << 16) | (value & ((1 << low) - 1))
+}
+
+// Multiply 16.16 weights one axis at a time. Ill-formed tents and
+// zero peaks have no effect on a region. A missed tent zeros the region.
+fn scalar(data: str, offset: usize, axes: usize, coords: &[i32]) -> i64 {
+  var scale: i64 = 65536
+  for (var i: usize = 0; i < axes; i++) {
+    var record = offset + i * 6
+    var peak = signedWord(data, record + 2)
+    if (peak == 0) continue
+    var v = axis(coords, i)
+    if (v == peak) continue
+    var lo = signedWord(data, record)
+    var hi = signedWord(data, record + 4)
+    if (lo > peak || peak > hi || (lo < 0 && hi > 0)) continue
+    if (v <= lo || v >= hi) return 0
+    if (v < peak) scale = divRound(scale * @cast<i64>(v - lo), @cast<i64>(peak - lo))
+    else scale = divRound(scale * @cast<i64>(hi - v), @cast<i64>(hi - peak))
+  }
+  return scale
+}
+
+// Return 48.16 design units, keeping all contributions fractional until
+// the consumer is ready to round. The bound of 65535 signed 32-bit deltas
+// times a 16.16 weight fits the signed accumulator even for bad fonts.
+pub fn deltaAxes(store: str, coords: &[i32], index: usize) -> i64 {
+  var outer = index >> 16
+  var inner = index & 65535
+  if (coords.len == 0 || index == 0xffffffff || word(store, 0) != 1 || outer >= word(store, 6)) return 0
+  var data = tail(store, longWord(store, 8 + outer * 4))
+  var regions = tail(store, longWord(store, 2))
+  if (inner >= word(data, 0) || regions.len < 4) return 0
+  var axes = word(regions, 0)
+  var total = word(regions, 2)
+  if (!fits(regions, 4, total * axes * 6)) return 0
+  var count = word(data, 4)
+  var flags = word(data, 2)
+  var large = flags & 0x7fff
+  if (large > count || !fits(data, 6, 2 * count)) return 0
+  var narrow: usize = (flags & 0x8000) != 0 ? 2 : 1
+  var size = (count + large) * narrow
+  var at = 6 + 2 * count + inner * size
+  if (!fits(data, at, size)) return 0
+  var result: i64 = 0
+  for (var i: usize = 0; i < count; i++) {
+    var region = word(data, 6 + 2 * i)
+    if (region >= total) return 0
+    var width = i < large ? narrow * 2 : narrow
+    var amount: i64 = 0
+    if (width == 4) amount = signedLong(data, at)
+    else if (width == 2) amount = @cast<i64>(signedWord(data, at))
+    else amount = @cast<i64>(signedByte(data[at]))
+    at += width
+    if (amount != 0) result += amount * scalar(regions, 4 + region * axes * 6, axes, coords)
+  }
+  // Leave room for consumers to add base metrics and round.
+  var limit: i64 = 140737488355328
+  if (result > limit) return limit
+  if (result < -limit) return -limit
+  return result
+}
+
+pub fn delta(store: str, coords: &Coords, index: usize) -> i64 {
+  return deltaAxes(store, coords.axes(), index)
+}
+
+fn normalize(data: str, axis: usize, raw: f32) -> i64 {
+  var low = signedLong(data, axis + 4)
+  var def = signedLong(data, axis + 8)
+  var high = signedLong(data, axis + 12)
+  if (low > def || def > high || !f32IsFinite(raw)) return 0
+  var value = @cast<f64>(raw) * 65536.0
+  if (value <= @cast<f64>(low)) return low == def ? 0 : -65536
+  if (value >= @cast<f64>(high)) return high == def ? 0 : 65536
+  var x = @cast<i64>(value + (value < 0.0 ? -0.5 : 0.5))
+  if (x == def) return 0
+  return divRound((x - def) * 65536, x < def ? def - low : high - def)
+}
+
+fn fromValue(map: str, i: usize) -> i64 {
+  return @cast<i64>(signedWord(map, 2 + i * 4)) * 4
+}
+
+fn toValue(map: str, i: usize) -> i64 {
+  return @cast<i64>(signedWord(map, 4 + i * 4)) * 4
+}
+
+pub fn remap(map: str, x: i64) -> i64 {
+  var end = word(map, 0)
+  if (end == 0) return x
+  var start: usize = 0
+  // Duplicate endpoints define a discontinuity at a range boundary.
+  if (end >= 2 && fromValue(map, 0) == -65536 && toValue(map, 0) == -65536 && fromValue(map, 1) == -65536) start++
+  if (end >= 2 && fromValue(map, end - 1) == 65536 && toValue(map, end - 1) == 65536 && fromValue(map, end - 2) == 65536) end--
+  var i = start
+  while (i < end && fromValue(map, i) < x) i++
+  if (i == end) return x - fromValue(map, end - 1) + toValue(map, end - 1)
+  var hi = fromValue(map, i)
+  var right = toValue(map, i)
+  if (hi == x) {
+    var last = i
+    while (last + 1 < end && fromValue(map, last + 1) == x) last++
+    if (last == i) return right
+    if (last == i + 2) return toValue(map, i + 1)
+    var other = toValue(map, last)
+    if (x < 0 || (x == 0 && other * other <= right * right)) return other
+    return right
+  }
+  if (i == start) return x - hi + right
+  var lo = fromValue(map, i - 1)
+  var left = toValue(map, i - 1)
+  return left + divRound((right - left) * (x - lo), hi - lo)
+}
+
+pub fn normalized(x: i64) -> i32 {
+  if (x <= -65536) return -16384
+  if (x >= 65536) return 16384
+  return @cast<i32>((x + 2) >> 2)
+}
+
+// Later settings for the same axis win. mapped and base need one entry
+// per axis. Returns the number of axes written to out.
+fn fill(font: &Font, vars: &[Variation], more: &[Variation], out: &mut [i32], mapped: &mut [i64], base: &mut [i32]) -> usize {
+  var count = out.len
+  var axes = font.fvar
+  var start = word(axes, 4)
+  var stride = word(axes, 10)
+  var av = font.avar
+  if ((word(av, 0) != 1 && word(av, 0) != 2) || word(av, 6) != count) av = ""
+  var pos: usize = 8
+  for (var i: usize = 0; i < count; i++) {
+    var axis = start + i * stride
+    var tag = longWord(axes, axis)
+    var x: i64 = 0
+    for (var j: usize = 0; j < vars.len; j++) {
+      if (vars[j].tag == tag) x = normalize(axes, axis, vars[j].value)
+    }
+    for (var j: usize = 0; j < more.len; j++) {
+      if (more[j].tag == tag) x = normalize(axes, axis, more[j].value)
+    }
+    var length = 2 + word(av, pos) * 4
+    if (fits(av, pos, length)) {
+      x = remap(av[pos..pos + length], x)
+      pos += length
+    } else av = ""
+    mapped[i] = x
+    out[i] = normalized(x)
+  }
+  if (word(av, 0) == 2) {
+    // All avar2 deltas use the same intermediate coordinates.
+    for (var i: usize = 0; i < count; i++) base[i] = out[i]
+    var map = tail(av, longWord(av, pos))
+    var store = tail(av, longWord(av, pos + 4))
+    for (var i: usize = 0; i < count; i++) {
+      var index = map.len == 0 ? i : deltaIndex(map, i)
+      var d = deltaAxes(store, base[..count], index)
+      out[i] = normalized(mapped[i] + divRound(d, 16384))
+    }
+  }
+  return count
+}
+
+// The fvar axis count, or zero for a missing or malformed table.
+pub fn axisCount(font: &Font) -> usize {
+  var axes = font.fvar
+  var count = word(axes, 8)
+  if (word(axes, 0) != 1 || word(axes, 10) < 20 || !fits(axes, word(axes, 4), count * word(axes, 10))) return 0
+  return count
+}
+
+// Without settings the location is the default, with no coordinates. A
+// font with more than 64 axes needs locate.
+pub fn resolve(font: &Font, vars: &[Variation]) -> Coords {
+  var c: Coords = {}
+  var count = axisCount(font)
+  if (vars.len == 0 || count > 64) return c
+  var mapped: [64]i64 = {}
+  var base: [64]i32 = {}
+  var empty: [1]Variation = {}
+  c.count = fill(font, vars, empty[..0], c.values[..count], mapped[..count], base[..count])
+  return c
+}
+
+// Resolve settings from two lists, the second applied after the first.
+// always keeps one coordinate per fvar axis even without settings.
+// Otherwise the result is empty at the default location. Without
+// settings only avar2 can move the location away from the default.
+pub fn locate(font: &Font, vars: &[Variation], more: &[Variation], always: bool) -> Result<Location,AllocError> {
+  var l = Location.new()
+  var count = axisCount(font)
+  var unset = !always && vars.len == 0 && more.len == 0
+  if (count == 0 || (unset && word(font.avar, 0) != 2)) return .Ok(l)
+  if (count <= 64) {
+    var mapped: [64]i64 = {}
+    var base: [64]i32 = {}
+    l.coords.count = fill(font, vars, more, l.coords.values[..count], mapped[..count], base[..count])
+    if (unset && isDefaultAxes(l.axes())) return .Ok(Location.new())
+    return .Ok(l)
+  }
+  var sys = makeSystemAllocator()
+  var a = AllocRef.from(&mut sys)
+  l.data = try allocRawArray<i32>(a, count)
+  l.len = count
+  var scratch = match allocRawArray<i64>(a, count) { .Ok(p) => p, .Err(e) => { return .Err(e) } }
+  var base = match allocRawArray<i32>(a, count) {
+    .Ok(p) => p, .Err(e) => { unsafe { freeRawArray<i64>(a, scratch, count) } return .Err(e) },
+  }
+  unsafe {
+    var out: &mut [i32] = { .ptr = l.data, .len = count }
+    var mapped: &mut [i64] = { .ptr = scratch, .len = count }
+    var first: &mut [i32] = { .ptr = base, .len = count }
+    _ = fill(font, vars, more, out, mapped, first)
+    freeRawArray<i64>(a, scratch, count)
+    freeRawArray<i32>(a, base, count)
+  }
+  if (unset && isDefaultAxes(l.axes())) return .Ok(Location.new())
+  return .Ok(l)
+}
+
+// A Type 2 blend references the region list directly, without a row of
+// per-glyph deltas in the store.
+pub fn regionScalarAxes(data: str, offset: usize, axes: usize, coords: &[i32]) -> i64 {
+  if (!fits(data, offset, axes * 6)) return 0
+  return scalar(data, offset, axes, coords)
+}
+
+pub fn regionScalar(data: str, offset: usize, axes: usize, coords: &Coords) -> i64 {
+  return regionScalarAxes(data, offset, axes, coords.axes())
+}

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Differential checks for the native schema-4 CLI. Keep this runner outside
-// the measured process so timing samples come from Vel layout itself.
+// the measured process so timing samples come from Silk layout itself.
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {fixtureFonts} from './fixture-font.mjs';
@@ -12,7 +12,7 @@ import {containmentContracts} from './containment.mjs';
 import {gridPositionedContracts} from './grid-contracts.mjs';
 import {retainedContracts, gridFragmentContracts} from './retained.mjs';
 import {blockContracts, engineContracts, positionedContracts} from './contracts.mjs';
-import {silkDiff} from './silk-diff.mjs';
+import {originalDiff} from './original-diff.mjs';
 const here=dirname(fileURLToPath(import.meta.url));
 const args=process.argv.slice(2);
 const option=(flag,fallback)=>args.includes(flag)?args[args.indexOf(flag)+1]:fallback;
@@ -21,8 +21,8 @@ const option=(flag,fallback)=>args.includes(flag)?args[args.indexOf(flag)+1]:fal
 const engine=option('--engine','layout');
 if (engine!=='layout'&&engine!=='css_layout') throw Error('--engine must be layout or css_layout');
 const defaultCli=engine==='css_layout'
-  ?join(here,'../../css_layout/harness/.vel-cache/out/css-layout-harness')
-  :join(here,'.vel-cache/out/css-layout-test-harness');
+  ?join(here,'../../css_layout/harness/.silk-cache/out/css-layout-harness')
+  :join(here,'.silk-cache/out/css-layout-test-harness');
 const cli=resolve(option('--cli',defaultCli));
 const root=resolve(option('--fixtures',join(here,'../../../modules/lib/css/modules/layout/tests/fixtures')));
 const only=option('--only','');
@@ -612,6 +612,6 @@ else if (task==='fuzz-updates') fuzz();
 else if (task==='scene-updates') await sceneUpdates();
 else if (task==='bench'||task==='bench-updates'||task==='bench-scenes') await bench(task!=='bench');
 else if (task==='chrome-diff') await chrome();
-else if (task==='silk-diff') silkDiff({cli,silk:resolve(option('--silk',join(here,'../../../modules/build/x86_64-unknown-linux-gnu/dev/css-layout-test-harness'))),
+else if (task==='original-diff') originalDiff({cli,original:resolve(option('--original',join(here,'../../../modules/build/x86_64-unknown-linux-gnu/dev/css-layout-test-harness'))),
   root,only,json,strict:args.includes('--strict')});
 else throw Error('Unknown command '+task);

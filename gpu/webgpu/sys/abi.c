@@ -420,7 +420,7 @@ _Static_assert(WGPUWGSLLanguageFeatureName_BufferView == 12ULL, "WGPUWGSLLanguag
 _Static_assert(WGPUWGSLLanguageFeatureName_SwizzleAssignment == 13ULL, "WGPUWGSLLanguageFeatureName_SwizzleAssignment");
 _Static_assert(WGPUWGSLLanguageFeatureName_FragmentDepth == 14ULL, "WGPUWGSLLanguageFeatureName_FragmentDepth");
 
-const size_t* velWebgpuLayout(size_t count) {
+const size_t* silkWebgpuLayout(size_t count) {
   static const size_t layout[] = {
     sizeof(WGPUStringView),
     offsetof(WGPUStringView, data),
@@ -981,47 +981,47 @@ const size_t* velWebgpuLayout(size_t count) {
   if (WGPUTextureUsage_TransientAttachment != 32ULL) return NULL;
   return layout;
 }
-uint64_t vel_wgpuAdapterRequestDevice(WGPUAdapter x0, const WGPUDeviceDescriptor* x1, const WGPURequestDeviceCallbackInfo* x2) { return wgpuAdapterRequestDevice(x0, x1, *x2).id; }
-void vel_wgpuBindGroupSetLabel(WGPUBindGroup x0, const WGPUStringView* x1) { wgpuBindGroupSetLabel(x0, *x1); }
-void vel_wgpuBindGroupLayoutSetLabel(WGPUBindGroupLayout x0, const WGPUStringView* x1) { wgpuBindGroupLayoutSetLabel(x0, *x1); }
-uint64_t vel_wgpuBufferMapAsync(WGPUBuffer x0, WGPUMapMode x1, size_t x2, size_t x3, const WGPUBufferMapCallbackInfo* x4) { return wgpuBufferMapAsync(x0, x1, x2, x3, *x4).id; }
-void vel_wgpuBufferSetLabel(WGPUBuffer x0, const WGPUStringView* x1) { wgpuBufferSetLabel(x0, *x1); }
-void vel_wgpuCommandBufferSetLabel(WGPUCommandBuffer x0, const WGPUStringView* x1) { wgpuCommandBufferSetLabel(x0, *x1); }
-void vel_wgpuCommandEncoderInsertDebugMarker(WGPUCommandEncoder x0, const WGPUStringView* x1) { wgpuCommandEncoderInsertDebugMarker(x0, *x1); }
-void vel_wgpuCommandEncoderPushDebugGroup(WGPUCommandEncoder x0, const WGPUStringView* x1) { wgpuCommandEncoderPushDebugGroup(x0, *x1); }
-void vel_wgpuCommandEncoderSetLabel(WGPUCommandEncoder x0, const WGPUStringView* x1) { wgpuCommandEncoderSetLabel(x0, *x1); }
-void vel_wgpuComputePassEncoderInsertDebugMarker(WGPUComputePassEncoder x0, const WGPUStringView* x1) { wgpuComputePassEncoderInsertDebugMarker(x0, *x1); }
-void vel_wgpuComputePassEncoderPushDebugGroup(WGPUComputePassEncoder x0, const WGPUStringView* x1) { wgpuComputePassEncoderPushDebugGroup(x0, *x1); }
-void vel_wgpuComputePassEncoderSetLabel(WGPUComputePassEncoder x0, const WGPUStringView* x1) { wgpuComputePassEncoderSetLabel(x0, *x1); }
-void vel_wgpuComputePipelineSetLabel(WGPUComputePipeline x0, const WGPUStringView* x1) { wgpuComputePipelineSetLabel(x0, *x1); }
-uint64_t vel_wgpuDeviceCreateComputePipelineAsync(WGPUDevice x0, const WGPUComputePipelineDescriptor* x1, const WGPUCreateComputePipelineAsyncCallbackInfo* x2) { return wgpuDeviceCreateComputePipelineAsync(x0, x1, *x2).id; }
-uint64_t vel_wgpuDeviceCreateRenderPipelineAsync(WGPUDevice x0, const WGPURenderPipelineDescriptor* x1, const WGPUCreateRenderPipelineAsyncCallbackInfo* x2) { return wgpuDeviceCreateRenderPipelineAsync(x0, x1, *x2).id; }
-uint64_t vel_wgpuDeviceGetLostFuture(WGPUDevice x0) { return wgpuDeviceGetLostFuture(x0).id; }
-uint64_t vel_wgpuDevicePopErrorScope(WGPUDevice x0, const WGPUPopErrorScopeCallbackInfo* x1) { return wgpuDevicePopErrorScope(x0, *x1).id; }
-void vel_wgpuDeviceSetLabel(WGPUDevice x0, const WGPUStringView* x1) { wgpuDeviceSetLabel(x0, *x1); }
-void vel_wgpuExternalTextureSetLabel(WGPUExternalTexture x0, const WGPUStringView* x1) { wgpuExternalTextureSetLabel(x0, *x1); }
-uint64_t vel_wgpuInstanceRequestAdapter(WGPUInstance x0, const WGPURequestAdapterOptions* x1, const WGPURequestAdapterCallbackInfo* x2) { return wgpuInstanceRequestAdapter(x0, x1, *x2).id; }
-void vel_wgpuPipelineLayoutSetLabel(WGPUPipelineLayout x0, const WGPUStringView* x1) { wgpuPipelineLayoutSetLabel(x0, *x1); }
-void vel_wgpuQuerySetSetLabel(WGPUQuerySet x0, const WGPUStringView* x1) { wgpuQuerySetSetLabel(x0, *x1); }
-uint64_t vel_wgpuQueueOnSubmittedWorkDone(WGPUQueue x0, const WGPUQueueWorkDoneCallbackInfo* x1) { return wgpuQueueOnSubmittedWorkDone(x0, *x1).id; }
-void vel_wgpuQueueSetLabel(WGPUQueue x0, const WGPUStringView* x1) { wgpuQueueSetLabel(x0, *x1); }
-void vel_wgpuRenderBundleSetLabel(WGPURenderBundle x0, const WGPUStringView* x1) { wgpuRenderBundleSetLabel(x0, *x1); }
-void vel_wgpuRenderBundleEncoderInsertDebugMarker(WGPURenderBundleEncoder x0, const WGPUStringView* x1) { wgpuRenderBundleEncoderInsertDebugMarker(x0, *x1); }
-void vel_wgpuRenderBundleEncoderPushDebugGroup(WGPURenderBundleEncoder x0, const WGPUStringView* x1) { wgpuRenderBundleEncoderPushDebugGroup(x0, *x1); }
-void vel_wgpuRenderBundleEncoderSetLabel(WGPURenderBundleEncoder x0, const WGPUStringView* x1) { wgpuRenderBundleEncoderSetLabel(x0, *x1); }
-void vel_wgpuRenderPassEncoderInsertDebugMarker(WGPURenderPassEncoder x0, const WGPUStringView* x1) { wgpuRenderPassEncoderInsertDebugMarker(x0, *x1); }
-void vel_wgpuRenderPassEncoderPushDebugGroup(WGPURenderPassEncoder x0, const WGPUStringView* x1) { wgpuRenderPassEncoderPushDebugGroup(x0, *x1); }
-void vel_wgpuRenderPassEncoderSetLabel(WGPURenderPassEncoder x0, const WGPUStringView* x1) { wgpuRenderPassEncoderSetLabel(x0, *x1); }
-void vel_wgpuRenderPipelineSetLabel(WGPURenderPipeline x0, const WGPUStringView* x1) { wgpuRenderPipelineSetLabel(x0, *x1); }
-void vel_wgpuSamplerSetLabel(WGPUSampler x0, const WGPUStringView* x1) { wgpuSamplerSetLabel(x0, *x1); }
-uint64_t vel_wgpuShaderModuleGetCompilationInfo(WGPUShaderModule x0, const WGPUCompilationInfoCallbackInfo* x1) { return wgpuShaderModuleGetCompilationInfo(x0, *x1).id; }
-void vel_wgpuShaderModuleSetLabel(WGPUShaderModule x0, const WGPUStringView* x1) { wgpuShaderModuleSetLabel(x0, *x1); }
-void vel_wgpuSurfaceSetLabel(WGPUSurface x0, const WGPUStringView* x1) { wgpuSurfaceSetLabel(x0, *x1); }
-void vel_wgpuTextureSetLabel(WGPUTexture x0, const WGPUStringView* x1) { wgpuTextureSetLabel(x0, *x1); }
-void vel_wgpuTextureViewSetLabel(WGPUTextureView x0, const WGPUStringView* x1) { wgpuTextureViewSetLabel(x0, *x1); }
-void vel_wgpuAdapterInfoFreeMembers(const WGPUAdapterInfo* x0) { wgpuAdapterInfoFreeMembers(*x0); }
-void vel_wgpuSupportedFeaturesFreeMembers(const WGPUSupportedFeatures* x0) { wgpuSupportedFeaturesFreeMembers(*x0); }
-void vel_wgpuSupportedInstanceFeaturesFreeMembers(const WGPUSupportedInstanceFeatures* x0) { wgpuSupportedInstanceFeaturesFreeMembers(*x0); }
-void vel_wgpuSupportedWGSLLanguageFeaturesFreeMembers(const WGPUSupportedWGSLLanguageFeatures* x0) { wgpuSupportedWGSLLanguageFeaturesFreeMembers(*x0); }
-void vel_wgpuSurfaceCapabilitiesFreeMembers(const WGPUSurfaceCapabilities* x0) { wgpuSurfaceCapabilitiesFreeMembers(*x0); }
-WGPUProc vel_wgpuGetProcAddress(const WGPUStringView* x0) { return wgpuGetProcAddress(*x0); }
+uint64_t silk_wgpuAdapterRequestDevice(WGPUAdapter x0, const WGPUDeviceDescriptor* x1, const WGPURequestDeviceCallbackInfo* x2) { return wgpuAdapterRequestDevice(x0, x1, *x2).id; }
+void silk_wgpuBindGroupSetLabel(WGPUBindGroup x0, const WGPUStringView* x1) { wgpuBindGroupSetLabel(x0, *x1); }
+void silk_wgpuBindGroupLayoutSetLabel(WGPUBindGroupLayout x0, const WGPUStringView* x1) { wgpuBindGroupLayoutSetLabel(x0, *x1); }
+uint64_t silk_wgpuBufferMapAsync(WGPUBuffer x0, WGPUMapMode x1, size_t x2, size_t x3, const WGPUBufferMapCallbackInfo* x4) { return wgpuBufferMapAsync(x0, x1, x2, x3, *x4).id; }
+void silk_wgpuBufferSetLabel(WGPUBuffer x0, const WGPUStringView* x1) { wgpuBufferSetLabel(x0, *x1); }
+void silk_wgpuCommandBufferSetLabel(WGPUCommandBuffer x0, const WGPUStringView* x1) { wgpuCommandBufferSetLabel(x0, *x1); }
+void silk_wgpuCommandEncoderInsertDebugMarker(WGPUCommandEncoder x0, const WGPUStringView* x1) { wgpuCommandEncoderInsertDebugMarker(x0, *x1); }
+void silk_wgpuCommandEncoderPushDebugGroup(WGPUCommandEncoder x0, const WGPUStringView* x1) { wgpuCommandEncoderPushDebugGroup(x0, *x1); }
+void silk_wgpuCommandEncoderSetLabel(WGPUCommandEncoder x0, const WGPUStringView* x1) { wgpuCommandEncoderSetLabel(x0, *x1); }
+void silk_wgpuComputePassEncoderInsertDebugMarker(WGPUComputePassEncoder x0, const WGPUStringView* x1) { wgpuComputePassEncoderInsertDebugMarker(x0, *x1); }
+void silk_wgpuComputePassEncoderPushDebugGroup(WGPUComputePassEncoder x0, const WGPUStringView* x1) { wgpuComputePassEncoderPushDebugGroup(x0, *x1); }
+void silk_wgpuComputePassEncoderSetLabel(WGPUComputePassEncoder x0, const WGPUStringView* x1) { wgpuComputePassEncoderSetLabel(x0, *x1); }
+void silk_wgpuComputePipelineSetLabel(WGPUComputePipeline x0, const WGPUStringView* x1) { wgpuComputePipelineSetLabel(x0, *x1); }
+uint64_t silk_wgpuDeviceCreateComputePipelineAsync(WGPUDevice x0, const WGPUComputePipelineDescriptor* x1, const WGPUCreateComputePipelineAsyncCallbackInfo* x2) { return wgpuDeviceCreateComputePipelineAsync(x0, x1, *x2).id; }
+uint64_t silk_wgpuDeviceCreateRenderPipelineAsync(WGPUDevice x0, const WGPURenderPipelineDescriptor* x1, const WGPUCreateRenderPipelineAsyncCallbackInfo* x2) { return wgpuDeviceCreateRenderPipelineAsync(x0, x1, *x2).id; }
+uint64_t silk_wgpuDeviceGetLostFuture(WGPUDevice x0) { return wgpuDeviceGetLostFuture(x0).id; }
+uint64_t silk_wgpuDevicePopErrorScope(WGPUDevice x0, const WGPUPopErrorScopeCallbackInfo* x1) { return wgpuDevicePopErrorScope(x0, *x1).id; }
+void silk_wgpuDeviceSetLabel(WGPUDevice x0, const WGPUStringView* x1) { wgpuDeviceSetLabel(x0, *x1); }
+void silk_wgpuExternalTextureSetLabel(WGPUExternalTexture x0, const WGPUStringView* x1) { wgpuExternalTextureSetLabel(x0, *x1); }
+uint64_t silk_wgpuInstanceRequestAdapter(WGPUInstance x0, const WGPURequestAdapterOptions* x1, const WGPURequestAdapterCallbackInfo* x2) { return wgpuInstanceRequestAdapter(x0, x1, *x2).id; }
+void silk_wgpuPipelineLayoutSetLabel(WGPUPipelineLayout x0, const WGPUStringView* x1) { wgpuPipelineLayoutSetLabel(x0, *x1); }
+void silk_wgpuQuerySetSetLabel(WGPUQuerySet x0, const WGPUStringView* x1) { wgpuQuerySetSetLabel(x0, *x1); }
+uint64_t silk_wgpuQueueOnSubmittedWorkDone(WGPUQueue x0, const WGPUQueueWorkDoneCallbackInfo* x1) { return wgpuQueueOnSubmittedWorkDone(x0, *x1).id; }
+void silk_wgpuQueueSetLabel(WGPUQueue x0, const WGPUStringView* x1) { wgpuQueueSetLabel(x0, *x1); }
+void silk_wgpuRenderBundleSetLabel(WGPURenderBundle x0, const WGPUStringView* x1) { wgpuRenderBundleSetLabel(x0, *x1); }
+void silk_wgpuRenderBundleEncoderInsertDebugMarker(WGPURenderBundleEncoder x0, const WGPUStringView* x1) { wgpuRenderBundleEncoderInsertDebugMarker(x0, *x1); }
+void silk_wgpuRenderBundleEncoderPushDebugGroup(WGPURenderBundleEncoder x0, const WGPUStringView* x1) { wgpuRenderBundleEncoderPushDebugGroup(x0, *x1); }
+void silk_wgpuRenderBundleEncoderSetLabel(WGPURenderBundleEncoder x0, const WGPUStringView* x1) { wgpuRenderBundleEncoderSetLabel(x0, *x1); }
+void silk_wgpuRenderPassEncoderInsertDebugMarker(WGPURenderPassEncoder x0, const WGPUStringView* x1) { wgpuRenderPassEncoderInsertDebugMarker(x0, *x1); }
+void silk_wgpuRenderPassEncoderPushDebugGroup(WGPURenderPassEncoder x0, const WGPUStringView* x1) { wgpuRenderPassEncoderPushDebugGroup(x0, *x1); }
+void silk_wgpuRenderPassEncoderSetLabel(WGPURenderPassEncoder x0, const WGPUStringView* x1) { wgpuRenderPassEncoderSetLabel(x0, *x1); }
+void silk_wgpuRenderPipelineSetLabel(WGPURenderPipeline x0, const WGPUStringView* x1) { wgpuRenderPipelineSetLabel(x0, *x1); }
+void silk_wgpuSamplerSetLabel(WGPUSampler x0, const WGPUStringView* x1) { wgpuSamplerSetLabel(x0, *x1); }
+uint64_t silk_wgpuShaderModuleGetCompilationInfo(WGPUShaderModule x0, const WGPUCompilationInfoCallbackInfo* x1) { return wgpuShaderModuleGetCompilationInfo(x0, *x1).id; }
+void silk_wgpuShaderModuleSetLabel(WGPUShaderModule x0, const WGPUStringView* x1) { wgpuShaderModuleSetLabel(x0, *x1); }
+void silk_wgpuSurfaceSetLabel(WGPUSurface x0, const WGPUStringView* x1) { wgpuSurfaceSetLabel(x0, *x1); }
+void silk_wgpuTextureSetLabel(WGPUTexture x0, const WGPUStringView* x1) { wgpuTextureSetLabel(x0, *x1); }
+void silk_wgpuTextureViewSetLabel(WGPUTextureView x0, const WGPUStringView* x1) { wgpuTextureViewSetLabel(x0, *x1); }
+void silk_wgpuAdapterInfoFreeMembers(const WGPUAdapterInfo* x0) { wgpuAdapterInfoFreeMembers(*x0); }
+void silk_wgpuSupportedFeaturesFreeMembers(const WGPUSupportedFeatures* x0) { wgpuSupportedFeaturesFreeMembers(*x0); }
+void silk_wgpuSupportedInstanceFeaturesFreeMembers(const WGPUSupportedInstanceFeatures* x0) { wgpuSupportedInstanceFeaturesFreeMembers(*x0); }
+void silk_wgpuSupportedWGSLLanguageFeaturesFreeMembers(const WGPUSupportedWGSLLanguageFeatures* x0) { wgpuSupportedWGSLLanguageFeaturesFreeMembers(*x0); }
+void silk_wgpuSurfaceCapabilitiesFreeMembers(const WGPUSurfaceCapabilities* x0) { wgpuSurfaceCapabilitiesFreeMembers(*x0); }
+WGPUProc silk_wgpuGetProcAddress(const WGPUStringView* x0) { return wgpuGetProcAddress(*x0); }

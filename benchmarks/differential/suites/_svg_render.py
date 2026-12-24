@@ -4,7 +4,7 @@
 
 The last ARG after -o is the PNG the renderer writes. Prints the child's CPU
 time and peak RSS from wait4, and whether the PNG still has the digest that
-was compared against Silk when the suite was prepared.
+was compared against the original Silk when the suite was prepared.
 """
 import hashlib
 import os

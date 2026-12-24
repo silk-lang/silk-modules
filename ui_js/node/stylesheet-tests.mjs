@@ -1,10 +1,10 @@
-// Replay the upstream tests against the Vel core and its sheet protocol.
+// Replay the upstream tests against the Silk core and its sheet protocol.
 import { registerHooks } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { cssHost } from "../web/browser/style.mjs";
 
-globalThis.__velUI = cssHost({});
+globalThis.__silkUI = cssHost({});
 registerHooks({
   resolve(name,context,next) {
     if (name === "../src/index.js") {

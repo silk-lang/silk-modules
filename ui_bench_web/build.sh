@@ -1,7 +1,7 @@
 #!/bin/sh
-# Run from the vel-modules root, optionally passing a js-framework-benchmark checkout.
+# Run from the silk-modules root, optionally passing a js-framework-benchmark checkout.
 set -eu
-vel=${VEL:-vel}
+silk=${SILK:-silk}
 backend=${BACKEND:-direct}
 case "${OPTIMIZATION:-speed}" in
   size) opt=-Os ;;
@@ -20,12 +20,12 @@ trap 'rm -rf "$dir"' EXIT
 guest=$dir/bench.wasm
 case "$backend" in
   direct)
-    "$vel" --root . --backend=direct --target wasm32-unknown-unknown --cfg wasmHostImports \
-      "$opt" -o "$guest" "$src/dom.vel"
+    "$silk" --root . --backend=direct --target wasm32-unknown-unknown --cfg wasmHostImports \
+      "$opt" -o "$guest" "$src/dom.silk"
     ;;
   llvm)
-    "$vel" --root . --backend=llvm --no-cache --target wasm32-unknown-unknown "$opt" -c \
-      -o "$dir/entry.o" "$src/dom.vel"
+    "$silk" --root . --backend=llvm --no-cache --target wasm32-unknown-unknown "$opt" -c \
+      -o "$dir/entry.o" "$src/dom.silk"
     printf 'apply\nmeasure\nnavigate\n' >"$dir/imports.txt"
     "${WASM_LD:-wasm-ld}" --no-entry --export=silk_ui_open --export=silk_ui_call \
       --export=silk_ui_close --export=silk_ui_heap --allow-undefined-file="$dir/imports.txt" \
@@ -36,7 +36,7 @@ esac
 node loom/wasm/imports.mjs "$guest"
 : >"$dir/shell"
 if [ "${PRERENDER:-0}" = 1 ]; then
-  "$vel" --root . --backend="$backend" -O2 -o "$dir/ui-bench-web" "$src/main.vel"
+  "$silk" --root . --backend="$backend" -O2 -o "$dir/ui-bench-web" "$src/main.silk"
   "$dir/ui-bench-web" shell >"$dir/shell"
 fi
 node - "$src/page/index.html" "$dir/shell" "$out/index.html" <<'JS'

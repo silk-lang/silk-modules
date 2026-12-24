@@ -4,7 +4,7 @@
     python3 run.py --port /path/to/silkjs [--ref /path/to/pm] [-k name] [-v]
 
 With `--ref`, every scenario runs with the original Silk package manager and
-with the Vel port, in the same directory and against the same loopback
+with the Silk port, in the same directory and against the same loopback
 registry, and everything a user can see is compared after each step: the exit
 code, what was printed, the lockfile, package.json, the node_modules tree and
 the requests the registry received. Without `--ref`, the port is compared
@@ -143,7 +143,7 @@ class Run:
 
     @staticmethod
     def aged(path, seconds):
-        # A kept document ends with its time and its length, 20 digits each (documents.vel).
+        # A kept document ends with its time and its length, 20 digits each (documents.silk).
         try:
             with open(path, "rb") as handle:
                 data = handle.read()
@@ -219,8 +219,8 @@ def differences(name, left, right, verbose):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--port", required=True, help="the SilkJS executable built from Vel")
-    parser.add_argument("--ref", help="the original pm executable built from Silk")
+    parser.add_argument("--port", required=True, help="the SilkJS executable built from Silk")
+    parser.add_argument("--ref", help="the original pm executable built from the original Silk")
     parser.add_argument("--record", action="store_true", help="with --ref: write expected/ from the original")
     parser.add_argument("-k", default="", help="only scenarios whose name contains this")
     parser.add_argument("-v", action="store_true", help="show the differing lines")

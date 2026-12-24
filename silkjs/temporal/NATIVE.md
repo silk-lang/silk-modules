@@ -1,7 +1,7 @@
 # Native Temporal methods
 
 Temporal starts as the bundled TC39 polyfill (`polyfill/`). Its methods are
-being replaced one by one with engine functions written in Vel. The polyfill
+being replaced one by one with engine functions written in Silk. The polyfill
 stays as the fallback, so Test262 must pass at every step.
 
 ## How it fits together
@@ -10,7 +10,7 @@ stays as the fallback, so Test262 must pass at every step.
   Its internal slots live in a hidden array linked from `classBody`. Element 0
   is a bitmask of the slots that are present, and element n holds slot n. The
   ids are in `polyfill/slots.mjs` and are mirrored by the `TSLOT_*` constants
-  in `runtime.vel`. The polyfill's `CreateSlots`, `HasSlot`, `GetSlot` and
+  in `runtime.silk`. The polyfill's `CreateSlots`, `HasSlot`, `GetSlot` and
   `SetSlot` call the engine. Native code uses `temporalHas`, `temporalGet`,
   `temporalPut` and `temporalAttach`.
 - **Methods.** `installNative(target, { name: id, ... }, prototype)` in
@@ -37,7 +37,7 @@ stays as the fallback, so Test262 must pass at every step.
    `vm.temporalArgument`. Never repeat an observable step.
 3. Create results with the captured intrinsic prototype, never with the
    receiver's prototype.
-4. Keep exact spec arithmetic. Use `calendar.vel`, `time_zone.vel` and the
+4. Keep exact spec arithmetic. Use `calendar.silk`, `time_zone.silk` and the
    helpers beside `temporalNative`.
 
 ## Id ranges
@@ -65,7 +65,7 @@ Methods that create an object of another type, such as `PlainDate.prototype.unti
 returning a Duration, are installed at the end of `polyfill/temporal.mjs`, where
 every class exists, with that type's prototype as capture 1.
 
-## Shared helpers in runtime.vel
+## Shared helpers in runtime.silk
 
 - **ISO_DATE slot.** Dates made natively store a packed number,
   `(year * 16 + month) * 32 + day`, instead of a `{year, month, day}` record.
@@ -84,7 +84,7 @@ every class exists, with that type's prototype as capture 1.
 - `temporalDateArgument`: reads a PlainDate or a plain `YYYY-MM-DD` string
   without running script (1 ISO, 2 other calendar, 0 not handled).
 - `temporalDateGetter`, `temporalWeekday`, `temporalIsoWeeks`: ISO calendar fields.
-- `temporalCalendarKind` (calendar id to `calendar.vel` kind, -1 unknown),
+- `temporalCalendarKind` (calendar id to `calendar.silk` kind, -1 unknown),
   `temporalCalendarGetter(vm, id, kind, epochDay)`: the same getters for every
   other calendar; `temporalSameCalendar`.
 - `temporalDate`, `temporalDigits`: ISO text formatting.
@@ -101,7 +101,7 @@ every class exists, with that type's prototype as capture 1.
   before a duration bag even where the spec reads them after it.
   `temporalCleanRead(vm, bag, keys, out)` is the same check for any property
   bag (`with`, `from`, `toPlainDate` arguments).
-- `temporal_time.vel` (`timeOps`): unit codes 0 year ... 9 nanosecond (slot
+- `temporal_time.silk` (`timeOps`): unit codes 0 year ... 9 nanosecond (slot
   order), rounding modes 0 ceil ... 8 halfEven, `roundToIncrement` on i64,
   and time-of-day split/join in nanoseconds.
 - `temporalDifferenceSettings`: GetDifferenceSettings for a unit range.
@@ -129,8 +129,8 @@ every class exists, with that type's prototype as capture 1.
 - PlainDate conversions `toPlainDateTime` (124), `toPlainYearMonth` (125), `toPlainMonthDay` (126) are installed in temporal.mjs.
 - PlainMonthDay: every getter, `toString`, `toJSON`, `with` (without `year`),
   `equals`, `toPlainDate`, `from` (bags without `year`).
-- Duration (ids 900-999, `runtime.vel` end of file, pure helpers in
-  `silkjs/temporal_duration.vel`): the constructor (hook op `duration`), every
+- Duration (ids 900-999, `runtime.silk` end of file, pure helpers in
+  `silkjs/temporal_duration.silk`): the constructor (hook op `duration`), every
   getter, `sign`, `blank`, `with`, `negated`, `abs`, `add`, `subtract`, `round`,
   `total`, `toString`, `toJSON`, `from` and `compare`, with options and
   `relativeTo` given as a PlainDate, an ISO PlainDateTime or a plain date/time
@@ -147,7 +147,7 @@ every class exists, with that type's prototype as capture 1.
   `polyfill/exactnative.mjs`, handled by `temporalInstant`, `temporalZonedDateTime`
   and `temporalNow`. Pure helpers (exact time, rounding, units, zone lookup,
   disambiguation, offset parsing and formatting, ISO week) live in
-  `silkjs/temporal_zoned.vel` (imported as `tz`). The Instant and ZonedDateTime
+  `silkjs/temporal_zoned.silk` (imported as `tz`). The Instant and ZonedDateTime
   constructors call `temporalSlots('instant' | 'zoned', ...)` (hook ops of the same
   name in `temporalNative`) to fill slots natively. Covered: getters, toString with
   options, add/subtract, round, equals, with, until/since in time units,
@@ -156,7 +156,7 @@ every class exists, with that type's prototype as capture 1.
   temporal.mjs). ZonedDateTime until/since with date units run natively in any
   calendar (`temporalZonedUntil`, ports of DifferenceZonedDateTime and the
   zoned RoundRelativeDuration). Constructors use nativeFunction ids 699/799.
-  `time_zone.vel` caches decoded transition tables per zone (binary search).
+  `time_zone.silk` caches decoded transition tables per zone (binary search).
   A handler that read an option or duration bag and then declines must hand the
   polyfill the already-read record (`temporalDeclineDuration`), or Test262
   order-of-operations tests see the bag read twice.

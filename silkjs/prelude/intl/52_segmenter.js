@@ -1,5 +1,5 @@
 // Intl.Segmenter (js_intl_segmenter.silk, QuickJS intl/segmenter.c). The
-// boundaries come from intl_native_segmenter.vel, which walks the text's UTF-8
+// boundaries come from intl_native_segmenter.silk, which walks the text's UTF-8
 // by byte offset: a Segments object or iterator keeps the offset next to the
 // UTF-16 index, so iterating a string costs O(length) in all.
 const SG_GRANULARITY=['grapheme','word','sentence'];

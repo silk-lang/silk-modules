@@ -21,5 +21,5 @@ and optional identity slice on demand. Changes to this temporary tree do not
 write back to the compact document. The memory savings apply to retained data.
 Peak memory during layout includes the dense workspace and pooled styles.
 
-See [compact_tests.vel](compact_tests.vel) for an example of sharing keys, recycling
+See [compact_tests.silk](compact_tests.silk) for an example of sharing keys, recycling
 slots and rendering from retained geometry.

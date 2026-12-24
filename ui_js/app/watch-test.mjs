@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { strict as assert } from 'node:assert';
 
-const dir=mkdtempSync(join(tmpdir(),'vel-ui-watch-'));
+const dir=mkdtempSync(join(tmpdir(),'silk-ui-watch-'));
 try {
   const bundle=join(dir,'app.js');
   const stamp=bundle+'.stamp';

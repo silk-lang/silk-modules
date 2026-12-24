@@ -1,12 +1,12 @@
 # Zstandard command-line tools
 
 The encoder and decoder port `silkjs/modules/zstd/tools/{cli,dcli}` using
-the same [streaming ABI](sys.vel) as Vel's native compression provider.
+the same [streaming ABI](sys.silk) as Silk's native compression provider.
 Use a 64-bit Unix host with libzstd 1.5.7 and the development headers.
 
 ```sh
-(cd native_compression/zstd/cli && ZIN=/tmp/data ZOUT=/tmp/data.zst ZPARAMS='100 3 201 1' vel run -O3)
-(cd native_compression/zstd/dcli && ZIN=/tmp/data.zst ZOUT=/tmp/recovered vel run -O3)
+(cd native_compression/zstd/cli && ZIN=/tmp/data ZOUT=/tmp/data.zst ZPARAMS='100 3 201 1' silk run -O3)
+(cd native_compression/zstd/dcli && ZIN=/tmp/data.zst ZOUT=/tmp/recovered silk run -O3)
 cmp /tmp/data /tmp/recovered
 python3 native_compression/zstd/check.py
 ```
@@ -34,8 +34,8 @@ The check compiles the upstream C twins from `tests/ref` and exercises
 both backends on 26 fixed cases, including empty input, training data,
 flushes, pledges, parameter errors and multi-frame decoding. It compares
 all bytes, exit statuses, complete call traces and summaries except CPU
-time. For an additional direct comparison, run `silk build --release`
+time. For an additional direct comparison, run `$ORIGINAL_SILK build --release`
 in both original tool packages and pass
-`--silk-dir ../modules/build/x86_64-unknown-linux-gnu/release` to the check.
+`--original-dir ../modules/build/x86_64-unknown-linux-gnu/release` to the check.
 The C fixtures reserve up to 6 GiB of virtual address space per decoder
 process. The dictionary is the original SilkJS runtime records fixture.

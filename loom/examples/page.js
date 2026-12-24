@@ -49,7 +49,7 @@
   function send(name, index = 0, text = "") {
     const seq = ++serial;
     queue = queue.then(async () => {
-      const markup = await sendToVel(name, index, text);
+      const markup = await sendToSilk(name, index, text);
       if (!markup) return;
       const template = document.createElement("template");
       template.innerHTML = markup;

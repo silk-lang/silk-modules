@@ -1,4 +1,4 @@
-// Adapted from Node.js v24.22.3 lib/internal/readline/interface.js; Silk uses public JS stream/event APIs.
+// Adapted from Node.js v24.22.3 lib/internal/readline/interface.js; the original Silk uses public JS stream/event APIs.
 // Copyright Joyent, Inc. and other Node contributors.
 //
 // Permission is hereby granted, free of charge, to any person obtaining a

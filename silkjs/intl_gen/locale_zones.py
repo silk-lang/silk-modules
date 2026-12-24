@@ -1,4 +1,4 @@
-"""Intl.Locale tables: the first IANA zone of each region, as Silk's
+"""Intl.Locale tables: the first IANA zone of each region, as the original Silk's
 temporal_timezone_data.silk lists it (Intl.Locale.prototype.getTimeZones)."""
 import json
 import re
@@ -21,7 +21,7 @@ def _strings(source: str, function: str, count: int):
 
 
 def tables(args, out, headers):
-    path = args.silk / 'silkjs' / 'modules' / 'engine' / 'src' / 'temporal_timezone_data.silk'
+    path = args.original / 'silkjs' / 'modules' / 'engine' / 'src' / 'temporal_timezone_data.silk'
     source = path.read_text()
     count = int(re.search(r'ti_tz_region_count: i32 = (\d+)', source).group(1))
     regions = _strings(source, 'tzRegionName', count)

@@ -1,4 +1,4 @@
-"""Run the vector package against the six checked Silk output digests."""
+"""Run the vector package against the six checked the original Silk output digests."""
 
 import argparse
 import hashlib
@@ -30,14 +30,14 @@ def run(executable, target, allowed=()):
             scene = filename.removeprefix("vector-").removesuffix(".rgba")
             if scene not in allowed:
                 raise SystemExit(f"Failed byte comparison for {target / filename}")
-            print(f"{scene} differs from the Silk digest (allowed)")
+            print(f"{scene} differs from the original Silk digest (allowed)")
     return stats
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backend", choices=("direct", "llvm"), default="llvm")
-    parser.add_argument("--silk", type=Path, help="Prebuilt upstream graphics-vector-bench executable")
+    parser.add_argument("--original", type=Path, help="Prebuilt upstream graphics-vector-bench executable")
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--api", action="store_true",
@@ -54,28 +54,28 @@ def main():
     target.mkdir(parents=True, exist_ok=True)
     binary = target / "bench"
     if not args.no_build:
-        subprocess.run([os.environ.get("VEL", "vel"), "build", "--backend=" + args.backend, "-O3"],
+        subprocess.run([os.environ.get("SILK", "silk"), "build", "--backend=" + args.backend, "-O3"],
                        cwd=package, check=True)
-        shutil.copy2(package / ".vel-cache/out" / product, binary)
-    executables = {"Vel": (binary, target)}
-    if args.silk:
-        executables["Silk"] = (args.silk.resolve(), work / "silk")
+        shutil.copy2(package / ".silk-cache/out" / product, binary)
+    executables = {"Silk": (binary, target)}
+    if args.original:
+        executables["Original"] = (args.original.resolve(), work / "original")
     measurements = {name: [] for name in executables}
     for i in range(args.runs):
         order = list(executables)
         for name in reversed(order) if i % 2 else order:
             measurements[name].append(run(*executables[name], args.allow_differ))
     if args.allow_differ:
-        print("The other RGBA images matched the Silk checksums on every run")
+        print("The other RGBA images matched the original Silk checksums on every run")
     else:
-        print("All six RGBA images matched the Silk checksums on every run")
+        print("All six RGBA images matched the original Silk checksums on every run")
     print("Median milliseconds per frame, 20 frames per scene")
     for scene in SCENES:
         timing = {k: statistics.median(v[scene] for v in group)
                   for k, group in measurements.items()}
-        result = f"{scene:10}  Vel {timing['Vel']:9.4f}"
-        if args.silk:
-            result += f"  Silk {timing['Silk']:9.4f}  Vel/Silk {timing['Vel']/timing['Silk']:.3f}"
+        result = f"{scene:10}  Silk {timing['Silk']:9.4f}"
+        if args.original:
+            result += f"  the original Silk {timing['Original']:9.4f}  Silk/original {timing['Silk']/timing['Original']:.3f}"
         print(result)
 
 

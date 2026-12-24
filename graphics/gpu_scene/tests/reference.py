@@ -1,4 +1,4 @@
-"""Generate compressed CPU reference frames and packed scenes using Silk.
+"""Generate compressed CPU reference frames and packed scenes using the original Silk.
 
 Only the test driver changes. The upstream CPU rasterizer, filter routines,
 fixture builders, and scene recorder remain the original Silk implementations.
@@ -16,7 +16,7 @@ root = Path(__file__).resolve().parent
 modules = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root.parents[3] / 'modules'
 version = tomllib.loads((modules / 'silk.toml').read_text())['workspace']['silk-version']
 src = modules / 'lib/graphics/modules/gpu_scene'
-tmp = root / '.vel-cache/reference'
+tmp = root / '.silk-cache/reference'
 (tmp / 'src').mkdir(parents=True, exist_ok=True)
 (tmp / 'silk.toml').write_text(f'''[package]
 name = "graphics-scene-reference"
@@ -80,7 +80,7 @@ pub fn main() -> i32 {
 }
 '''
 (tmp / 'src/main.silk').write_text(body)
-subprocess.run([os.environ.get('SILK', 'silk'), 'build', '--release'], cwd=tmp, check=True)
+subprocess.run([os.environ.get('ORIGINAL_SILK', os.path.expanduser('~/.silk-original/bin/silk')), 'build', '--release'], cwd=tmp, check=True)
 exe = next((tmp / 'build').glob('*/release/graphics-scene-reference'))
 data = subprocess.check_output([exe], cwd=tmp)
 (root / 'reference.zlib').write_bytes(zlib.compress(data, 9))

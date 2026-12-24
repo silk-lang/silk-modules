@@ -115,7 +115,7 @@ export interface CreateEngineOptions {
   readonly onDeviceLost?: ((error: Err.DeviceLost) => void) | undefined
 }
 
-/** Plain TypeScript WebGPU 3D engine backed by Silk WASM (zero `effect` dependency). */
+/** Plain TypeScript WebGPU 3D engine backed by the original Silk WASM (zero `effect` dependency). */
 export interface GfxEngine {
   readonly engineId: bigint
   readonly instances: InstanceTable
@@ -855,7 +855,7 @@ const buildEngineHandle = (state: EngineState, wasm: WasmHost.WasmHostHandle, de
  * Creates and initializes a WebGPU 3D `GfxEngine` on the main thread (or inside a Web Worker).
  *
  * Prewarms the WebGPU adapter and device in parallel with fetching `gfx-scene.wasm`, instantiates
- * the Silk WASM module, and resolves once the renderer is ready to draw frames.
+ * the original Silk WASM module, and resolves once the renderer is ready to draw frames.
  */
 export const createEngine = async (options: CreateEngineOptions): Promise<GfxEngine> => {
   const prewarm = WasmHost.prewarm()

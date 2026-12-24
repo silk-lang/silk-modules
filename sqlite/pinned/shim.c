@@ -1,4 +1,4 @@
-/* Entry points for Silk where the plain SQLite C API needs a NUL-terminated string, a destructor
+/* Entry points for the original Silk where the plain SQLite C API needs a NUL-terminated string, a destructor
  * sentinel or a loop over several statements. Everything else is called directly. */
 #include <sqlite3.h>
 #include <stdlib.h>

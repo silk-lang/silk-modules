@@ -1,4 +1,4 @@
-// Device half of the Vel comparison guest. GPU commands use the same WGSL,
+// Device half of the Silk comparison guest. GPU commands use the same WGSL,
 // storage layouts and draw order as the native graphics_ui_renderer package.
 import { instantiate } from '../../../fonts/wasm/runtime.mjs';
 

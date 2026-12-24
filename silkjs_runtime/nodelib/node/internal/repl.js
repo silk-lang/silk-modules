@@ -1,4 +1,4 @@
-// Adapted from Node.js v24.22.1 lib/internal/repl.js for Silk.
+// Adapted from Node.js v24.22.1 lib/internal/repl.js for the original Silk.
 'use strict';
 
 const {

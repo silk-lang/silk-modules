@@ -1,7 +1,7 @@
 # SilkUI launchers for Loom
 
 These adapters port the [SilkUI Loom hosts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/loom/modules/silkui).
-One [counter](counter.vel) supplies the model, message handlers and subscriptions
+One [counter](counter.silk) supplies the model, message handlers and subscriptions
 for three targets. The example and two stylesheets come from
 `silk-ui/modules/silkui/examples/loom`. The user can decrement, increment
 and reset the count. The retained canvas and X11 trees also accept Up and
@@ -9,15 +9,15 @@ Down shortcuts. The browser DOM preserves native button behavior.
 
 ## Build and test
 
-Run from the vel-modules repository root. Set `VEL` to a current self-hosted
-Vel with `wasmHostImports`. LLVM WebAssembly needs the compiler fix that
+Run from the silk-modules repository root. Set `SILK` to a current self-hosted
+Silk with `wasmHostImports`. LLVM WebAssembly needs the compiler fix that
 declares imported function pointers as functions when materializing
 aggregates. An older compiler may fail linking `counter.route` with
 `WASM_SYMBOL_TYPE_DATA`. LLVM also needs `wasm-ld` on PATH or the
 `WASM_LD` environment variable.
 
 ```sh
-export VEL=vel
+export SILK=silk
 sh loom/wasm/build.sh direct
 sh loom/wasm/build_canvas.sh direct
 sh loom/wasm/build.sh llvm
@@ -34,7 +34,7 @@ For the following checks, use Node, Playwright and Chromium. Set
 to local build outputs and require no server.
 
 ```sh
-"$VEL" --root . --backend=direct -O0 -o build/wasm/loom-ssr loom/wasm/ssr.vel
+"$SILK" --root . --backend=direct -O0 -o build/wasm/loom-ssr loom/wasm/ssr.silk
 node --test loom/wasm/web/*.test.mjs
 for backend in direct llvm
 do
@@ -45,7 +45,7 @@ done
 
 The [DOM tests](dom_tests.cjs) mount the real Wasm app in Chromium on the
 main thread, in a worker and on top of the output of the native [SSR
-program](ssr.vel). They check actual clicks, stable text node identity,
+program](ssr.silk). They check actual clicks, stable text node identity,
 style order, navigation and ports. The guest checks include invalid records,
 stale tokens, reentrant calls, timers, frame delivery and unchanged heap
 high-water mark across 10,000 updates following warm-up. The [canvas
@@ -55,8 +55,8 @@ compiled sheet and polling for changes. Both backends passed these checks.
 
 ## DOM guest
 
-[Page](page.vel) ports the ten calls in `loom/dom/src/page.silk`. Implement
-the two guest exports as in [dom.vel](dom.vel). A fresh instance accepts
+[Page](page.silk) ports the ten calls in `loom/dom/src/page.silk`. Implement
+the two guest exports as in [dom.silk](dom.silk). A fresh instance accepts
 one page at a time. `silk_ui_open` returns a generation token and
 `silk_ui_call(token, op, a, b, c)` returns a number or -2 on failure.
 An additional `silk_ui_close` export allows explicit disposal and reopening.
@@ -80,7 +80,7 @@ an incremental mutation list.
 | 8 | Post a port name of a bytes followed by a payload of b bytes |
 | 9 | Receive a virtual list report of a bytes |
 
-Use `hooks.virtualRows` to consume the [validated list report](report.vel)
+Use `hooks.virtualRows` to consume the [validated list report](report.silk)
 and write spacer mutations. `Report.update` adapts row measurements to
 SilkUI's variable-height index. The app owns row bindings and retains
 focused or active rows using each port's IDs. Geometry uses the original
@@ -91,15 +91,15 @@ still requires an application host.
 
 The [original JavaScript host](web/silk-ui-dom.js) and its two Node tests
 are copied from `loom/modules/loom/dom/js`. The [import adapter](imports.mjs)
-changes the module of Vel's freestanding browser imports from `env` to
+changes the module of Silk's freestanding browser imports from `env` to
 `dom`, preserving all Wasm section lengths. Both the worker and the main
 thread use the same guest.
 
 ## Virtual message list
 
-[loom-dom-demo](feed.vel) starts with 100,000 messages in the original
+[loom-dom-demo](feed.silk) starts with 100,000 messages in the original
 eight-word vocabulary. A browser reports the scroll port and measured
-row heights to the Vel model. It uses SilkUI's variable-height index with
+row heights to the Silk model. It uses SilkUI's variable-height index with
 a 56-pixel estimate, a 4-pixel gap and 200 pixels of overscan. Focused
 and active rows stay mounted even outside that interval. The document
 updates the accessible position and item count when a row is added.
@@ -129,21 +129,21 @@ measurements or viewport reports arrive.
 
 ## Canvas and X11
 
-The [canvas guest](canvas.vel) uses Loom's retained driver, SilkUI hit
-testing and focus dispatch, CSS cascade, and Vel box layout. The browser
+The [canvas guest](canvas.silk) uses Loom's retained driver, SilkUI hit
+testing and focus dispatch, CSS cascade, and Silk box layout. The browser
 adapter provides `main`, `mainWithSheets`, `mainWithSheetUpdates` and
 `mainWithRuntimeSheets`. Pass settings with a canvas and optionally a title,
 Wasm source and error callback. The runtime entry accepts CSS text or
-encoded sheets. The compiled entry expects Vel `css.CompiledSheet` bytes.
+encoded sheets. The compiled entry expects Silk `css.CompiledSheet` bytes.
 The browser scales the backing store for device pixels, coalesces redraws
 through animation frames and draws with Canvas 2D. Call `replace(index,
 sheet)` for a single update and `close()` to detach the observer, events
 and polling. The transfer limit is 256 KiB per sheet.
 
-The [native launcher](../window_loom.vel) accepts Settings, a typed tree
+The [native launcher](../window_loom.silk) accepts Settings, a typed tree
 driver, caller-owned node and layout arrays, drawing and restoration
 callbacks, and the initial sheet bytes. Use `Compiler.Off` for
-build-compiled styles or `Compiler.Runtime` for CSS source. The [example](../window_counter.vel)
+build-compiled styles or `Compiler.Runtime` for CSS source. The [example](../window_counter.silk)
 uses the bundled Noto Sans font, CPU compositor and X11. The native and
 canvas hosts copy their input sheets, adopt in order and optionally poll
 one additional override every 500 ms. Failed replacement leaves the
@@ -151,10 +151,10 @@ previously adopted sheet in place. The counter passes the theme's root
 accent into the count style.
 
 ```sh
-vel run --target loom-window-counter --backend=llvm -O3
-vel run --target loom-window-counter --backend=direct -O3 -- --watch my-override.css
-vel run --target loom-window-counter --backend=direct -O3 -- --check
-vel run --target loom-window-counter --backend=llvm -O3 -- --check --compiled
+silk run --target loom-window-counter --backend=llvm -O3
+silk run --target loom-window-counter --backend=direct -O3 -- --watch my-override.css
+silk run --target loom-window-counter --backend=direct -O3 -- --check
+silk run --target loom-window-counter --backend=llvm -O3 -- --check --compiled
 ```
 
 Use a disposable unobscured 24-bit X server for the two checks. They click
@@ -163,24 +163,24 @@ pixel. In interactive mode the example honors `SILK_UI_INSPECT`. The
 native launcher disables the inspector by default. It requires the caller
 to opt in through Settings. The counter does not implement state restoration.
 
-These targets share the retained [counter view](retained.vel). The Wasm
+These targets share the retained [counter view](retained.silk). The Wasm
 canvas guest specializes its storage and drawing commands to that view.
 The full JSPI and WebGPU canvas runtime, automatic component-to-tree
 generation, native system font discovery, platform title bar customizations,
 Metal HUD, complete accessibility, full inspector editing and upstream
 binary stylesheet compatibility remain open. No timing comparison with
-the Silk implementation has been established.
+the original Silk implementation has been established.
 
 ## Ghostty terminal
 
-The optional [terminal guest](terminal.vel) links Vel and the upstream
+The optional [terminal guest](terminal.silk) links Silk and the upstream
 libghostty-vt 1.0.1 archive in one freestanding Wasm module. Its demo
 shell runs entirely inside the page. It supports `help`, `echo`, `colors`,
 `seq N` and `clear`. It has no access to the host shell, PTY or files.
 Use the [native Ghostty demo](../../ghostty/README.md) for a PTY.
 
-Use Zig 0.17, a Vel compiler with LLVM and `wasm-ld` (tested with LLD 19).
-Set `ZIG`, `VEL` and `WASM_LD` for alternate executable paths. This guest
+Use Zig 0.17, a Silk compiler with LLVM and `wasm-ld` (tested with LLD 19).
+Set `ZIG`, `SILK` and `WASM_LD` for alternate executable paths. This guest
 uses LLVM object output to link the external Zig and C objects.
 
 ```sh
@@ -197,7 +197,7 @@ Command+V. The clipboard API requires a secure browser context.
 
 The input textarea stays mounted across SVG updates so composition and
 keyboard focus survive. The polite announcement log keeps existing entries
-by key. The 32 MiB heap is shared between libghostty-vt and Vel. The
+by key. The 32 MiB heap is shared between libghostty-vt and Silk. The
 adapter accepts at most 64 KiB of UTF-8 per event. Very large viewports
 and scrollback workloads can exceed this budget. Counter and feed guests
 keep the smaller 4 MiB heap. The [checks](terminal_tests.cjs) run the

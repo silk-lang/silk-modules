@@ -1,7 +1,7 @@
-"""Index Silk test declarations from the CSV on stdin produced by vel task inventory.
+"""Index the original Silk test declarations from the CSV on stdin produced by silk task inventory.
 
-Vel test files and function names are navigation aids. Neither identifies
-which Silk assertions are implemented or which checks have passed.
+Silk test files and function names are navigation aids. Neither identifies
+which the original Silk assertions are implemented or which checks have passed.
 """
 import argparse
 from collections import defaultdict
@@ -11,9 +11,9 @@ import re
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-SILK = re.compile(rb'^\s*test\s+effect\s+fn\s+([A-Za-z_]\w*)\s*\(')
-VEL = re.compile(rb'^\s*(?:(?:pub|unsafe|test|inline|async)\s+)*fn\s+([A-Za-z_]\w*)\b')
-FIELDS = ('silk_file', 'line', 'package', 'source_manifest', 'name', 'vel_directories',
+ORIGINAL = re.compile(rb'^\s*test\s+effect\s+fn\s+([A-Za-z_]\w*)\s*\(')
+SILK = re.compile(rb'^\s*(?:(?:pub|unsafe|test|inline|async)\s+)*fn\s+([A-Za-z_]\w*)\b')
+FIELDS = ('original_file', 'line', 'package', 'source_manifest', 'name', 'silk_directories',
           'same_name_locations', 'suffix_locations', 'same_file_stem', 'test_files')
 
 
@@ -38,10 +38,10 @@ def relative(root, name):
 
 
 def suites(directories):
-    """Only named Vel test sources in mapped directories, including test packages."""
+    """Only named Silk test sources in mapped directories, including test packages."""
     paths = set()
     for directory in directories:
-        for file in relative(ROOT, directory).rglob('*.vel'):
+        for file in relative(ROOT, directory).rglob('*.silk'):
             name = file.relative_to(ROOT)
             if file.is_symlink() or any(p.startswith('.') or p == 'build' for p in name.parts):
                 continue
@@ -59,7 +59,7 @@ def index(directories):
         if key not in ('tests', 'test', 'main'):
             stems[key].append(file)
         with (ROOT / file).open('rb') as stream:
-            for line, name in heads(stream, VEL):
+            for line, name in heads(stream, SILK):
                 functions[name].append(f'{file}:{line}')
     return ' '.join(files), functions, stems
 
@@ -69,8 +69,8 @@ def check_map():
     result = {}
     with Path(__file__).with_name("checks.csv").open(newline="") as stream:
         for row in csv.DictReader(stream):
-            source = row["silk_file"]
-            targets = row["vel_checks"].split()
+            source = row["original_file"]
+            targets = row["silk_checks"].split()
             if source in result or not targets or int(row["count"]) < 1:
                 raise ValueError(f"invalid check mapping for {source}")
             for target in targets:
@@ -80,8 +80,8 @@ def check_map():
     individual = {}
     with Path(__file__).with_name("case_checks.csv").open(newline="") as stream:
         for row in csv.DictReader(stream):
-            source, name = row["silk_file"], row["name"]
-            targets = row["vel_checks"].split()
+            source, name = row["original_file"], row["name"]
+            targets = row["silk_checks"].split()
             if source in result or (source, name) in individual or not name or not targets:
                 raise ValueError(f"invalid individual mapping for {source} {name}")
             for target in targets:
@@ -96,12 +96,12 @@ def cases(modules, inventory):
     indexes = {}
     seen = set()
     for row in inventory:
-        file = row['silk_file']
+        file = row['original_file']
         if file in seen:
             raise ValueError(f'duplicate source file: {file}')
         seen.add(file)
         with relative(modules, file).open('rb') as stream:
-            tests = list(heads(stream, SILK))
+            tests = list(heads(stream, ORIGINAL))
             count, targets = checks.get(file, (len(tests), ""))
             if count != len(tests):
                 raise ValueError(f"review checks.csv for {file}, expected {count} tests, got {len(tests)}")
@@ -110,7 +110,7 @@ def cases(modules, inventory):
                 if (file, name) in individual and name in names:
                     raise ValueError(f"ambiguous individual check for {file} {name}")
                 names.add(name)
-                dirs = row['vel_directories']
+                dirs = row['silk_directories']
                 if dirs not in indexes:
                     indexes[dirs] = index(dirs.split())
                 files, functions, stems = indexes[dirs]
@@ -130,9 +130,9 @@ def main():
     parser.add_argument('modules', type=Path, help='Silk modules checkout')
     args = parser.parse_args()
     inventory = csv.DictReader(sys.stdin)
-    required = {'silk_file', 'source_manifest', 'package', 'vel_directories'}
+    required = {'original_file', 'source_manifest', 'package', 'silk_directories'}
     if not required.issubset(inventory.fieldnames or ()):
-        parser.error('expected the output of vel task inventory on stdin')
+        parser.error('expected the output of silk task inventory on stdin')
     out = csv.writer(sys.stdout, lineterminator='\n')
     out.writerow((*FIELDS, "reviewed_checks"))
     try:

@@ -1,6 +1,6 @@
 # Test262 failures by owner
 
-Corpus d53ebc8b, QuickJS test262.conf, vel-modules main 0b9c30a plus PR 43 (LLVM -O3, release 687). Totals: {'pass': 40792, 'fail': 11824, 'skip': 901, 'crash': 6}. Regenerate with silkjs_test262/corpus.py.
+Corpus d53ebc8b, QuickJS test262.conf, silk-modules main 0b9c30a plus PR 43 (LLVM -O3, release 687). Totals: {'pass': 40792, 'fail': 11824, 'skip': 901, 'crash': 6}. Regenerate with silkjs_test262/corpus.py.
 
 ## intl: 1092
 Top directories: intl402/NumberFormat/prototype 155, intl402/DateTimeFormat/prototype 154, intl402/Locale/prototype 127, intl402/DurationFormat/prototype 81, intl402/ListFormat/prototype 49, intl402/RelativeTimeFormat/prototype 44, intl402/Intl/getCanonicalLocales 38, intl402/RelativeTimeFormat/constructor 34, intl402/ListFormat/constructor 29, intl402/Intl/supportedValuesOf 25, intl402/Collator/prototype 21, intl402/DisplayNames/prototype 20, intl402/Segmenter/constructor 12, intl402/BigInt/prototype 10, intl402/PluralRules/prototype 10

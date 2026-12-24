@@ -1,4 +1,4 @@
-// Run dom_template_fixture.vel against the actual Silk browser page. Each
+// Run dom_template_fixture.silk against the actual original Silk browser page. Each
 // fixture record gives one plain batch and its equivalent encoded parts.
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");

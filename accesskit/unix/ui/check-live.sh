@@ -4,7 +4,7 @@ set -eu
 cache=$(mktemp -d)
 trap 'rm -rf "$cache"' EXIT
 env -u AT_SPI_BUS_ADDRESS XDG_CACHE_HOME="$cache" dbus-run-session -- sh -eu <<'CHECK'
-timeout 35s .vel-cache/out/smoke --live &
+timeout 35s .silk-cache/out/smoke --live &
 pid=$!
 uri=$(dbus-send --print-reply --session --dest=org.a11y.Bus /org/a11y/bus org.a11y.Bus.GetAddress |
   awk -F '"' '/string/ {print $2;exit}')

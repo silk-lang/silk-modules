@@ -1,4 +1,4 @@
-// Adapted from @silkui/core/src/fetch.js for the Vel Node host.
+// Adapted from @silkui/core/src/fetch.js for the Silk Node host.
 // `fetch` for a window with an address: a relative address resolves against `location`, and
 // an address of the window's own origin reads the app's file (see base.js), as a page's server
 // would serve it. `EventSource` reads a server-sent event stream with that `fetch`.

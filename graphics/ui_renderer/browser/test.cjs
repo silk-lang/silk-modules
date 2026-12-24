@@ -10,7 +10,7 @@ async function run() {
   return withPage({webgpu:true}, async page => {
     await page.route('**/*',route=>{
       const path = new URL(route.request().url()).pathname;
-      if (path === '/') return route.fulfill({ contentType:'text/html',body:'<!DOCTYPE html><title>Vel WebGPU</title>' });
+      if (path === '/') return route.fulfill({ contentType:'text/html',body:'<!DOCTYPE html><title>Silk WebGPU</title>' });
       if (path === '/sample.wasm') return route.fulfill({contentType:'application/wasm',body:wasm});
       if (/^\/input\/\d+$/.test(path)) return route.fulfill({body:inputs[Number(path.slice(7))]});
       if (path !== '/fonts/wasm/runtime.mjs' && path !== '/fonts/wasm/src/runtime.mjs' &&
@@ -42,7 +42,7 @@ async function run() {
         }
         if (failed.length) throw new Error('frame tolerance exceeded at '+failed.join(', '));
       } finally { runner.close(); }
-    },{count,n:inputs.length,renderer:process.env.VEL_RENDERER_FIXTURES==='1'});
+    },{count,n:inputs.length,renderer:process.env.SILK_RENDERER_FIXTURES==='1'});
   });
 }
 run().catch(e=>{ console.error(e); process.exitCode=1; });

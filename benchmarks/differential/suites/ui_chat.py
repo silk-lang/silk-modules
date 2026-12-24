@@ -2,14 +2,14 @@
 import re
 
 from harness import ROOT, Case, Program, Skip
-from suites._ui import silk_program
+from suites._ui import original_program
 
 TITLE = "UI chat scene"
 ABOUT = ("Style resolution and first layout of xbench's chat-1000 scene (30,625 nodes, 13,045 text "
-         "nodes, four font faces) from Silk's `ui-bench-chat` against [ui_bench_chat](../../ui_bench_chat/). "
+         "nodes, four font faces) from the original Silk's `ui-bench-chat` against [ui_bench_chat](../../ui_bench_chat/). "
          "Every process builds the tree and lays it out several times and prints the median of its own "
          "timers. All three must print the same output checksum, node counts and glyph counts per face. "
-         "Silk adopts a precompiled sheet and Vel compiles the CSS source before the timed phases.")
+         "Silk adopts a precompiled sheet and Silk compiles the CSS source before the timed phases.")
 CHECK = re.compile(r"^(ui_nodes \d+ text_nodes \d+)|(glyphs by face: .*)|(checksum 0x[0-9a-f]+)$", re.M)
 MEDIAN = re.compile(r"^median of \d+: style_ms ([0-9.]+)\s+layout_ms ([0-9.]+)\s+style\+layout_ms ([0-9.]+)"
                     r"(?:\s+paint_ms ([0-9.]+))?", re.M)
@@ -30,10 +30,10 @@ def parse(out, err):
 def cases(ctx):
     cwd = ROOT / "ui_bench_chat"
     runs = "3" if ctx.quick else "5"
-    silk = silk_program(ctx, "silk-ui/modules/bench/chat", "ui-bench-chat")
-    programs = {"silk": silk}
+    original = original_program(ctx, "silk-ui/modules/bench/chat", "ui-bench-chat")
+    programs = {"original": original}
     for backend in ctx.backends:
-        programs[backend] = ctx.vel_target("ui_bench_chat", None, backend, out_name="ui-bench-chat")
+        programs[backend] = ctx.silk_target("ui_bench_chat", None, backend, out_name="ui-bench-chat")
 
     def group(flags):
         return {label: Program([exe, "--fonts", "fonts", "--runs", runs, *flags], cwd=cwd)

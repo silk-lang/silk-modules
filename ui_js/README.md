@@ -1,26 +1,26 @@
 # JavaScript UI
 
-This optional package connects [SilkJS](../silkjs/) to the retained [SilkUI tree](../silkui/). It runs scripts in a local Vel VM. [The window host](window/) integrates the same bridge with the desktop event loop.
+This optional package connects [SilkJS](../silkjs/) to the retained [SilkUI tree](../silkui/). It runs scripts in a local Silk VM. [The window host](window/) integrates the same bridge with the desktop event loop.
 
 Run from this directory.
 
 ```sh
-vel run --target tests --backend=direct --cfg allocChecks
-vel run --target tests --backend=llvm -O3 --cfg allocChecks
-vel run --target realm-tests --backend=direct -O3
-vel run --target realm-tests --backend=llvm -O3
-vel run --target dom-tests --backend=direct -O3
-vel run --target dom-tests --backend=llvm -O3
-vel run --target global-tests --backend=direct -O3
-vel run --target markup-tests --backend=direct
-vel run --target markup-tests --backend=llvm
-vel run --target legacy-tests --backend=direct
-(cd workers && vel run --backend=direct -O3)
-vel run --target demo --backend=direct -O3
-vel run --target demo --backend=llvm -O3
+silk run --target tests --backend=direct --cfg allocChecks
+silk run --target tests --backend=llvm -O3 --cfg allocChecks
+silk run --target realm-tests --backend=direct -O3
+silk run --target realm-tests --backend=llvm -O3
+silk run --target dom-tests --backend=direct -O3
+silk run --target dom-tests --backend=llvm -O3
+silk run --target global-tests --backend=direct -O3
+silk run --target markup-tests --backend=direct
+silk run --target markup-tests --backend=llvm
+silk run --target legacy-tests --backend=direct
+(cd workers && silk run --backend=direct -O3)
+silk run --target demo --backend=direct -O3
+silk run --target demo --backend=llvm -O3
 ```
 
-[The headless demo](demo.vel) loads [the original counter app](examples/demo.js), builds its 1,000-dot tree, computes a 1040 × 720 frame, delivers a click and runs the next animation frame. It checks the resulting text and prints `CLICKED`. This is a script and layout test. Use the window package to draw the app.
+[The headless demo](demo.silk) loads [the original counter app](examples/demo.js), builds its 1,000-dot tree, computes a 1040 × 720 frame, delivers a click and runs the next animation frame. It checks the resulting text and prints `CLICKED`. This is a script and layout test. Use the window package to draw the app.
 
 ## Script interface
 
@@ -40,7 +40,7 @@ The [core module](core.js) provides element and text construction, DOM child lis
 
 The [prelude](prelude.js) also supports raw numeric `__ui` calls, animation frames, one-shot and interval timers, microtasks and constructible promises with asynchronous resolution, rejection and chaining. The clock starts at zero. Pass nondecreasing milliseconds to `advance`. Frame callbacks scheduled inside another frame wait until the next turn. Script exceptions reach the host as runtime errors.
 
-## Vel host
+## Silk host
 
 1. Call `ui.compile(a, source)` to create the VM with entry module zero, the prelude and the core package. Register additional modules with `ui.addSource(a, &mut vm.program, name, source)` before running it. For a minimal raw host, append application code to the buffer returned by `ui.prelude(a)` and compile a single module using SilkJS.
 2. Create `Bridge.new(a)` and call `bridge.run(&mut vm)`. Use `bridge.apply(&vm, &mut tree, styles, &metrics)` for the first batch. Provide a fresh tree and one `silkui.InlineStyles` per node slot. Core node IDs start at one. Failures report the first failed operation and leave prior operations applied.
@@ -52,7 +52,7 @@ Use `compileRealm(a, name, source)` to run a browser application with SilkJS pro
 
 For window and document globals, call `ui.addDom(a, &mut vm)` before running a realm that imports `@silkui/core/globals`. The module mounts the document element and body. To shape text for headless geometry reads, pass an owned font buffer to `bridge.setLayoutFont`. For your own retained tree call `bridge.measureText` before laying it out. After applying an input mutation batch, call `bridge.applySelections(tree, runtime, savedLength)` to reflect script-driven UTF-16 selections in the native editor. Call `ui.takeException` to consume an uncaught script exception before the next callback.
 
-[Application workers](workers/lib.vel) schedule native exports and PNG/image codecs on a supplied pool. The UI thread takes completed results after its wake signal. The optional GPU module can queue commands for an independently driven service. Return each response to the originating host with `answerGpu`.
+[Application workers](workers/lib.silk) schedule native exports and PNG/image codecs on a supplied pool. The UI thread takes completed results after its wake signal. The optional GPU module can queue commands for an independently driven service. Return each response to the originating host with `answerGpu`.
 
 `writeEntry` compiles an ES module entry without executing its top-level code. Use `loadEntry` only with trusted engine-produced bytes and the corresponding source. A changed engine build, changed path, or truncated image falls back to compilation. The host supplies dependencies at launch. The checksum catches corruption and cannot establish the provenance of an image.
 
@@ -68,27 +68,27 @@ Imports precede connected `style` elements in tree order. The root's adopted she
 
 For a custom host, create one `ui.Markup.make(a)` per tree. After applying each mutation batch call `markup.sync(&bridge, &vm, &mut tree, start)` before layout, using the same starting offset as `bridge.applyFrom`. Drain `markup.nextImage()` for image loads, or set `externalImages` when a separate adapter handles them. Call `attach` before painting and `detach` immediately afterward to borrow rendered SVG tiles. The desktop window host handles these steps automatically.
 
-A browser realm created by `ui.compileRealm` supports cancellable clipboard events. Start an editor command with `runtime.beginClipboard`, send each queued record through `ui.sendClipboardEvent`, and pass prevention back to `runtime.finishClipboard`. Repeat while `runtime.clipboardPending()` is true. Read requests identify the focused field for `runtime.beginPaste`. Prevented copy and cut events publish the listener's selected formats in `bridge.web.clipboard`. See [the executable examples](markup_tests.vel) for the phase order and the accessibility snapshot API.
+A browser realm created by `ui.compileRealm` supports cancellable clipboard events. Start an editor command with `runtime.beginClipboard`, send each queued record through `ui.sendClipboardEvent`, and pass prevention back to `runtime.finishClipboard`. Repeat while `runtime.clipboardPending()` is true. Read requests identify the focused field for `runtime.beginPaste`. Prevented copy and cut events publish the listener's selected formats in `bridge.web.clipboard`. See [the executable examples](markup_tests.silk) for the phase order and the accessibility snapshot API.
 
 ## Regression coverage and limits
 
-[Script tests](script_tests.vel) use the upstream [fixtures](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/js/tests/fixtures) in [examples](examples/). They exercise the raw and core counters, selectors, computed style, geometry across three observer frames, document selection with prevented selection start, and the terminal textarea with real SilkUI key and text records. [Call conversion tests](main.vel) cover roles, input marks and atoms, binary text, mouse bits, listener codes and the Vel compiled sheet format. Run `python3 embed.py` after editing the JS sources to refresh [the embedded strings](scripts.vel).
+[Script tests](script_tests.silk) use the upstream [fixtures](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/js/tests/fixtures) in [examples](examples/). They exercise the raw and core counters, selectors, computed style, geometry across three observer frames, document selection with prevented selection start, and the terminal textarea with real SilkUI key and text records. [Call conversion tests](main.silk) cover roles, input marks and atoms, binary text, mouse bits, listener codes and the Silk compiled sheet format. Run `python3 embed.py` after editing the JS sources to refresh [the embedded strings](scripts.silk).
 
 See the [benchmarks](bench/) for retained layout, real animation frames, React workloads and Linux process measurements. Separate packages cover [Node](node/), [Canvas 2D](canvas/), [GPU](gpu/), [browser hosting](web/) and [framework bundles](packages/).
 
-The [realm tests](realm_tests.vel) use the upstream [can I use fixture](examples/caniuse.js) unchanged. All 151 checks compare actual support with the published answers, including features the upstream UI runtime deliberately omits.
+The [realm tests](realm_tests.silk) use the upstream [can I use fixture](examples/caniuse.js) unchanged. All 151 checks compare actual support with the published answers, including features the upstream UI runtime deliberately omits.
 
-The [DOM tests](dom_tests.vel) replay original HTML and contenteditable fixtures, the upstream React default stylesheet, keyboard activation, modal focus, label forwarding, passive listener registration and native input editing. The [global tests](global_tests.vel) include Markdown and native host queues.
+The [DOM tests](dom_tests.silk) replay original HTML and contenteditable fixtures, the upstream React default stylesheet, keyboard activation, modal focus, label forwarding, passive listener registration and native input editing. The [global tests](global_tests.silk) include Markdown and native host queues.
 
-[CSSOM scrolling](scroll.vel) plans each nested reveal in native layout coordinates, including border widths, padding, scroll margins, snap positions, writing mode and direction. The script host advances smooth requests on frame callbacks. It preserves unspecified axes for `scrollTo` and `scrollBy`. The [scroll options fixture](examples/scroll-options.js) checks interrupted animation, an oversized target inside a nested scrollport, and the difference between layout offsets and client coordinates.
+[CSSOM scrolling](scroll.silk) plans each nested reveal in native layout coordinates, including border widths, padding, scroll margins, snap positions, writing mode and direction. The script host advances smooth requests on frame callbacks. It preserves unspecified axes for `scrollTo` and `scrollBy`. The [scroll options fixture](examples/scroll-options.js) checks interrupted animation, an oversized target inside a nested scrollport, and the difference between layout offsets and client coordinates.
 
-With a layout font, [text geometry](text_geometry.vel) retains the measured paragraphs for the current layout. DOM range and caret offsets stay in UTF-16 while native clusters use UTF-8 byte offsets. [Hit testing](hit_geometry.vel) follows stacking order and maps points back into transformed boxes and clipped ancestors. The [range fixture](examples/range-geometry.js) checks variable advances, collapsed ranges, surrogate pairs, transformed caret queries, edits and overlapping boxes. The headless host measures at viewport width. Applications requiring paragraph reflow at a specific column width can use [the text range API](../silkui/text_range.vel) with their own paragraph.
+With a layout font, [text geometry](text_geometry.silk) retains the measured paragraphs for the current layout. DOM range and caret offsets stay in UTF-16 while native clusters use UTF-8 byte offsets. [Hit testing](hit_geometry.silk) follows stacking order and maps points back into transformed boxes and clipped ancestors. The [range fixture](examples/range-geometry.js) checks variable advances, collapsed ranges, surrogate pairs, transformed caret queries, edits and overlapping boxes. The headless host measures at viewport width. Applications requiring paragraph reflow at a specific column width can use [the text range API](../silkui/text_range.silk) with their own paragraph.
 
 Import `@silkui/core/globals` to install `MutationObserver` on a document. The class also exports directly from `@silkui/core`. Registrations live on their target nodes. Text, attribute and child mutations walk ancestors only if someone requested that type in a subtree. The [mutation fixture](examples/mutations.js) exercises microtask delivery, old values, filters, duplicate targets, callbacks that mutate the tree, fragments and deep cloning. The bare compatibility realm keeps its published globals unchanged.
 
-The [observer bridge](observations.vel) tracks layout revisions in Vel. Unchanged frames skip layout and JS allocation. Intersection callbacks report threshold crossings after applying ancestor transforms, root margins and scroll margins. Resize callbacks use the untransformed content, border or device-pixel box. [Observer options](examples/observer-options.js) covers nested transforms, scroll clipping, option validation, wrapper targets and disconnects.
+The [observer bridge](observations.silk) tracks layout revisions in Silk. Unchanged frames skip layout and JS allocation. Intersection callbacks report threshold crossings after applying ancestor transforms, root margins and scroll margins. Resize callbacks use the untransformed content, border or device-pixel box. [Observer options](examples/observer-options.js) covers nested transforms, scroll clipping, option validation, wrapper targets and disconnects.
 
-[Selection tests](examples/selection-live.js) cover backward and discontiguous selections, live range identity, editing boundaries and canceled presses. A host supplying `selection`, `geometry`, `selectionText` and `setSelection` can expose the visual stretches in its own layout order. The [desktop adapter](window/document.vel) synchronizes text endpoints and draws highlights from the retained paragraphs. See [the window checks](window/document_tests.vel) for an emoji selection, clearing the highlight without reflow, pointer dragging and preventing a selection.
+[Selection tests](examples/selection-live.js) cover backward and discontiguous selections, live range identity, editing boundaries and canceled presses. A host supplying `selection`, `geometry`, `selectionText` and `setSelection` can expose the visual stretches in its own layout order. The [desktop adapter](window/document.silk) synchronizes text endpoints and draws highlights from the retained paragraphs. See [the window checks](window/document_tests.silk) for an emoji selection, clearing the highlight without reflow, pointer dragging and preventing a selection.
 
 The [live range fixture](examples/ranges.js) checks how edits, moves and splits affect ranges. The adapter tracks endpoints on the relevant nodes. One-shot geometry queries skip registration. Run `node ui_js/node/range-tests.mjs ../modules` at the repository root to compare with the upstream Chromium fixture across 372 pairs of boundary points. Use `node ui_js/bench/ranges.mjs` to measure endpoint maintenance for 512 simultaneous ranges, or pass a different path to the core JS module to measure the same operations there.
 

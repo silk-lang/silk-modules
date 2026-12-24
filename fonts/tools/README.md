@@ -1,12 +1,12 @@
 # Font shaping tools
 
-This package builds the three programs from Silk's `font-shape/tools` and `font-shape/bench`. Run these commands in `fonts/tools` using the Vel compiler configured for this repository.
+This package builds the three programs from the original Silk's `font-shape/tools` and `font-shape/bench`. Run these commands in `fonts/tools` using the Silk compiler configured for this repository.
 
 ```sh
-vel build --target font-shape-space-separable --backend=direct -O3
-vel build --target font-shape-word-safe --backend=direct -O3
-vel build --target font-shape-bench --backend=direct -O3
-bin=.vel-cache/out
+silk build --target font-shape-space-separable --backend=direct -O3
+silk build --target font-shape-word-safe --backend=direct -O3
+silk build --target font-shape-bench --backend=direct -O3
+bin=.silk-cache/out
 font=../fixtures/NotoSans-Regular.subset.ttf
 "$bin/font-shape-space-separable" "$font" 'AV fi 1/2'
 "$bin/font-shape-word-safe" "$font"
@@ -29,18 +29,18 @@ font=../fixtures/NotoSans-Regular.subset.ttf
 | `breaks`, `breaks-words`, `slices`, `slices-words` | Compare independently shaped fragments against the full run at safe cluster boundaries |
 | `grow`, `concat` | Check incremental line growth and safe concatenation, including the amount of text reshaped |
 
-The cut checks use Silk’s 4,096-byte limit per input and return exit code 1 on a wrong result. The programs use the Vel shaper’s renderable face parser. The [directory reader](../directory.vel) is available separately for incomplete fonts.
+The cut checks use the original Silk’s 4,096-byte limit per input and return exit code 1 on a wrong result. The programs use the Silk shaper’s renderable face parser. The [directory reader](../directory.silk) is available separately for incomplete fonts.
 
 ## Verify the programs
 
 ```sh
-vel task check
-vel task check --backend llvm
+silk task check
+silk task check --backend llvm
 ```
 
-The check requires Python 3 and builds optimized executables. It checks 106 cases per backend against [Silk reference hashes](expected.sha256). Cases cover the bundled font subsets, errors, all fourteen modes, and seven generated Apple layout tables and three multi-lookup kerning fixtures. Timing fields vary and are validated separately. The exit code, glyph counts, checksums and other output are included in each hash. The word-safety reports substitute a stable checkout prefix before hashing.
+The check requires Python 3 and builds optimized executables. It checks 106 cases per backend against [the original Silk reference hashes](expected.sha256). Cases cover the bundled font subsets, errors, all fourteen modes, and seven generated Apple layout tables and three multi-lookup kerning fixtures. Timing fields vary and are validated separately. The exit code, glyph counts, checksums and other output are included in each hash. The word-safety reports substitute a stable checkout prefix before hashing.
 
-For fresh comparisons, set `SILKC` and `VEL` to absolute compiler paths or put `silkc` and `vel` on PATH. The following example assumes sibling `modules` and `vel-modules` checkouts.
+For fresh comparisons, set `ORIGINAL_SILKC` and `SILK` to absolute compiler paths or put `silkc` and `silk` on PATH. The following example assumes sibling `modules` and `silk-modules` checkouts.
 
 ```sh
 base=../../../modules/lib/fonts
@@ -48,11 +48,11 @@ python3 -B compare.py --build-reference "$base" \
   --corpora "$base/modules/shape/bench/corpora" --rounds 7 --iterations 20
 ```
 
-The script copies the required Silk sources to a temporary directory, builds them and compares unmodified output before checking frozen hashes. Alternatively, `--reference DIR` uses three existing binaries of the same names. Use a release build for timings. The script builds the LLVM programs with `-O3 -flto=thin`, because Silk's `--release` also links with ThinLTO. Without it, calls between modules, including the standard library's Unicode tables, are not inlined, and scripts lines takes about 8% longer than Silk. Only `--refresh` with a live reference replaces the checked-in hashes.
+The script copies the required original Silk sources to a temporary directory, builds them and compares unmodified output before checking frozen hashes. Alternatively, `--reference DIR` uses three existing binaries of the same names. Use a release build for timings. The script builds the LLVM programs with `-O3 -flto=thin`, because the original Silk's `--release` also links with ThinLTO. Without it, calls between modules, including the standard library's Unicode tables, are not inlined, and scripts lines takes about 8% longer than the original Silk. Only `--refresh` with a live reference replaces the checked-in hashes.
 
 The optional corpus run checks all ten upstream text files in line and word modes, alternates execution order, and reports median elapsed milliseconds per pass. It uses the bundled Noto Serif, Noto Sans, Amiri and M PLUS subsets. These fonts lack coverage for some scripts and the AAT corpus uses a Latin OpenType font. Use dedicated fonts with the standalone program to measure script-specific performance. Run timings on an idle host.
 
-To repeat Silk’s fifteen original font and corpus combinations, use its checksum-pinned font download. This also compares 13,456 pair runs for each of the four Latin fonts. Add `--harfrust` with the directory containing `tests/shaping` to run the Apple layout checks.
+To repeat the original Silk’s fifteen original font and corpus combinations, use its checksum-pinned font download. This also compares 13,456 pair runs for each of the four Latin fonts. Add `--harfrust` with the directory containing `tests/shaping` to run the Apple layout checks.
 
 ```sh
 bench="$base/modules/shape/bench"
@@ -62,4 +62,4 @@ python3 -B compare.py --build-reference "$base" --corpora "$bench/corpora" \
   --fonts "$fonts_dir" --harfrust "$base/modules/shape/test-data/harfrust/harfrust"
 ```
 
-All timed comparisons first check the serialized glyph positions and flags. The [pinned HarfRust inputs](../README.md#compare-line-by-line-shaping) supply 41 Apple layout fonts. The script extracts the texts used with each font and runs seven modes per font, including boundary flags, break and slice checks, growth and concatenation. The standalone programs can also be used with the original `run.sh` by setting `BENCH` to the absolute path of the Vel executable.
+All timed comparisons first check the serialized glyph positions and flags. The [pinned HarfRust inputs](../README.md#compare-line-by-line-shaping) supply 41 Apple layout fonts. The script extracts the texts used with each font and runs seven modes per font, including boundary flags, break and slice checks, growth and concatenation. The standalone programs can also be used with the original `run.sh` by setting `BENCH` to the absolute path of the Silk executable.

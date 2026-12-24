@@ -1,4 +1,4 @@
-"""Compare native Gallery, Counter, Todo, Notes, Mirror and navigation trees and CPU images with Silk goldens.
+"""Compare native Gallery, Counter, Todo, Notes, Mirror and navigation trees and CPU images with the original Silk goldens.
 
 Notes, Mirror and the navigation reader have no upstream goldens; oracle/ holds the same describe text and CPU
 images made by the original Silk (oracle/oracle.silk inside upstream loom/tests,
@@ -53,7 +53,7 @@ def main():
     parser.add_argument("--source", type=Path, default=SOURCE / "loom-components/tests/goldens")
     parser.add_argument("--examples-source", type=Path, default=SOURCE / "loom/tests/goldens")
     parser.add_argument("--devtools-source", type=Path, default=SOURCE / "devtools/tests/goldens")
-    parser.add_argument("--binary", type=Path, default=HERE / ".vel-cache/out/loom_examples_native")
+    parser.add_argument("--binary", type=Path, default=HERE / ".silk-cache/out/loom_examples_native")
     parser.add_argument("--strict", action="store_true", help="require the upstream two-level channel tolerance")
     parser.add_argument("--exact", action="store_true", help="require identical decoded RGBA values")
     parser.add_argument("--only", help="run only the scenes whose names start with this")

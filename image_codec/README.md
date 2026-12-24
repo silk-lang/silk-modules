@@ -1,8 +1,8 @@
 # Display-ready images
 
-Add `image_codec = { path = "../vel-modules/image_codec" }` to the consumer's `[dependencies]`. This facade combines [PNG](../png_codec/), [JPEG](../jpeg/) and [RGBA storage](../rgba_image/) with the workspace's [ICC transforms](../codec/COLOR.md).
+Add `image_codec = { path = "../silk-modules/image_codec" }` to the consumer's `[dependencies]`. This facade combines [PNG](../png_codec/), [JPEG](../jpeg/) and [RGBA storage](../rgba_image/) with the workspace's [ICC transforms](../codec/COLOR.md).
 
-```vel
+```silk
 import image_codec
 import std.mem.allocator { AllocRef }
 

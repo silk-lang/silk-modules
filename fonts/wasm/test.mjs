@@ -33,7 +33,7 @@ const weight = variable.info.axes.findIndex(a => a.tag === 'wght')
 assert.ok(weight >= 0)
 assert.ok(variable.shape('W', { variations: { wght: 800 } }).coordinates[weight] > 0)
 assert.deepEqual(variable.shape('W').coordinates, variable.info.axes.map(() => 0))
-// More than 64 axes and settings. Advances match the Silk shape harness.
+// More than 64 axes and settings. Advances match the original Silk shape harness.
 const settings = (count, value) => Object.fromEntries(Array.from({ length: count },
   (_, i) => ['a' + String(i).padStart(3, '0'), value]))
 const wide = shaper.font(readFileSync('fonts/fixtures/axes/wide-129.ttf'))

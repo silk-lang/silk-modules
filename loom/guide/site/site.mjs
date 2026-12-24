@@ -3,7 +3,7 @@
 // narrow windows, copy buttons, the list of a page's sections, inline demos,
 // window examples in frames and moves between pages without reloading.
 const root = document.documentElement;
-const languages = { silk:"Silk", vel:"Vel", sh:"Shell", toml:"TOML", js:"JavaScript", html:"HTML", yaml:"YAML", json:"JSON", css:"CSS" };
+const languages = { silk:"Silk", sh:"Shell", toml:"TOML", js:"JavaScript", html:"HTML", yaml:"YAML", json:"JSON", css:"CSS" };
 
 function theme() {
   const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;

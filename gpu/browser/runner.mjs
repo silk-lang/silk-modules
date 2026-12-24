@@ -1,7 +1,7 @@
 import { WebGPUHost } from './host.mjs';
 
 /**
- * Runs compiled Vel sample entrypoints and collects their GPU readbacks.
+ * Runs compiled Silk sample entrypoints and collects their GPU readbacks.
  *
  * **Details**
  *
@@ -28,12 +28,12 @@ export async function runSamples(wasmURL, indices = [0, 1, 2, 3, 4, 5], timeout 
     instance = await WebAssembly.instantiate(module, imports);
     host.attach(instance);
     const state = host.call('sample_start', index);
-    if (!state) throw new Error(`Vel sample_start(${index}) failed`);
+    if (!state) throw new Error(`Silk sample_start(${index}) failed`);
     try {
       const { promise, resolve, reject } = Promise.withResolvers();
       let stopped = false;
       let frame;
-      const deadline = setTimeout(() => finish(new Error(`Vel sample ${index} timed out`)), timeout);
+      const deadline = setTimeout(() => finish(new Error(`Silk sample ${index} timed out`)), timeout);
       const finish = error => {
         if (stopped) return;
         stopped = true;
@@ -47,7 +47,7 @@ export async function runSamples(wasmURL, indices = [0, 1, 2, 3, 4, 5], timeout 
         try {
           const status = host.call('sample_poll', state);
           if (status === 1) finish();
-          else if (status < 0) finish(new Error(`Vel sample ${index} failed: ${new TextDecoder().decode(output.get(3) ?? new Uint8Array())}`));
+          else if (status < 0) finish(new Error(`Silk sample ${index} failed: ${new TextDecoder().decode(output.get(3) ?? new Uint8Array())}`));
           else if (status !== 0) finish(new Error(`Invalid sample_poll status ${status}`));
         } catch (error) { finish(error); }
       };

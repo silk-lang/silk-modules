@@ -1,7 +1,7 @@
 'use strict';
 
 // serve({ fetch, port, hostname, error }): an HTTP/1.1 server for fetch handlers. The runtime reads
-// each connection in Silk (silk.http's head parser and body framing over net_native sockets), and
+// each connection in the original Silk (silk.http's head parser and body framing over net_native sockets), and
 // writes each response head and body with one system call. A handler takes a Request and returns
 // a Response, or a promise of one. Responses go out in request order on a connection.
 

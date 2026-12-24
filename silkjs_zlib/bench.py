@@ -14,7 +14,7 @@ def cpu():
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("engines", nargs="+", help="e.g. node ./vel-direct ./vel-llvm")
+    p.add_argument("engines", nargs="+", help="e.g. node ./silk-direct ./silk-llvm")
     p.add_argument("--runs", type=int, default=9)
     args = p.parse_args()
     if args.runs < 1:

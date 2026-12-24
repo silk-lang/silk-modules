@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { WASI } = require('node:wasi');
-const base = fs.mkdtempSync(join(tmpdir(), 'vel-wasi-'));
+const base = fs.mkdtempSync(join(tmpdir(), 'silk-wasi-'));
 const memory = new WebAssembly.Memory({initial:1, maximum:2});
 const view = new DataView(memory.buffer);
 const u32 = p => view.getUint32(p,true);

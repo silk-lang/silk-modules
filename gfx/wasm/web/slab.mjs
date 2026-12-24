@@ -4,7 +4,7 @@
  * Guarded WASM linear-memory staging slab view.
  *
  * Re-acquires the backing `Uint8Array` view whenever `WebAssembly.Memory.grow`
- * detaches the previous `ArrayBuffer` or when the Silk `StagingSlab` grows or
+ * detaches the previous `ArrayBuffer` or when the original Silk `StagingSlab` grows or
  * relocates (bumped `generation()` or changed base pointer).
  */
 export class GuardedStagingSlab {

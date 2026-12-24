@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check font-shape support tools against Silk and optionally compare timings."""
+"""Check font-shape support tools against the original Silk and optionally compare timings."""
 import argparse
 import hashlib
 import os
@@ -29,7 +29,7 @@ ARABIC = FONTS / 'Amiri-Regular.subset.ttf'
 JAPANESE = FONTS / 'MPLUS1p-Regular.subset.ttf'
 
 
-def silk(src, work):
+def original(src, work):
     packages = ['modules/shape/tools/space-separable', 'modules/shape/tools/word-safe', 'modules/shape/bench']
     for pkg in ['modules/types', 'modules/parse', 'modules/shape', *packages]:
         (work/pkg).mkdir(parents=True)
@@ -37,7 +37,7 @@ def silk(src, work):
         shutil.copytree(src/pkg/'src', work/pkg/'src')
     for pkg, target in zip(packages, TARGETS):
         flags = ['--release'] if target == BENCH else []
-        subprocess.run([os.environ.get('SILKC', 'silkc'), 'build', '--ignore-silk-version', *flags],
+        subprocess.run([os.environ.get('ORIGINAL_SILKC', 'silkc'), 'build', '--ignore-silk-version', *flags],
                        cwd=work/pkg, check=True)
         executable, = (work/pkg/'build').glob('*/' + ('release' if flags else 'dev') + '/' + target)
         shutil.copy2(executable, work/target)
@@ -47,13 +47,13 @@ def silk(src, work):
 def build(backend, work):
     output = work/backend
     output.mkdir()
-    # Silk's --release links with ThinLTO. Match it so that calls between
+    # Original Silk's --release links with ThinLTO. Match it so that calls between
     # modules, including the standard library, can be inlined.
     lto = ['-flto=thin'] if backend == 'llvm' else []
     for target in TARGETS:
-        subprocess.run([os.environ.get('VEL', 'vel'), 'build', '--target', target,
+        subprocess.run([os.environ.get('SILK', 'silk'), 'build', '--target', target,
                         f'--backend={backend}', '-O3', *lto], cwd=HERE, check=True)
-        shutil.copy2(HERE/'.vel-cache/out'/target, output/target)
+        shutil.copy2(HERE/'.silk-cache/out'/target, output/target)
     return output
 
 
@@ -124,7 +124,7 @@ def verify(work, tools, refresh):
     if refresh:
         GOLDEN.write_text(''.join(manifest))
     elif ''.join(manifest) != GOLDEN.read_text():
-        raise ValueError('Frozen results changed. Re-run with a Silk reference.')
+        raise ValueError('Frozen results changed. Re-run with an original Silk reference.')
     print(f'{len(manifest)} shape tool cases passed on {", ".join(tools)}')
 
 
@@ -207,9 +207,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--backend', choices=['direct', 'llvm', 'both'], default='both')
     group = parser.add_mutually_exclusive_group()
-    group.add_argument('--reference', type=Path, help='directory containing the three Silk binaries')
+    group.add_argument('--reference', type=Path, help='directory containing the three the original Silk binaries')
     group.add_argument('--build-reference', type=Path, metavar='FONTS', help='modules/lib/fonts source')
-    parser.add_argument('--refresh', action='store_true', help='update hashes after exact Silk comparisons')
+    parser.add_argument('--refresh', action='store_true', help='update hashes after exact original Silk comparisons')
     parser.add_argument('--corpora', type=Path, help='optional modules/shape/bench/corpora directory')
     parser.add_argument('--harfrust', type=Path, help='include AAT texts under HARFRUST/tests/shaping')
     parser.add_argument('--fonts', type=Path, help='use the full upstream fetch-fonts.sh matrix')
@@ -219,16 +219,16 @@ def main():
     if opts.fonts and not opts.corpora:
         parser.error('--fonts requires --corpora')
     if opts.refresh and not (opts.reference or opts.build_reference):
-        parser.error('--refresh requires a Silk reference')
+        parser.error('--refresh requires an original Silk reference')
     if opts.rounds < 1 or opts.iterations < 1:
         parser.error('--rounds and --iterations must be positive')
     with tempfile.TemporaryDirectory(prefix='font-tools-') as name:
         work = Path(name)
         tools = {}
         if opts.build_reference:
-            tools['Silk'] = silk(opts.build_reference, work/'silk')
+            tools['Original'] = original(opts.build_reference, work/'original')
         elif opts.reference:
-            tools['Silk'] = opts.reference.resolve()
+            tools['Original'] = opts.reference.resolve()
         for backend in ('direct', 'llvm') if opts.backend == 'both' else (opts.backend,):
             tools[backend] = build(backend, work)
         verify(work, tools, opts.refresh)

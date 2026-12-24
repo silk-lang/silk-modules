@@ -1,10 +1,10 @@
-// The UI Automation side of AccessKit's Windows adapter in Silk.
+// The UI Automation side of AccessKit's Windows adapter in the original Silk.
 //
 // Ported from AccessKit (`accesskit_windows`), Copyright 2022 The AccessKit Authors, under the
-// MIT or Apache-2.0 license. AccessKit's providers ask the tree on every call; here the Silk side
+// MIT or Apache-2.0 license. AccessKit's providers ask the tree on every call; here the original Silk side
 // sends one record per element (see `src/record.silk` for the layout) and these providers answer
 // from the records. The Win32 and COM declarations are written out below, since no Windows SDK
-// headers reach clang in Silk builds.
+// headers reach clang in the original Silk builds.
 //
 // UI Automation calls the providers from its own threads (they are server-side providers without
 // COM threading, as AccessKit's are), so every adapter has a lock. Nothing that can wait on the
@@ -120,7 +120,7 @@ typedef struct {
 void *GetProcessHeap(void);
 void *HeapAlloc(void *heap, uint32_t flags, size_t size);
 BOOL HeapFree(void *heap, uint32_t flags, void *memory);
-// The Silk toolchain links only the few kernel32 functions its runtime uses, so this file
+// The original Silk toolchain links only the few kernel32 functions its runtime uses, so this file
 // avoids the others: a spin lock stands in for SRW locks, `__ImageBase` for
 // `GetModuleHandleW(NULL)`, and a table for `LocaleNameToLCID`.
 extern char __ImageBase;

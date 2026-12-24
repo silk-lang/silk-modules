@@ -26,13 +26,13 @@ def sample(binary, runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("silk", type=Path)
+    parser.add_argument("original", type=Path)
     parser.add_argument("direct", type=Path)
     parser.add_argument("llvm", type=Path)
     parser.add_argument("--runs", type=int, default=2)
     parser.add_argument("--rounds", type=int, default=9)
     args = parser.parse_args()
-    programs = [p.resolve() for p in (args.silk, args.direct, args.llvm)]
+    programs = [p.resolve() for p in (args.original, args.direct, args.llvm)]
     os.chdir(Path(__file__).parent)
     results = [[] for _ in programs]
     for turn in range(args.rounds):
@@ -40,7 +40,7 @@ def main():
             n = (turn + i) % 3
             results[n].append(sample(programs[n], args.runs))
     print(f"Median of {args.rounds} rotated rounds, {args.runs} layouts per process")
-    for name, values in zip(("Silk", "Direct", "LLVM"), results):
+    for name, values in zip(("Original", "Direct", "LLVM"), results):
         elapsed, layout = map(statistics.median, zip(*values))
         print(f"{name:7}  {elapsed:.2f} ms CPU including setup, {layout:.2f} ms style+layout wall time")
 

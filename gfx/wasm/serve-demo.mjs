@@ -142,5 +142,5 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const server = createDemoServer();
   const preferredPort = Number(process.env.PORT ?? 4173);
   const actualPort = await listenWithFallback(server, Number.isFinite(preferredPort) ? preferredPort : 4173);
-  console.log(`vel-gfx demo server listening at http://127.0.0.1:${actualPort}/demos/`);
+  console.log(`silk-gfx demo server listening at http://127.0.0.1:${actualPort}/demos/`);
 }

@@ -1,10 +1,10 @@
 # Silk UI automation
 
-Run `vel task ui help` at the repository root. The [dispatcher](tasks.vel)
+Run `silk task ui help` at the repository root. The [dispatcher](tasks.silk)
 accepts a final `direct`, `llvm` or `both` for backend-specific groups.
 The default command is `check both`.
 
-| Command after `vel task ui` | Coverage |
+| Command after `silk task ui` | Coverage |
 | --- | --- |
 | `check` | Embedded asset freshness, units, package tests, CLI builds and inspector protocols |
 | `unit` | Assets, sprites, tree, runtime, transport, host, accessibility and text |
@@ -29,7 +29,7 @@ generation requires ImageMagick 7. The default task only verifies assets.
 Chromium checks require Node, Playwright and a recent Chromium executable.
 Set `CHROMIUM` or `WASM_LD` for nonstandard tool locations. Native demos
 require Linux X11, Xvfb (or `XVFB`), a Vulkan driver and the Dawn library
-built by `vel task graphics prepare`.
+built by `silk task graphics prepare`.
 
 ## Visual comparisons
 
@@ -48,7 +48,7 @@ guest's initial frame to the original unfiltered RGBA images. Set
 All four initial frames match the original PNGs byte for byte with both
 Direct and LLVM Wasm. This comparison runs on request.
 The browser renderer test separately scrolls the inbox by 60.25 pixels
-and compares GPU output to Vel's CPU rendering.
+and compares GPU output to Silk's CPU rendering.
 
 The upstream tree-description and inspector goldens, generic browser
 application server, automatic CDP input harness and complete CI setup

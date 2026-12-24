@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compare Vel directory, core, layout, variation, AAT, CFF, model, phase 2 and full dumps with the corresponding Silk fields.
+"""Compare Silk directory, core, layout, variation, AAT, CFF, model, phase 2 and full dumps with the corresponding original Silk fields.
 
-The default mode checks frozen hashes of outputs projected by the Silk oracle.
+The default mode checks frozen hashes of outputs projected by the original Silk oracle.
 With --reference or --build-reference, also compare every emitted byte directly.
 Formats 1 through 8 use selected observations. Format 9 compares the complete
-output of the unmodified Silk driver. Vertical metrics have a separate scope.
+output of the unmodified original Silk driver. Vertical metrics have a separate scope.
 """
 import argparse
 import hashlib
@@ -241,16 +241,16 @@ def profiles(reference, path, include_cff=False):
         subprocess.run([reference,path],stdout=output,check=True,timeout=120)
         output.seek(0)
         if output.readline() != b'font-dump.version=9\n' or output.readline() != b'dump.scope=all\n':
-            raise ValueError(f'{path.name}: expected Silk dump format 9')
+            raise ValueError(f'{path.name}: expected original Silk dump format 9')
         directory = bytearray(b'font-dump.version=1\ndump.scope=directory\n')
-        metrics = bytearray(b'font-dump.version=1\ndump.scope=vel-metrics\n')
+        metrics = bytearray(b'font-dump.version=1\ndump.scope=silk-metrics\n')
         core = Core()
         variations = GraphDump(4,'variation')
         aat = GraphDump(6,'cff') if include_cff else GraphDump(5,'aat')
         layout = bytearray(b'font-dump.version=3\ndump.scope=layout-tables\n')
         for line in output:
             if not line.endswith(b'\n') or b'=traversal-limit' in line:
-                raise ValueError(f'{path.name}: incomplete Silk dump')
+                raise ValueError(f'{path.name}: incomplete original Silk dump')
             if DIRECTORY.match(line):
                 variations.add(line)
                 aat.add(line)
@@ -288,10 +288,10 @@ def model_profile(reference, path, refresh, phase2=False):
         subprocess.run([reference,path],stdout=output,check=True,timeout=120)
         output.seek(0)
         if output.readline() != b'font-dump.version=9\n' or output.readline() != b'dump.scope=all\n':
-            raise ValueError(f'{path.name}: expected Silk dump format 9')
+            raise ValueError(f'{path.name}: expected original Silk dump format 9')
         for line in output:
             if not line.endswith(b'\n') or b'=traversal-limit' in line:
-                raise ValueError(f'{path.name}: incomplete Silk dump')
+                raise ValueError(f'{path.name}: incomplete original Silk dump')
             if MODEL.match(line):
                 if b'.sourceOrders[' in line or b'.bitmapSizes[' in line:
                     continue
@@ -324,10 +324,10 @@ def build_reference(src, temp, base_outlines=False):
         original = 'let metrics = metricView(&view, coords)'
         selected = 'let metrics = GlyphMetrics.withExtentsSourceOrder(metricView(&view, coords), GlyphSourceOrder.baseOutlines())'
         if text.count(original) != 1:
-            raise ValueError('expected the pinned Silk model driver')
+            raise ValueError('expected the pinned original Silk model driver')
         extension.write_text(text.replace(original,selected).replace(
             '"extentsSourceOrder", "default"', '"extentsSourceOrder", "base-outlines"'))
-    subprocess.run([os.environ.get('SILKC','silkc'),'build','--ignore-silk-version'],cwd=harness,check=True)
+    subprocess.run([os.environ.get('ORIGINAL_SILKC','silkc'),'build','--ignore-silk-version'],cwd=harness,check=True)
     reference, = (harness/'build').glob('*/dev/font-parse-test-harness')
     return reference
 
@@ -406,7 +406,7 @@ def fixture_dir(args, temp, kind):
     if args.fixture_dir is not None:
         return args.fixture_dir
     dest = temp/kind
-    subprocess.run([args.vel, 'task', 'generate-' + kind, dest], cwd=ROOT/'fonts/maintenance', check=True)
+    subprocess.run([args.silk, 'task', 'generate-' + kind, dest], cwd=ROOT/'fonts/maintenance', check=True)
     return dest
 
 
@@ -555,7 +555,7 @@ def compare(args, temp):
     backends = ('direct','llvm') if args.backend == 'both' else (args.backend,)
     for backend in backends:
         exe = temp/backend
-        subprocess.run([args.vel,'--root','.',f'--backend={backend}','-O3','-o',exe,'fonts/parse_harness/main.vel'],cwd=ROOT,check=True)
+        subprocess.run([args.silk,'--root','.',f'--backend={backend}','-O3','-o',exe,'fonts/parse_harness/main.silk'],cwd=ROOT,check=True)
         for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--layout'],2),(['--variations'],2),(['--aat'],2),(['--cff'],2),(['--model'],2),(['--phase2'],2),(['--all'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
             if subprocess.run([exe,*arg],capture_output=True,timeout=5).returncode != expected:
                 raise ValueError(f'{backend}: unexpected CLI status for {arg}')
@@ -651,7 +651,7 @@ def compare(args, temp):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fixture-dir',type=Path,help='use existing CFF, layout and AAT probes instead of generating them')
-    parser.add_argument('--vel',default=os.environ.get('VEL','vel'))
+    parser.add_argument('--silk',default=os.environ.get('SILK','silk'))
     parser.add_argument('--backend',choices=['direct','llvm','both'],default='both')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--reference',type=Path,help='Silk font-parse-test-harness executable')
@@ -665,9 +665,9 @@ if __name__ == '__main__':
     parser.add_argument('--phase2-source',type=Path,metavar='FONTS',help='check 16 phase 2 fixtures in modules/lib/fonts')
     parser.add_argument('--model-source',type=Path,metavar='FONTS',help='check 17 model fixtures in modules/lib/fonts')
     parser.add_argument('--variation-source',type=Path,metavar='FONTS',help='test prefix probes from the pinned modules/lib/fonts source')
-    parser.add_argument('--refresh',action='store_true',help='refresh projected hashes after exact Silk comparisons')
+    parser.add_argument('--refresh',action='store_true',help='refresh projected hashes after exact original Silk comparisons')
     args = parser.parse_args()
     if args.refresh and not (args.reference or args.build_reference):
-        parser.error('--refresh requires a Silk executable or source tree')
+        parser.error('--refresh requires an original Silk executable or source tree')
     with tempfile.TemporaryDirectory(prefix='font-parse-') as tmp:
         compare(args,Path(tmp))

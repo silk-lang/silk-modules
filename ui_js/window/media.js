@@ -2,7 +2,7 @@
 // returns and invalidate jobs from earlier src assignments.
 import { createElement } from "@silkui/core";
 const host = globalThis.__ui;
-const native = globalThis.__velUI;
+const native = globalThis.__silkUI;
 host.imageSource = function (image, uri) {
   if (image._requestedSrc === uri) return;
   send();

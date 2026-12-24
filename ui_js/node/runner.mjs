@@ -54,7 +54,7 @@ desktop?.install();
 // nonnegative IDs to live sheets created by application code.
 const sidecar=new URL(url ?? 'file:///');
 if (url && sidecar.pathname.endsWith('.js')) {
-  // The Vel plugin writes app.vcs. The original @silkui/vite plugin writes
+  // The Silk plugin writes app.vcs. The original @silkui/vite plugin writes
   // app.sheet (SILKCSS), which the host converts once.
   const base=sidecar.pathname.slice(0,-3);
   sidecar.pathname=base+'.vcs';
@@ -62,7 +62,7 @@ if (url && sidecar.pathname.endsWith('.js')) {
   if (existsSync(sidecar)) __ui.styleSheet(1,-1,readFileSync(sidecar));
 }
 // Read the stamp before importing the bundle. A completed rebuild
-// restarts both the realm and its Vel tree in the supervising launcher.
+// restarts both the realm and its Silk tree in the supervising launcher.
 if (args.includes('--watch')) {
   const stamp=entry+'.stamp';
   const version=readFileSync(stamp,'utf8');

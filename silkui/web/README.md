@@ -1,6 +1,6 @@
 # Silk UI window host in the browser
 
-This runs the shared [window host](../window_host.vel) in a page, as
+This runs the shared [window host](../window_host.silk) in a page, as
 ui-tree-window's browser host does upstream
 ([modules/tree/window/browser](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/tree/window/browser)).
 A wasm32 build of the program calls `WindowHost.run` with the
@@ -13,7 +13,7 @@ keeps running between frames.
 The client paints a frame into the module's memory. [app-host.mjs](app-host.mjs)
 uploads it to a texture and draws it on the window's canvas through WebGPU, at
 the canvas's device size. It also supplies the C library calls a freestanding
-Vel module imports (a heap over the module's memory, `memcpy` and the math
+Silk module imports (a heap over the module's memory, `memcpy` and the math
 functions).
 
 ```js
@@ -32,12 +32,12 @@ from `window/browser`. The page needs WebGPU and WebAssembly JSPI (Chrome or
 Edge 137 or later). `runApp` resolves to the entry point's return code once
 the last window closes.
 
-[main.vel](main.vel) is the counter from upstream's demo: a button that
+[main.silk](main.silk) is the counter from upstream's demo: a button that
 says "Click me" until it is clicked. Build and check it with:
 
 ```sh
-vel build --target ui-web-window --backend=direct -O3
-xvfb-run -a node silkui/web/test.cjs .vel-cache/out/ui-web-window
+silk build --target ui-web-window --backend=direct -O3
+xvfb-run -a node silkui/web/test.cjs .silk-cache/out/ui-web-window
 ```
 
 The test reads each frame back from the canvas texture. It checks the
@@ -46,9 +46,9 @@ starts Chromium with a window because headless Chromium loses its WebGPU
 instance once a canvas is configured; set `WEBGPU_HEADLESS=1` where
 headless works.
 
-To build for wasm32, the X11 parts of `silkui/cursors.vel`,
-`clipboard_host.vel`, `coalesce.vel`, `root_windows.vel` and the bench and
-X11 entry point in `window_host.vel` are only compiled for targets with an
+To build for wasm32, the X11 parts of `silkui/cursors.silk`,
+`clipboard_host.silk`, `coalesce.silk`, `root_windows.silk` and the bench and
+X11 entry point in `window_host.silk` are only compiled for targets with an
 operating system.
 
 ## Differences from the original
@@ -61,4 +61,4 @@ operating system.
 - The counter's frame has the window's logical size and is stretched to
   its device pixels, so its text is not sharper on high-density screens.
   A client can present frames at device size instead, as the guide's
-  window examples do (loom/guide/native/web.vel).
+  window examples do (loom/guide/native/web.silk).

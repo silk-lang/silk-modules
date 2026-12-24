@@ -1,0 +1,1505 @@
+// Paints a laid-out tree styled by Styled into a retained graphics Scene,
+// as ui-tree's paint.silk does: boxes become quads and shadows, text nodes
+// become glyph sprites from the paragraphs Shaping keeps, opacity opens an
+// isolated layer and every scroll container opens a scroll group linked to
+// its node. A compositor can then scroll a group by setting its position
+// and drawing the same scene again, without painting the tree.
+//
+// Content inside a scroll group is painted unscrolled. The scene adds the
+// group's scroll position when it draws. Positions come from the tree, and
+// `ports` lists every scroll container with its viewport, so a host can
+// scroll one without asking the tree.
+//
+// Glyph masks go into one alpha atlas, texture 0, ATLAS pixels square,
+// with the coverage in the low byte of each u32 as the scene's CPU and GPU
+// glyph paths expect. A full atlas starts over on the next frame.
+import graphics as g { Scene, Primitive, Bounds, ContentMask, AtlasTile, Radii, Isolation, ScrollLink, ScrollAxis, ScrollPosition, LayerEffects }
+import graphics.geometry as geo
+import silkui { Tree, Node, NONE }
+import silkui.styled { Styled }
+import silkui.styled_text { Shaping }
+import silkui.computed as computed { Computed }
+import silkui.gradients { Compact }
+import silkui.text { TextSystem, TextError }
+import silkui.text_mask { MaskCache, Range }
+import silkui.paint { Mask, Paint, Fit, Highlight }
+import silkui.document { Document }
+import silkui.visual { Pieces }
+import silkui.roots { Roots }
+import silkui.scrollbar as scrollbar { Bars, Part as BarPart }
+import silkui.resource_table { Content }
+import rgba_image { Image }
+import silkui.decoration { Decoration }
+import silkui.shadows { Shadow }
+import silkui.filter_chain { Chain }
+import silkui.clip_shape as clipShape { ClipShape }
+import silkui.image_layer as imageLayer { ImageLayer }
+import silkui.clip_paths { geometry }
+import svg.path { Segment }
+import svg.vector { convert }
+import graphics.vector_path { VectorPath }
+import graphics.path_cache { PathCache }
+import graphics.strips { NONZERO, EVENODD }
+import graphics.scene_effects as fx
+import silkui.line_geometry { Line }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.hash { hashBytes }
+import std.num { f32ToBits }
+import layout { Style as LayoutStyle, Rect as LayoutRect }
+
+pub const ATLAS: usize = 1024
+// Images share a second atlas, texture 1, of premultiplied 0xRRGGBBAA.
+pub const IMAGES: usize = 2048
+
+fn checked<T>(value: Result<T,TextError>) -> Result<T,AllocError> {
+  return match value { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) }
+}
+
+// A scroll container the scene links: its node, the viewport it shows in
+// window coordinates and its scroll position when painted.
+pub struct Port { pub node: u32, pub viewport: Bounds, pub position: ScrollPosition }
+
+// A per-glyph animation offset, as ui-tree's paint.silk applies them: the
+// glyphs of cluster `logicalSourceCluster` (a byte offset in text node
+// `nodeId`) move by (dx, dy) and fade by `opacity`, without touching
+// layout or shaping. Fields match motion.KineticGlyphOffset.
+pub struct KineticGlyphOffset { pub nodeId: u32, pub logicalSourceCluster: u32, pub dx: f32, pub dy: f32, pub opacity: f32 }
+
+struct Open { node: u32, group: bool, layers: u8 }
+struct Text { node: u32, range: Range, culled: bool }
+struct Placed { resource: u32, width: u32, height: u32, tile: AtlasTile }
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Bounds { return Bounds.rect(x, y, w, h) }
+
+fn scrolls(n: &Node) -> bool { return n.scroll.overflow.scrollX || n.scroll.overflow.scrollY }
+
+fn clipsX(n: &Node) -> bool { return n.scroll.overflow.clipX || n.style.containsPaint() }
+fn clipsY(n: &Node) -> bool { return n.scroll.overflow.clipY || n.style.containsPaint() }
+
+fn radiiOf(p: &Paint) -> Radii {
+  if (!p.split) return Radii.uniform(p.radius)
+  var r: Radii = {}
+  for (var i: usize = 0; i < 4; i++) { r.x[i] = p.corner(i)
+    r.y[i] = p.corner(i) }
+  return r
+}
+
+fn visible(color: u32) -> bool { return (color & 255) != 0 }
+fn floorOf(v: f32) -> f32 { var n = @cast<f32>(@cast<i32>(v))
+  return n > v ? n - 1 : n }
+
+fn opacityOf(styled: &Styled, id: u32) -> f64 {
+  return match styled.computed(id) { .Some(c)=>c.opacity, .None=>1 }
+}
+
+// The layer effects a filter list makes, innermost first, as upstream
+// paint_effects.filterGroups: consecutive functions share a layer while
+// they come in the scene's order (blur, color matrix, drop shadow). A
+// drop-shadow blur is its standard deviation.
+fn filterGroups(chain: &Chain, out: &mut [6]LayerEffects) -> usize {
+  var count: usize = 0
+  var current = LayerEffects.none()
+  var stage: u32 = 0
+  for (var i: usize = 0; i < chain.count; i++) {
+    var s = chain.steps[i]
+    if (s.kind == .Url) continue
+    if (s.kind == .Blur) {
+      if (stage >= 1) { out[count] = current
+        count++
+        current = LayerEffects.none() }
+      current.blur = s.amount > 0 ? s.amount : 0
+      stage = 1
+    } else if (s.kind == .Shadow) {
+      if (stage >= 3) { out[count] = current
+        count++
+        current = LayerEffects.none() }
+      var shadow: fx.DropShadow = { s.amount, s.y, s.blur > 0 ? s.blur : 0, s.color }
+      fx.setDropShadow(&mut current, shadow)
+      stage = 3
+    } else {
+      if (stage >= 3) { out[count] = current
+        count++
+        current = LayerEffects.none()
+        stage = 0 }
+      var a = @cast<f64>(s.amount)
+      var m = fx.sepia(a)
+      if (s.kind == .Brightness) m = fx.brightness(a)
+      else if (s.kind == .Contrast) m = fx.contrast(a)
+      else if (s.kind == .Grayscale) m = fx.grayscale(a)
+      else if (s.kind == .Hue) m = fx.hueRotate(a)
+      else if (s.kind == .Invert) m = fx.invert(a)
+      else if (s.kind == .Opacity) m = fx.opacity(a)
+      else if (s.kind == .Saturate) m = fx.saturate(a)
+      var base = current.hasColor ? current.color : fx.identity()
+      current.color = fx.compose(&m, &base)
+      current.hasColor = true
+      stage = 2
+    }
+  }
+  if (stage != 0) { out[count] = current
+    count++ }
+  return count
+}
+
+// A mask-image gradient the painter draws.
+fn gradientMask(c: &Computed) -> bool { return c.maskImage.kind != 0 && c.maskImage.count >= 2 }
+fn masked(c: &Computed) -> bool { return gradientMask(c) || c.maskUrl.present() }
+
+// No stylesheet image to paint.
+const NO_IMAGE: u32 = ~0u32
+
+// The padding box of a node whose border box is `b`.
+fn paddingBox(b: Bounds, style: &LayoutStyle) -> Bounds {
+  var e = style.border
+  var w = b.width() - e.left.pixels - e.right.pixels
+  var h = b.height() - e.top.pixels - e.bottom.pixels
+  return Bounds.rect(b.xMin + e.left.pixels, b.yMin + e.top.pixels, w > 0 ? w : 0, h > 0 ? h : 0)
+}
+
+// Opacity, translate and filters each make a stacking context, so the
+// node's subtree paints contiguously inside the layers it opens.
+fn layered(styled: &Styled, id: u32) -> bool {
+  return match styled.computed(id) {
+    .Some(c)=>c.opacity < 1 || c.translateX != 0 || c.translateY != 0 || c.transform.present() || c.blur > 0 || c.backdropBlur > 0 || c.filter.count > 0 || c.clip.present() || masked(c),
+    .None=>false,
+  }
+}
+
+// How far the scroll groups among the first `depth` entries of `list`
+// move their content.
+fn offsetIn(list: &[Open], tree: &Tree, depth: usize, out: &mut [2]f32) {
+  out[0] = 0
+  out[1] = 0
+  for (var k: usize = 0; k < depth && k < list.len; k++) {
+    var o = list[k]
+    if (!o.group) continue
+    if let .Some(v) = tree.view(o.node) { out[0] += v.scroll.x
+      out[1] += v.scroll.y }
+  }
+}
+
+// The clip for a node inside the first `depth` entries of `list`: the
+// padding boxes of clipping ancestors below the innermost group, in that
+// group's unscrolled coordinates. Outside every group the viewport also
+// applies.
+fn maskIn(list: &[Open], tree: &Tree, id: u32, depth: usize, viewport: Bounds) -> ContentMask {
+  var group: u32 = NONE
+  for (var k: usize = 0; k < depth && k < list.len; k++) {
+    if (list[k].group) group = list[k].node
+  }
+  var shift: [2]f32 = {}
+  offsetIn(list, tree, depth, &mut shift)
+  var out = group == NONE ? viewport : rect(-1e9, -1e9, 2e9, 2e9)
+  var n = match tree.view(id) { .Some(v)=>v, .None=>{ return ContentMask.new(out) } }
+  var fixed = n.style.position == .Fixed
+  var escaping = n.style.position == .Absolute
+  for (var i = n.parent; i != NONE && i != group && !fixed; ) {
+    var p = match tree.view(i) { .Some(v)=>v, .None=>{ break } }
+    var position = p.style.position
+    if (!(escaping && position == .Static && !p.isolated)) {
+      escaping = position == .Absolute
+      fixed = position == .Fixed
+      if (clipsX(p) || clipsY(p)) {
+        if let .Some(r) = tree.bounds(i) {
+          var b = p.style.border
+          var x0 = r.x + b.left.pixels + shift[0]
+          var y0 = r.y + b.top.pixels + shift[1]
+          var x1 = r.x + r.width - b.right.pixels + shift[0]
+          var y1 = r.y + r.height - b.bottom.pixels + shift[1]
+          if (clipsX(p)) { if (out.xMin < x0) out.xMin = x0
+            if (out.xMax > x1) out.xMax = x1 }
+          if (clipsY(p)) { if (out.yMin < y0) out.yMin = y0
+            if (out.yMax > y1) out.yMax = y1 }
+        }
+      }
+    }
+    i = p.parent
+  }
+  return ContentMask.new(out)
+}
+
+// Whether a layer moves or spreads what it holds, so a cull taken outside
+// it says nothing about its content.
+fn spreads(styled: &Styled, id: u32) -> bool {
+  return match styled.computed(id) {
+    .Some(c)=>c.translateX != 0 || c.translateY != 0 || c.transform.present() || c.blur > 0 || c.filter.count > 0,
+    .None=>true,
+  }
+}
+
+fn unculled() -> Bounds { return Bounds{ .xMin = -1e30, .yMin = -1e30, .xMax = 1e30, .yMax = 1e30 } }
+
+// What paint keeps for content inside the first `depth` entries of
+// `list`, in that content's coordinates, as paint.silk's openScroller
+// narrows its cull: the viewport, cut to each scroll group's port, moved
+// by the group's scroll and reaching `lead` past the port along the axes
+// it scrolls. A compositor that scrolls a group by less than the lead
+// shows only content the scene holds. Layers that move or spread their
+// content keep everything.
+fn cullIn(list: &[Open], tree: &Tree, styled: &Styled, depth: usize, viewport: Bounds) -> Bounds {
+  var out = viewport
+  var lead = viewport.height()
+  var shift: [2]f32 = {}
+  for (var k: usize = 0; k < depth && k < list.len; k++) {
+    var o = list[k]
+    if (!o.group) {
+      if (spreads(styled, o.node)) return unculled()
+      continue
+    }
+    var n = match tree.view(o.node) { .Some(v)=>v, .None=>{ return unculled() } }
+    var r = match tree.bounds(o.node) { .Some(v)=>v, .None=>{ return unculled() } }
+    var b = n.style.border
+    var port = rect(r.x + b.left.pixels + shift[0], r.y + b.top.pixels + shift[1],
+      r.width - b.left.pixels - b.right.pixels, r.height - b.top.pixels - b.bottom.pixels)
+    var seen = out.intersect(port)
+    if (!seen.valid()) return Bounds.empty()
+    var leadX: f32 = n.scroll.overflow.scrollX ? lead : 0
+    var leadY: f32 = n.scroll.overflow.scrollY ? lead : 0
+    out = Bounds{ .xMin = seen.xMin + n.scroll.x - leadX, .yMin = seen.yMin + n.scroll.y - leadY,
+      .xMax = seen.xMax + n.scroll.x + leadX, .yMax = seen.yMax + n.scroll.y + leadY }
+    shift[0] += n.scroll.x
+    shift[1] += n.scroll.y
+  }
+  return out
+}
+
+// How far glyph ink may reach past its text node's box. A node further
+// than this from the cull keeps none of its glyphs.
+const INK_REACH: f32 = 64
+
+// Device pixels per CSS pixel. The painter works in CSS pixels and
+// converts each primitive, layer and scroll group as it reaches the
+// scene, as paint.silk's device() does.
+fn dev(b: Bounds, s: f32) -> Bounds {
+  if (s == 1) return b
+  var out: Bounds = { b.xMin * s, b.yMin * s, b.xMax * s, b.yMax * s }
+  return out
+}
+fn devMask(m: ContentMask, s: f32) -> ContentMask {
+  if (s == 1) return m
+  var out: ContentMask = { dev(m.bounds, s), m.radii.scaled(s) }
+  return out
+}
+fn devLink(l: ScrollLink, s: f32) -> ScrollLink {
+  if (s == 1) return l
+  var out: ScrollLink = { l.node, l.x.inDevice(s), l.y.inDevice(s) }
+  return out
+}
+fn devPosition(p: ScrollPosition, s: f32) -> ScrollPosition {
+  if (s == 1) return p
+  var out: ScrollPosition = { .node = p.node, .x = p.x * s, .y = p.y * s, .minX = p.minX * s, .maxX = p.maxX * s, .minY = p.minY * s, .maxY = p.maxY * s }
+  return out
+}
+fn devEffects(e: LayerEffects, s: f32) -> LayerEffects {
+  if (s == 1) return e
+  var out = e
+  out.blur = e.blur * s
+  out.backdropBlur = e.backdropBlur * s
+  out.clip = dev(e.clip, s)
+  out.radii = e.radii.scaled(s)
+  out.shadowBlur = e.shadowBlur * s
+  out.shadowX = @cast<i32>(@cast<f32>(e.shadowX) * s + (e.shadowX < 0 ? -0.5 : 0.5))
+  out.shadowY = @cast<i32>(@cast<f32>(e.shadowY) * s + (e.shadowY < 0 ? -0.5 : 0.5))
+  return out
+}
+fn devMatrix(m: geo.Transform, s: f32) -> geo.Transform {
+  if (s == 1) return m
+  var k = @cast<f64>(s)
+  return geo.multiply(geo.scale(k, k), geo.multiply(m, geo.scale(1 / k, 1 / k)))
+}
+// A glyph or a solid quad through the scene's typed adders, as the original Silk's
+// painter adds them: no full Primitive record is built for one the clip hides.
+fn putGlyph(scene: &mut Scene, s: f32, b: Bounds, mask: ContentMask, t: AtlasTile, color: u32) -> Result<bool, AllocError> {
+  var sprite: g.GlyphSprite = { s != 1 ? dev(b, s) : b, s != 1 ? devMask(mask, s) : mask, t, color }
+  _ = try scene.glyph(sprite)
+  return .Ok(true)
+}
+fn putQuad(scene: &mut Scene, s: f32, b: Bounds, mask: ContentMask, color: u32) -> Result<bool, AllocError> {
+  _ = try scene.quad(g.Quad.fill(s != 1 ? dev(b, s) : b, s != 1 ? devMask(mask, s) : mask, g.Background.solid(color)))
+  return .Ok(true)
+}
+fn put(scene: &mut Scene, s: f32, p: Primitive) -> Result<bool, AllocError> {
+  var q = p
+  if (s != 1) {
+    q.bounds = dev(p.bounds, s)
+    q.mask = devMask(p.mask, s)
+    q.cornerRadii = p.cornerRadii.scaled(s)
+    q.borderWidths = { p.borderWidths.left * s, p.borderWidths.top * s, p.borderWidths.right * s, p.borderWidths.bottom * s }
+    q.blurRadius = p.blurRadius * s
+    q.offsetX = p.offsetX * s
+    q.offsetY = p.offsetY * s
+    q.spread = p.spread * s
+    q.thickness = p.thickness * s
+    q.clipBounds = dev(p.clipBounds, s)
+  }
+  try scene.submit(q)
+  return .Ok(true)
+}
+
+// Subtree replay: a subtree whose paint inputs hash as they did in the
+// previous frame is copied from the previous scene with Scene.replay, as
+// paint.silk does with its PaintCache.
+struct Cache { frame: u64, start: usize, end: usize, hash: u64, depth: usize }
+struct Agg { hash: u64, first: usize, last: usize, count: usize, bad: bool }
+struct Pending { node: u32, depth: usize, start: usize, hash: u64, last: usize }
+const NO_POS: usize = ~0usize
+
+fn mixWord(h: u64, v: u64) -> u64 {
+  var x = (h ^ v) * 0x100000001b3u64
+  return x ^ (x >> 29)
+}
+fn mixFloat(h: u64, v: f32) -> u64 { return mixWord(h, @cast<u64>(f32ToBits(v))) }
+fn mixBounds(h: u64, b: Bounds) -> u64 {
+  return mixFloat(mixFloat(mixFloat(mixFloat(h, b.xMin), b.yMin), b.xMax), b.yMax)
+}
+// The bytes of a plain value. Padding may differ between equal values,
+// which costs a repaint, never a stale replay.
+fn mixComputed(h: u64, buf: &mut Vec<u8>, v: &Computed) -> Result<u64, AllocError> {
+  var n = Type.sizeOf<Computed>()
+  while (buf.len() < n) try buf.push(0)
+  unsafe { _ = @memcpy(@cast<*void>(&mut buf.asMutSlice()[0]), @cast<*const void>(v), n) }
+  return .Ok(mixWord(h, hashBytes(buf.asSlice()[..n]).lo))
+}
+fn mixStyle(h: u64, buf: &mut Vec<u8>, v: &LayoutStyle) -> Result<u64, AllocError> {
+  var n = Type.sizeOf<LayoutStyle>()
+  while (buf.len() < n) try buf.push(0)
+  unsafe { _ = @memcpy(@cast<*void>(&mut buf.asMutSlice()[0]), @cast<*const void>(v), n) }
+  return .Ok(mixWord(h, hashBytes(buf.asSlice()[..n]).lo))
+}
+
+// One part of an overlay scrollbar (bar, track or thumb) as a quad.
+fn barPart(scene: &mut Scene, part: BarPart, b: Bounds, mask: ContentMask, s: f32) -> Result<bool, AllocError> {
+  if (part.hidden || (!visible(part.color) && part.stroke <= 0)) return .Ok(true)
+  var q = Primitive.quad(b, mask, part.color)
+  q.cornerRadii = Radii.uniform(part.radius)
+  if (part.stroke > 0 && visible(part.border)) { q.borderWidths = g.Insets.uniform(part.stroke)
+    q.borderColor = part.border }
+  try put(scene, s, q)
+  return .Ok(true)
+}
+
+// The document selection and caret to paint over text, as
+// silkui.paint.renderHighlights paints them: `color` is the selection
+// background, `custom` an optional ::selection highlight per node id.
+pub struct Selection<'d> {
+  pub document: &'d Document,
+  pub color: u32,
+  pub custom: &'d [Option<Highlight>],
+}
+
+// The piece of a selection that covers `glyph`, if any.
+fn coveredBy(pieces: Pieces, x: f32, y: f32, glyph: Bounds) -> Bounds {
+  var all = pieces
+  while let .Some(r) = all.next() {
+    var hit = rect(r.x + x, r.y + y, r.width, r.height).intersect(glyph)
+    if (hit.valid()) return hit
+  }
+  return Bounds.empty()
+}
+
+// An opaque rounded rectangle for a clip mask (CSS pixels).
+fn clipQuad(scene: &mut Scene, b: Bounds, radii: Radii, mask: ContentMask, s: f32) -> Result<bool, AllocError> {
+  if (b.xMax <= b.xMin || b.yMax <= b.yMin) return .Ok(true)
+  var q = Primitive.quad(b, mask, 0x000000ffu32)
+  q.cornerRadii = radii
+  return put(scene, s, q)
+}
+
+// The reference box `box` of a node whose border box is `border`.
+fn referenceBox(border: Bounds, style: &LayoutStyle, box: clipShape.Box) -> Bounds {
+  if (box == .Border) return border
+  if (box == .Margin) {
+    var m = style.margin
+    return Bounds.rect(border.xMin - m.left.pixels, border.yMin - m.top.pixels,
+      border.width() + m.left.pixels + m.right.pixels, border.height() + m.top.pixels + m.bottom.pixels)
+  }
+  var b = style.border
+  var l = b.left.pixels
+  var t = b.top.pixels
+  var rr = b.right.pixels
+  var bb = b.bottom.pixels
+  if (box == .Content) {
+    var p = style.padding
+    l += p.left.pixels
+    t += p.top.pixels
+    rr += p.right.pixels
+    bb += p.bottom.pixels
+  }
+  var w = border.width() - l - rr
+  var h = border.height() - t - bb
+  return Bounds.rect(border.xMin + l, border.yMin + t, w > 0 ? w : 0, h > 0 ? h : 0)
+}
+
+fn grown(r: f32, inset: f32) -> f32 {
+  if (r <= 0) return 0
+  var v = r - inset
+  return v > 0 ? v : 0
+}
+
+// Border-box corner radii moved to another box: shrunk by how far each
+// corner moved in, grown by how far it moved out, as CSS shapes do.
+fn boxRadii(radii: Radii, border: Bounds, area: Bounds) -> Radii {
+  var dl = area.xMin - border.xMin
+  var dt = area.yMin - border.yMin
+  var dr = border.xMax - area.xMax
+  var db = border.yMax - area.yMax
+  var out = radii
+  // Corners in order top-left, top-right, bottom-right, bottom-left.
+  var xs: [4]f32 = { dl, dr, dr, dl }
+  var ys: [4]f32 = { dt, dt, db, db }
+  for (var i: usize = 0; i < 4; i++) { out.x[i] = grown(radii.x[i], xs[i])
+    out.y[i] = grown(radii.y[i], ys[i]) }
+  return out
+}
+pub owned struct ScenePainter {
+  alloc: AllocRef,
+  cache: MaskCache,
+  tiles: Vec<AtlasTile>,
+  pub atlas: Vec<u32>,
+  // Rows of the atlas that hold glyphs, for an upload.
+  pub used: usize,
+  // Bumped whenever the atlas restarts and every tile must upload again.
+  pub generation: u64,
+  x: usize, y: usize, band: usize,
+  pub images: Vec<u32>,
+  // Rows of the image atlas in use, and its generation as for glyphs.
+  pub imageRows: usize,
+  pub imageGeneration: u64,
+  placed: Vec<Placed>,
+  ix: usize, iy: usize, iband: usize,
+  open: Vec<Open>,
+  chain: Vec<Open>,
+  texts: Vec<Text>,
+  thumbed: Vec<u32>,
+  kinetic: Vec<KineticGlyphOffset>,
+  pub ports: Vec<Port>,
+  // How far, in CSS pixels, the last paint kept content past each scroll
+  // group's port (cullIn): a compositor may move a group's position up
+  // to a pixel short of it from the painted one without painting again.
+  // Unbounded until the painter paints a tree.
+  pub lead: f32,
+  // Device pixels per CSS pixel; see setScale.
+  pub scale: f32,
+  // Subtree replay state (paintReplaying).
+  frame: u64,
+  lastCount: usize,
+  lastAtlas: u64,
+  lastImages: u64,
+  caches: Vec<Cache>,
+  aggs: Vec<Agg>,
+  posOf: Vec<usize>,
+  preorder: Vec<u32>,
+  pending: Vec<Pending>,
+  bytes: Vec<u8>,
+  // Per paint: subtrees replayed and the operations they copied, and
+  // subtrees painted and cached for the next frame.
+  pub replayed: usize,
+  pub replayedOps: usize,
+  pub repainted: usize,
+  // clip-path shapes: coverage by geometry, and scratch for building it.
+  paths: PathCache,
+  segments: Vec<Segment>,
+  vector: VectorPath,
+  // Stylesheet image URLs met in the last paint without a loaded image,
+  // for the host to request (Roots.requestCssImage).
+  wantedText: Vec<u8>,
+  wantedEnds: Vec<usize>,
+  // Canvas nodes bound to external surfaces, as (node, surface) pairs. A
+  // bound canvas paints its surface over its border box in paint order, as
+  // upstream's CanvasNode with an ExternalSurfaceBinding.
+  canvases: Vec<u32>,
+}
+
+impl ScenePainter {
+  pub fn make(a: AllocRef) -> Result<Self, AllocError> {
+    var atlas = try Vec<u32>.zeroed(a, ATLAS * ATLAS)
+    return .Ok({ .alloc = a, .cache = MaskCache.make(a), .tiles = Vec<AtlasTile>.new(a), .atlas = atlas,
+      .images = Vec<u32>.new(a), .placed = Vec<Placed>.new(a),
+      .open = Vec<Open>.new(a), .chain = Vec<Open>.new(a), .texts = Vec<Text>.new(a), .thumbed = Vec<u32>.new(a), .kinetic = Vec<KineticGlyphOffset>.new(a), .ports = Vec<Port>.new(a), .lead = 1e30, .scale = 1,
+      .caches = Vec<Cache>.new(a), .aggs = Vec<Agg>.new(a), .posOf = Vec<usize>.new(a), .preorder = Vec<u32>.new(a),
+      .pending = Vec<Pending>.new(a), .bytes = Vec<u8>.new(a),
+      .paths = PathCache.make(a), .segments = Vec<Segment>.new(a), .vector = VectorPath.make(a),
+      .wantedText = Vec<u8>.new(a), .wantedEnds = Vec<usize>.new(a), .canvases = Vec<u32>.new(a) })
+  }
+
+  // (node, surface) pairs of the canvas nodes that show external surfaces.
+  pub fn setCanvases(self: &mut Self, pairs: &[u32]) -> Result<bool, AllocError> {
+    self.canvases.clear()
+    try self.canvases.pushSlice(pairs)
+    return .Ok(true)
+  }
+
+  fn canvasSurface(self: &Self, id: u32) -> Option<u32> {
+    var c = self.canvases.asSlice()
+    for (var i: usize = 0; i + 1 < c.len; i += 2) if (c[i] == id) return .Some(c[i+1])
+    return .None
+  }
+
+  // Paint at `scale` device pixels per CSS pixel (devicePixelRatio), as
+  // paint.silk does: geometry, layers and scroll positions reach the
+  // scene in device pixels and glyph masks rasterize at that scale.
+  // Viewports, ports and kinetic offsets stay in CSS pixels. A new scale
+  // starts the glyph atlas over.
+  pub fn setScale(self: &mut Self, scale: f32) -> bool {
+    if (!(scale > 0) || scale > 16) return false
+    if (scale == self.scale) return true
+    self.scale = scale
+    self.restart()
+    self.cache.setScale(scale)
+    return true
+  }
+
+  // Replace the kinetic glyph offsets the next paint applies.
+  pub fn setKineticGlyphs(self: &mut Self, offsets: &[KineticGlyphOffset]) -> Result<bool, AllocError> {
+    self.kinetic.clear()
+    for (var i: usize = 0; i < offsets.len; i++) try self.kinetic.push(offsets[i])
+    return .Ok(true)
+  }
+
+  fn kineticOf(self: &Self, node: u32, source: usize) -> Option<KineticGlyphOffset> {
+    for (var i: usize = 0; i < self.kinetic.len(); i++) {
+      var k = self.kinetic.asSlice()[i]
+      if (k.nodeId == node && @cast<usize>(k.logicalSourceCluster) == source) return .Some(k)
+    }
+    return .None
+  }
+
+  fn hasKinetic(self: &Self, node: u32) -> bool {
+    for (var i: usize = 0; i < self.kinetic.len(); i++) if (self.kinetic.asSlice()[i].nodeId == node) return true
+    return false
+  }
+
+  pub fn portOf(self: &Self, node: u32) -> Option<Port> {
+    for (var i: usize = 0; i < self.ports.len(); i++) if (self.ports.asSlice()[i].node == node) return .Some(self.ports.asSlice()[i])
+    return .None
+  }
+
+  fn restart(self: &mut Self) {
+    self.cache.clear()
+    self.tiles.clear()
+    for (var i: usize = 0; i < self.used * ATLAS && i < self.atlas.len(); i++) self.atlas.asMutSlice()[i] = 0
+    self.x = 0
+    self.y = 0
+    self.band = 0
+    self.used = 0
+    self.generation++
+  }
+
+  // The ancestors that open a scroll group or a layer for `id`, outermost
+  // first. Clipping follows Tree.clipToAncestors: an absolutely positioned
+  // box skips static ancestors, a fixed box leaves every ancestor.
+  fn collect(self: &mut Self, tree: &Tree, styled: &Styled, id: u32) -> Result<bool, AllocError> {
+    self.chain.clear()
+    var n = match tree.view(id) { .Some(v)=>v, .None=>{ return .Ok(false) } }
+    if (n.kind != .Text && layered(styled, id)) try self.chain.push({ id, false, 0 })
+    var fixed = n.style.position == .Fixed
+    var escaping = n.style.position == .Absolute
+    for (var i = n.parent; i != NONE; ) {
+      var p = match tree.view(i) { .Some(v)=>v, .None=>{ break } }
+      if (layered(styled, i)) try self.chain.push({ i, false, 0 })
+      var position = p.style.position
+      var skip = fixed || (escaping && position == .Static && !p.isolated)
+      if (!skip) {
+        if (scrolls(p)) try self.chain.push({ i, true, 1 })
+        escaping = position == .Absolute
+        fixed = position == .Fixed
+      }
+      i = p.parent
+    }
+    // Reverse into outermost-first order.
+    var c = self.chain.asMutSlice()
+    for (var k: usize = 0; k < c.len / 2; k++) {
+      var t = c[k]
+      c[k] = c[c.len - 1 - k]
+      c[c.len - 1 - k] = t
+    }
+    return .Ok(true)
+  }
+
+  fn offset(self: &Self, tree: &Tree, depth: usize, out: &mut [2]f32) {
+    offsetIn(self.chain.asSlice(), tree, depth, out)
+  }
+
+  fn maskFor(self: &Self, tree: &Tree, id: u32, depth: usize, viewport: Bounds) -> ContentMask {
+    return maskIn(self.chain.asSlice(), tree, id, depth, viewport)
+  }
+
+  // Overlay scrollbars of scroll container `id`, drawn once its content
+  // is done and its group closed. Each thumb sits in a scroll group linked
+  // to the container at 1/ratio of its rate, so a compositor that scrolls
+  // the container moves the thumb without painting again.
+  fn thumbs(self: &mut Self, scene: &mut Scene, tree: &Tree, bars: Option<&Bars>, id: u32, viewport: Bounds)
+      -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < self.thumbed.len(); i++) if (self.thumbed.asSlice()[i] == id) return .Ok(true)
+    try self.thumbed.push(id)
+    var n = match tree.view(id) { .Some(v)=>v, .None=>{ return .Ok(true) } }
+    if (n.style.visibility != .Visible) return .Ok(true)
+    var r = match tree.bounds(id) { .Some(v)=>v, .None=>{ return .Ok(true) } }
+    var style = match bars { .Some(b)=>b.get(tree, id), .None=>scrollbar.native() }
+    var depth = self.open.len()
+    var shift: [2]f32 = {}
+    offsetIn(self.open.asSlice(), tree, depth, &mut shift)
+    var mask = maskIn(self.open.asSlice(), tree, id, depth, viewport)
+    for (var v: u32 = 0; v < 2; v++) {
+      var vertical = v == 0
+      var gm = match scrollbar.geometryOf(n, r, &style, vertical) { .Some(x)=>x, .None=>{ continue } }
+      var track = rect(gm.track.x + shift[0], gm.track.y + shift[1], gm.track.width, gm.track.height)
+      try barPart(scene, style.bar, track, mask, self.scale)
+      try barPart(scene, style.track, track, mask, self.scale)
+      // The thumb at scroll 0; the link adds scroll / ratio.
+      var thumb = vertical ? rect(track.xMin, track.yMin, gm.thumb.width, gm.thumb.height)
+        : rect(track.xMin, track.yMin, gm.thumb.width, gm.thumb.height)
+      var travel = vertical ? gm.track.height - gm.thumb.height : gm.track.width - gm.thumb.width
+      var axis = ScrollAxis.fixed()
+      if (gm.ratio > 0) { axis.factor = 1 / gm.ratio
+        axis.low = 0
+        axis.high = travel }
+      var link: ScrollLink = vertical ? { id, ScrollAxis.fixed(), axis } : { id, axis, ScrollAxis.fixed() }
+      try scene.pushScrollGroup(devLink(link, self.scale), devMask(mask, self.scale))
+      try barPart(scene, style.thumb, thumb, mask, self.scale)
+      try scene.popScrollGroup()
+    }
+    return .Ok(true)
+  }
+
+  // Close the innermost open entry, drawing a closed container's thumbs.
+  fn close(self: &mut Self, scene: &mut Scene, tree: &Tree, bars: Option<&Bars>, viewport: Bounds) -> Result<bool, AllocError> {
+    var last = match self.open.pop() { .Some(v)=>v, .None=>{ return .Ok(false) } }
+    for (var k: u8 = 0; k < last.layers; k++) try scene.popLayer()
+    if (last.group) try self.thumbs(scene, tree, bars, last.node, viewport)
+    return .Ok(true)
+  }
+
+  // Stylesheet image URLs the last paint met before they loaded.
+  pub fn wantedCount(self: &Self) -> usize { return self.wantedEnds.len() }
+  pub fn wantedUrl(self: &Self, i: usize) -> str {
+    if (i >= self.wantedEnds.len()) return ""
+    var start = i == 0 ? 0 : self.wantedEnds.asSlice()[i - 1]
+    return self.wantedText.asSlice()[start..self.wantedEnds.asSlice()[i]]
+  }
+  fn want(self: &mut Self, url: str) -> Result<bool, AllocError> {
+    for (var i: usize = 0; i < self.wantedEnds.len(); i++) {
+      var w = self.wantedUrl(i)
+      if (w.len == url.len) {
+        var same = true
+        for (var k: usize = 0; k < w.len; k++) { if (w[k] != url[k]) { same = false
+          break } }
+        if (same) return .Ok(false)
+      }
+    }
+    for (var k: usize = 0; k < url.len; k++) try self.wantedText.push(url[k])
+    try self.wantedEnds.push(self.wantedText.len())
+    return .Ok(true)
+  }
+
+  // The resource of a url() layer's image once it loaded as a raster,
+  // NO_IMAGE otherwise. A URL roots never asked for joins `wanted`.
+  fn cssImageOf(self: &mut Self, roots: &Roots, styled: &Styled, layer: &ImageLayer, property: str) -> u32 {
+    var url = layer.source()
+    if (url.len == 0) url = imageLayer.urlOf(styled.declarationText(property, layer.key))
+    if (url.len == 0) return NO_IMAGE
+    var id = roots.cssImage(url)
+    if (id == ~0u32) {
+      if let .Err(_) = self.want(url) {}
+      return NO_IMAGE
+    }
+    var e = match roots.resource(id) { .Some(v)=>v, .None=>{ return NO_IMAGE } }
+    return match &e.content { .Raster(_)=>id, _=>NO_IMAGE }
+  }
+
+  // Tiles a url() layer's loaded image over `area` (its positioning box,
+  // CSS pixels), clipped to `clip` rounded by `radii`.
+  fn layerImage(self: &mut Self, scene: &mut Scene, roots: &Roots, styled: &Styled, layer: &ImageLayer, property: str,
+      area: Bounds, clip: Bounds, radii: Radii, mask: ContentMask) -> Result<bool, AllocError> {
+    var id = self.cssImageOf(roots, styled, layer, property)
+    if (id == NO_IMAGE) return .Ok(true)
+    var e = match roots.resource(id) { .Some(v)=>v, .None=>{ return .Ok(true) } }
+    var img = match &e.content { .Raster(v)=>v, _=>{ return .Ok(true) } }
+    var tile = match try self.imageTile(id, img) { .Some(t)=>t, .None=>{ return .Ok(true) } }
+    var t = layer.place(@cast<f64>(img.width()), @cast<f64>(img.height()), @cast<f64>(area.width()), @cast<f64>(area.height()))
+    if (!(t.w > 0.01) || !(t.h > 0.01)) return .Ok(true)
+    var rounded: ContentMask = { clip, radii }
+    var within = mask.intersect(rounded)
+    var x0 = @cast<f64>(area.xMin) + t.x
+    var y0 = @cast<f64>(area.yMin) + t.y
+    if (t.stepX > 0) { while (x0 > @cast<f64>(clip.xMin)) x0 -= t.stepX }
+    if (t.stepY > 0) { while (y0 > @cast<f64>(clip.yMin)) y0 -= t.stepY }
+    var drawn: u32 = 0
+    for (var y = y0; y < @cast<f64>(clip.yMax) && drawn < 4096; y += t.stepY > 0 ? t.stepY : 1e30) {
+      for (var x = x0; x < @cast<f64>(clip.xMax) && drawn < 4096; x += t.stepX > 0 ? t.stepX : 1e30) {
+        if (x + t.w > @cast<f64>(clip.xMin) && y + t.h > @cast<f64>(clip.yMin)) {
+          var dst = rect(@cast<f32>(x), @cast<f32>(y), @cast<f32>(t.w), @cast<f32>(t.h))
+          try put(scene, self.scale, Primitive.image(dst, within, tile, 1).clippedTo(clip))
+          drawn++
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  // Paints the node's clip-path and mask image into a mask layer of the
+  // layer open now, as upstream paint_effects.paintMaskOf does: both
+  // together multiply, the image going in a layer the clip shape masks.
+  // `r` is the border box before scroll `shift`.
+  fn effectMask(self: &mut Self, scene: &mut Scene, styled: &Styled, roots: Option<&Roots>, c: &Computed, style: &LayoutStyle,
+      r: LayoutRect, shift: &[2]f32, mask: ContentMask) -> Result<bool, AllocError> {
+    var s = self.scale
+    var border = rect(r.x + shift[0], r.y + shift[1], r.width, r.height)
+    var clipped = c.clip.present()
+    var imaged = masked(c)
+    try scene.pushMaskLayer()
+    if (clipped && imaged) {
+      try scene.pushEffectLayer(dev(mask.bounds, s), devMask(mask, s), Isolation.normal(), LayerEffects.none())
+      try scene.pushMaskLayer()
+    }
+    if (clipped) try self.clipShapes(scene, styled, c, style, border, mask)
+    if (clipped && imaged) try scene.popLayer()
+    if (gradientMask(c)) try ScenePainter.gradient(scene, &c.maskImage, border, radiiOf(&c.paint), mask, s)
+    else if (c.maskUrl.present()) {
+      // An image that has not loaded masks everything, as an empty layer.
+      if let .Some(rs) = roots {
+        if (self.cssImageOf(rs, styled, &c.maskUrl, "mask-image") != NO_IMAGE)
+          try self.layerImage(scene, rs, styled, &c.maskUrl, "mask-image", border, border, radiiOf(&c.paint), mask)
+      }
+    }
+    if (clipped && imaged) try scene.popLayer()
+    try scene.popLayer()
+    return .Ok(true)
+  }
+
+  // The node's clip-path as opaque shapes, in the layer open now.
+  fn clipShapes(self: &mut Self, scene: &mut Scene, styled: &Styled, c: &Computed, style: &LayoutStyle,
+      border: Bounds, mask: ContentMask) -> Result<bool, AllocError> {
+    var s = self.scale
+    var text = c.clip.source()
+    if (text.len == 0) text = clipShape.clean(styled.declarationText("clip-path", c.clip.key))
+    var radii = radiiOf(&c.paint)
+    // A value Computed kept that does not parse clips nothing.
+    var parts = match clipShape.split(text) { .Some(v)=>v, .None=>{ return clipQuad(scene, border, radii, mask, s) } }
+    var area = border
+    if (!parts.url) area = referenceBox(border, style, parts.box)
+    if (parts.url || parts.shape.len == 0) return clipQuad(scene, area, parts.url ? radii : boxRadii(radii, border, area), mask, s)
+    var z = c.clip.zoom > 0 ? c.clip.zoom : 1
+    var m = c.clip.metrics()
+    var even = false
+    var w = area.width()
+    var h = area.height()
+    if (geometry(&mut self.segments, parts.shape, &m, @cast<f64>(w / z), @cast<f64>(h / z), &mut even) &&
+        convert(self.segments.asSlice(), &mut self.vector) && !self.vector.isEmpty()) {
+      var k = @cast<f64>(z * s)
+      var t: geo.Transform = { k, 0, 0, k, @cast<f64>(area.xMin * s), @cast<f64>(area.yMin * s) }
+      var id = c.clip.key ^ (@cast<u64>(f32ToBits(w / z)) << 32) ^ @cast<u64>(f32ToBits(h / z)) ^ @cast<u64>(parts.box)
+      if let .Err(_) = self.paths.fill(scene, id, &self.vector, t, even ? EVENODD : NONZERO, g.Background.solid(0x000000ffu32), devMask(mask, s)) {
+        return .Err(AllocError.OutOfMemory)
+      }
+    }
+    return .Ok(true)
+  }
+
+  // Close what the next node does not share, then open its own groups
+  // and layers.
+  fn enter(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, roots: Option<&Roots>, viewport: Bounds, bars: Option<&Bars>)
+      -> Result<bool, AllocError> {
+    var keep: usize = 0
+    while (keep < self.open.len() && keep < self.chain.len() &&
+        self.open.asSlice()[keep].node == self.chain.asSlice()[keep].node &&
+        self.open.asSlice()[keep].group == self.chain.asSlice()[keep].group) keep++
+    while (self.open.len() > keep) { if (!try self.close(scene, tree, bars, viewport)) break }
+    for (var k = keep; k < self.chain.len(); k++) {
+      var o = self.chain.asSlice()[k]
+      var n = match tree.view(o.node) { .Some(v)=>v, .None=>{ return .Ok(false) } }
+      var r = match tree.bounds(o.node) { .Some(v)=>v, .None=>{ return .Ok(false) } }
+      var shift: [2]f32 = {}
+      self.offset(tree, k, &mut shift)
+      var mask = self.maskFor(tree, o.node, k, viewport)
+      if (o.group) {
+        var b = n.style.border
+        var port = rect(r.x + b.left.pixels + shift[0], r.y + b.top.pixels + shift[1],
+          r.width - b.left.pixels - b.right.pixels, r.height - b.top.pixels - b.bottom.pixels)
+        var clip = mask.intersect(ContentMask.new(port))
+        var position: ScrollPosition = { .node = o.node, .x = n.scroll.x, .y = n.scroll.y,
+          .minX = 0, .maxX = n.scroll.maxX > 0 ? n.scroll.maxX : 0, .minY = 0, .maxY = n.scroll.maxY > 0 ? n.scroll.maxY : 0 }
+        try scene.setScroll(devPosition(position, self.scale))
+        var link: ScrollLink = { o.node, ScrollAxis.content(), ScrollAxis.content() }
+        try scene.pushScrollGroup(devLink(link, self.scale), devMask(clip, self.scale))
+        var known = false
+        if let .Some(_) = self.portOf(o.node) { known = true }
+        if (!known) {
+          var viewportBox = rect(r.x + b.left.pixels, r.y + b.top.pixels, port.width(), port.height())
+          try self.ports.push({ o.node, viewportBox, position })
+        }
+      } else {
+        var c = match styled.computed(o.node) { .Some(v)=>*v, .None=>{ return .Ok(false) } }
+        var isolation = Isolation.normal()
+        isolation.opacity = @cast<f32>(c.opacity)
+        o.layers = 1
+        var moved = c.translateX != 0 || c.translateY != 0 || c.transform.present()
+        if (moved) {
+          var matrix = geo.translate(c.translateX, c.translateY)
+          if (c.transform.present()) {
+            var box = c.transform.around(@cast<f64>(r.x + shift[0]), @cast<f64>(r.y + shift[1]), @cast<f64>(r.width), @cast<f64>(r.height))
+            matrix = geo.multiply(matrix, box)
+          }
+          try scene.pushTransformLayer(dev(mask.bounds, self.scale), devMask(mask, self.scale), isolation, devMatrix(matrix, self.scale))
+          isolation = Isolation.normal()
+        }
+        var groups: [6]LayerEffects = {}
+        var count = filterGroups(&c.filter, &mut groups)
+        if (count == 0 && c.blur > 0) { groups[0].blur = @cast<f32>(c.blur)
+          count = 1 }
+        var clipped = c.clip.present() || masked(&c)
+        if (count > 0 || c.backdropBlur > 0) {
+          var outer = count > 0 ? groups[count - 1] : LayerEffects.none()
+          outer.backdropBlur = @cast<f32>(c.backdropBlur)
+          try scene.pushEffectLayer(dev(mask.bounds, self.scale), devMask(mask, self.scale), isolation, devEffects(outer, self.scale))
+          if (clipped) try self.effectMask(scene, styled, roots, &c, &n.style, r, &shift, mask)
+          if (moved) o.layers = 2
+          for (var g = count; g > 1; g--) {
+            try scene.pushEffectLayer(dev(mask.bounds, self.scale), devMask(mask, self.scale), Isolation.normal(), devEffects(groups[g - 2], self.scale))
+            o.layers++
+          }
+        } else if (!moved || clipped) {
+          try scene.pushIsolatedLayer(dev(mask.bounds, self.scale), devMask(mask, self.scale), isolation)
+          if (moved) o.layers = 2
+          if (clipped) try self.effectMask(scene, styled, roots, &c, &n.style, r, &shift, mask)
+        }
+      }
+      try self.open.push(o)
+    }
+    return .Ok(true)
+  }
+
+  fn tile(self: &mut Self, key: usize, glyph: &Mask) -> Option<AtlasTile> {
+    var t = self.tiles.asSlice()[key]
+    if (t.bounds.xMax != 0) return .Some(t)
+    if (glyph.width > ATLAS || glyph.height > ATLAS) return .None
+    if (self.x + glyph.width > ATLAS) { self.y += self.band
+      self.x = 0
+      self.band = 0 }
+    if (self.y + glyph.height > ATLAS) return .None
+    if (glyph.height > self.band) self.band = glyph.height
+    for (var y: usize = 0; y < glyph.height; y++) {
+      for (var x: usize = 0; x < glyph.width; x++) {
+        self.atlas.asMutSlice()[(self.y + y) * ATLAS + self.x + x] = @cast<u32>(glyph.alpha[y * glyph.width + x])
+      }
+    }
+    t.texture = 0
+    t.bounds = { @cast<u32>(self.x), @cast<u32>(self.y), @cast<u32>(self.x + glyph.width), @cast<u32>(self.y + glyph.height) }
+    self.tiles.asMutSlice()[key] = t
+    self.x += glyph.width
+    if (self.y + self.band > self.used) self.used = self.y + self.band
+    return .Some(t)
+  }
+
+  // Underline, overline and line-through for each line of a text node,
+  // placed as silkui.decoration.draw places them.
+  fn decorate(scene: &mut Scene, d: &Decoration, ink: u32, lines: &[Line], x: f32, y: f32, mask: ContentMask, s: f32)
+      -> Result<bool, AllocError> {
+    if (d.lines == 0) return .Ok(true)
+    var color = d.ownColor ? d.color : ink
+    if (!visible(color)) return .Ok(true)
+    for (var i: usize = 0; i < lines.len; i++) {
+      var l = lines[i]
+      if (l.width <= 0 || l.height <= 0) continue
+      var thickness = d.thickness > 0 ? d.thickness : l.height / 16
+      if (thickness < 1) thickness = 1
+      for (var bit: u8 = 2; bit <= 8; bit <<= 1) {
+        if ((d.lines & bit) == 0) continue
+        var top = y + l.y
+        if (bit == 2) top = y + l.baseline + (d.ownOffset ? d.offset : thickness)
+        if (bit == 8) top = y + l.baseline - l.height * 0.3
+        var band = rect(x + l.x, top, l.width, thickness)
+        try put(scene, s, Primitive.underline(band, mask, color, thickness, d.style == .Wavy))
+        if (d.style == .Double) try put(scene, s, Primitive.underline(band.moved(0, 2 * thickness), mask, color, thickness, false))
+      }
+    }
+    return .Ok(true)
+  }
+
+  // The image atlas tile of a decoded raster, placed on first use. A full
+  // atlas starts over, so a frame never holds more than fits.
+  fn imageTile(self: &mut Self, resource: u32, image: &Image) -> Result<Option<AtlasTile>, AllocError> {
+    var w = @cast<usize>(image.width())
+    var h = @cast<usize>(image.height())
+    for (var i: usize = 0; i < self.placed.len(); i++) {
+      var p = self.placed.asSlice()[i]
+      if (p.resource == resource && @cast<usize>(p.width) == w && @cast<usize>(p.height) == h) return .Ok(.Some(p.tile))
+    }
+    if (w == 0 || h == 0 || w > IMAGES || h > IMAGES) return .Ok(.None)
+    if (self.images.len() == 0) try self.images.pushRepeated(0, IMAGES * IMAGES)
+    if (self.ix + w > IMAGES) { self.iy += self.iband
+      self.ix = 0
+      self.iband = 0 }
+    if (self.iy + h > IMAGES) {
+      self.placed.clear()
+      self.ix = 0
+      self.iy = 0
+      self.iband = 0
+      self.imageRows = 0
+      self.imageGeneration++
+    }
+    if (h > self.iband) self.iband = h
+    var data = image.data()
+    for (var y: usize = 0; y < h; y++) {
+      for (var x: usize = 0; x < w; x++) {
+        var k = (y * w + x) * 4
+        self.images.asMutSlice()[(self.iy + y) * IMAGES + self.ix + x] = (@cast<u32>(data[k]) << 24) |
+          (@cast<u32>(data[k + 1]) << 16) | (@cast<u32>(data[k + 2]) << 8) | @cast<u32>(data[k + 3])
+      }
+    }
+    var t: AtlasTile = {}
+    t.texture = 1
+    t.bounds = { @cast<u32>(self.ix), @cast<u32>(self.iy), @cast<u32>(self.ix + w), @cast<u32>(self.iy + h) }
+    try self.placed.push({ resource, @cast<u32>(w), @cast<u32>(h), t })
+    self.ix += w
+    if (self.iy + self.iband > self.imageRows) self.imageRows = self.iy + self.iband
+    return .Ok(.Some(t))
+  }
+
+  // object-fit inside the content box, centered.
+  fn image(self: &mut Self, scene: &mut Scene, roots: &Roots, n: &Node, c: &Computed, b: Bounds, mask: ContentMask)
+      -> Result<bool, AllocError> {
+    var e = match roots.resource(n.source) { .Some(v)=>v, .None=>{ return .Ok(true) } }
+    var img = match &e.content { .Raster(v)=>v, _=>{ return .Ok(true) } }
+    var tile = match try self.imageTile(n.source, img) { .Some(t)=>t, .None=>{ return .Ok(true) } }
+    var iw = @cast<f32>(img.width())
+    var ih = @cast<f32>(img.height())
+    var box = b
+    var dst = box
+    if (c.paint.fit != .Fill && iw > 0 && ih > 0) {
+      var sx = box.width() / iw
+      var sy = box.height() / ih
+      var scale = c.paint.fit == .Contain ? (sx < sy ? sx : sy) : (sx > sy ? sx : sy)
+      var w = iw * scale
+      var h = ih * scale
+      dst = rect(box.xMin + (box.width() - w) / 2, box.yMin + (box.height() - h) / 2, w, h)
+    }
+    var sprite = Primitive.image(dst, mask, tile, 1)
+    sprite.cornerRadii = radiiOf(&c.paint)
+    try put(scene, self.scale, sprite.clippedTo(box))
+    return .Ok(true)
+  }
+
+  // A background gradient as one quad over the border box.
+  fn gradient(scene: &mut Scene, image: &Compact, b: Bounds, radii: Radii, mask: ContentMask, s: f32) -> Result<bool, AllocError> {
+    var stops: [12]g.ColorStop = {}
+    var n = @cast<usize>(image.count)
+    if (n > 12) n = 12
+    for (var i: usize = 0; i < n; i++) stops[i] = { image.stops[i].color, image.stops[i].offset }
+    var range = try scene.colorStops(stops[..n])
+    var shape = image.kind == 1 ? g.GradientShape.Linear : (image.kind == 2 ? g.GradientShape.Radial : g.GradientShape.Conic)
+    var bg = g.Background.gradient(shape, image.angle, range, image.repeating)
+    bg.centerX = image.cx
+    bg.centerY = image.cy
+    if (image.kind == 2) { bg.radiusX = image.rx
+      bg.radiusY = image.ry }
+    var q = Primitive.fill(b, mask, bg)
+    q.cornerRadii = radii
+    try put(scene, s, q)
+    return .Ok(true)
+  }
+
+  // The box under its content: shadow, background color and gradient.
+  // With `layered` (a url() image paints next) the border waits for over.
+  fn boxUnder(scene: &mut Scene, c: &Computed, b: Bounds, mask: ContentMask, s: f32, layered: bool) -> Result<bool, AllocError> {
+    var p = &c.paint
+    if (p.shadow.present && !p.shadow.inset && visible(p.shadow.color)) {
+      var sh = Primitive.shadow(b, mask, p.shadow.color, p.shadow.blur, p.shadow.x, p.shadow.y)
+      sh.spread = p.shadow.spread
+      sh.cornerRadii = radiiOf(p)
+      try put(scene, s, sh)
+    }
+    var widths: g.Insets = { c.borderWidths[3], c.borderWidths[0], c.borderWidths[1], c.borderWidths[2] }
+    var border = widths.any() && visible(p.borderColor)
+    var image = c.background.kind != 0 && c.background.count >= 2
+    var apart = image || layered
+    // Images lie over the color and under the border.
+    if (visible(p.background) || (border && !apart)) {
+      var q = Primitive.quad(b, mask, p.background)
+      q.cornerRadii = radiiOf(p)
+      if (border && !apart) { q.borderWidths = widths
+        q.borderColor = p.borderColor }
+      try put(scene, s, q)
+    }
+    if (image) try ScenePainter.gradient(scene, &c.background, b, radiiOf(p), mask, s)
+    return .Ok(true)
+  }
+
+  // The border, when images came between it and the background, and the
+  // outline.
+  fn boxOver(scene: &mut Scene, c: &Computed, b: Bounds, mask: ContentMask, s: f32, layered: bool) -> Result<bool, AllocError> {
+    var p = &c.paint
+    var widths: g.Insets = { c.borderWidths[3], c.borderWidths[0], c.borderWidths[1], c.borderWidths[2] }
+    var border = widths.any() && visible(p.borderColor)
+    var image = c.background.kind != 0 && c.background.count >= 2
+    if (border && (image || layered)) {
+      var q = Primitive.quad(b, mask, 0)
+      q.cornerRadii = radiiOf(p)
+      q.borderWidths = widths
+      q.borderColor = p.borderColor
+      try put(scene, s, q)
+    }
+    if (p.outline.drawn() && visible(p.outline.color)) {
+      var grow = p.outline.width + p.outline.offset
+      var o = Primitive.quad(b.expanded(grow), mask, 0)
+      o.cornerRadii = Radii.uniform(p.radius > 0 ? p.radius + grow : 0)
+      o.borderWidths = g.Insets.uniform(p.outline.width)
+      o.borderColor = p.outline.color
+      o.dashed = p.outline.dashed
+      try put(scene, s, o)
+    }
+    return .Ok(true)
+  }
+
+  // Paint every node of the tree's current frame into `scene`, which the
+  // caller has cleared. `viewport` is the window in CSS pixels.
+  pub fn paint<'f>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
+      system: &TextSystem<'f>, viewport: Bounds) -> Result<bool, AllocError> {
+    return self.paintWith(scene, tree, styled, shaping, system, viewport, .None)
+  }
+
+  // As `paint`, with image nodes drawn from the roots' decoded resources.
+  pub fn paintWith<'f>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
+      system: &TextSystem<'f>, viewport: Bounds, roots: Option<&Roots>) -> Result<bool, AllocError> {
+    return self.paintAll(scene, tree, styled, shaping, system, viewport, roots, .None)
+  }
+
+  // As `paintWith`, with scrollbar parts styled as `bars` says (a
+  // runtime's `bars`). Without them thumbs take the native look.
+  pub fn paintAll<'f>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
+      system: &TextSystem<'f>, viewport: Bounds, roots: Option<&Roots>, bars: Option<&Bars>) -> Result<bool, AllocError> {
+    return self.paintSelected(scene, tree, styled, shaping, system, viewport, roots, bars, .None)
+  }
+
+  // As `paintAll`, with the document's selection highlighted under its
+  // text and the focused editing host's caret (and composition
+  // underline) drawn over it.
+  pub fn paintSelected<'f, 'd>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
+      system: &TextSystem<'f>, viewport: Bounds, roots: Option<&Roots>, bars: Option<&Bars>,
+      selection: Option<Selection<'d>>) -> Result<bool, AllocError> {
+    return self.paintFrame(scene, tree, styled, shaping, system, viewport, roots, bars, selection, .None, false)
+  }
+
+  // As `paintAll`, caching each subtree's operations and copying the
+  // subtrees whose paint inputs did not change from `previous`, which
+  // must be the scene this painter filled last (or .None). Subtrees with
+  // a scroll container, kinetic glyphs or a changed atlas repaint.
+  // `replayed`, `replayedOps` and `repainted` count what happened.
+  pub fn paintReplaying<'f>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
+      system: &TextSystem<'f>, viewport: Bounds, roots: Option<&Roots>, bars: Option<&Bars>,
+      previous: Option<&Scene>) -> Result<bool, AllocError> {
+    return self.paintFrame(scene, tree, styled, shaping, system, viewport, roots, bars, .None, previous, true)
+  }
+
+  // Whether text node `id`, laid out at `r`, lies wholly outside what
+  // paint keeps (cullIn), so it places no glyphs. Kinetic glyphs and
+  // text shadows can move ink further and always place.
+  fn culledText(self: &mut Self, tree: &Tree, styled: &Styled, id: u32, r: LayoutRect, viewport: Bounds) -> Result<bool, AllocError> {
+    if (self.hasKinetic(id)) return .Ok(false)
+    var n = match tree.view(id) { .Some(v)=>v, .None=>{ return .Ok(false) } }
+    if let .Some(c) = styled.computed(n.parent) { if (c.paint.shadows.count > 0) return .Ok(false) }
+    if (!try self.collect(tree, styled, id)) return .Ok(false)
+    var cull = cullIn(self.chain.asSlice(), tree, styled, self.chain.len(), viewport)
+    var shift: [2]f32 = {}
+    self.offset(tree, self.chain.len(), &mut shift)
+    var b = rect(r.x + shift[0], r.y + shift[1], r.width, r.height).expanded(INK_REACH)
+    return .Ok(!b.overlaps(cull))
+  }
+
+  fn paintFrame<'f, 'd>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping,
+      system: &TextSystem<'f>, viewport: Bounds, roots: Option<&Roots>, bars: Option<&Bars>,
+      selection: Option<Selection<'d>>, previous: Option<&Scene>, record: bool) -> Result<bool, AllocError> {
+    if (!tree.ready()) return .Ok(false)
+    self.wantedText.clear()
+    self.wantedEnds.clear()
+    self.open.clear()
+    self.thumbed.clear()
+    self.ports.clear()
+    self.texts.clear()
+    self.lead = viewport.height()
+    for (var attempt: u32 = 0; attempt < 2; attempt++) {
+      // Place glyphs first: masks borrow the cache until painting ends.
+      self.cache.beginFrame()
+      self.texts.clear()
+      for (var id = tree.firstInStack(); id != NONE; id = tree.nextInStack(id)) {
+        var n = match tree.view(id) { .Some(v)=>v, .None=>{ continue } }
+        if (n.kind != .Text || n.style.visibility != .Visible) continue
+        var para = match shaping.paragraph(id) { .Some(v)=>v, .None=>{ continue } }
+        var r = match tree.bounds(id) { .Some(v)=>v, .None=>{ continue } }
+        if (try self.culledText(tree, styled, id, r, viewport)) {
+          try self.texts.push({ id, { self.cache.count(), 0 }, true })
+          continue
+        }
+        var range = try checked(self.cache.append(system, para, r.x, r.y))
+        try self.texts.push({ id, range, false })
+      }
+      while (self.tiles.len() < self.cache.cached()) try self.tiles.push({})
+      // Every glyph this frame must fit, or the atlas starts over once.
+      var masks = Vec<Mask>.new(self.alloc)
+      var blank: Mask = {}
+      try masks.pushRepeated(blank, self.cache.count())
+      if (!self.cache.masks(masks.asMutSlice())) return .Ok(false)
+      var fits = true
+      for (var i: usize = 0; i < masks.len() && fits; i++) {
+        var key = match self.cache.rasterIndex(i) { .Some(k)=>k, .None=>{ return .Ok(false) } }
+        var glyph = masks.asSlice()[i]
+        if (glyph.width == 0 || glyph.height == 0) continue
+        if let .None = self.tile(key, &glyph) { fits = false }
+      }
+      if (fits) return self.draw(scene, tree, styled, shaping, viewport, masks.asSlice(), roots, bars, selection, previous, record)
+      self.restart()
+    }
+    return .Ok(false)
+  }
+
+  // text-shadow, last shadow lowest, as glyph sprites in the shadow's
+  // color. A blurred shadow draws in its own layer blurred by half its
+  // radius, the deviation CSS gives it.
+  fn textShadows(self: &Self, scene: &mut Scene, p: &Paint, range: Range, masks: &[Mask], sx: f32, sy: f32, mask: ContentMask)
+      -> Result<bool, AllocError> {
+    for (var s = p.shadows.count; s > 0; s--) {
+      var sh: Shadow = p.shadows.items[s - 1]
+      if (!visible(sh.color)) continue
+      var blurred = sh.blur > 0
+      if (blurred) {
+        var reach = Bounds.empty()
+        for (var i = range.first; i < range.first + range.count; i++) {
+          var glyph = masks[i]
+          if (glyph.width == 0 || glyph.height == 0) continue
+          reach = reach.unite(rect((@cast<f32>(glyph.x) / self.scale) + sx + sh.x, (@cast<f32>(glyph.y) / self.scale) + sy + sh.y,
+            (@cast<f32>(glyph.width) / self.scale), (@cast<f32>(glyph.height) / self.scale)))
+        }
+        reach = reach.expanded(sh.blur * 1.5).intersect(mask.bounds)
+        if (!reach.valid()) continue
+        var effects = LayerEffects.none()
+        effects.blur = sh.blur * 0.5
+        try scene.pushEffectLayer(dev(reach, self.scale), devMask(mask, self.scale), Isolation.normal(), devEffects(effects, self.scale))
+      }
+      for (var i = range.first; i < range.first + range.count; i++) {
+        var glyph = masks[i]
+        if (glyph.width == 0 || glyph.height == 0) continue
+        var key = match self.cache.rasterIndex(i) { .Some(k)=>k, .None=>{ continue } }
+        var t = self.tiles.asSlice()[key]
+        var dst = rect((@cast<f32>(glyph.x) / self.scale) + sx + sh.x, (@cast<f32>(glyph.y) / self.scale) + sy + sh.y,
+          (@cast<f32>(glyph.width) / self.scale), (@cast<f32>(glyph.height) / self.scale))
+        try putGlyph(scene, self.scale, dst, mask, t, sh.color)
+      }
+      if (blurred) try scene.popLayer()
+    }
+    return .Ok(true)
+  }
+
+  // Hash every subtree's paint inputs and find where it lies in stack
+  // order. A subtree is a candidate when its nodes paint contiguously.
+  fn hashSubtrees(self: &mut Self, tree: &Tree, styled: &Styled) -> Result<bool, AllocError> {
+    self.posOf.clear()
+    self.aggs.clear()
+    self.preorder.clear()
+    var pos: usize = 0
+    for (var id = tree.firstInStack(); id != NONE; id = tree.nextInStack(id)) {
+      while (self.posOf.len() <= @cast<usize>(id)) try self.posOf.push(NO_POS)
+      self.posOf.asMutSlice()[@cast<usize>(id)] = pos
+      pos++
+    }
+    var root = tree.root()
+    if (root == NONE) return .Ok(true)
+    // Preorder by an explicit walk over first/next links.
+    try self.preorder.push(root)
+    for (var k: usize = 0; k < self.preorder.len(); k++) {
+      var id = self.preorder.asSlice()[k]
+      var n = match tree.view(id) { .Some(v)=>v, .None=>{ continue } }
+      for (var c = n.first; c != NONE; ) {
+        try self.preorder.push(c)
+        c = match tree.view(c) { .Some(v)=>v.next, .None=>NONE }
+      }
+    }
+    // Breadth-first order still lists every parent before its children.
+    for (var k: usize = 0; k < self.preorder.len(); k++) {
+      var id = self.preorder.asSlice()[k]
+      while (self.aggs.len() <= @cast<usize>(id)) try self.aggs.push({ 0, NO_POS, 0, 0, true })
+      var n = match tree.view(id) { .Some(v)=>v, .None=>{ continue } }
+      var h: u64 = 0xcbf29ce484222325u64
+      h = mixWord(h, @cast<u64>(@cast<u8>(n.kind)))
+      h = mixWord(h, @cast<u64>(@cast<u8>(n.style.visibility)))
+      h = mixWord(h, n.generation)
+      h = mixWord(h, n.valueVersion)
+      h = mixWord(h, @cast<u64>(n.source))
+      h = mixWord(h, @cast<u64>(n.first))
+      h = mixWord(h, @cast<u64>(n.next))
+      if let .Some(r) = tree.bounds(id) { h = mixBounds(h, rect(r.x, r.y, r.width, r.height)) }
+      h = try mixStyle(h, &mut self.bytes, &n.style)
+      // Stylesheet images can load between frames without a style change.
+      var loads = false
+      if let .Some(c) = styled.computed(id) {
+        h = try mixComputed(h, &mut self.bytes, c)
+        loads = c.backgroundUrl.present() || c.maskUrl.present()
+      }
+      var p = @cast<usize>(id) < self.posOf.len() ? self.posOf.asSlice()[@cast<usize>(id)] : NO_POS
+      var bad = scrolls(n) || self.hasKinetic(id) || p == NO_POS || loads
+      self.aggs.asMutSlice()[@cast<usize>(id)] = { h, p, p, p == NO_POS ? 0 : 1, bad }
+    }
+    // Fold children into parents, deepest first.
+    for (var k = self.preorder.len(); k > 1; k--) {
+      var id = self.preorder.asSlice()[k - 1]
+      var n = match tree.view(id) { .Some(v)=>v, .None=>{ continue } }
+      if (n.parent == NONE || @cast<usize>(n.parent) >= self.aggs.len()) continue
+      var child = self.aggs.asSlice()[@cast<usize>(id)]
+      var parent = self.aggs.asSlice()[@cast<usize>(n.parent)]
+      parent.hash = mixWord(parent.hash, child.hash)
+      if (child.count > 0) {
+        if (parent.first == NO_POS || child.first < parent.first) parent.first = child.first
+        if (parent.last == NO_POS || child.last > parent.last) parent.last = child.last
+      }
+      parent.count += child.count
+      parent.bad = parent.bad || child.bad
+      self.aggs.asMutSlice()[@cast<usize>(n.parent)] = parent
+    }
+    return .Ok(true)
+  }
+
+  fn candidate(self: &Self, tree: &Tree, id: u32) -> bool {
+    if (@cast<usize>(id) >= self.aggs.len() || @cast<usize>(id) >= self.posOf.len()) return false
+    var a = self.aggs.asSlice()[@cast<usize>(id)]
+    var n = match tree.view(id) { .Some(v)=>v, .None=>{ return false } }
+    return n.kind != .Text && !a.bad && a.count > 1 && a.first == self.posOf.asSlice()[@cast<usize>(id)] &&
+      a.last - a.first + 1 == a.count
+  }
+
+  // Close what the node at stack position `pos` does not share, ending
+  // the cached ranges of subtrees that lie before it.
+  fn closeTo(self: &mut Self, scene: &mut Scene, tree: &Tree, bars: Option<&Bars>, viewport: Bounds, keep: usize, pos: usize)
+      -> Result<bool, AllocError> {
+    self.settle(scene, pos)
+    while (self.open.len() > keep) {
+      if (!try self.close(scene, tree, bars, viewport)) break
+      self.settle(scene, pos)
+    }
+    return .Ok(true)
+  }
+
+  fn settle(self: &mut Self, scene: &Scene, pos: usize) {
+    while (self.pending.len() > 0) {
+      var top = self.pending.asSlice()[self.pending.len() - 1]
+      if (top.last >= pos || self.open.len() > top.depth) return
+      _ = self.pending.pop()
+      if (self.open.len() < top.depth) continue
+      while (self.caches.len() <= @cast<usize>(top.node)) {
+        var blank: Cache = {}
+        if let .Err(_) = self.caches.push(blank) { return }
+      }
+      self.caches.asMutSlice()[@cast<usize>(top.node)] = { self.frame, top.start, scene.operationCount(), top.hash, top.depth }
+      self.repainted++
+    }
+  }
+
+  fn draw<'d>(self: &mut Self, scene: &mut Scene, tree: &Tree, styled: &Styled, shaping: &Shaping, viewport: Bounds, masks: &[Mask],
+      roots: Option<&Roots>, bars: Option<&Bars>, selection: Option<Selection<'d>>, previous: Option<&Scene>, record: bool)
+      -> Result<bool, AllocError> {
+    self.frame++
+    self.replayed = 0
+    self.replayedOps = 0
+    self.repainted = 0
+    self.pending.clear()
+    var caching = record
+    if let .Some(_) = selection { caching = false }
+    if (caching) try self.hashSubtrees(tree, styled)
+    var replaying = false
+    if let .Some(prev) = previous {
+      replaying = caching && prev.operationCount() == self.lastCount && self.generation == self.lastAtlas &&
+        self.imageGeneration == self.lastImages && scene.operationCount() == 0
+    }
+    var caret = Bounds.empty()
+    var caretNode = NONE
+    if let .Some(sel) = selection {
+      if let .Some(box) = sel.document.caret(tree) {
+        caret = rect(box.x, box.y, box.width, box.height)
+        if let .Some(range) = sel.document.selection(tree) { caretNode = range.focus.node }
+      }
+    }
+    var text: usize = 0
+    var pos: usize = 0
+    for (var id = tree.firstInStack(); id != NONE; id = tree.nextInStack(id)) {
+      var here = pos
+      pos++
+      var n = match tree.view(id) { .Some(v)=>v, .None=>{ continue } }
+      if (!try self.collect(tree, styled, id)) continue
+      if (caching) {
+        var keep: usize = 0
+        while (keep < self.open.len() && keep < self.chain.len() &&
+            self.open.asSlice()[keep].node == self.chain.asSlice()[keep].node &&
+            self.open.asSlice()[keep].group == self.chain.asSlice()[keep].group) keep++
+        try self.closeTo(scene, tree, bars, viewport, keep, here)
+        var own = true
+        for (var k = keep; k < self.chain.len(); k++) if (self.chain.asSlice()[k].node != id) own = false
+        if (own && self.candidate(tree, id)) {
+          var a = self.aggs.asSlice()[@cast<usize>(id)]
+          var shift: [2]f32 = {}
+          self.offset(tree, keep, &mut shift)
+          var h = mixFloat(mixFloat(a.hash, shift[0]), shift[1])
+          h = mixBounds(h, self.maskFor(tree, id, keep, viewport).bounds)
+          h = mixWord(mixFloat(h, self.scale), @cast<u64>(keep))
+          var hit = false
+          if (replaying && @cast<usize>(id) < self.caches.len()) {
+            var c = self.caches.asSlice()[@cast<usize>(id)]
+            hit = c.frame + 1 == self.frame && c.hash == h && c.depth == keep
+          }
+          if (hit) {
+            if let .Some(prev) = previous {
+              var c = self.caches.asSlice()[@cast<usize>(id)]
+              var start = scene.operationCount()
+              if (!try scene.replay(prev, c.start, c.end)) return .Ok(false)
+              var end = scene.operationCount()
+              self.caches.asMutSlice()[@cast<usize>(id)] = { self.frame, start, end, h, keep }
+              self.replayed++
+              self.replayedOps += end - start
+              // Skip the rest of the subtree in stack order. Caches inside
+              // it move to where the replay put them, as paint.silk's
+              // shiftCaches does, so they can replay on their own later.
+              for (var k: usize = 1; k < a.count; k++) {
+                id = tree.nextInStack(id)
+                pos++
+                if (@cast<usize>(id) < self.caches.len()) {
+                  var inner = self.caches.asSlice()[@cast<usize>(id)]
+                  if (inner.frame + 1 == self.frame && inner.start >= c.start && inner.end <= c.end) {
+                    inner.start = inner.start - c.start + start
+                    inner.end = inner.end - c.start + start
+                    inner.frame = self.frame
+                    self.caches.asMutSlice()[@cast<usize>(id)] = inner
+                  }
+                }
+              }
+              continue
+            }
+          }
+          try self.pending.push({ id, keep, scene.operationCount(), h, a.last })
+        }
+      }
+      if (!try self.enter(scene, tree, styled, roots, viewport, bars)) return .Ok(false)
+      if (n.style.visibility != .Visible) continue
+      var r = match tree.bounds(id) { .Some(v)=>v, .None=>{ continue } }
+      var shift: [2]f32 = {}
+      self.offset(tree, self.chain.len(), &mut shift)
+      var mask = self.maskFor(tree, id, self.chain.len(), viewport)
+      var b = rect(r.x + shift[0], r.y + shift[1], r.width, r.height)
+      if (n.kind != .Text) {
+        var c = match styled.computed(id) { .Some(v)=>*v, .None=>computed.initial() }
+        var layered = false
+        if let .Some(rs) = roots { layered = c.backgroundUrl.present() && self.cssImageOf(rs, styled, &c.backgroundUrl, "background-image") != NO_IMAGE }
+        try ScenePainter.boxUnder(scene, &c, b, mask, self.scale, layered)
+        if (layered) { if let .Some(rs) = roots { try self.layerImage(scene, rs, styled, &c.backgroundUrl, "background-image", paddingBox(b, &n.style), b, radiiOf(&c.paint), mask) } }
+        try ScenePainter.boxOver(scene, &c, b, mask, self.scale, layered)
+        if (n.kind == .Image) { if let .Some(r) = roots { try self.image(scene, r, n, &c, b, mask) } }
+        if (n.kind == .Canvas) { if let .Some(surface) = self.canvasSurface(id) { _ = try scene.submit(Primitive.wholeSurface(b, mask, surface)) } }
+        continue
+      }
+      while (text < self.texts.len() && self.texts.asSlice()[text].node != id) text++
+      if (text >= self.texts.len() || self.texts.asSlice()[text].culled) continue
+      var range = self.texts.asSlice()[text].range
+      var cull = cullIn(self.chain.asSlice(), tree, styled, self.chain.len(), viewport)
+      var color: u32 = 0xff
+      var caretColor: u32 = 0xff
+      var selected = false
+      var accent = false
+      var accentInk: u32 = 0
+      var pieces: Option<Pieces> = .None
+      if let .Some(sel) = selection {
+        if let .Some(found) = sel.document.pieces(tree, id) {
+          pieces = .Some(found)
+          selected = true
+          var background = sel.color
+          if (id < sel.custom.len) {
+            if let .Some(h) = sel.custom[id] { background = h.background
+              accent = true
+              accentInk = h.foreground }
+          }
+          if (visible(background)) {
+            var all = found
+            while let .Some(r) = all.next() {
+              var area = rect(r.x + b.xMin, r.y + b.yMin, r.width, r.height)
+              if (area.valid()) try putQuad(scene, self.scale, area, mask, background)
+            }
+          }
+        }
+      }
+      if let .Some(c) = styled.computed(n.parent) {
+        color = c.paint.foreground
+        caretColor = c.paint.caretSet ? c.paint.caretColor : ((color & 255) == 0 ? color | 255 : color)
+        try self.textShadows(scene, &c.paint, range, masks, shift[0], shift[1], mask)
+        if let .Some(para) = shaping.paragraph(id) {
+          try ScenePainter.decorate(scene, &c.paint.decoration, color, para.lines(), b.xMin, b.yMin, mask, self.scale)
+        }
+      }
+      var moving = self.hasKinetic(id)
+      for (var i = range.first; i < range.first + range.count; i++) {
+        var glyph = masks[i]
+        if (glyph.width == 0 || glyph.height == 0) continue
+        var key = match self.cache.rasterIndex(i) { .Some(k)=>k, .None=>{ continue } }
+        var t = self.tiles.asSlice()[key]
+        var ink = color
+        var dx: f32 = 0
+        var dy: f32 = 0
+        if (moving) {
+          if let .Some(k) = self.kineticOf(id, self.cache.sourceOf(i)) {
+            var fade = k.opacity < 0 ? 0 : (k.opacity > 1 ? 1 : k.opacity)
+            ink = (color & 0xffffff00u32) | @cast<u32>(@cast<f32>(color & 255) * fade + 0.5)
+            dx = k.dx
+            dy = k.dy
+          }
+          if ((ink & 255) == 0) continue
+        }
+        var dst = rect((@cast<f32>(glyph.x) / self.scale) + shift[0] + dx, (@cast<f32>(glyph.y) / self.scale) + shift[1] + dy,
+          (@cast<f32>(glyph.width) / self.scale), (@cast<f32>(glyph.height) / self.scale))
+        if (!moving && !dst.overlaps(cull)) continue
+        if (selected && accent) {
+          var hit = Bounds.empty()
+          if let .Some(covered) = pieces { hit = coveredBy(covered, b.xMin, b.yMin, dst) }
+          if (hit.valid()) {
+            // Disjoint regions, so the selected ink replaces the normal
+            // ink rather than compositing over it.
+            var outside: [4]Bounds = {
+              Bounds{ .xMin = dst.xMin, .yMin = dst.yMin, .xMax = dst.xMax, .yMax = hit.yMin },
+              Bounds{ .xMin = dst.xMin, .yMin = hit.yMax, .xMax = dst.xMax, .yMax = dst.yMax },
+              Bounds{ .xMin = dst.xMin, .yMin = hit.yMin, .xMax = hit.xMin, .yMax = hit.yMax },
+              Bounds{ .xMin = hit.xMax, .yMin = hit.yMin, .xMax = dst.xMax, .yMax = hit.yMax } }
+            for (var k: usize = 0; k < 4; k++) {
+              var part = outside[k]
+              if (part.valid()) try putGlyph(scene, self.scale, dst, mask.intersect(ContentMask.new(part)), t, ink)
+            }
+            try putGlyph(scene, self.scale, dst, mask.intersect(ContentMask.new(hit)), t, accentInk)
+            continue
+          }
+        }
+        try putGlyph(scene, self.scale, dst, mask, t, ink)
+      }
+      if (id == caretNode) {
+        if (caret.valid()) {
+          var x = floorOf(caret.xMin + shift[0])
+          var bar = rect(x, caret.yMin + shift[1], caret.xMax - caret.xMin > 1 ? caret.xMax - caret.xMin : 1, caret.yMax - caret.yMin)
+          try putQuad(scene, self.scale, bar, mask, caretColor)
+        }
+        if let .Some(sel) = selection {
+          if (sel.document.composing) {
+            var ink = (color & 255) == 0 ? color | 255 : color
+            for (var thickness: f32 = 1; thickness <= 2; thickness += 1) {
+              if let .Some(spans) = sel.document.underline(tree, id, thickness == 2) {
+                while let .Some(r) = spans.next() {
+                  var line = rect(r.x + b.xMin, r.y + b.yMin + r.height - thickness, r.width, thickness)
+                  if (line.valid()) try putQuad(scene, self.scale, line, mask, ink)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    try self.closeTo(scene, tree, bars, viewport, 0, NO_POS)
+    self.pending.clear()
+    var done = try scene.finish()
+    self.lastCount = caching ? scene.operationCount() : ~0usize
+    self.lastAtlas = self.generation
+    self.lastImages = self.imageGeneration
+    return .Ok(done)
+  }
+}

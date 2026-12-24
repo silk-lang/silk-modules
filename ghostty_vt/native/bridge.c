@@ -1,5 +1,5 @@
 // The C side of ghostty-vt. Ghostty's tagged unions, sized structs and grid references stay
-// here; Silk sees opaque handles, scalars and byte buffers. Nothing in this file needs a C
+// here; the original Silk sees opaque handles, scalars and byte buffers. Nothing in this file needs a C
 // library: memory comes from Ghostty's allocator, so the same file builds for wasm32.
 #include "build/include/ghostty/vt.h"
 #include <stdbool.h>
@@ -261,8 +261,8 @@ int32_t silk_ghostty_focus(GhosttyTerminal terminal, uint8_t focused, uint8_t *o
 }
 
 // One call per grapheme including the attributes. Index validity is checked
-// in the Vel wrapper. No allocation or string copy is needed in this path.
-const uint8_t *vel_ghostty_cell(const SilkSnapshot *s, size_t index, uint32_t *fields) {
+// in the Silk wrapper. No allocation or string copy is needed in this path.
+const uint8_t *silk_ghostty_cell(const SilkSnapshot *s, size_t index, uint32_t *fields) {
     const SilkCell *c = &s->cells[index];
     fields[0] = c->foreground;
     fields[1] = c->background;

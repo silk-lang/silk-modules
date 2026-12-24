@@ -174,7 +174,7 @@ export async function engine(event,dimensions) {
           await resize(s);
           const png=await page.screenshot({omitBackground:!!s.transparent});
           const image=imageRequest(123,png);
-          if (!image.length) throw new Error('Vel could not decode the screenshot');
+          if (!image.length) throw new Error('Silk could not decode the screenshot');
           event(id,14,[request,image.readUInt32LE(0),image.readUInt32LE(4)].join(sep),image.subarray(8));
           return;
         }

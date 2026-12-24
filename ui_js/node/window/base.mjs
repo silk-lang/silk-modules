@@ -1,4 +1,4 @@
-// Adapted from @silkui/core/src/base.js for the Vel Node host.
+// Adapted from @silkui/core/src/base.js for the Silk Node host.
 import { pathToFileURL } from "node:url";
 // Where the app's own files are: an address of the window's origin (`/x.wasm`) names the
 // file `x.wasm` there. A bundle's are beside it; under the dev server they are the server's.

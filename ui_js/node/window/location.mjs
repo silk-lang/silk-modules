@@ -1,4 +1,4 @@
-// Adapted from @silkui/core/src/location.js for the Vel Node host.
+// Adapted from @silkui/core/src/location.js for the Silk Node host.
 // `location` and `history` for an app in one window: a session history of entries in memory,
 // as a page's is. There is no page to load, so a navigation to another address of the app
 // changes the entry and sends `popstate`, the event routers follow.

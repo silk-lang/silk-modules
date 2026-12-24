@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path(__file__).resolve().parent
-VEL = os.environ.get("VEL", "vel")
+SILK = os.environ.get("SILK", "silk")
 
 
 def expected(native):
@@ -27,9 +27,9 @@ def expected(native):
 
 def check(backend, opt, native):
     target = "embed_smoke_wamr" if native else "embed_smoke"
-    subprocess.run([VEL, "build", "--target", target, "--backend=" + backend, opt,
+    subprocess.run([SILK, "build", "--target", target, "--backend=" + backend, opt,
                     "--cfg", "allocChecks"], cwd=ROOT, check=True)
-    exe = ROOT / ".vel-cache/out" / target
+    exe = ROOT / ".silk-cache/out" / target
     # Include undefined references to libraries linked dynamically.
     names = {line.split()[-1].split("@")[0]
              for options in ([], ["-D"])
@@ -41,7 +41,7 @@ def check(backend, opt, native):
             raise RuntimeError(f"{target} unexpected link state for {sym}")
     env = {**os.environ, "EMBED_SMOKE": "ambient", "UNEXPECTED": "extra"}
     if native:
-        provider = ROOT.parents[1] / "build/napi/libvelnapi.so"
+        provider = ROOT.parents[1] / "build/napi/libsilknapi.so"
         if not provider.exists():
             subprocess.run(["sh", "build.sh"], cwd=ROOT.parents[1] / "silkjs_napi", check=True)
         env["SILKJS_NAPI_PROVIDER"] = str(provider)

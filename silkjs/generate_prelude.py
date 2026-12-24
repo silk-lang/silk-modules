@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerates the Vel string constants for the JavaScript in prelude/.
+"""Regenerates the Silk string constants for the JavaScript in prelude/.
 
 Run `python3 silkjs/generate_prelude.py` from the repository root after
 editing a script. With `--check` it only reports stale output.
@@ -77,7 +77,7 @@ def render(name):
 def main():
     stale = False
     for name in NAMES:
-        path = ROOT / ('prelude_' + name + '.vel')
+        path = ROOT / ('prelude_' + name + '.silk')
         text = render(name)
         if '--check' in sys.argv:
             if not path.exists() or path.read_text() != text:

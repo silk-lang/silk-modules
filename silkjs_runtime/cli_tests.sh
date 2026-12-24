@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Run from this package with VEL set to the absolute path of the compiler.
+# Run from this package with SILK set to the absolute path of the compiler.
 set -euo pipefail
-compiler=${VEL:-vel}
+compiler=${SILK:-silk}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/node_modules/fixture/lib"
@@ -65,7 +65,7 @@ printf '%s\n' 'let ; = {' > "$bad"
 for backend in direct llvm; do
   for level in 0 3; do
     "$compiler" build --target silkjs --backend="$backend" -O"$level"
-    exe="$PWD/.vel-cache/out/silkjs"
+    exe="$PWD/.silk-cache/out/silkjs"
     expect() {
       local expected=$1
       shift
@@ -128,7 +128,7 @@ for backend in direct llvm; do
       done < <(cat ../silkjs/runtime-fixtures.txt host-fixtures.txt)
       echo "$count CLI scripts matched Node on $backend"
       "$compiler" build --target weak-tests --backend="$backend" -O3 --cfg allocChecks
-      .vel-cache/out/weak-tests "$SILKJS_TESTS/silkjs/weak_collection_ephemerons.js"
+      .silk-cache/out/weak-tests "$SILKJS_TESTS/silkjs/weak_collection_ephemerons.js"
     fi
     echo "CLI $backend -O$level passed"
   done

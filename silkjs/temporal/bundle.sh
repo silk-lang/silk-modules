@@ -1,6 +1,6 @@
 #!/bin/sh
 # Bundles the Temporal prelude into ../prelude/temporal.js and regenerates
-# ../prelude_temporal.vel. Needs Node and network access for esbuild.
+# ../prelude_temporal.silk. Needs Node and network access for esbuild.
 # Set ESBUILD to a local esbuild binary to skip npx.
 set -e
 cd "$(dirname "$0")"

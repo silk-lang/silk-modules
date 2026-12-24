@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Compare JPEG, PNG and display-ready (ICC) decoding with Silk.
+"""Compare JPEG, PNG and display-ready (ICC) decoding with the original Silk.
 
-Run from the vel-modules root with a sibling `modules` checkout, `vel` and
+Run from the silk-modules root with a sibling `modules` checkout, `silk` and
 `silk` on PATH, and Pillow installed. The script generates the inputs, builds
-codec/codec_bench.vel with both backends and a copy of Silk's jpeg_bench.silk
+codec/codec_bench.silk with both backends and a copy of the original Silk's jpeg_bench.silk
 extended with `png` and `srgb` modes, checks that all three produce the same
 pixel checksum, and prints median milliseconds per decode over seven launches
-of ten decodes after two warmups, pinned to one CPU. Silk's bench resolves
+of ten decodes after two warmups, pinned to one CPU. The original Silk's bench resolves
 the input relative to its working directory, so every run starts in the output
 directory.
 
@@ -76,9 +76,9 @@ def generate(out):
         rgba.convert('RGB').save(f'{out}/photo-{name}.jpg', quality=90, icc_profile=prof)
         rgba.save(f'{out}/photo-{name}.png', icc_profile=prof)
 
-def silkBench(modules, out):
+def originalBench(modules, out):
     src = os.path.join(modules, 'lib/graphics/modules/codec')
-    work = os.path.join(out, 'silk-codec')
+    work = os.path.join(out, 'original-codec')
     shutil.rmtree(work, ignore_errors=True); shutil.copytree(src, work)
     path = os.path.join(work, 'src/jpeg_bench.silk'); s = open(path).read()
     for a, b in (
@@ -94,24 +94,24 @@ def silkBench(modules, out):
         if a not in s: sys.exit('Silk jpeg_bench.silk changed; update compare.py')
         s = s.replace(a, b)
     open(path, 'w').write(s)
-    exe = shutil.which('silkc') or next(iter(glob.glob(os.path.expanduser('~/.silk/toolchains/*/bin/silkc'))), None)
+    exe = shutil.which('silkc') or next(iter(glob.glob(os.path.expanduser('~/.silk-original/toolchains/*/bin/silkc'))), None)
     subprocess.run([exe, 'build', 'src/jpeg_bench.silk', '--optimization', 'speed', '--backend', 'llvm',
-                    '-o', os.path.join(out, 'silk')], cwd=work, check=True)
+                    '-o', os.path.join(out, 'original')], cwd=work, check=True)
 
 def main():
     p = argparse.ArgumentParser(); p.add_argument('--cpu', default='3'); p.add_argument('--out', default='build/codec-compare')
     p.add_argument('--modules', default='../modules'); a = p.parse_args()
     out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True)
-    generate(out); silkBench(os.path.abspath(a.modules), out)
+    generate(out); originalBench(os.path.abspath(a.modules), out)
     for b in ('llvm', 'direct'):
-        subprocess.run(['vel', '--root', os.getcwd(), f'--backend={b}', '-O3', '-o', f'{out}/{b}', 'codec/codec_bench.vel'], check=True)
+        subprocess.run(['silk', '--root', os.getcwd(), f'--backend={b}', '-O3', '-o', f'{out}/{b}', 'codec/codec_bench.silk'], check=True)
     cases = [(f, 'jpeg') for f in ('L-baseline.jpg', 'L-progressive.jpg', 'RGB-baseline.jpg', 'RGB-progressive.jpg', 'photo-icc.jpg')]
     cases += [(f, 'png') for f in ('L.png', 'RGB.png', 'RGBA.png', 'gray16.png', 'palette.png', 'noisy.png', 'photo-icc.png')]
     cases += [(f, 'srgb') for f in ('photo-icc.jpg', 'photo-icc.png', 'photo-lut.jpg', 'photo-lut.png')]
     failed = False
-    print('| Input | Mode | Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |\n|---|---|---:|---:|---:|')
+    print('| Input | Mode | Original Original LLVM | Silk LLVM -O3 | Silk direct -O3 |\n|---|---|---:|---:|---:|')
     for f, m in cases:
-        times = {k: [] for k in ('silk', 'llvm', 'direct')}; sums = set()
+        times = {k: [] for k in ('original', 'llvm', 'direct')}; sums = set()
         for _ in range(7):
             for k in times:
                 r = json.loads(subprocess.run(['taskset', '-c', a.cpu, f'{out}/{k}', m, f, '10', '2'], cwd=out,

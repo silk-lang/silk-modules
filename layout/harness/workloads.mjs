@@ -1,4 +1,4 @@
-// Port of css/src/task_bench_workloads.silk. Generate outside the measured
+// Port of css/src/task_bench_workloads.original. Generate outside the measured
 // process. Keep the integer-seeded MT19937 stream for frozen random shapes.
 const block=(extra={})=>({display:'block',boxSizing:'border-box',...extra});
 const flex=(extra={})=>({display:'flex',boxSizing:'border-box',flexDirection:'row',flexWrap:'nowrap',flexShrink:1,...extra});

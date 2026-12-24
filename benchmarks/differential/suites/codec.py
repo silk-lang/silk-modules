@@ -7,11 +7,11 @@ import shutil
 from harness import Case, Program, Skip, run_checked
 
 TITLE = "Image codecs"
-ABOUT = ("Silk's `jpeg_bench.silk` against [codec/jpeg_bench.vel](../../codec/jpeg_bench.vel), both speaking "
+ABOUT = ("Silk's `jpeg_bench.silk` against [codec/jpeg_bench.silk](../../codec/jpeg_bench.silk), both speaking "
          "`decode FILE ITERATIONS WARMUP`. Time is the decoder's own clock per decode, without input I/O "
-         "or hashing. The FNV-1a checksum of the RGBA output and the image size must match. Vel reuses "
-         "caller storage while Silk allocates inside each decode, so the figures include that API "
-         "difference. The Silk decoder is built with its LLVM backend, as in [JPEG.md](../../codec/JPEG.md). "
+         "or hashing. The FNV-1a checksum of the RGBA output and the image size must match. Silk reuses "
+         "caller storage while the original Silk allocates inside each decode, so the figures include that API "
+         "difference. The original Silk decoder is built with its LLVM backend, as in [JPEG.md](../../codec/JPEG.md). "
          "The 512 × 384 fixtures are generated with Pillow from the formulas in that file.")
 
 
@@ -54,15 +54,15 @@ def parser(iterations, warmup):
     return parse
 
 
-def silk_decoder(ctx):
-    out = ctx.work / "silk-jpeg-bench"
+def original_decoder(ctx):
+    out = ctx.work / "original-jpeg-bench"
     if out.exists():
         return out
-    compilers = sorted(glob.glob(str(Path(ctx.silk).resolve().parent.parent / "toolchains/*/bin/silkc")))
+    compilers = sorted(glob.glob(str(Path(ctx.original).resolve().parent.parent / "toolchains/*/bin/silkc")))
     silkc = shutil.which("silkc") or (compilers[-1] if compilers else None)
     if not silkc:
-        raise Skip("silkc was not found on PATH or under the Silk toolchains directory")
-    src = ctx.silk_copy("lib/graphics/modules/codec/src")
+        raise Skip("silkc was not found on PATH or under the original Silk toolchains directory")
+    src = ctx.original_copy("lib/graphics/modules/codec/src")
     run_checked([silkc, "build", "src/jpeg_bench.silk", "--optimization", "speed", "--backend", "llvm",
                  "-o", out], cwd=src / "lib/graphics/modules/codec", what="silkc build jpeg_bench")
     return out
@@ -72,17 +72,17 @@ def cases(ctx):
     data = ctx.work / "fixtures"
     data.mkdir(parents=True, exist_ok=True)
     iterations, warmup = (3, 1) if ctx.quick else (10, 2)
-    exes = {"silk": silk_decoder(ctx)}
+    exes = {"original": original_decoder(ctx)}
     for backend in ctx.backends:
-        exes[backend] = ctx.vel_file("codec/jpeg_bench.vel", backend)
+        exes[backend] = ctx.silk_file("codec/jpeg_bench.silk", backend)
     for label, name, reason in fixtures(ctx, data):
         if reason:
             yield (f"JPEG decode, {label}", reason)
             continue
-        # The Silk program resolves FILE against its working directory.
+        # The original Silk program resolves FILE against its working directory.
         programs = {key: Program([exe, "decode", name, iterations, warmup], cwd=data)
                     for key, exe in exes.items()}
         yield Case(f"JPEG decode, {label}", programs, parser(iterations, warmup),
                    primary="decode_ms", unit="ms")
-    yield ("PNG encode and decode (benchmarks/codec_cpu.vel)",
-           "Silk has no PNG benchmark program; the Vel driver only compares Vel revisions")
+    yield ("PNG encode and decode (benchmarks/codec_cpu.silk)",
+           "Silk has no PNG benchmark program; the Silk driver only compares Silk revisions")

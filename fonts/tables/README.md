@@ -6,7 +6,7 @@ unions and two additional variable-length readers. Importing the font shaper
 does not pull in these readers. They retain a borrowed slice of the input and
 allocate no heap storage.
 
-```vel
+```silk
 import fonts.directory { FontRef }
 import fonts.tables.cmap
 
@@ -29,13 +29,13 @@ fn firstOffset(font: &FontRef) -> Option<u32> {
   and checks sizes with saturating arithmetic. `minByteRange()` reports the
   declared extent. `minTableBytes()` returns an empty slice for a truncated
   extent. `offsetData()` retains all the supplied bytes.
-- As in the Silk generated readers, a valid fixed header can describe an array
+- As in the original Silk generated readers, a valid fixed header can describe an array
   extending past the available bytes. Check `range.valid(data)` to distinguish
   truncation from an empty array. Missing optional fields return `.None`.
   Malformed required scalar reads return zero, and unavailable arrays return
   an empty slice. A record with a missing mandatory prefix fails at construction.
   GPOS value records permit a partial prefix. Use
-  [`gpos.ValueRecord.new(data, offset, format)`](../gpos_values.vel) to read
+  [`gpos.ValueRecord.new(data, offset, format)`](../gpos_values.silk) to read
   placements, advances and device or variation index offsets individually.
 - A format union such as `cmap.CmapSubtable` selects the concrete layout.
   Unknown formats report `.InvalidFormat` with the offending discriminant.
@@ -49,35 +49,35 @@ native integers. Nullable offsets use zero for null. Arrays and nested records
 are borrowed byte strings. The generic lookup readers share one physical layout
 per format. Match on the union and read the concrete subtable at its offset.
 
-Silk trait implementations, custom array iterators, automatic offset resolution,
+The original Silk trait implementations, custom array iterators, automatic offset resolution,
 synthetic default tables, debug formatting and the handwritten extension methods
 are not generated here. Use [the font APIs](../README.md) for higher-level tasks.
-The CFF containers use [`cff_index`](../cff_index.vel) and
-[`cff_model`](../cff_model.vel). AAT state machine helpers live in
-[`aat_tables`](../aat_tables.vel), [`morx`](../morx.vel) and
-[`aat_kern`](../aat_kern.vel). These APIs differ from Silk's typed wrappers.
+The CFF containers use [`cff_index`](../cff_index.silk) and
+[`cff_model`](../cff_model.silk). AAT state machine helpers live in
+[`aat_tables`](../aat_tables.silk), [`morx`](../morx.silk) and
+[`aat_kern`](../aat_kern.silk). These APIs differ from the original Silk's typed wrappers.
 
 ## Reproduce
 
-Run from the Vel modules root, with the
-[pinned Silk modules checkout](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/parse/src)
+Run from the Silk modules root, with the
+[pinned original Silk modules checkout](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/parse/src)
 at `../modules`. Pass `--source /path/to/lib/fonts/modules/parse/src` to
 either script to use a different checkout.
 
 ```sh
 python3 -B fonts/tables/generate.py --check
-VEL=vel python3 -B fonts/tables/check.py
+SILK=silk python3 -B fonts/tables/check.py
 ```
 
 The check regenerates in memory, compares every module, then compiles and
 runs all 444 reader entry points under Direct and LLVM with allocation checks.
 It exercises all 1,733 field ranges, header truncation, record bounds and
-[nonzero wire fixtures](../table_tests.vel). Use `--backend direct` or
+[nonzero wire fixtures](../table_tests.silk). Use `--backend direct` or
 `--backend llvm` to select one backend. The wire fixtures also run in
-`fonts/tests.vel`.
+`fonts/tests.silk`.
 
 Regenerate with `python3 -B fonts/tables/generate.py`. The generator hashes
 the ordered source names and normalized UTF-8 data. Review changes in the
 source schemas and update the digest and expected counts when upgrading.
-The generated files and [shared helpers](fields.vel) carry Fontations'
+The generated files and [shared helpers](fields.silk) carry Fontations'
 [MIT](../LICENSE-MIT) or [Apache 2.0](../LICENSE-APACHE) license.

@@ -1,4 +1,4 @@
-// Local adapter from a Chromium page to the native Vel example process.
+// Local adapter from a Chromium page to the native Silk example process.
 // Each page owns one child and serializes events. No files or network APIs
 // are exposed to the page.
 const { spawn } = require("node:child_process");
@@ -9,7 +9,7 @@ const names = ["gallery", "showcase", "todo", "counter"];
 function channel(demo) {
   const id = names.indexOf(demo);
   if (id < 0) throw new Error("Choose " + names.join(", "));
-  const executable = process.env.LOOM_DEMO || path.join(__dirname, ".vel-cache/out/demo");
+  const executable = process.env.LOOM_DEMO || path.join(__dirname, ".silk-cache/out/demo");
   const child = spawn(executable, [], { stdio: ["pipe", "pipe", "inherit"] });
   let response = Buffer.alloc(0);
   let request;
@@ -21,7 +21,7 @@ function channel(demo) {
   }
   child.on("error", failed);
   child.stdin.on("error", failed);
-  child.on("close", code => failed(new Error("Vel demo exited with code " + code)));
+  child.on("close", code => failed(new Error("Silk demo exited with code " + code)));
   child.stdout.on("data", bytes => {
     response = response.length ? Buffer.concat([response, bytes]) : bytes;
     if (response.length < 4 || response.length < response.readUInt32LE(0) + 4) return;
@@ -58,7 +58,7 @@ async function open(browser, name) {
     page.on("close", () => pipe.close());
     await page.setContent(await pipe.send("start"));
     await page.addStyleTag({ path: path.join(__dirname, "demo.css") });
-    await page.exposeFunction("sendToVel", pipe.send);
+    await page.exposeFunction("sendToSilk", pipe.send);
     await page.addScriptTag({ path: path.join(__dirname, "page.js") });
     return page;
   } catch (e) {

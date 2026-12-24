@@ -1,8 +1,8 @@
 # OpenType values
 
-This package ports [font-types](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/types). Add `font_types = { path = "../fonts/types" }` to a Vel package’s dependencies, adjusting the relative path as needed.
+This package ports [font-types](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/types). Add `font_types = { path = "../fonts/types" }` to a Silk package’s dependencies, adjusting the relative path as needed.
 
-```vel
+```silk
 import font_types { BigEndian, Fixed, Int24, readScalar }
 
 fn sample() -> bool {
@@ -22,4 +22,4 @@ fn sample() -> bool {
 - The six fixed-point types expose wrapping, saturating and checked arithmetic as methods. `Fixed` and `F26Dot6` also support rounded multiplication and division. `std.fmt.Display` and `Debug` write the shortest round-tripping decimal. Use `writeFormatted` for precision, alignment, sign and padding.
 - The geometry helpers cover the point, vector, rectangle and affine operations used with font coordinates. Arithmetic uses named methods. The default constructors for IDs, tags and nullable offsets are named `defaults()`.
 
-From the modules checkout run `vel --root fonts/types --backend=direct -O3 --cfg allocChecks -o build/font-types fonts/types/tests.vel` and execute `build/font-types`. Use `--backend=llvm` to repeat on LLVM. The suite includes every signed 24-bit value, every 16-bit fixed-point representation, and the upstream sample ranges for the wider formats.
+From the modules checkout run `silk --root fonts/types --backend=direct -O3 --cfg allocChecks -o build/font-types fonts/types/tests.silk` and execute `build/font-types`. Use `--backend=llvm` to repeat on LLVM. The suite includes every signed 24-bit value, every 16-bit fixed-point representation, and the upstream sample ranges for the wider formats.

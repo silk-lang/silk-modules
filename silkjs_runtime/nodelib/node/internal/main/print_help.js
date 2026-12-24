@@ -1,4 +1,4 @@
-// Adapted from Node.js v24.22.1 lib/internal/main/print_help.js for Silk.
+// Adapted from Node.js v24.22.1 lib/internal/main/print_help.js for the original Silk.
 'use strict';
 
 const {

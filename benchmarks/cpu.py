@@ -13,9 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def compile_programs(root, compiler):
-    shutil.copy2(ROOT / "benchmarks/cpu.vel", root / "benchmarks/cpu.vel")
+    shutil.copy2(ROOT / "benchmarks/cpu.silk", root / "benchmarks/cpu.silk")
     for name in CASES:
-        entry = root / name / "bench.vel"
+        entry = root / name / "bench.silk"
         original = entry.read_text()
         timer = "import std.time { Instant }"
         if original.count(timer) != 1:
@@ -33,13 +33,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", default="87ca37a")
     parser.add_argument("--pairs", default=21, type=int)
-    parser.add_argument("--vel", default=os.getenv("VEL", "vel"))
+    parser.add_argument("--silk", default=os.getenv("SILK", "silk"))
     args = parser.parse_args()
     if not sys.platform.startswith("linux"):
         parser.error("This clock requires Linux")
-    compiler = shutil.which(args.vel)
+    compiler = shutil.which(args.silk)
     if not compiler:
-        parser.error("Specify a Vel executable with --vel")
+        parser.error("Specify a Silk executable with --silk")
     compiler = str(Path(compiler).resolve())
     with tempfile.TemporaryDirectory() as tmp:
         before = Path(tmp) / "before"

@@ -10,7 +10,7 @@
 // `silk-window-<handle>` (unless it had one), which is what `SurfaceTarget.canvasId` takes.
 //
 // Waiting: a browser cannot block. `nextEvent` returns what is queued and never waits,
-// unless the page calls the Silk entry point through JSPI (`host.promising(name)`), in
+// unless the page calls the original Silk entry point through JSPI (`host.promising(name)`), in
 // which case a wait suspends the wasm stack until an event arrives or the time is up.
 // Without JSPI, call the app's poll export from `host.onWake` and `requestAnimationFrame`.
 //
@@ -124,10 +124,10 @@ export class WindowHost {
   /** Wraps an export so that it may suspend in `nextEvent`; returns an async function. */
   promising(name) { return WebAssembly.promising(this.exports[name]); }
 
-  /** The files a dialog returned, as File objects; the Silk side gets their names. */
+  /** The files a dialog returned, as File objects; the original Silk side gets their names. */
   dialogFiles(dialog) { return this.dialogs.get(dialog) ?? []; }
 
-  /** The files of the last drop, as File objects; the Silk side gets their names. */
+  /** The files of the last drop, as File objects; the original Silk side gets their names. */
   droppedFiles() { return this.dropped; }
 
   // ---------------------------------------------------------------------------------

@@ -50,7 +50,7 @@ def varc_fixtures(source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path, help='Silk lib/fonts directory')
-    parser.add_argument('--vel', default=os.environ.get('VEL', 'vel'))
+    parser.add_argument('--silk', default=os.environ.get('SILK', 'silk'))
     parser.add_argument('--backend', choices=('direct', 'llvm', 'both'), default='both')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='font-suites-') as folder:
@@ -67,8 +67,8 @@ def main():
             varc.append((name, font, reference))
         for backend in ('direct', 'llvm') if args.backend == 'both' else (args.backend,):
             exe = work/backend
-            subprocess.run([args.vel, '--root', '.', f'--backend={backend}', '-O3', '-o', exe,
-                            'fonts/parse_harness/suite_tests.vel'], check=True, cwd=ROOT)
+            subprocess.run([args.silk, '--root', '.', f'--backend={backend}', '-O3', '-o', exe,
+                            'fonts/parse_harness/suite_tests.silk'], check=True, cwd=ROOT)
             subprocess.run([exe], check=True)
             for name, path in inputs:
                 subprocess.run([exe, name, path], check=True)

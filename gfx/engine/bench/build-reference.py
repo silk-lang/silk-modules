@@ -11,7 +11,7 @@ root = Path(__file__).resolve().parent
 modules = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root.parents[3] / "modules"
 upstream = modules / "lib/gfx/modules"
 version = tomllib.loads((modules / "silk.toml").read_text())["workspace"]["silk-version"]
-work = root / ".vel-cache/silk"
+work = root / ".silk-cache/original"
 src = work / "src"
 src.mkdir(parents=True, exist_ok=True)
 (work / "silk.toml").write_text(
@@ -26,5 +26,5 @@ start = material.index("pub enum GeometryKind")
 (src / "material.silk").write_text(material[start:material.index("}", start)+1]+"\n")
 (src / "frame.silk").write_text("pub struct CanonicalCamera { pub invViewProj: [f32; 16], }\n")
 shutil.copyfile(root / "pick.silk", src / "main.silk")
-compiler = shlex.split(os.environ.get("SILK", "silk"))
+compiler = shlex.split(os.environ.get("ORIGINAL_SILK", os.path.expanduser("~/.silk-original/bin/silk")))
 subprocess.run(compiler + ["build", "--release"], cwd=work, check=True)

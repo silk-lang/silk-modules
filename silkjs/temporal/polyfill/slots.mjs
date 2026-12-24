@@ -3,7 +3,7 @@ import { temporalSlots } from '../native.mjs';
 
 // Slots are stored natively on each Temporal object, so engine code can read
 // and create Temporal objects directly. Ids are small integers (1 to 23);
-// keep them in sync with TEMPORAL_SLOTS in runtime.vel.
+// keep them in sync with TEMPORAL_SLOTS in runtime.silk.
 
 // Instant
 export const EPOCHNANOSECONDS = 1;

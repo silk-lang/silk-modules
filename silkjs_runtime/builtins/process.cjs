@@ -4,7 +4,7 @@ const assert=require('node:assert/strict');
 const path=require('node:path');
 const os=require('node:os');
 const {report}=require('node:process');
-const root=fs.mkdtempSync(path.join(os.tmpdir(),'vel-watch-'));
+const root=fs.mkdtempSync(path.join(os.tmpdir(),'silk-watch-'));
 const file=path.join(root,'item');
 const count=()=>process.getActiveResourcesInfo().filter(v=>v==='FSEventWrap').length;
 const before=count();

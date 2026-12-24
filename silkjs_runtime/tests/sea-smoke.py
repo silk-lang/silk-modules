@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Vel SEA source/cache launch after removing every input asset.
+"""Exercise Silk SEA source/cache launch after removing every input asset.
 Run on Linux: python3 tests/sea-smoke.py /absolute/path/to/silkjs
 """
 import json

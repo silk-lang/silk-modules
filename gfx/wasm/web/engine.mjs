@@ -1,5 +1,5 @@
 // Device owner for the two @silkui/gfx engine profiles. Geometry, packets,
-// grouping, culling, lighting and shader sources come from the Vel guest.
+// grouping, culling, lighting and shader sources come from the Silk guest.
 import {WebGPUHost} from './host.mjs'
 import {createStudio} from './studio.mjs'
 
@@ -29,7 +29,7 @@ export class EngineHost extends WebGPUHost {
     this.onDeviceLost=options.onDeviceLost
     this.onUncapturedError=options.onUncapturedError
     this.options.onError=e=>this.onUncapturedError?.(e.message)
-    // The Studio guest runs Silk's frame pipeline on the same device. Without
+    // The Studio guest runs the original Silk's frame pipeline on the same device. Without
     // it, or with profile 'compact', the forward renderer below draws frames.
     this.studioWasm=options.profile==='compact'?undefined:options.studioWasm
     this.cpu={}
@@ -255,7 +255,7 @@ export class EngineHost extends WebGPUHost {
   }
   // Count frames the Studio guest could not take, and why, for diagnostics.
   studioMiss(reason){this.studioFailures=(this.studioFailures??0)+1;this.studioLast=reason;return false}
-  // World planes are drawn with depth inside the scene, as in Silk.
+  // World planes are drawn with depth inside the scene, as in the original Silk.
   studioPlanes(job){
     const planes=job.planes??[]
     const head=planes.length*96

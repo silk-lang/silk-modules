@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createDemoServer, listenWithFallback } from './serve-demo.mjs';
 
 const screenshotOutDir =
-  process.env.DEMO_SCREENSHOT_DIR || path.join(os.tmpdir(), 'vel-gfx-demo-screenshots');
+  process.env.DEMO_SCREENSHOT_DIR || path.join(os.tmpdir(), 'silk-gfx-demo-screenshots');
 fs.mkdirSync(screenshotOutDir, { recursive: true });
 
 function findChromeExecutable() {
@@ -83,7 +83,7 @@ async function startLinuxXvfb() {
 async function launchChrome() {
   const chromePath = findChromeExecutable();
   const xvfb = await startLinuxXvfb();
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vel-gfx-demos-'));
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'silk-gfx-demos-'));
   const proc = spawn(
     chromePath,
     [
@@ -147,7 +147,7 @@ async function launchChrome() {
 }
 
 // The full frame pipeline draws about 0.3 frames per second at DPR 2 on
-// SwiftShader, for Silk's engine and this one alike, so software Vulkan runs
+// SwiftShader, for the original Silk's engine and this one alike, so software Vulkan runs
 // wait longer for frame counts. DEMO_WAIT_MS overrides either default.
 const defaultWaitMs = Number(process.env.DEMO_WAIT_MS) || (process.platform === 'linux' ? 90000 : 15000);
 

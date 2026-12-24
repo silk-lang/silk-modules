@@ -1,6 +1,6 @@
 // Intl.Collator and String.prototype.localeCompare (js_intl_collator.silk,
-// QuickJS intl/collator.c). Comparing runs natively (intl_native_collator.vel,
-// over the CLDR collation of intl_collation.vel); a Collator keeps its
+// QuickJS intl/collator.c). Comparing runs natively (intl_native_collator.silk,
+// over the CLDR collation of intl_collation.silk); a Collator keeps its
 // resolved settings packed into one number for it.
 const COLLATOR_USAGE=['sort','search'];
 const COLLATOR_SENSITIVITY=['base','accent','case','variant'];

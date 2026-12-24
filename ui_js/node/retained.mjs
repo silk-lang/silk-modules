@@ -1,13 +1,13 @@
 // Optional retained DOM reads for a NodeApp Platform. The platform supplies
 // rectangle and hit-test requests for an up-to-date layout. Call before
-// loading @silkui/core so it gets the wrapped __velUI entry point.
+// loading @silkui/core so it gets the wrapped __silkUI entry point.
 import { imageRequest, nodeById, onMutation, geometryValues } from './bridge.mjs';
 // Read boxes from the retained tree. Keep the revision check local for
 // repeated DOM reads in the same JavaScript turn. Bulk reads amortize the
 // round trip for observers and elementFromPoint.
 export function installRetainedReads() {
   let revision=0, styleRevision=0;
-  const raw=globalThis.__velUI;
+  const raw=globalThis.__silkUI;
   const styles=new Map();
   const invalidate=code=>{ revision++; if (code!==13) styleRevision++; };
   onMutation(invalidate);
@@ -18,7 +18,7 @@ export function installRetainedReads() {
     if (result.byteOffset%4===0) return new Float32Array(result.buffer,result.byteOffset,result.length/4);
     return new Float32Array(Uint8Array.from(result).buffer);
   };
-  globalThis.__velUI=(op,...args)=>{
+  globalThis.__silkUI=(op,...args)=>{
     if (op===116) return revision;
     if (op===115) {
       let bulk;
@@ -59,7 +59,7 @@ export function installRetainedReads() {
   let cached=-1, layout;
   const box=id=>{
     if (cached!==revision) {
-      layout=__velUI(115);
+      layout=__silkUI(115);
       cached=revision;
     }
     return layout[id];

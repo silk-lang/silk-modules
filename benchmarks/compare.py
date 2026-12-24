@@ -1,4 +1,4 @@
-"""Measure existing -O3 executables. Run vel task bench all both in each checkout first."""
+"""Measure existing -O3 executables. Run silk task bench all both in each checkout first."""
 import argparse
 import csv
 from pathlib import Path

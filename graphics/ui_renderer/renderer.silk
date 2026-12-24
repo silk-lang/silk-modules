@@ -1,0 +1,1213 @@
+// Native WebGPU renderer. Layouts and WGSL follow graphics/modules/ui_renderer.
+// Device owns GPU handles, including the reusable storage buffers and pages.
+import modules { graphics, uiScene }
+import webgpu_sys as sys { WGPUColor }
+import webgpu { Device, GpuError, Handle, PipelineOptions, Binding, Pass, TextureRegion }
+import std.mem { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.fs
+import std.path
+import std.num { f32FromBits, f32IsFinite }
+import std.math.single as math
+import std.time { Instant }
+import atlas_textures { GpuAtlas }
+import text { TextSettings }
+import instances { Instances, write }
+import modules { graphicsInstances }
+
+const BLIT: usize = 6
+const BLEND: usize = 7
+const BLUR: usize = 8
+const ADJUST: usize = 9
+const SOURCES: [10]str = { "shadow.wgsl","quad.wgsl","path.wgsl","underline.wgsl","mono.wgsl","poly.wgsl",
+  "layer.wgsl","layer.wgsl","blur.wgsl","adjust.wgsl" }
+
+fn check(v: Result<bool,AllocError>) -> Result<bool,GpuError> {
+  return match v { .Ok(ok) => .Ok(ok), .Err(_) => .Err(.Allocation) }
+}
+fn appendFile(a: AllocRef, src: &mut ByteBuf, dir: str, file: str) -> Result<bool,GpuError> {
+  var name = match path.join(a,dir,file) { .Ok(n) => n, .Err(_) => { return .Err(.Allocation) } }
+  var text = match fs.readFile(a,name.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.MissingLibrary) } }
+  try check(src.pushBytes(text.asBytes()))
+  return check(src.push(10))
+}
+struct Pipelines { handles: [10]Handle }
+fn pipelines(a: AllocRef, g: &mut Device, format: u32, dir: str) -> Result<Pipelines,GpuError> {
+  var compiled: Pipelines = {}
+  var src = ByteBuf.new(a)
+  var common = ByteBuf.new(a)
+  try appendFile(a,&mut common,dir,"common.wgsl")
+  var shader = Handle.none()
+  for (var i: usize = 0; i < 10; i++) {
+    if (i != BLEND) {
+      src.clear()
+      if (i < BLIT) try check(src.pushBytes(common.asBytes()))
+      if (i == graphicsInstances.GLYPH || i == graphicsInstances.IMAGE) try appendFile(a,&mut src,dir,"sprite.wgsl")
+      if (i == BLIT) try appendFile(a,&mut src,dir,"blend.wgsl")
+      try appendFile(a,&mut src,dir,SOURCES[i])
+      shader = try g.shader(src.asStr())
+    }
+    var options: PipelineOptions = {
+      .vertexEntry = "vs", .fragmentEntry = "fs", .format = format, .samples = 1, .premultiplied = i <= BLIT
+    }
+    compiled.handles[i] = try g.renderPipeline(shader,options)
+  }
+  return .Ok(compiled)
+}
+fn clearColor(c: u32) -> WGPUColor {
+  var v = graphics.premultiply(c)
+  var color: WGPUColor = { @cast<f64>(v>>24)/255,@cast<f64>((v>>16)&255)/255,@cast<f64>((v>>8)&255)/255,@cast<f64>(v&255)/255 }
+  return color
+}
+fn uniform(g: &mut Device, data: &[f32]) -> Result<Handle,GpuError> {
+  var buffer = try g.buffer(data.len*4,sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst)
+  try write(g,buffer,data)
+  return .Ok(buffer)
+}
+// Offscreen textures are multiples of this size, so layers that grow or move reuse them.
+const PAGE_STEP: u32 = 64
+// A pooled texture no frame used for this many frames is destroyed.
+const SHRINK_FRAMES: u32 = 120
+// A layer texture is at most this large on either side.
+const MAX_LAYER_TEXTURE: u32 = 4096
+const NO_PAGE: usize = 4294967295
+const NO_SLOT: usize = 4294967295
+const NO_THROUGH: u32 = 4294967295
+const PARAMS_BYTES: usize = 240
+
+pub fn supportsFormat(format: u32) -> bool {
+  return format == sys.WGPUTextureFormat_RGBA8Unorm || format == sys.WGPUTextureFormat_BGRA8Unorm
+}
+fn sameInline(a: &[u32], b: &[u32]) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false
+  return true
+}
+// Whether `info` needs nothing of a texture but its pixels, an opacity and a transform.
+fn plain(info: &graphics.LayerInfo) -> bool {
+  var e = &info.effects
+  return info.isolation.blend == graphics.Blend.Normal && !e.enabled() && !(e.backdropBlur > 0)
+}
+// The primitives of `layer` the shaders can draw through a transform.
+fn heldBy(scene: &graphics.Scene, layer: u32) -> usize {
+  return scene.count(layer,.Quad)+scene.count(layer,.Shadow)+scene.count(layer,.Underline)+
+    scene.count(layer,.Glyph)+scene.count(layer,.Image)
+}
+// An affine map with an inverse, or none for a layer that is not transformed. A perspective
+// layer keeps its page, as in the original Silk, where only an invertible affine layer is drawn inline.
+fn invertible(info: &graphics.LayerInfo) -> bool {
+  if (!info.transformed) return true
+  if (info.projective) return false
+  var t = info.transform
+  var det = t.xx*t.yy-t.xy*t.yx
+  return det > 0.000001 || det < -0.000001
+}
+// Whether layer `layer` can be drawn straight onto its parent's surface through a transform, as
+// the original Silk's renderer does: no mask layer, blend or filter, an opacity only over one primitive, and
+// only primitives the shaders can transform (no layer and no path).
+fn inlines(scene: &graphics.Scene, info: &graphics.LayerInfo, layer: u32) -> bool {
+  return !info.scrolling && invertible(info) && plain(info) &&
+    (info.isolation.opacity >= 1 || heldBy(scene,layer) == 1) && info.maskLayer == uiScene.NO_MASK &&
+    scene.count(layer,.Layer) == 0 && scene.count(layer,.Path) == 0
+}
+// Whether `info` (layer `layer`) only wraps the plain layer `inner` (`innerLayer`), as a box both
+// moved by a transform and faded: the two are then drawn inline as one, with both opacities.
+fn wraps(scene: &graphics.Scene, info: &graphics.LayerInfo, layer: u32, inner: &graphics.LayerInfo, innerLayer: u32) -> bool {
+  var opaque = info.isolation.opacity >= 1 && inner.isolation.opacity >= 1
+  return !info.scrolling && invertible(info) && plain(info) && info.maskLayer == uiScene.NO_MASK &&
+    heldBy(scene,layer) == 0 && scene.count(layer,.Path) == 0 &&
+    !inner.transformed && !inner.scrolling && plain(inner) && inner.maskLayer == uiScene.NO_MASK &&
+    !inner.mask.radii.rounded() && scene.count(innerLayer,.Layer) == 0 && scene.count(innerLayer,.Path) == 0 &&
+    (opaque || heldBy(scene,innerLayer) == 1)
+}
+// `v` clamped to 0..1 by comparisons, so a wasm guest imports nothing from libm for it.
+fn unit(v: f32) -> f32 { return v > 1 ? 1 : (v > 0 ? v : 0) }
+fn word(v: i32) -> f32 { return f32FromBits(@cast<u32>(v)) }
+fn roundUp(v: u32) -> u32 { return (v+PAGE_STEP-1)/PAGE_STEP*PAGE_STEP }
+// How far a blur of `sigma` reads, as `blur` below samples it.
+fn blurReach(sigma: f32) -> f32 {
+  if (!(sigma > 0)) return 0
+  var scale: f32 = 1
+  while (sigma/scale > 5) scale *= 2
+  return (math.ceil(sigma/scale*3)+2)*scale
+}
+fn limited(b: graphics.Bounds, most: f32) -> graphics.Bounds {
+  var out = b
+  if (out.width() > most) out.xMax = out.xMin+most
+  if (out.height() > most) out.yMax = out.yMin+most
+  return out
+}
+fn sameWords(a: &[f32], b: &[f32]) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false
+  return true
+}
+
+struct Surface { id: u32, view: Handle, elsewhere: bool }
+// A texture with its own size, which can exceed what a pass uses of it.
+struct Target { texture: Handle, view: Handle, w: u32, h: u32 }
+// A filter image: the top-left `w` by `h` pixels of a pooled texture.
+struct Image { target: Target, w: u32, h: u32, slot: usize }
+struct Pooled { target: Target, idle: u32, busy: bool, touched: bool, paged: bool }
+struct Wish { w: u32, h: u32 }
+// `key` names the pipeline and bind group of a primitive draw (0 for compositing draws), so
+// adjacent draws that share both are recorded once and runs of instances are merged.
+struct Job {
+  pipe: Handle, group: Handle, first: u32, count: u32, vertices: u32, clip: graphics.Bounds, key: usize,
+}
+// A bind group made this frame for primitives of `kind` drawn into page `page` with `texture`.
+struct Group { kind: usize, page: usize, texture: usize, group: Handle }
+// A bind group of the root page's instance draws kept from one frame to the next. Its bindings
+// are the renderer's globals, instance buffers and atlas views, which change only as they grow,
+// so the list stays short. A frame that misses makes a group for itself and wishes for one, which
+// grow makes after the frame's mark is released, as it does pooled textures.
+struct Kept { pipe: Handle, bindings: [7]Binding, n: usize, group: Handle }
+const KEPT_GROUPS: usize = 32
+fn sameGroup(k: &Kept, pipe: Handle, bindings: &[Binding]) -> bool {
+  if (k.n != bindings.len || !k.pipe.same(pipe)) return false
+  for (var i: usize = 0; i < bindings.len; i++) {
+    if (k.bindings[i].binding != bindings[i].binding || !k.bindings[i].resource.same(bindings[i].resource)) return false
+  }
+  return true
+}
+fn sameBounds(a: graphics.Bounds, b: graphics.Bounds) -> bool {
+  return a.xMin == b.xMin && a.yMin == b.yMin && a.xMax == b.xMax && a.yMax == b.yMax
+}
+// A pass of the frame. `area` is where the texture lies in scene pixels.
+struct Page {
+  target: Target, depth: u32, shared: bool, area: graphics.Bounds, globals: Handle, held: f32,
+}
+// Where a layer of the frame draws: its page and the scene pixels it may touch there.
+// `local` layers lie in a transformed layer's own space, which the window does not bound.
+struct Plan { page: usize, rect: graphics.Bounds, local: bool, skipped: bool }
+pub struct FrameStats {
+  pub passes: usize, pub pages: usize, pub draws: usize, pub uploaded: usize,
+}
+// The bytes of the pooled layer textures: those the last frame used as pages, the others, the
+// blur pyramid (always 0, blurs halve into the pool), then how many textures those are.
+pub struct TextureBytes { pub pool: u64, pub pages: u64, pub pyramid: u64, pub poolCount: usize, pub pageCount: usize }
+pub struct ImageCamera { pub scale: f32, pub x: f32, pub y: f32 }
+
+pub owned struct UiRenderer {
+  pub text: TextSettings,
+  pub camera: ImageCamera,
+  pub stats: FrameStats,
+  // Nanoseconds spent in each encode phase, filled only with --cfg uirProfile.
+  pub phases: [13]u64,
+  phaseClock: u64,
+  format: u32,
+  pipes: Pipelines,
+  globals: Handle,
+  instances: Instances,
+  surfaces: Vec<Surface>,
+  jobs: Vec<Job>,
+  groups: Vec<Group>,
+  kept: Vec<Kept>,
+  keepWishes: Vec<Kept>,
+  pages: Vec<Page>,
+  plans: Vec<Plan>,
+  infos: Vec<graphics.LayerInfo>,
+  inlined: Vec<bool>,
+  // The TRANSFORM entry each layer is drawn through onto its parent's surface, or 0, and the
+  // assignment the held instances were packed with.
+  through: Vec<u32>,
+  heldThrough: Vec<u32>,
+  transforms: Vec<f32>,
+  // Layers drawn straight into their parent's pass: inlined scroll groups and inline transforms.
+  direct: Vec<bool>,
+  pool: Vec<Pooled>,
+  wishes: Vec<Wish>,
+  pageGlobals: Vec<Handle>,
+  params: Vec<Handle>,
+  paramUsed: usize,
+  paramWish: usize,
+  width: u32,
+  height: u32,
+  screen: graphics.Bounds,
+  rootCopy: bool,
+  loaded: bool,
+  clear: u32,
+  // Scroll positions newer than a scene's own, and compositor layer overrides.
+  newer: Vec<uiScene.ScrollPosition>,
+  overrides: Vec<graphics.LayerOverride>,
+  // What the instance buffers hold: a whole frame packed for this size and these properties.
+  reuse: bool,
+  held: bool,
+  heldWidth: u32,
+  heldHeight: u32,
+  heldPlacements: Vec<f32>,
+  heldOverrides: Vec<graphics.LayerOverride>,
+  instanceUploadCount: u64,
+  propertyUploadCount: u64,
+}
+impl UiRenderer {
+  fn tick(self: &mut Self, phase: usize) {
+    static if (Build.cfg("uirProfile")) {
+      var now = @cast<u64>(Instant.now().ns)
+      if (phase < 12) self.phases[phase] += now - self.phaseClock
+      self.phaseClock = now
+    }
+  }
+  pub fn make(a: AllocRef, g: &mut Device, format: u32, shaderDir: str) -> Result<Self,GpuError> {
+    if (!supportsFormat(format)) return .Err(.InvalidRange)
+    var pipes = try pipelines(a,g,format,shaderDir)
+    var data = match Instances.make(a) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation) } }
+    var globals = try g.buffer(64,sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst)
+    var renderer: Self = {
+      .text = TextSettings.defaults(), .camera = {1,0,0}, .format = format, .pipes = pipes, .globals = globals,
+      .instances = data, .surfaces = Vec<Surface>.new(a), .jobs = Vec<Job>.new(a), .groups = Vec<Group>.new(a),
+      .kept = Vec<Kept>.new(a), .keepWishes = Vec<Kept>.new(a),
+      .pages = Vec<Page>.new(a), .plans = Vec<Plan>.new(a), .infos = Vec<graphics.LayerInfo>.new(a),
+      .inlined = Vec<bool>.new(a), .through = Vec<u32>.new(a), .heldThrough = Vec<u32>.new(a),
+      .transforms = Vec<f32>.new(a), .direct = Vec<bool>.new(a), .pool = Vec<Pooled>.new(a), .wishes = Vec<Wish>.new(a),
+      .pageGlobals = Vec<Handle>.new(a), .params = Vec<Handle>.new(a),
+      .newer = Vec<uiScene.ScrollPosition>.new(a), .overrides = Vec<graphics.LayerOverride>.new(a),
+      .heldPlacements = Vec<f32>.new(a), .heldOverrides = Vec<graphics.LayerOverride>.new(a)
+    }
+    return .Ok(renderer)
+  }
+  // The target format.
+  pub fn targetFormat(self: &Self) -> u32 { return self.format }
+  // The text correction used for glyph sprites.
+  pub fn textSettings(self: &Self) -> TextSettings { return self.text }
+  pub fn setTextSettings(self: &mut Self, settings: TextSettings) { self.text = settings }
+
+  pub fn setSurface(self: &mut Self, id: u32, view: Handle) -> Result<bool,GpuError> {
+    if (!view.present() || id >= uiScene.NO_MASK-uiScene.SURFACE_TEXTURE_BASE) return .Err(.InvalidRange)
+    for (var i: usize = 0; i < self.surfaces.len(); i++) {
+      if (self.surfaces.asSlice()[i].id == id) { self.surfaces.asMutSlice()[i].view = view
+        return .Ok(true) }
+    }
+    return check(self.surfaces.push({id,view,false}))
+  }
+  // Mark a surface as shown somewhere else, such as a compositor layer of its own. Its sprites
+  // then draw nothing here until it is shown here again. No new setSurface is needed.
+  pub fn showSurfaceElsewhere(self: &mut Self, id: u32, elsewhere: bool) {
+    for (var i: usize = 0; i < self.surfaces.len(); i++) {
+      if (self.surfaces.asSlice()[i].id == id) self.surfaces.asMutSlice()[i].elsewhere = elsewhere
+    }
+  }
+  pub fn surfaceElsewhere(self: &Self, id: u32) -> bool {
+    for (var i: usize = 0; i < self.surfaces.len(); i++) {
+      if (self.surfaces.asSlice()[i].id == id) return self.surfaces.asSlice()[i].elsewhere
+    }
+    return false
+  }
+  pub fn removeSurface(self: &mut Self, id: u32) -> bool {
+    for (var i: usize = 0; i < self.surfaces.len(); i++) {
+      if (self.surfaces.asSlice()[i].id == id) {
+        var last = match self.surfaces.pop() { .Some(v) => v, .None => { return false } }
+        if (i < self.surfaces.len()) self.surfaces.asMutSlice()[i] = last
+        return true
+      }
+    }
+    return false
+  }
+  // Draw the scroll groups of every following scene at `positions` where one names their node,
+  // instead of where the scene was painted: a compositor scroll without painting again. An
+  // empty list draws scenes as painted.
+  pub fn setScrolls(self: &mut Self, positions: &[uiScene.ScrollPosition]) -> Result<bool,GpuError> {
+    self.newer.clear()
+    return check(self.newer.pushSlice(positions))
+  }
+  // Apply compositor layer overrides to following frames without painting the scene again.
+  pub fn setLayerOverrides(self: &mut Self, overrides: &[graphics.LayerOverride]) -> Result<bool,GpuError> {
+    self.overrides.clear()
+    return check(self.overrides.pushSlice(overrides))
+  }
+  // How many times this renderer packed and uploaded every primitive.
+  pub fn instanceUploads(self: &Self) -> u64 { return self.instanceUploadCount }
+  // How many times this renderer uploaded the placements of the scroll groups and layers.
+  pub fn propertyUploads(self: &Self) -> u64 { return self.propertyUploadCount }
+  pub fn textureBytes(self: &Self) -> TextureBytes {
+    var out: TextureBytes = {}
+    for (var i: usize = 0; i < self.pool.len(); i++) {
+      var e = self.pool.asSlice()[i]
+      var size = @cast<u64>(e.target.w)*@cast<u64>(e.target.h)*4
+      if (e.paged) { out.pages += size
+        out.pageCount++ } else { out.pool += size
+        out.poolCount++ }
+    }
+    return out
+  }
+  // Say that the next draw is of the scene this renderer drew last, unchanged: a frame drawn
+  // again because something outside the scene changed, such as a surface's picture, a scroll
+  // position (setScrolls) or a layer override. That draw keeps the instances already on the GPU
+  // when its size is also the last draw's. It holds for one draw. The scene is the caller's
+  // word: a different scene drawn after this call shows the last one's primitives.
+  pub fn reuseInstances(self: &mut Self) { self.reuse = true }
+
+  fn image(self: &Self, atlas: &GpuAtlas, texture: usize) -> Handle {
+    var id = uiScene.surfaceOfTexture(texture)
+    if (id == uiScene.NO_MASK) return atlas.view(texture)
+    for (var i: usize = 0; i < self.surfaces.len(); i++) {
+      var entry = self.surfaces.asSlice()[i]
+      if (entry.id == id) return entry.elsewhere ? Handle.none() : entry.view
+    }
+    return Handle.none()
+  }
+  fn graphicsJob(self: &mut Self, g: &mut Device, atlas: &GpuAtlas, cmd: graphicsInstances.Command,
+      clip: graphics.Bounds, page: usize) -> Result<bool,GpuError> {
+    var pipe = self.pipes.handles[cmd.kind]
+    var texture: usize = cmd.kind == graphicsInstances.GLYPH || cmd.kind == graphicsInstances.IMAGE ? cmd.texture : 0
+    var key = 1+cmd.kind+16*texture
+    var count = self.jobs.len()
+    if (count > 0) {
+      var last = &mut self.jobs.asMutSlice()[count-1]
+      if (last.key == key && last.first+last.count == cmd.first && sameBounds(last.clip,clip)) {
+        last.count += cmd.count
+        return .Ok(true)
+      }
+    }
+    for (var i: usize = 0; i < self.groups.len(); i++) {
+      var known = self.groups.asSlice()[i]
+      if (known.kind == cmd.kind && known.page == page && known.texture == texture) {
+        return check(self.jobs.push({pipe,known.group,cmd.first,cmd.count,6,clip,key}))
+      }
+    }
+    var bindings: [7]Binding = {
+      {0,self.pages.asSlice()[page].globals},{1,self.instances.buffer(cmd.kind)},
+      {9,self.instances.buffer(graphicsInstances.PLACEMENT)}
+    }
+    var n: usize = 3
+    if (cmd.kind == graphicsInstances.PATH) {
+      bindings[n] = {2,self.instances.buffer(graphicsInstances.LAYER)}
+      n++
+      bindings[n] = {3,self.instances.buffer(graphicsInstances.ALPHA)}
+      n++
+    } else {
+      bindings[n] = {8,self.instances.buffer(graphicsInstances.TRANSFORM)}
+      n++
+    }
+    if (cmd.kind == graphicsInstances.QUAD || cmd.kind == graphicsInstances.PATH) {
+      bindings[n] = {7,self.instances.buffer(graphicsInstances.RAMPS)}
+      n++
+    }
+    if (cmd.kind == graphicsInstances.GLYPH || cmd.kind == graphicsInstances.IMAGE) {
+      var view = self.image(atlas,cmd.texture)
+      if (!view.present()) return .Ok(false)
+      bindings[n] = {2,view}
+      n++
+    }
+    var group = try self.groupFor(g,pipe,bindings[..n],page == 0 && (texture == 0 || texture < atlas.textureCount()))
+    try check(self.groups.push({cmd.kind,page,texture,group}))
+    return check(self.jobs.push({pipe,group,cmd.first,cmd.count,6,clip,key}))
+  }
+  // The kept bind group of `pipe` with `bindings`, or one made for this frame alone. `keep`
+  // says the bindings are among those a kept group may hold (see Kept).
+  fn groupFor(self: &mut Self, g: &mut Device, pipe: Handle, bindings: &[Binding], keep: bool) -> Result<Handle,GpuError> {
+    if (keep) {
+      for (var i: usize = 0; i < self.kept.len(); i++) {
+        var k = &self.kept.asSlice()[i]
+        if (sameGroup(k,pipe,bindings) && g.live(k.group)) return .Ok(k.group)
+      }
+    }
+    static if (Build.cfg("uirProfile")) { var t0 = Instant.now().ns
+      var group = try g.bindGroup(pipe,bindings)
+      self.phases[12] += Instant.now().ns - t0
+      if (keep) try self.wishGroup(pipe,bindings)
+      return .Ok(group) }
+    var group = try g.bindGroup(pipe,bindings)
+    if (keep) try self.wishGroup(pipe,bindings)
+    return .Ok(group)
+  }
+  fn wishGroup(self: &mut Self, pipe: Handle, bindings: &[Binding]) -> Result<bool,GpuError> {
+    for (var i: usize = 0; i < self.keepWishes.len(); i++) if (sameGroup(&self.keepWishes.asSlice()[i],pipe,bindings)) return .Ok(true)
+    var wish: Kept = { .pipe = pipe, .n = bindings.len }
+    for (var i: usize = 0; i < bindings.len; i++) wish.bindings[i] = bindings[i]
+    return check(self.keepWishes.push(wish))
+  }
+  fn flush(self: &mut Self, g: &mut Device, index: usize) -> Result<bool,GpuError> {
+    if (self.jobs.isEmpty() && self.loaded) return .Ok(true)
+    var page = self.pages.asSlice()[index]
+    var pass: Pass = { .color = page.target.view, .load = self.loaded, .clear = clearColor(self.clear) }
+    var limit = graphics.Bounds.rect(0,0,@cast<f32>(page.target.w),@cast<f32>(page.target.h))
+    var encoder = try g.beginRenderPass(pass)
+    var offsets: [1]u32 = {}
+    // As the original Silk's Draws: a pipeline, bind group or scissor is set only when it changes. A job's
+    // key names its bind group in this pass and its kind (key-1)%16 its pipeline; key 0 is a
+    // one-off job that sets both.
+    var bound: usize = 0
+    var piped: usize = 0
+    var scissor: [4]u32 = { 0,0,0,0 }
+    var scissored = false
+    var jobs = self.jobs.asSlice()
+    for (var i: usize = 0; i < jobs.len; i++) {
+      var j = &jobs[i]
+      var b = j.clip.moved(-page.area.xMin,-page.area.yMin).intersect(limit)
+      if (!b.valid()) continue
+      if (j.key == 0) {
+        try encoder.setPipeline(j.pipe)
+        try encoder.setBindGroup(0,j.group,offsets[..0])
+        piped = 0
+      } else if (j.key != bound) {
+        var pipeline = 1+(j.key-1)%16
+        if (pipeline != piped) try encoder.setPipeline(j.pipe)
+        try encoder.setBindGroup(0,j.group,offsets[..0])
+        piped = pipeline
+      }
+      bound = j.key
+      var x = @cast<u32>(b.xMin)
+      var y = @cast<u32>(b.yMin)
+      var w = @cast<u32>(b.width())
+      var h = @cast<u32>(b.height())
+      if (!scissored || x != scissor[0] || y != scissor[1] || w != scissor[2] || h != scissor[3]) {
+        encoder.setScissorRect(x,y,w,h)
+        scissor = { x,y,w,h }
+        scissored = true
+      }
+      encoder.draw(j.vertices,j.count,0,j.first)
+      self.stats.draws++
+    }
+    self.jobs.clear()
+    self.loaded = true
+    self.stats.passes++
+    return .Ok(true)
+  }
+  fn newTarget(self: &Self, g: &mut Device, w: u32, h: u32) -> Result<Target,GpuError> {
+    var usage = sys.WGPUTextureUsage_TextureBinding|sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopyDst|sys.WGPUTextureUsage_CopySrc
+    var tex = try g.texture(w,h,self.format,1,usage)
+    var view = try g.textureView(tex)
+    var target: Target = {tex,view,w,h}
+    return .Ok(target)
+  }
+  // A free pooled texture of at least `w` by `h` and at most twice the pixels asked for, or a
+  // new one. Pooled textures must be made before the frame's mark, so a texture made while
+  // recording (`keep` false) lives for this frame only and the pool grows before the next.
+  fn acquire(self: &mut Self, g: &mut Device, w: u32, h: u32, keep: bool, paged: bool) -> Result<Image,GpuError> {
+    var most = g.limits.maxTextureDimension2D
+    if (w == 0 || h == 0 || w > most || h > most) return .Err(.InvalidRange)
+    var tw = roundUp(w) > most ? most : roundUp(w)
+    var th = roundUp(h) > most ? most : roundUp(h)
+    var best = NO_SLOT
+    var area: u64 = @cast<u64>(tw)*@cast<u64>(th)*2
+    for (var i: usize = 0; i < self.pool.len(); i++) {
+      var e = self.pool.asSlice()[i]
+      var size = @cast<u64>(e.target.w)*@cast<u64>(e.target.h)
+      if (e.busy || e.target.w < w || e.target.h < h || size > area) continue
+      if (best == NO_SLOT || size < area) { best = i
+        area = size }
+    }
+    if (best != NO_SLOT) {
+      var e = &mut self.pool.asMutSlice()[best]
+      e.busy = true
+      e.touched = true
+      e.paged = paged
+      var out: Image = {e.target,w,h,best}
+      return .Ok(out)
+    }
+    var target = try self.newTarget(g,tw,th)
+    if (!keep) {
+      try check(self.wishes.push({tw,th}))
+      var out: Image = {target,w,h,NO_SLOT}
+      return .Ok(out)
+    }
+    try check(self.pool.push({target,0,true,true,paged}))
+    var out: Image = {target,w,h,self.pool.len()-1}
+    return .Ok(out)
+  }
+  fn release(self: &mut Self, image: Image) {
+    if (image.slot != NO_SLOT) self.pool.asMutSlice()[image.slot].busy = false
+  }
+  // Between frames: free every pooled texture, drop the ones no frame used for a while and make
+  // the textures and uniforms the last frame had to make for itself.
+  fn sweep(self: &mut Self, g: &mut Device) -> Result<bool,GpuError> {
+    var i: usize = 0
+    while (i < self.pool.len()) {
+      var e = &mut self.pool.asMutSlice()[i]
+      e.idle = e.touched ? 0 : e.idle+1
+      e.busy = false
+      e.touched = false
+      if (e.idle < SHRINK_FRAMES && g.live(e.target.texture)) { e.paged = e.paged && e.idle == 0
+        i++
+        continue }
+      if (g.live(e.target.texture)) { try g.destroyResource(e.target.texture) }
+      var last = match self.pool.pop() { .Some(v) => v, .None => { break } }
+      if (i < self.pool.len()) self.pool.asMutSlice()[i] = last
+    }
+    if (!self.params.isEmpty() && !g.live(self.params.asSlice()[0])) self.params.clear()
+    if (!self.pageGlobals.isEmpty() && !g.live(self.pageGlobals.asSlice()[0])) self.pageGlobals.clear()
+    try self.grow(g)
+    self.paramWish = 0
+    self.paramUsed = 0
+    return .Ok(true)
+  }
+  // Make the textures and uniforms the frame just recorded had to make for itself, so they are
+  // pooled before the next frame. Runs right after the frame's mark is released, so the device's
+  // handle count stays the same from one unchanged frame to the next.
+  fn grow(self: &mut Self, g: &mut Device) -> Result<bool,GpuError> {
+    for (var k: usize = 0; k < self.wishes.len(); k++) {
+      var wish = self.wishes.asSlice()[k]
+      var target = try self.newTarget(g,wish.w,wish.h)
+      try check(self.pool.push({target,0,false,false,false}))
+    }
+    self.wishes.clear()
+    for (var k: usize = 0; k < self.keepWishes.len(); k++) {
+      var wish = self.keepWishes.asSlice()[k]
+      var live = g.live(wish.pipe)
+      for (var i: usize = 0; i < wish.n; i++) live = live && g.live(wish.bindings[i].resource)
+      if (!live) continue
+      // The oldest kept group goes first. Its handle stays with the device, as a
+      // replaced instance buffer's does, so groups are kept only for bindings that rarely change.
+      if (self.kept.len() >= KEPT_GROUPS) { _ = self.kept.remove(0) }
+      wish.group = try g.bindGroup(wish.pipe,wish.bindings[..wish.n])
+      try check(self.kept.push(wish))
+    }
+    self.keepWishes.clear()
+    while (self.params.len() < self.paramWish && self.params.len() < 4096) {
+      var buffer = try g.buffer(PARAMS_BYTES,sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst)
+      try check(self.params.push(buffer))
+    }
+    return .Ok(true)
+  }
+  // The uniform of one composite or filter pass, from the pool while it lasts.
+  fn uniform(self: &mut Self, g: &mut Device, data: &[f32]) -> Result<Handle,GpuError> {
+    self.paramWish++
+    if (self.paramUsed == self.params.len()) return uniform(g,data)
+    var buffer = self.params.asSlice()[self.paramUsed]
+    self.paramUsed++
+    try write(g,buffer,data)
+    return .Ok(buffer)
+  }
+  fn globalsFor(self: &Self, w: f32, h: f32, x: f32, y: f32, root: bool) -> [16]f32 {
+    var gamma = self.text.gammaRatios()
+    var data: [16]f32 = {
+      w,h,self.text.contrast,0,gamma.a,gamma.b,gamma.c,gamma.d,
+      root ? self.camera.scale : 1,0,root ? self.camera.x : 0,root ? self.camera.y : 0,x,y,0,0
+    }
+    return data
+  }
+  // Scroll groups that need nothing but a clip are drawn straight into their parent's pass.
+  // Find the layers drawn straight onto their parent's surface through a transform (see
+  // `inlines`). Such a layer costs no texture and no pass. `transforms` gets one entry each.
+  fn planInline(self: &mut Self, scene: &graphics.Scene) -> Result<bool,GpuError> {
+    self.through.clear()
+    try check(self.through.pushRepeated(0,@cast<usize>(scene.layerCount())))
+    // A mask layer is drawn into the texture its owner reads.
+    for (var layer: u32 = 0; layer < scene.layerCount(); layer++) {
+      var shape = self.infos.asSlice()[layer].maskLayer
+      if (shape != uiScene.NO_MASK && shape < scene.layerCount()) self.through.asMutSlice()[shape] = NO_THROUGH
+    }
+    var next: u32 = 1
+    for (var layer: u32 = 1; layer < scene.layerCount(); layer++) {
+      if (self.through.asSlice()[layer] != 0) continue
+      var info = &self.infos.asSlice()[layer]
+      if (inlines(scene,info,layer)) {
+        self.through.asMutSlice()[layer] = next
+        next++
+        continue
+      }
+      if (scene.count(layer,.Layer) != 1) continue
+      var inner = scene.primitive(layer,.Layer,0).layer
+      if (self.through.asSlice()[inner] != 0) continue
+      if (wraps(scene,info,layer,&self.infos.asSlice()[inner],inner)) {
+        self.through.asMutSlice()[layer] = next
+        self.through.asMutSlice()[inner] = next
+        next++
+      }
+    }
+    for (var layer: u32 = 0; layer < scene.layerCount(); layer++) {
+      if (self.through.asSlice()[layer] == NO_THROUGH) self.through.asMutSlice()[layer] = 0
+    }
+    return .Ok(true)
+  }
+  // The TRANSFORM entries of the inline layers, once placed: rows of the map from a layer pixel
+  // (where its primitives draw) to a scene pixel and of its inverse, the clip and its corners,
+  // then the opacity.
+  fn writeTransforms(self: &mut Self) -> Result<bool,GpuError> {
+    self.transforms.clear()
+    try check(self.transforms.pushRepeated(0,32))
+    var count = @cast<u32>(self.through.len())
+    for (var layer: u32 = 1; layer < count; layer++) {
+      var index = self.through.asSlice()[layer]
+      if (index == 0 || @cast<usize>(index)*32 < self.transforms.len()) continue
+      var info = self.infos.asSlice()[layer]
+      var span = self.instances.packed.layers.asSlice()[layer]
+      var opacity = unit(info.isolation.opacity)
+      var t = graphics.identity()
+      if (info.transformed) t = info.transform
+      // A wrapped layer is drawn through its wrapper's entry, with both opacities.
+      var kids = self.instances.packed.layers.asSlice()
+      for (var k: u32 = layer+1; k < count; k++) {
+        if (self.through.asSlice()[k] == index && kids[k].parent == layer) {
+          var inner = self.infos.asSlice()[k]
+          opacity *= unit(inner.isolation.opacity)
+          break
+        }
+      }
+      // Primitives draw at their own position moved by `span.dx`; the layer maps around that.
+      var x = @cast<f64>(span.dx)
+      var y = @cast<f64>(span.dy)
+      var tx = t.dx+x-(t.xx*x+t.xy*y)
+      var ty = t.dy+y-(t.yx*x+t.yy*y)
+      var det = t.xx*t.yy-t.xy*t.yx
+      var mask = info.mask.moved(span.dx,span.dy)
+      var clip = mask.intersect(graphics.ContentMask.new(info.bounds.moved(span.dx,span.dy)))
+      var words: [32]f32 = {
+        @cast<f32>(t.xx),@cast<f32>(t.xy),@cast<f32>(tx),0,
+        @cast<f32>(t.yx),@cast<f32>(t.yy),@cast<f32>(ty),0,
+        @cast<f32>(t.yy/det),@cast<f32>(-t.xy/det),@cast<f32>((t.xy*ty-t.yy*tx)/det),0,
+        @cast<f32>(-t.yx/det),@cast<f32>(t.xx/det),@cast<f32>((t.yx*tx-t.xx*ty)/det),0,
+      }
+      graphicsInstances.bounds(words,16,clip.bounds)
+      graphicsInstances.radii(words,20,clip.radii)
+      words[28] = opacity
+      try check(self.transforms.pushSlice(words))
+    }
+    return check(self.instances.packed.setTransforms(self.transforms.asSlice()))
+  }
+  fn classify(self: &mut Self, scene: &graphics.Scene) -> Result<bool,GpuError> {
+    self.inlined.clear()
+    try check(self.inlined.pushRepeated(false,scene.layerCount()))
+    for (var i: u32 = 1; i < scene.layerCount(); i++) {
+      var info = &self.infos.asSlice()[i]
+      if (!info.scrolling || info.transformed || info.isolation.opacity < 1 || info.maskLayer != uiScene.NO_MASK ||
+          info.isolation.blend != graphics.Blend.Normal || info.effects.enabled()) continue
+      if (info.mask.radii.rounded() && scene.count(i,.Layer) != 0) continue
+      self.inlined.asMutSlice()[i] = true
+    }
+    self.direct.clear()
+    for (var i: u32 = 0; i < scene.layerCount(); i++) {
+      try check(self.direct.push(self.inlined.asSlice()[i] || self.through.asSlice()[i] != 0))
+    }
+    return .Ok(true)
+  }
+  fn plan(self: &mut Self, g: &mut Device, scene: &graphics.Scene, view: Handle, texture: Handle) -> Result<bool,GpuError> {
+    self.pages.clear()
+    self.plans.clear()
+    self.rootCopy = false
+    var root: Target = { texture,view,self.width,self.height }
+    try check(self.pages.push({root,0,false,self.screen,self.globals,0}))
+    try check(self.plans.push({0,self.screen,false,false}))
+    var most = g.limits.maxTextureDimension2D < MAX_LAYER_TEXTURE ? g.limits.maxTextureDimension2D : MAX_LAYER_TEXTURE
+    for (var i: u32 = 1; i < scene.layerCount(); i++) {
+      var info = &self.infos.asSlice()[i]
+      var span = self.instances.packed.layers.asSlice()[i]
+      var up = self.plans.asSlice()[span.parent]
+      var plan: Plan = {NO_PAGE,graphics.Bounds.empty(),up.local,up.skipped}
+      if (plan.skipped) { try check(self.plans.push(plan))
+        continue }
+      // A mask layer shares its owner's space and pixels.
+      if (scene.layerInfo(span.parent).maskLayer == i) plan.rect = up.rect
+      else {
+        var outer = self.instances.packed.layers.asSlice()[span.parent]
+        var box = info.bounds.moved(outer.dx,outer.dy)
+        var reach = up.rect.intersect(box.intersect(info.mask.bounds.moved(outer.dx,outer.dy)).pixels())
+        if (!reach.valid() || !(info.isolation.opacity > 0)) {
+          plan.skipped = true
+          try check(self.plans.push(plan))
+          continue
+        }
+        if (span.inlined) {
+          plan.page = up.page
+          plan.rect = reach
+          try check(self.plans.push(plan))
+          continue
+        }
+        if (self.through.asSlice()[i] != 0) {
+          // Drawn through its transform, which clips it, in its parent's pass.
+          plan.page = up.page
+          plan.rect = up.rect
+          try check(self.plans.push(plan))
+          continue
+        }
+        if (info.isolation.blend != graphics.Blend.Normal || info.effects.backdropBlur > 0) {
+          if (up.page == 0) self.rootCopy = !texture.present()
+        }
+        if (info.transformed) {
+          // The layer holds the pixels of its source, wherever they lie, and one more around
+          // them for the bilinear samples at its edge.
+          plan.rect = info.source.moved(span.dx,span.dy).pixels().expanded(1)
+          plan.local = true
+        } else {
+          var e = &info.effects
+          var margin = blurReach(e.blur)
+          if ((e.shadow&255) != 0) {
+            var x = @cast<f32>(e.shadowX < 0 ? -e.shadowX : e.shadowX)
+            var y = @cast<f32>(e.shadowY < 0 ? -e.shadowY : e.shadowY)
+            var cast = blurReach(e.shadowBlur)+(x > y ? x : y)
+            if (cast > margin) margin = cast
+          }
+          plan.rect = reach.expanded(margin)
+          if (!plan.local) plan.rect = plan.rect.intersect(self.screen)
+        }
+      }
+      plan.rect = limited(plan.rect,@cast<f32>(most))
+      if (!plan.rect.valid()) {
+        plan.skipped = true
+        try check(self.plans.push(plan))
+        continue
+      }
+      var shares = !info.transformed && !info.scrolling && !info.effects.enabled() && info.isolation.blend == graphics.Blend.Normal
+      var size = plan.rect.width()*plan.rect.height()
+      var index = self.pages.len()
+      if (shares) {
+        for (var j: usize = 1; j < self.pages.len(); j++) {
+          var page = self.pages.asSlice()[j]
+          if (!page.shared || page.depth != span.depth) continue
+          var joined = page.area.unite(plan.rect)
+          // A layer far from the page's others starts a page of its own.
+          if (joined.width() > @cast<f32>(most) || joined.height() > @cast<f32>(most) ||
+              joined.width()*joined.height() > 3*(page.held+size)+65536) continue
+          var conflict = false
+          if (page.area.overlaps(plan.rect)) {
+            for (var prev: u32 = 1; prev < i; prev++) {
+              var prior = self.plans.asSlice()[prev]
+              if (prior.page == j && !prior.skipped && !self.direct.asSlice()[prev] &&
+                  prior.rect.overlaps(plan.rect)) { conflict = true
+                    break }
+            }
+          }
+          if (conflict) continue
+          self.pages.asMutSlice()[j].area = joined
+          self.pages.asMutSlice()[j].held = page.held+size
+          index = j
+          break
+        }
+      }
+      if (index == self.pages.len()) {
+        var none: Target = {}
+        try check(self.pages.push({none,span.depth,shares,plan.rect,Handle.none(),size}))
+      }
+      plan.page = index
+      try check(self.plans.push(plan))
+    }
+    // Every page needs a globals uniform whose origin is the page's.
+    while (self.pageGlobals.len()+1 < self.pages.len()) {
+      var buffer = try g.buffer(64,sys.WGPUBufferUsage_Uniform|sys.WGPUBufferUsage_CopyDst)
+      try check(self.pageGlobals.push(buffer))
+    }
+    for (var j: usize = 1; j < self.pages.len(); j++) {
+      var area = self.pages.asSlice()[j].area
+      var image = try self.acquire(g,@cast<u32>(area.width()),@cast<u32>(area.height()),true,true)
+      var globals = self.pageGlobals.asSlice()[j-1]
+      self.pages.asMutSlice()[j].target = image.target
+      self.pages.asMutSlice()[j].globals = globals
+      var data = self.globalsFor(@cast<f32>(image.target.w),@cast<f32>(image.target.h),area.xMin,area.yMin,false)
+      try write(g,globals,data)
+    }
+    if (self.rootCopy) {
+      var w = self.width
+      var h = self.height
+      var image = try self.acquire(g,w,h,true,false)
+      self.pages.asMutSlice()[0].target = image.target
+      // The pooled texture can be larger than the frame: map scene pixels to its own size.
+      if (image.target.w != w || image.target.h != h) {
+        var data = self.globalsFor(@cast<f32>(image.target.w),@cast<f32>(image.target.h),0,0,true)
+        try write(g,self.globals,data)
+      }
+    }
+    self.stats.pages = self.pages.len()-1
+    self.stats.uploaded += self.pages.len()*64
+    return .Ok(true)
+  }
+  // One pass of a filter over the top-left `w` by `h` pixels of a pooled texture.
+  fn filter(self: &mut Self, g: &mut Device, first: Handle, second: Handle, third: Handle, words: &[f32], kind: usize,
+      w: u32, h: u32) -> Result<Image,GpuError> {
+    var output = try self.acquire(g,w,h,false,false)
+    var params = try self.uniform(g,words)
+    var bindings: [4]Binding = { {0,params},{1,first},{2,second},{3,third} }
+    var pipe = self.pipes.handles[kind]
+    var group = try g.bindGroup(pipe,bindings[..(kind == BLUR ? 2 : (kind == ADJUST ? 3 : 4))])
+    var pass: Pass = { .color = output.target.view }
+    var encoder = try g.beginRenderPass(pass)
+    var offsets: [1]u32 = {}
+    try encoder.setPipeline(pipe)
+    try encoder.setBindGroup(0,group,offsets[..0])
+    encoder.setScissorRect(0,0,w,h)
+    encoder.draw(3,1,0,0)
+    self.stats.passes++
+    self.stats.draws++
+    return .Ok(output)
+  }
+  // Halve the image until the blur is a few pixels wide, blur that with a separable kernel and
+  // scale it back up, as Skia draws large blurs. `input` stays the caller's.
+  fn blur(self: &mut Self, g: &mut Device, input: Image, sigma: f32, clamped: bool) -> Result<Image,GpuError> {
+    if (!(sigma > 0)) return .Ok(input)
+    if (!f32IsFinite(sigma) || sigma > 1000000) return .Err(.InvalidRange)
+    var data: [28]f32 = {}
+    data[2] = f32FromBits(clamped ? 1 : 0)
+    var src = input
+    var scale: u32 = 1
+    var step: usize = 0
+    var mine = false
+    while (true) {
+      data[6] = f32FromBits(src.w)
+      data[7] = f32FromBits(src.h)
+      var next = src
+      var halving = sigma/@cast<f32>(scale) > 5 && (src.w > 1 || src.h > 1)
+      if (halving) {
+        data[0] = 0
+        next = try self.filter(g,src.target.view,src.target.view,src.target.view,data,BLUR,(src.w+1)/2,(src.h+1)/2)
+        scale *= 2
+      } else if (step == 0) {
+        var s = sigma/@cast<f32>(scale)
+        if (s > 5) s = 5
+        var radius = @cast<u32>(math.ceil(s*3))
+        data[1] = f32FromBits(radius)
+        var total: f32 = 1
+        data[12] = 1
+        for (var i: u32 = 1; i <= radius; i++) {
+          var value = math.exp(-@cast<f32>(i*i)/(2*s*s))
+          data[12+i] = value
+          total += value*2
+        }
+        for (var i: u32 = 0; i <= radius; i++) data[12+i] /= total
+        data[0] = f32FromBits(1)
+        next = try self.filter(g,src.target.view,src.target.view,src.target.view,data,BLUR,src.w,src.h)
+        step = 1
+      } else if (step == 1) {
+        data[0] = f32FromBits(2)
+        next = try self.filter(g,src.target.view,src.target.view,src.target.view,data,BLUR,src.w,src.h)
+        step = scale > 1 ? 2 : 3
+      } else {
+        data[0] = f32FromBits(3)
+        data[1] = f32FromBits(scale)
+        next = try self.filter(g,src.target.view,src.target.view,src.target.view,data,BLUR,input.w,input.h)
+        step = 3
+      }
+      // The pass that read `src` is recorded, so a later pass may draw over it.
+      if (mine) self.release(src)
+      mine = true
+      src = next
+      if (step == 3) break
+    }
+    return .Ok(src)
+  }
+  fn adjust(self: &mut Self, g: &mut Device, input: Image, e: &graphics.LayerEffects) -> Result<Image,GpuError> {
+    var src = try self.blur(g,input,e.blur,false)
+    if (!e.hasColor && (e.shadow&255) == 0) return .Ok(src)
+    var data: [28]f32 = {}
+    if (e.hasColor) {
+      for (var i: usize = 0; i < 4; i++) {
+        for (var j: usize = 0; j < 4; j++) data[i*4+j] = @cast<f32>(e.color.v[i*5+j])
+        data[16+i] = @cast<f32>(e.color.v[i*5+4])
+      }
+      data[26] = f32FromBits(1)
+    }
+    var shadow = src
+    if ((e.shadow&255) != 0) {
+      shadow = try self.blur(g,src,e.shadowBlur,false)
+      graphicsInstances.color(data,20,e.shadow)
+      data[24] = f32FromBits(@cast<u32>(e.shadowX))
+      data[25] = f32FromBits(@cast<u32>(e.shadowY))
+    }
+    return self.filter(g,src.target.view,shadow.target.view,shadow.target.view,data,ADJUST,src.w,src.h)
+  }
+  fn compose(self: &mut Self, g: &mut Device, host: usize, layer: u32,
+      dx: f32, dy: f32, clip: graphics.Bounds) -> Result<bool,GpuError> {
+    var info = self.infos.asSlice()[layer]
+    var plan = self.plans.asSlice()[layer]
+    var box = info.bounds.moved(dx,dy)
+    var mask = info.mask.moved(dx,dy)
+    var reach = clip.intersect(box.intersect(mask.bounds).pixels())
+    if (!reach.valid() || plan.skipped || plan.page == NO_PAGE) return .Ok(false)
+    var page = self.pages.asSlice()[plan.page]
+    var onto = self.pages.asSlice()[host]
+    var held: Image = {page.target,@cast<u32>(page.area.width()),@cast<u32>(page.area.height()),NO_SLOT}
+    var source = try self.adjust(g,held,&info.effects)
+    var data: [60]f32 = {}
+    var mode = info.isolation.blend
+    data[0] = f32FromBits(2)
+    data[1] = f32FromBits(@cast<u32>(mode))
+    var opacity = info.isolation.opacity
+    data[2] = f32FromBits(opacity >= 1 ? 255 : @cast<u32>(opacity*255+0.5))
+    graphicsInstances.bounds(data,32,mask.bounds)
+    graphicsInstances.radii(data,36,mask.radii)
+    data[30] = f32FromBits(mask.radii.rounded() ? 1 : 0)
+    data[44] = word(@cast<i32>(onto.area.xMin))
+    data[45] = word(@cast<i32>(onto.area.yMin))
+    data[46] = word(@cast<i32>(page.area.xMin))
+    data[47] = word(@cast<i32>(page.area.yMin))
+    if (info.transformed) {
+      // Rows of the map from a target pixel back to a layer pixel, perspective included (the original Silk's
+      // `Mapping`): the layer and its content are both moved by (dx, dy), so the inverse applies
+      // to `p - d` and adds `d` back after the divide. A map with no inverse draws nothing.
+      var rows: [9]f64 = {}
+      if (!graphicsInstances.inverseRows(&info,&mut rows)) return .Ok(false)
+      var ox = @cast<f64>(dx)
+      var oy = @cast<f64>(dy)
+      graphicsInstances.mapping(data,12,&rows,ox,oy)
+      graphicsInstances.bounds(data,24,plan.rect)
+      data[28] = f32FromBits(1)
+    }
+    var extra = source.target.view
+    var under = source.target.view
+    if (info.maskLayer != uiScene.NO_MASK) {
+      var shape = self.plans.asSlice()[info.maskLayer]
+      if (shape.skipped || shape.page == NO_PAGE) return .Ok(false)
+      var cut = self.pages.asSlice()[shape.page]
+      extra = cut.target.view
+      data[10] = word(@cast<i32>(cut.area.xMin))
+      data[11] = word(@cast<i32>(cut.area.yMin))
+      data[29] = f32FromBits(1)
+    }
+    var kind = BLIT
+    if (mode != graphics.Blend.Normal || info.effects.backdropBlur > 0) {
+      if (!onto.target.texture.present()) return .Err(.InvalidState)
+      try self.flush(g,host)
+      kind = BLEND
+      if (info.maskLayer != uiScene.NO_MASK) {
+        // The composite reads the blurred backdrop where a blit reads the mask, so keep the
+        // layer inside its mask first.
+        var cut: [60]f32 = {}
+        cut[0] = f32FromBits(1)
+        cut[10] = data[10]
+        cut[11] = data[11]
+        cut[29] = f32FromBits(1)
+        cut[44] = data[46]
+        cut[45] = data[47]
+        cut[46] = data[46]
+        cut[47] = data[47]
+        source = try self.filter(g,source.target.view,source.target.view,extra,cut,BLEND,source.w,source.h)
+        data[29] = 0
+        extra = source.target.view
+      }
+      data[0] = 0
+      // What is under the layer, and for a backdrop blur as far around it as the blur reads.
+      var area = reach.expanded(blurReach(info.effects.backdropBlur)).intersect(onto.area)
+      var w = @cast<u32>(area.width())
+      var h = @cast<u32>(area.height())
+      var copy = try self.acquire(g,w,h,false,false)
+      var from: TextureRegion = { .texture = onto.target.texture,
+        .origin = {@cast<u32>(area.xMin-onto.area.xMin),@cast<u32>(area.yMin-onto.area.yMin),0} }
+      var to: TextureRegion = { .texture = copy.target.texture }
+      try g.copyTextureRegion(from,to,{w,h,1})
+      under = copy.target.view
+      data[48] = word(@cast<i32>(area.xMin))
+      data[49] = word(@cast<i32>(area.yMin))
+      if (info.effects.backdropBlur > 0) {
+        var blurred = try self.blur(g,copy,info.effects.backdropBlur,true)
+        extra = blurred.target.view
+        data[3] = f32FromBits(1)
+        graphicsInstances.bounds(data,4,info.effects.clip.moved(dx,dy))
+        graphicsInstances.radii(data,52,info.effects.radii)
+      }
+    }
+    var params = try self.uniform(g,data)
+    var bindings: [4]Binding = { {0,params},{1,under},{2,source.target.view},{3,extra} }
+    var group = try g.bindGroup(self.pipes.handles[kind],bindings)
+    return check(self.jobs.push({self.pipes.handles[kind],group,0,1,3,reach,0}))
+  }
+  // The commands of `layer` and of the scroll groups inlined in it, onto page `index`.
+  fn emit(self: &mut Self, g: &mut Device, atlas: &GpuAtlas, index: usize, layer: u32,
+      clip: graphics.Bounds, depth: u32) -> Result<bool,GpuError> {
+    if (depth > 64) return .Ok(false)
+    var range = self.instances.packed.layers.asSlice()[layer]
+    for (var j = range.start; j < range.end; j++) {
+      var cmd = self.instances.packed.commands.asSlice()[j]
+      if (cmd.kind != graphicsInstances.LAYER) { try self.graphicsJob(g,atlas,cmd,clip,index)
+        continue }
+      var inner = self.plans.asSlice()[cmd.first]
+      if (inner.skipped) continue
+      if (self.direct.asSlice()[cmd.first]) {
+        try self.emit(g,atlas,index,cmd.first,clip.intersect(inner.rect),depth+1)
+      } else try self.compose(g,index,cmd.first,range.dx,range.dy,clip)
+    }
+    return .Ok(true)
+  }
+  fn record(self: &mut Self, g: &mut Device, atlas: &GpuAtlas, view: Handle, clear: u32, overlay: bool) -> Result<bool,GpuError> {
+    self.jobs.clear()
+    self.groups.clear()
+    var deepest: u32 = 0
+    for (var i: usize = 0; i < self.pages.len(); i++) {
+      var depth = self.pages.asSlice()[i].depth
+      if (depth > deepest) deepest = depth
+    }
+    var depth = deepest
+    var count = @cast<u32>(self.plans.len())
+    while (true) {
+      for (var i: usize = 0; i < self.pages.len(); i++) {
+        var page = self.pages.asSlice()[i]
+        if (page.depth != depth) continue
+        self.loaded = i == 0 && overlay && !self.rootCopy
+        self.clear = i == 0 && !overlay ? clear : 0
+        for (var layer: u32 = 0; layer < count; layer++) {
+          var plan = self.plans.asSlice()[layer]
+          if (plan.page != i || plan.skipped || self.direct.asSlice()[layer]) continue
+          var clip = plan.rect.intersect(page.area)
+          if (!clip.valid()) continue
+          try self.emit(g,atlas,i,layer,clip,0)
+        }
+        static if (Build.cfg("uirProfile")) { var t0 = Instant.now().ns
+          try self.flush(g,i)
+          self.phases[11] += Instant.now().ns - t0 }
+        else { try self.flush(g,i) }
+      }
+      if (depth == 0) break
+      depth--
+    }
+    if (self.rootCopy) {
+      var data: [60]f32 = {}
+      data[0] = f32FromBits(1)
+      var params = try self.uniform(g,data)
+      var src = self.pages.asSlice()[0].target.view
+      // An overlay is blended over what the target holds. A frame replaces it.
+      var pipe = self.pipes.handles[overlay ? BLIT : BLEND]
+      var bindings: [4]Binding = { {0,params},{1,src},{2,src},{3,src} }
+      var group = try g.bindGroup(pipe,bindings)
+      try check(self.jobs.push({pipe,group,0,1,3,self.screen,0}))
+      self.loaded = overlay
+      self.pages.asMutSlice()[0].target = { .view = view, .w = self.width, .h = self.height }
+      try self.flush(g,0)
+    }
+    return .Ok(true)
+  }
+  fn prepare(self: &mut Self, g: &mut Device, scene: &graphics.Scene, target: Handle, texture: Handle,
+      width: u32, height: u32) -> Result<bool,GpuError> {
+    if (!scene.finished() || !g.live(self.globals)) return .Err(.InvalidState)
+    if (width == 0 || height == 0 || width > g.limits.maxTextureDimension2D || height > g.limits.maxTextureDimension2D) return .Err(.InvalidRange)
+    self.width = width
+    self.height = height
+    self.screen = graphics.Bounds.rect(0,0,@cast<f32>(width),@cast<f32>(height))
+    self.stats = {}
+    self.tick(99)
+    try self.sweep(g)
+    self.tick(0)
+    self.infos.clear()
+    for (var i: u32 = 0; i < scene.layerCount(); i++) {
+      try check(self.infos.push(graphics.resolveLayerWith(scene.layerInfo(i),self.overrides.asSlice())))
+    }
+    self.tick(1)
+    try self.planInline(scene)
+    self.tick(2)
+    var kept = self.reuse && self.held && width == self.heldWidth && height == self.heldHeight &&
+      self.instances.packed.layers.len() == @cast<usize>(scene.layerCount()) &&
+      sameInline(self.through.asSlice(),self.heldThrough.asSlice())
+    self.reuse = false
+    if (!kept) {
+      try check(self.instances.packed.packWith(scene,self.through.asSlice()))
+      self.heldThrough.clear()
+      try check(self.heldThrough.pushSlice(self.through.asSlice()))
+    }
+    self.tick(3)
+    try self.classify(scene)
+    self.tick(4)
+    try check(self.instances.packed.place(scene,self.newer.asSlice(),self.inlined.asSlice()))
+    self.tick(5)
+    try self.writeTransforms()
+    self.tick(6)
+    var moved = !kept || !sameWords(self.instances.packed.words(graphicsInstances.PLACEMENT),self.heldPlacements.asSlice()) ||
+      !graphics.sameLayerOverrides(self.overrides.asSlice(),self.heldOverrides.asSlice())
+    self.stats.uploaded = try self.instances.uploadSome(g,!kept,moved)
+    if (!kept) self.instanceUploadCount++
+    if (moved) {
+      self.propertyUploadCount++
+      self.heldPlacements.clear()
+      try check(self.heldPlacements.pushSlice(self.instances.packed.words(graphicsInstances.PLACEMENT)))
+      self.heldOverrides.clear()
+      try check(self.heldOverrides.pushSlice(self.overrides.asSlice()))
+    }
+    self.held = true
+    self.heldWidth = width
+    self.heldHeight = height
+    var data = self.globalsFor(@cast<f32>(width),@cast<f32>(height),0,0,true)
+    try write(g,self.globals,data)
+    self.tick(7)
+    var r = self.plan(g,scene,target,texture)
+    self.tick(8)
+    return r
+  }
+  fn encodeOnto(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, target: Handle,
+      texture: Handle, width: u32, height: u32, clear: u32, overlay: bool) -> Result<bool,GpuError> {
+    try self.prepare(g,scene,target,texture,width,height)
+    // Recorded WebGPU commands retain all referenced resources. Temporary
+    // bind groups, filter targets and parameters can be released immediately.
+    var mark = g.mark()
+    var result = self.record(g,atlas,target,clear,overlay)
+    self.tick(9)
+    g.resetTo(mark)
+    try self.grow(g)
+    self.tick(10)
+    return result
+  }
+  // Draw into the open encoder without submitting, for callers that also present or read back.
+  // Buffer writes are queued now, so submit before encoding the next frame with this renderer.
+  pub fn encode(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, target: Handle,
+      width: u32, height: u32, clear: u32) -> Result<bool,GpuError> {
+    return self.encodeOnto(g,scene,atlas,target,Handle.none(),width,height,clear,false)
+  }
+  // `encode` onto a target that can be read back: `texture`, whose view is `target`, has CopySrc
+  // usage. A frame whose root holds a blended or backdrop-blurring layer is then drawn straight
+  // onto it and what is under such a layer is copied from it, where `encode` keeps a texture as
+  // large as the target for the frame and copies that out at the end.
+  pub fn encodeReadable(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, texture: Handle,
+      target: Handle, width: u32, height: u32, clear: u32) -> Result<bool,GpuError> {
+    if (!texture.present()) return .Err(.InvalidHandle)
+    return self.encodeOnto(g,scene,atlas,target,texture,width,height,clear,false)
+  }
+  fn submitted(g: &mut Device, result: Result<bool,GpuError>) -> Result<bool,GpuError> {
+    match result { .Ok(_) => {}, .Err(e) => { g.discard()
+      return .Err(e) } }
+    return g.submit()
+  }
+  // Clear `target` to `clear` (straight RRGGBBAA), draw the finished scene and submit.
+  pub fn draw(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, target: Handle,
+      width: u32, height: u32, clear: u32) -> Result<bool,GpuError> {
+    try g.begin()
+    var result = self.encode(g,scene,atlas,target,width,height,clear)
+    return Self.submitted(g,result)
+  }
+  pub fn drawReadable(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, texture: Handle,
+      target: Handle, width: u32, height: u32, clear: u32) -> Result<bool,GpuError> {
+    try g.begin()
+    var result = self.encodeReadable(g,scene,atlas,texture,target,width,height,clear)
+    return Self.submitted(g,result)
+  }
+  // Draw an overlay onto an existing target without clearing it. Opacity, masks and layer
+  // filters are supported. Backdrop filters and blend modes other than normal read only the
+  // overlay itself, so draw those with `draw` and the content under them in the same scene.
+  // Use a separate renderer for the retained geometry under it so its buffers survive.
+  pub fn drawOverlay(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, target: Handle,
+      width: u32, height: u32) -> Result<bool,GpuError> {
+    if (width == 0 || height == 0 || scene.layerCount() == 0) return .Ok(false)
+    try g.begin()
+    var result = self.encodeOnto(g,scene,atlas,target,Handle.none(),width,height,0,true)
+    return Self.submitted(g,result)
+  }
+  // Draw a single-layer, image-only scene through a GPU camera: a uniform scale, then a
+  // translation, in pixels. Set `refresh` after any change of the scene or the atlas and after
+  // any other draw with this renderer. Other frames upload only the camera. The scale must be
+  // positive and finite.
+  pub fn drawRetainedImages(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, target: Handle,
+      width: u32, height: u32, clear: u32, scale: f32, x: f32, y: f32, refresh: bool) -> Result<bool,GpuError> {
+    if (!(scale > 0) || !f32IsFinite(scale) || !f32IsFinite(x) || !f32IsFinite(y)) return .Err(.InvalidRange)
+    if (scene.layerCount() > 1) return .Err(.Incompatible)
+    var before = self.camera
+    self.camera = {scale,x,y}
+    self.reuse = !refresh
+    try g.begin()
+    var encoded = self.encode(g,scene,atlas,target,width,height,clear)
+    var result = Self.submitted(g,encoded)
+    self.camera = before
+    return result
+  }
+
+  // The surface frame and view are scoped to this submission. Plan the
+  // persistent buffers and reusable layer targets before taking the mark.
+  pub fn drawSurface(self: &mut Self, g: &mut Device, scene: &graphics.Scene, atlas: &GpuAtlas, surface: Handle,
+      width: u32, height: u32, clear: u32) -> Result<bool,GpuError> {
+    try self.prepare(g,scene,Handle.none(),Handle.none(),width,height)
+    var mark = g.mark()
+    var result = self.present(g,atlas,surface,clear)
+    g.resetTo(mark)
+    try self.grow(g)
+    return result
+  }
+
+  fn present(self: &mut Self, g: &mut Device, atlas: &GpuAtlas,
+      surface: Handle, clear: u32) -> Result<bool,GpuError> {
+    var frame = try g.acquire(surface)
+    var target = try g.textureView(frame)
+    if (!self.rootCopy) self.pages.asMutSlice()[0].target.view = target
+    try g.begin()
+    match self.record(g,atlas,target,clear,false) {
+      .Ok(_) => {}, .Err(e) => { g.discard()
+        return .Err(e) }
+    }
+    try g.submit()
+    return g.present(surface)
+  }
+}

@@ -19,7 +19,7 @@
 // OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
 // USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-// Adapted from Node.js v24.22.1 lib/dgram.js for the Silk runtime: the UDP handle is
+// Adapted from Node.js v24.22.1 lib/dgram.js for the original Silk runtime: the UDP handle is
 // internal/dgram's UDP over the native network bridge.
 
 'use strict';

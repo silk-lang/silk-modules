@@ -445,7 +445,7 @@ function CanonicalizeEraInCalendar(calendar, era) {
   return undefined;
 }
 
-// Non-ISO calendars are computed by the engine (see silkjs/calendar.vel)
+// Non-ISO calendars are computed by the engine (see silkjs/calendar.silk)
 // through the hidden __temporal hook. Dates cross as days since 1970-01-01.
 
 const ERA_NAMES = [

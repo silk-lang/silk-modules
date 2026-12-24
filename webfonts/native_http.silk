@@ -1,0 +1,565 @@
+// A native fetch.Http with the behaviour of the original Silk's NativeHttp as
+// font-web/src/fetch.silk uses it: HTTP/1.1 with Accept-Encoding identity, a
+// per-hop deadline over the TLS handshake and the exchange, up to 10
+// redirects that may change origin but never go from HTTPS to HTTP, a body
+// limit enforced while reading, one idle direct connection for each of up
+// to 8 origins, and proxies from HTTPS_PROXY, HTTP_PROXY, ALL_PROXY and
+// NO_PROXY. This module has no OpenSSL dependency. TLS comes from the
+// wrap function, see webfonts.native_tls.
+import webfonts.fetch { Http, Request, FetchError }
+import std.http as http { HttpError, Message, Head }
+import std.http.message as message
+import std.http.head as head
+import std.net { TcpStream }
+import std.url as url
+import std.io { Reader, Writer, IoError }
+import std.time { Instant }
+import std.text
+import std.env
+import std.fs
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.encoding.base64
+
+pub const TIMEOUT_MS: u64 = 30000
+pub const MAX_REDIRECTS: usize = 10
+pub const MAX_IDLE: usize = 8
+
+// A connected stream. limit sets the timeout of each later socket
+// operation when the stream can change it.
+pub interface Link {
+  fn receive(self: &mut Self, buf: []u8) -> Result<usize, IoError>
+  fn send(self: &mut Self, data: &[u8]) -> Result<usize, IoError>
+  fn limit(self: &mut Self, ms: i32)
+}
+
+pub owned struct Plain { socket: TcpStream }
+
+impl Plain {
+  pub fn from(socket: TcpStream) -> Self {
+    var link: Plain = { socket }
+    return link
+  }
+}
+
+impl Link for Plain {
+  fn receive(self: &mut Self, buf: []u8) -> Result<usize, IoError> { return self.socket.readBytes(buf) }
+  fn send(self: &mut Self, data: &[u8]) -> Result<usize, IoError> { return self.socket.writeBytes(data) }
+  fn limit(self: &mut Self, ms: i32) {
+    self.socket.setReadTimeoutMs(ms)
+    self.socket.setWriteTimeoutMs(ms)
+  }
+}
+
+// The wrap function of a client without TLS.
+pub fn plainOnly(socket: TcpStream, host: str, secure: bool, ms: i32, caFile: str) -> Result<Plain, HttpError> {
+  if (secure) return .Err(.TlsFailed)
+  var link = Plain.from(socket)
+  link.limit(ms)
+  return .Ok(link)
+}
+
+// Checks the hop deadline before each operation and limits each socket
+// operation to the time left. A TLS stream keeps the per-operation limit
+// it had when its handshake began.
+pub struct Timed<'a> {
+  link: &'a mut dyn Link,
+  start: Instant,
+  ms: u64,
+}
+
+impl Timed {
+  fn left(self: &mut Self) -> Result<i32, IoError> {
+    var used = self.start.elapsed().asMs()
+    if (used >= self.ms) return .Err(.TimedOut)
+    var rest = self.ms - used
+    var ms: i32 = rest > 2147483647 ? 2147483647 : @cast<i32>(rest)
+    self.link.limit(ms)
+    return .Ok(ms)
+  }
+}
+
+impl Reader for Timed {
+  fn readBytes(self: &mut Self, buf: []u8) -> Result<usize, IoError> {
+    _ = try self.left()
+    return self.link.receive(buf)
+  }
+}
+
+impl Writer for Timed {
+  fn writeBytes(self: &mut Self, data: &[u8]) -> Result<usize, IoError> {
+    _ = try self.left()
+    return self.link.send(data)
+  }
+  fn flush(self: &mut Self) -> Result<bool, IoError> { return .Ok(true) }
+}
+
+// Why the last redirect was refused.
+pub enum Refusal : u8 { None, Limit, Location, Credentials, Scheme, Downgrade }
+
+pub owned struct Proxy {
+  pub host: ByteBuf,
+  pub port: u16,
+  // The Proxy-Authorization value, empty without credentials.
+  pub authorization: ByteBuf,
+}
+
+pub owned struct Idle<T> {
+  secure: bool,
+  host: ByteBuf,
+  port: u16,
+  link: T,
+}
+
+pub owned struct NativeHttp<T> {
+  _a: AllocRef,
+  _wrap: *fn(TcpStream, str, bool, i32, str) -> Result<T, HttpError>,
+  pub timeoutMs: u64,
+  pub maxRedirects: usize,
+  // A PEM bundle for the wrap function, empty for its default trust.
+  pub caFile: ByteBuf,
+  pub secureProxy: Option<Proxy>,
+  pub plainProxy: Option<Proxy>,
+  pub noProxy: ByteBuf,
+  // The error of the last failed request, before it became a FetchError.
+  pub lastError: Option<HttpError>,
+  pub refused: Refusal,
+  _idle: Vec<Idle<T>>,
+}
+
+pub fn space(c: u8) -> bool { return c == 32 || c == 9 || c == 10 || c == 13 }
+
+pub fn lowered(c: u8) -> u8 { return c >= 'A' && c <= 'Z' ? c + 32 : c }
+
+pub fn entryMatches(raw: str, host: str) -> bool {
+  var start: usize = 0
+  var end = raw.len
+  while (start < end && space(raw[start])) start++
+  while (end > start && space(raw[end - 1])) end--
+  if (end - start == 1 && raw[start] == '*') return true
+  if (start < end && raw[start] == '*') start++
+  if (start < end && raw[start] == '.') start++
+  if (start < end && raw[start] == '[') {
+    start++
+    var close = start
+    while (close < end && raw[close] != ']') close++
+    end = close
+  } else {
+    var colons: usize = 0
+    var last = end
+    for (var i = start; i < end; i++) {
+      if (raw[i] == ':') {
+        colons++
+        last = i
+      }
+    }
+    if (colons == 1) end = last
+  }
+  var length = end - start
+  if (length == 0 || length > host.len) return false
+  var offset = host.len - length
+  if (offset > 0 && host[offset - 1] != '.') return false
+  for (var i: usize = 0; i < length; i++) {
+    if (lowered(raw[start + i]) != lowered(host[offset + i])) return false
+  }
+  return true
+}
+
+// Whether host matches a NO_PROXY entry: the name or a subdomain, "*" for
+// every host. Ports are ignored and address ranges match nothing.
+pub fn bypassed(list: str, host: str) -> bool {
+  var name = host
+  if (name.len >= 2 && name[0] == '[' && name[name.len - 1] == ']') name = host[1..host.len - 1]
+  var start: usize = 0
+  while (start <= list.len) {
+    var end = start
+    while (end < list.len && list[end] != ',') end++
+    if (entryMatches(list[start..end], name)) return true
+    start = end + 1
+  }
+  return false
+}
+
+pub fn variable(a: AllocRef, names: &[str]) -> Result<Option<ByteBuf>, FetchError> {
+  for (var i: usize = 0; i < names.len; i++) {
+    var value = match env.get(a, names[i]) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) } }
+    match value {
+      .Some(v) => { if (v.len() != 0) return .Ok(.Some(v)) },
+      .None => {},
+    }
+  }
+  return .Ok(.None)
+}
+
+pub fn alloc<T>(result: Result<T, AllocError>) -> Result<T, FetchError> {
+  return match result { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) }
+}
+
+pub fn hexDigit(c: u8) -> u8 {
+  if (c >= '0' && c <= '9') return c - '0'
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10
+  return 16
+}
+
+// The original Silk's proxyConfig: an http:// proxy URL, read as http:// without a
+// scheme. Only "/" may follow the authority. Credentials before the last
+// "@" are percent-decoded into a Basic Proxy-Authorization value.
+pub fn proxy(a: AllocRef, value: str) -> Result<Proxy, FetchError> {
+  var start: usize = 0
+  var end = value.len
+  while (start < end && space(value[start])) start++
+  while (end > start && space(value[end - 1])) end--
+  var given = value[start..end]
+  var scheme = false
+  for (var i: usize = 0; i + 2 < given.len; i++) {
+    if (given[i] == ':' && given[i + 1] == '/' && given[i + 2] == '/') {
+      scheme = true
+      break
+    }
+    if (given[i] == '/' || given[i] == '@') break
+  }
+  var full = ByteBuf.new(a)
+  if (!scheme) try alloc(full.pushStr("http://"))
+  try alloc(full.pushStr(given))
+  var textual = full.asStr()
+  var authority: usize = 0
+  for (var i: usize = 0; i + 2 < textual.len; i++) {
+    if (textual[i] == ':' && textual[i + 1] == '/' && textual[i + 2] == '/') {
+      authority = i + 3
+      break
+    }
+  }
+  var finish = authority
+  while (finish < textual.len && textual[finish] != '/' && textual[finish] != '?' && textual[finish] != '#') finish++
+  if (finish < textual.len && !(finish + 1 == textual.len && textual[finish] == '/')) return .Err(.InvalidUrl)
+  var sign = authority
+  var credentialed = false
+  for (var i = authority; i < finish; i++) {
+    if (textual[i] == '@') {
+      sign = i
+      credentialed = true
+    }
+  }
+  var stripped = ByteBuf.new(a)
+  try alloc(stripped.pushStr(textual[..authority]))
+  try alloc(stripped.pushStr(textual[(credentialed ? sign + 1 : authority)..finish]))
+  var u = match url.parse(stripped.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.InvalidUrl) } }
+  if (!text.eqIgnoreAsciiCase(u.scheme, "http") || u.host.len == 0) return .Err(.InvalidUrl)
+  var host = u.host
+  if (host.len >= 2 && host[0] == '[') host = host[1..host.len - 1]
+  var result: Proxy = { try alloc(ByteBuf.fromStr(a, host)), match u.port { .Some(p) => p, .None => 80u16 }, ByteBuf.new(a) }
+  if (credentialed) {
+    var credentials = ByteBuf.new(a)
+    var i = authority
+    while (i < sign) {
+      var c = textual[i]
+      if (c == '%' && i + 2 < sign && hexDigit(textual[i + 1]) < 16 && hexDigit(textual[i + 2]) < 16) {
+        c = hexDigit(textual[i + 1]) * 16 + hexDigit(textual[i + 2])
+        i += 2
+      }
+      try alloc(credentials.push(c))
+      i++
+    }
+    var size = match base64.encodedLength(credentials.len(), .Standard) { .Ok(n) => n, .Err(_) => { return .Err(.InvalidUrl) } }
+    try alloc(result.authorization.pushStr("Basic "))
+    var at = result.authorization.len()
+    try alloc(result.authorization.pushRepeated(0, size))
+    match base64.encode(credentials.asBytes(), result.authorization.asMutBytes()[at..], .Standard) {
+      .Ok(_) => {}, .Err(_) => { return .Err(.InvalidUrl) },
+    }
+  }
+  return .Ok(result)
+}
+
+pub fn failure(e: HttpError) -> FetchError {
+  if (e == HttpError.OutOfMemory) return .OutOfMemory
+  if (e == HttpError.InvalidUrl || e == HttpError.InvalidHost) return .InvalidUrl
+  if (e == HttpError.ResolveFailed || e == HttpError.ConnectFailed) return .Connect
+  if (e == HttpError.TlsFailed || e == HttpError.UntrustedPeer) return .Tls
+  if (e == HttpError.Timeout) return .Timeout
+  if (e == HttpError.BodyTooLarge) return .TooLarge
+  if (e == HttpError.TooManyRedirects) return .Redirect
+  return .Protocol
+}
+
+pub fn put(w: &mut dyn Writer, s: str) -> Result<bool, HttpError> {
+  var pos: usize = 0
+  while (pos < s.len) {
+    var n = match w.writeBytes(s[pos..]) {
+      .Ok(v) => v, .Err(e) => { return .Err(e == IoError.TimedOut ? HttpError.Timeout : HttpError.IoFailed) },
+    }
+    if (n == 0) return .Err(.IoFailed)
+    pos += n
+  }
+  return .Ok(true)
+}
+
+pub fn field(w: &mut dyn Writer, name: str, value: str) -> Result<bool, HttpError> {
+  if (!head.validValue(value)) return .Err(.InvalidHeader)
+  try put(w, name)
+  try put(w, ": ")
+  try put(w, value)
+  return put(w, "\r\n")
+}
+
+pub fn validTarget(s: str) -> bool {
+  if (s.len == 0) return false
+  for (var i: usize = 0; i < s.len; i++) {
+    if (s[i] <= 32 || s[i] >= 127 || s[i] == '#') return false
+  }
+  return true
+}
+
+pub fn sendGet(w: &mut dyn Writer, target: str, authority: str, request: &Request, authorization: str) -> Result<bool, HttpError> {
+  if (!validTarget(target) || !head.validHost(authority)) return .Err(.InvalidUrl)
+  try put(w, "GET ")
+  try put(w, target)
+  try put(w, " HTTP/1.1\r\n")
+  try field(w, "Host", authority)
+  try field(w, "User-Agent", request.userAgent)
+  try field(w, "Accept", request.accept)
+  try field(w, "Accept-Encoding", "identity")
+  if (authorization.len != 0) try field(w, "Proxy-Authorization", authorization)
+  return put(w, "\r\n")
+}
+
+pub fn redirect(status: u16) -> bool {
+  return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+// The deadline does not cover name lookup and TCP connect, as in the original Silk, but
+// they are limited to the same time.
+pub fn dial(host: str, port: u16, timeoutMs: u64) -> Result<TcpStream, HttpError> {
+  var ms: i32 = timeoutMs > 2147483647 ? 2147483647 : @cast<i32>(timeoutMs)
+  return match http.dial(host, port, ms) {
+    .Ok(s) => .Ok(s),
+    .Err(e) => .Err(e == HttpError.Timeout ? HttpError.ConnectFailed : e),
+  }
+}
+
+pub fn defaultPort(secure: bool) -> u16 { return secure ? 443u16 : 80u16 }
+
+impl<T> NativeHttp<T> {
+  pub fn new(a: AllocRef, wrap: *fn(TcpStream, str, bool, i32, str) -> Result<T, HttpError>) -> Self {
+    var client: Self = {
+      a, wrap, TIMEOUT_MS, MAX_REDIRECTS, ByteBuf.new(a), .None, .None, ByteBuf.new(a), .None, Refusal.None, Vec<Idle<T>>.new(a)
+    }
+    return client
+  }
+
+  // The original Silk's NativeHttp.fromEnvironment: SSL_CERT_FILE, then proxies from
+  // HTTPS_PROXY, https_proxy, ALL_PROXY, all_proxy (HTTPS) or HTTP_PROXY,
+  // http_proxy, ALL_PROXY, all_proxy (HTTP), and NO_PROXY or no_proxy.
+  pub fn fromEnvironment(a: AllocRef, wrap: *fn(TcpStream, str, bool, i32, str) -> Result<T, HttpError>) -> Result<Self, FetchError> {
+    var client = Self.new(a, wrap)
+    var secure: [4]str = { "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy" }
+    var plain: [4]str = { "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy" }
+    var bypass: [2]str = { "NO_PROXY", "no_proxy" }
+    match try variable(a, secure[..]) { .Some(v) => { client.secureProxy = .Some(try proxy(a, v.asStr())) }, .None => {} }
+    match try variable(a, plain[..]) { .Some(v) => { client.plainProxy = .Some(try proxy(a, v.asStr())) }, .None => {} }
+    match try variable(a, bypass[..]) { .Some(v) => { client.noProxy = v }, .None => {} }
+    match env.get(a, "SSL_CERT_FILE") {
+      .Err(_) => { return .Err(.OutOfMemory) },
+      .Ok(value) => match value {
+        .None => {},
+        .Some(path) => {
+          if (path.len() == 0) return .Err(.Tls)
+          if (path.asBytes()[0] != '/') {
+            var cwd = match env.cwd(a) { .Ok(v) => v, .Err(_) => { return .Err(.Tls) } }
+            if (cwd.len() == 0 || cwd.asBytes()[cwd.len() - 1] != '/') try alloc(cwd.push('/'))
+            try alloc(cwd.pushBytes(path.asBytes()))
+            path = cwd
+          }
+          client.caFile = path
+        },
+      },
+    }
+    return .Ok(client)
+  }
+
+  pub fn idleCount(self: &Self) -> usize { return self._idle.len() }
+  pub fn clearIdle(self: &mut Self) { self._idle.clear() }
+
+  fn holds(self: &Self, secure: bool, host: str, port: u16) -> bool {
+    for (var i: usize = 0; i < self._idle.len(); i++) {
+      var item = &self._idle.asSlice()[i]
+      if (item.secure == secure && item.port == port && text.eqIgnoreAsciiCase(item.host.asStr(), host)) return true
+    }
+    return false
+  }
+
+  fn open(self: &Self, host: str, port: u16, secure: bool, start: Instant) -> Result<T, HttpError> {
+    var socket = try dial(host, port, self.timeoutMs)
+    var wrap = self._wrap
+    return wrap(socket, host, secure, try self.remaining(start), self.caFile.asStr())
+  }
+
+  fn take(self: &mut Self, secure: bool, host: str, port: u16) -> Option<T> {
+    for (var i: usize = 0; i < self._idle.len(); i++) {
+      var item = &self._idle.asSlice()[i]
+      if (item.secure == secure && item.port == port && text.eqIgnoreAsciiCase(item.host.asStr(), host)) {
+        return match self._idle.remove(i) { .Some(entry) => .Some(entry.link), .None => .None }
+      }
+    }
+    return .None
+  }
+
+  fn keep(self: &mut Self, secure: bool, host: str, port: u16, link: T) {
+    var name = match ByteBuf.fromStr(self._a, host) { .Ok(v) => v, .Err(_) => { return } }
+    if (self._idle.len() == MAX_IDLE) { _ = self._idle.remove(0) }
+    var entry: Idle<T> = { secure, name, port, link }
+    _ = self._idle.push(entry)
+  }
+
+
+  fn remaining(self: &Self, start: Instant) -> Result<i32, HttpError> {
+    var used = start.elapsed().asMs()
+    if (used >= self.timeoutMs) return .Err(.Timeout)
+    var rest = self.timeoutMs - used
+    return .Ok(rest > 2147483647 ? 2147483647 : @cast<i32>(rest))
+  }
+
+  fn exchange(self: &Self, link: &mut T, start: Instant, target: str, authority: str, request: &Request, authorization: str) -> Result<Message, HttpError> {
+    var timed: Timed = { link, start, self.timeoutMs }
+    try sendGet(&mut timed, target, authority, request, authorization)
+    return http.readResponse(self._a, &mut timed, request.maxBodyBytes, false)
+  }
+
+  // A CONNECT tunnel through an http:// proxy. The proxy's refusal or an
+  // answer that is not HTTP is a connection failure, as in the original Silk.
+  fn tunnel(self: &Self, chosen: &Option<Proxy>, host: str, port: u16, start: Instant) -> Result<TcpStream, HttpError> {
+    var through = match chosen { .Some(v) => v, .None => { return .Err(.InvalidUrl) } }
+    var socket = try dial(through.host.asStr(), through.port, self.timeoutMs)
+    var authority = match ByteBuf.withCapacity(self._a, host.len + 8) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) } }
+    var bracket = match text.findByte(host, ':', 0) { .Some(_) => true, .None => false }
+    if (bracket) { _ = authority.push('[') }
+    _ = authority.pushStr(host)
+    if (bracket) { _ = authority.push(']') }
+    _ = authority.push(':')
+    _ = authority.pushU64(@cast<u64>(port))
+    var link = Plain.from(socket)
+    var timed: Timed = { &mut link, start, self.timeoutMs }
+    try put(&mut timed, "CONNECT ")
+    try put(&mut timed, authority.asStr())
+    try put(&mut timed, " HTTP/1.1\r\n")
+    try field(&mut timed, "Host", authority.asStr())
+    if (through.authorization.len() != 0) try field(&mut timed, "Proxy-Authorization", through.authorization.asStr())
+    try put(&mut timed, "\r\n")
+    var answer = match http.readResponse(self._a, &mut timed, 0, true) {
+      .Ok(v) => v, .Err(e) => { return .Err(e == HttpError.OutOfMemory || e == HttpError.Timeout ? e : HttpError.ConnectFailed) },
+    }
+    var h = match answer.head() { .Ok(v) => v, .Err(_) => { return .Err(.ConnectFailed) } }
+    if (h.status < 200 || h.status >= 300) return .Err(.ConnectFailed)
+    return .Ok(link.socket)
+  }
+
+  // One hop: a GET of an absolute http or https URL without a fragment.
+  fn hop(self: &mut Self, address: str, request: &Request) -> Result<Message, HttpError> {
+    var u = match url.parse(address) { .Ok(v) => v, .Err(_) => { return .Err(.InvalidUrl) } }
+    var secure = text.eqIgnoreAsciiCase(u.scheme, "https")
+    if (!secure && !text.eqIgnoreAsciiCase(u.scheme, "http")) return .Err(.InvalidUrl)
+    match u.userInfo { .Some(_) => { return .Err(.InvalidUrl) }, .None => {} }
+    var port = match u.port { .Some(p) => p, .None => defaultPort(secure) }
+    if (port == 0 || !head.validHost(u.authority)) return .Err(.InvalidUrl)
+    var host = u.host
+    if (host.len >= 2 && host[0] == '[') host = host[1..host.len - 1]
+    var target = match http.originForm(self._a, &u) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) } }
+    var start = Instant.now()
+    var wrap = self._wrap
+    if (secure && self.routed(&self.secureProxy, u.host)) {
+      var socket = try self.tunnel(&self.secureProxy, host, port, start)
+      var link = try wrap(socket, host, true, try self.remaining(start), self.caFile.asStr())
+      return self.exchange(&mut link, start, target.asStr(), u.authority, request, "")
+    }
+    if (!secure && self.routed(&self.plainProxy, u.host)) {
+      // Plain HTTP through a proxy sends the absolute URL.
+      var p = match &self.plainProxy { .Some(v) => v, .None => { return .Err(.InvalidUrl) } }
+      var socket = try dial(p.host.asStr(), p.port, self.timeoutMs)
+      var link = try wrap(socket, host, false, try self.remaining(start), "")
+      var absolute = address
+      match u.fragment { .Some(f) => { absolute = address[..address.len - f.len - 1] }, .None => {} }
+      return self.exchange(&mut link, start, absolute, u.authority, request, p.authorization.asStr())
+    }
+    var reused = self.holds(secure, host, port)
+    var link = match self.take(secure, host, port) { .Some(v) => v, .None => try self.open(host, port, secure, start) }
+    var result = self.exchange(&mut link, start, target.asStr(), u.authority, request, "")
+    // An idle connection the server closed: retry once on a new one.
+    var retry = match &result { .Err(e) => reused && (*e == HttpError.IoFailed || *e == HttpError.Incomplete), .Ok(_) => false }
+    if (retry) {
+      start = Instant.now()
+      link = try self.open(host, port, secure, start)
+      result = self.exchange(&mut link, start, target.asStr(), u.authority, request, "")
+    }
+    var response = try result
+    if (response.allowsReuse()) self.keep(secure, host, port, link)
+    return .Ok(response)
+  }
+
+  fn routed(self: &Self, through: &Option<Proxy>, host: str) -> bool {
+    return match through { .Some(_) => !bypassed(self.noProxy.asStr(), host), .None => false }
+  }
+
+  fn refuse(self: &mut Self, reason: Refusal) -> Result<u16, HttpError> {
+    self.refused = reason
+    return .Err(.TooManyRedirects)
+  }
+
+  fn follow(self: &mut Self, request: &Request, body: &mut ByteBuf, finalUrl: &mut ByteBuf) -> Result<u16, HttpError> {
+    var current = match ByteBuf.fromStr(self._a, request.url) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) } }
+    var hops: usize = 0
+    while (true) {
+      var response = try self.hop(current.asStr(), request)
+      var h = try response.head()
+      var location: str = ""
+      if (redirect(h.status)) {
+        location = match h.header("Location") { .Some(v) => v, .None => "" }
+      }
+      if (location.len == 0) {
+        finalUrl.clear()
+        match finalUrl.pushStr(current.asStr()) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory) } }
+        match body.pushBytes(response.body()) { .Ok(_) => {}, .Err(_) => { return .Err(.OutOfMemory) } }
+        return .Ok(h.status)
+      }
+      if (hops == self.maxRedirects) return self.refuse(.Limit)
+      var next = match url.resolve(self._a, current.asStr(), location) {
+        .Ok(v) => v,
+        .Err(e) => {
+          if (e == url.UrlError.OutOfMemory) return .Err(.OutOfMemory)
+          return self.refuse(.Location)
+        },
+      }
+      var target = match url.parse(next.asStr()) { .Ok(v) => v, .Err(_) => { return self.refuse(.Location) } }
+      match target.userInfo { .Some(_) => { return self.refuse(.Credentials) }, .None => {} }
+      var fromSecure = text.startsWith(current.asStr(), "https:") || text.startsWith(current.asStr(), "HTTPS:")
+      if (!text.eqIgnoreAsciiCase(target.scheme, "http") && !text.eqIgnoreAsciiCase(target.scheme, "https")) return self.refuse(.Scheme)
+      if (fromSecure && text.eqIgnoreAsciiCase(target.scheme, "http")) return self.refuse(.Downgrade)
+      current = next
+      hops++
+    }
+    return .Err(.TooManyRedirects)
+  }
+
+  // Http.get for the instantiations. Redirect failures of any kind map to
+  // FetchError.Redirect and keep their detail in lastError.
+  pub fn fetch(self: &mut Self, request: &Request, body: &mut ByteBuf, finalUrl: &mut ByteBuf) -> Result<u16, FetchError> {
+    self.lastError = .None
+    self.refused = Refusal.None
+    var status = match self.follow(request, body, finalUrl) {
+      .Ok(v) => v,
+      .Err(e) => {
+        self.lastError = .Some(e)
+        return .Err(failure(e))
+      },
+    }
+    return .Ok(status)
+  }
+}
+
+impl Http for NativeHttp<Plain> {
+  fn get(self: &mut Self, request: &Request, body: &mut ByteBuf, finalUrl: &mut ByteBuf) -> Result<u16, FetchError> {
+    return self.fetch(request, body, finalUrl)
+  }
+}

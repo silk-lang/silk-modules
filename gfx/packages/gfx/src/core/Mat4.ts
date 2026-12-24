@@ -98,7 +98,7 @@ const mulCellF32 = (
   b3: number,
 ): number => f(f(f(f(a0 * b0) + f(a1 * b1)) + f(a2 * b2)) + f(a3 * b3))
 
-/** Column-major `a * b` in strict f32 arithmetic matching Silk `mat4Mul`. */
+/** Column-major `a * b` in strict f32 arithmetic matching original Silk `mat4Mul`. */
 export const multiplyF32 = (a: Mat4, b: Mat4): Mat4 => {
   const [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15] = a
   const [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] = b
@@ -149,7 +149,7 @@ export const transformDirection: {
 /** General 4x4 column-major inverse; returns `undefined` when singular or non-finite. */
 export const inverse = (m: Mat4): Mat4 | undefined => invertMat4(m, isFinite)
 
-/** Strict f32 WebGPU `[0, 1]` RH perspective matrix matching Silk `projection.silk`. */
+/** Strict f32 WebGPU `[0, 1]` RH perspective matrix matching original Silk `projection.silk`. */
 export const perspectiveRhZoF32 = (
   fovYRad: number,
   aspect: number,
@@ -181,7 +181,7 @@ export const perspectiveRhZoF32 = (
   ]
 }
 
-/** Strict f32 right-handed Y-up view matrix matching Silk `projection.silk`. */
+/** Strict f32 right-handed Y-up view matrix matching original Silk `projection.silk`. */
 export const lookAtRhF32 = (eye: Vec3.Vec3, target: Vec3.Vec3, up: Vec3.Vec3): Mat4 => {
   const fwd = Vec3.normalizeF32(Vec3.subF32(target, eye))
   const side = Vec3.normalizeF32(Vec3.crossF32(fwd, up))

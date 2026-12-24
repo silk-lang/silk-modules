@@ -40,7 +40,7 @@ def compare(name, actual, expected, tolerance, sheet):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, default=HERE / "expected", help="directory upstream ui-docs-shots wrote")
-    parser.add_argument("--binary", type=Path, default=HERE / ".vel-cache/out/loom-guide-shots")
+    parser.add_argument("--binary", type=Path, default=HERE / ".silk-cache/out/loom-guide-shots")
     parser.add_argument("--tolerance", type=int, default=2)
     parser.add_argument("--sheet", help="directory for expected/actual/difference sheets")
     parser.add_argument("--strict", action="store_true", help="fail when any picture differs")

@@ -1,4 +1,4 @@
-// Adapted from Node.js v24.22.1 lib/internal/webstreams/writablestream.js for Silk QuickJS.
+// Adapted from Node.js v24.22.1 lib/internal/webstreams/writablestream.js for the original Silk QuickJS.
 // Copyright Node.js contributors. All rights reserved. MIT license (see
 // vendor/node-api/LICENSE).
 

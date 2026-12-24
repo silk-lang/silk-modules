@@ -1,0 +1,2114 @@
+//! Simplification and the ownership pass (docs/jit/ssa.md, "The ownership pass").
+//!
+//! `optimize` runs, to a fixed point: folding `unbox (box x)`, dropping counts on immediates,
+//! sharing one `arg n` per argument, removing trivial block parameters, unboxing parameters
+//! that only ever receive boxed numbers or booleans and replacing repeated instructions by the
+//! one that dominates them; then the argument-web rule, which turns
+//! counted copies of arguments into borrows when nothing returns them. Every rewrite keeps the
+//! verifier's rules; the tests verify after it.
+//!
+//! Port notes: the original Silk's `! OutOfMemoryError` is `Result<_, AllocError>`; tables come from the
+//! function's allocator (`f.a`). `Forward.make(f)` and `BorrowWalk.make(a, blocks)` take
+//! theirs from the function / first. Helpers the original Silk declares after their first use are
+//! declared ahead (`fn f(...);`); BORROW_BLOCKS, BORROW_ROUNDS and STABLE_BLOCKS stand
+//! before `borrowFields`, which reads them.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.num { f64ToBits, f64FromBits }
+import ssa { Function, Block, Edge, Inst, Slot, Type, Own, RootKind, Op, Cmp, SlotMode, NONE, edgeCount, isNumberOp, numberOpHasExit, readsK, steppedRead }
+import ssa_calls as calls
+import ssa_verify { readsA, readsB, dominators }
+
+/// A Vec of `count` copies of `value` (the original Silk's `List.make()` then `appendRepeated`).
+fn filled<T>(a: AllocRef, value: T, count: usize) -> Result<Vec<T>, AllocError> {
+  var out = try Vec<T>.withCapacity(a, count)
+  try out.pushRepeated(value, count)
+  return .Ok(out)
+}
+
+fn stepIn(to: &[u32], v: u32) -> u32
+
+/// Replacements collected during one rewrite and applied in a single sweep: replacing a use at
+/// a time scanned the whole function each time, which was quadratic on big functions. Inside a
+/// rewrite, an operand that may already be replaced is read through `resolve`.
+pub owned struct Forward { to: Vec<u32>, any: bool }
+impl Forward {
+  pub fn make(f: &Function) -> Result<Forward, AllocError> {
+    var to = try filled<u32>(f.a, NONE, f.values.len())
+    return .Ok(Forward { to: to, any: false })
+  }
+  /// The value `v` stands for now.
+  pub fn resolve(self: &Self, v: u32) -> u32 {
+    var to = self.to.asSlice()
+    if (v == NONE || v >= to.len) return v
+    var x = v
+    while (x < to.len && to[x] != NONE) x = to[x]
+    return x
+  }
+  /// Every later use of `from` becomes `to`.
+  pub fn replace(self: &mut Self, from: u32, to: u32) -> Result<bool, AllocError> {
+    var target = self.resolve(to)
+    if (target == from) return .Ok(true)
+    while (self.to.len() <= from) try self.to.push(NONE)
+    self.to.asMutSlice()[from] = target
+    self.any = true
+    return .Ok(true)
+  }
+  /// Rewrites operands, edge arguments, exit slots and roots: one pass over the function.
+  pub fn apply(self: &mut Self, f: &mut Function) {
+    if (!self.any) return
+    f.work = f.work + @cast<u64>(f.insts.len() + f.slots.len())
+    // Flatten the chains first, so each lookup below is one step.
+    for (var v: usize = 0; v < self.to.len(); v++) {
+      if (self.to.asSlice()[v] != NONE) { var r = self.resolve(@cast<u32>(v))
+        self.to.asMutSlice()[v] = r }
+    }
+    var to = self.to.asSlice()
+    {
+      var insts = f.insts.asMutSlice()
+      for (var i: usize = 0; i < insts.len; i++) {
+        var op = insts[i].op
+        if (readsA(op)) insts[i].a = stepIn(to, insts[i].a)
+        if (readsB(op)) insts[i].b = stepIn(to, insts[i].b)
+        if (readsK(op)) insts[i].k = @cast<i32>(stepIn(to, @cast<u32>(insts[i].k)))
+      }
+    }
+    {
+      var args = f.edgeArgs.asMutSlice()
+      for (var i: usize = 0; i < args.len; i++) args[i] = stepIn(to, args[i])
+    }
+    {
+      var slots = f.slots.asMutSlice()
+      for (var i: usize = 0; i < slots.len; i++) {
+        if (slots[i].mode != SlotMode.Virtual) slots[i].value = stepIn(to, slots[i].value)
+      }
+    }
+    {
+      var objs = f.virtualObjs.asMutSlice()
+      for (var i: usize = 0; i < objs.len; i++) {
+        var vo = objs[i]
+        var touched = false
+        for (var fk: u32 = 0; fk < vo.slotCount && fk < 8; fk++) {
+          var fv = vo.fields[fk]
+          var r = stepIn(to, fv)
+          if (r != fv) { vo.fields[fk] = r
+            touched = true }
+        }
+        if (touched) objs[i] = vo
+      }
+    }
+    {
+      var infos = f.values.asMutSlice()
+      for (var i: usize = 0; i < infos.len; i++) {
+        if (infos[i].rootKind == RootKind.Value) infos[i].root = stepIn(to, infos[i].root)
+      }
+    }
+    self.any = false
+    var marks = self.to.asMutSlice()
+    for (var v: usize = 0; v < marks.len; v++) marks[v] = NONE
+  }
+  fn step(self: &Self, v: u32) -> u32 { return stepIn(self.to.asSlice(), v) }
+}
+
+/// What `v` stands for in a flattened forwarding table (Forward.apply).
+fn stepIn(to: &[u32], v: u32) -> u32 {
+  if (v == NONE || v >= to.len) return v
+  var r = to[v]
+  if (r == NONE) return v
+  return r
+}
+
+fn removeInst(f: &mut Function, index: usize) {
+  f.insts.asMutSlice()[index].op = Op.Removed
+}
+
+fn defOp(f: &Function, v: u32) -> Op {
+  var def = f.value(v).def
+  if (def == NONE) return Op.Removed
+  return f.inst(def).op
+}
+fn defOperand(f: &Function, v: u32) -> u32 { return f.inst(f.value(v).def).a }
+/// Whether `v` is the int32 constant 0.
+fn isZero(f: &Function, v: u32) -> bool {
+  if (v == NONE || f.value(v).def == NONE) return false
+  var inst = f.inst(f.value(v).def)
+  return inst.op == Op.ConstI32 && inst.result == v && inst.k == 0
+}
+fn doubleArithmetic(op: Op) -> bool { return op == Op.AddF64 || op == Op.SubF64 || op == Op.MulF64 || op == Op.DivF64 }
+/// The double the constant `v` is (its definition is a ConstF64).
+fn doubleOf(f: &Function, v: u32) -> f64 { return f64FromBits(f.numbers.asSlice()[@cast<usize>(f.inst(f.value(v).def).k)]) }
+/// Whether `v` is the double constant 1.
+fn isOne(f: &Function, v: u32) -> bool { return v != NONE && defOp(f, v) == Op.ConstF64 && doubleOf(f, v) == 1.0 }
+/// Where `value` is among the function's numbers (Op.ConstF64's k), added when it is new.
+fn doubleIndex(f: &mut Function, value: f64) -> Result<i32, AllocError> {
+  var bits = f64ToBits(value)
+  var index: usize = 0
+  while (index < f.numbers.len() && f.numbers.asSlice()[index] != bits) index = index + 1
+  if (index == f.numbers.len()) try f.numbers.push(bits)
+  return .Ok(@cast<i32>(index))
+}
+fn isOwned(f: &Function, v: u32) -> bool { var info = f.value(v)
+  return info.ty == Type.Value && info.own == Own.Owned }
+
+/// The edges into each block of a compacted function: those into block b are
+/// `edges[first[b] .. first[b + 1]]`, in edge order.
+owned struct Incoming { first: Vec<u32>, edges: Vec<u32> }
+fn incomingEdges(f: &Function) -> Result<Incoming, AllocError> {
+  var blocks: usize = f.blockCount()
+  var first = try filled<u32>(f.a, 0, blocks + 1)
+  var edgeList = f.edges.asSlice()
+  {
+    var firsts = first.asMutSlice()
+    for (var e: usize = 0; e < edgeList.len; e++) { var t: usize = edgeList[e].target + 1
+      firsts[t] = firsts[t] + 1 }
+    for (var b: usize = 0; b < blocks; b++) firsts[b + 1] = firsts[b + 1] + firsts[b]
+  }
+  var next = try Vec<u32>.fromSlice(f.a, first.asSlice())
+  var edges = try filled<u32>(f.a, 0, edgeList.len)
+  {
+    var nexts = next.asMutSlice()
+    var into = edges.asMutSlice()
+    for (var e: usize = 0; e < edgeList.len; e++) {
+      var t = edgeList[e].target
+      var slot = nexts[t]
+      into[slot] = @cast<u32>(e)
+      nexts[t] = slot + 1
+    }
+  }
+  return .Ok(Incoming { first: first, edges: edges })
+}
+
+/// The instruction index of block `b`'s terminator, in a compacted function.
+fn terminatorIndex(f: &Function, b: u32) -> u32 { var block = f.blocks.asSlice()[b]
+  return block.firstInst + block.instCount - 1 }
+
+fn isNewObjectDef(f: &Function, v: u32) -> bool {
+  if (v == NONE || v >= f.values.len()) return false
+  var def = f.value(v).def
+  return def != NONE && f.inst(def).op == Op.NewObject
+}
+
+fn isPlannedCallDef(f: &Function, v: u32) -> bool {
+  if (v == NONE || v >= f.values.len()) return false
+  var def = f.value(v).def
+  return def != NONE && f.inst(def).op == Op.Call && (f.inst(def).k & calls.PLANNED) != 0
+}
+
+/// Values guaranteed to be a live JS Object: construct-join parameters whose two incoming
+/// edges pass `Op.NewObject` (fast path) and `Op.Call` with `calls.PLANNED` (slow path),
+/// plus transitive `Op.Retain` copies and block parameters whose every non-self incoming
+/// argument is such an object. (`Op.NewObject`'s result itself is excluded because it can
+/// be `Undefined` on the slow path.)
+fn knownConstructObjects(f: &Function) -> Result<Vec<bool>, AllocError> {
+  var isObj = Vec<bool>.new(f.a)
+  if (f.constructTargets.len() == 0) return .Ok(isObj)
+  var count = f.values.len()
+  try isObj.pushRepeated(false, count)
+  var into = try incomingEdges(f)
+  var firsts = into.first.asSlice()
+  var intos = into.edges.asSlice()
+  var any = false
+  for (var b: u32 = 1; b < f.blockCount(); b++) {
+    var s0 = firsts[b]
+    var s1 = firsts[b + 1]
+    if (s1 - s0 == 2) {
+      var block = f.blocks.asSlice()[b]
+      var e0 = f.edges.asSlice()[intos[s0]]
+      var e1 = f.edges.asSlice()[intos[s0 + 1]]
+      for (var g: u32 = 0; g < block.paramCount && g < e0.argCount && g < e1.argCount; g++) {
+        var p = f.paramAt(block, g)
+        if (f.value(p).ty == Type.Value) {
+          var a0 = f.edgeArg(e0, g)
+          var a1 = f.edgeArg(e1, g)
+          if ((isNewObjectDef(f, a0) && isPlannedCallDef(f, a1)) || (isPlannedCallDef(f, a0) && isNewObjectDef(f, a1))) {
+            isObj.asMutSlice()[p] = true
+            any = true
+          }
+        }
+      }
+    }
+  }
+  if (!any) { isObj.truncate(0)
+    return .Ok(isObj) }
+  var prop = true
+  while (prop) {
+    prop = false
+    var objs = isObj.asMutSlice()
+    var insts = f.insts.asSlice()
+    for (var i: usize = 0; i < insts.len; i++) {
+      var inst = insts[i]
+      if (inst.op == Op.Retain && inst.result != NONE && inst.a < count && inst.result < count) {
+        if (objs[inst.a] && !objs[inst.result]) {
+          objs[inst.result] = true
+          prop = true
+        }
+      }
+    }
+    for (var b: u32 = 1; b < f.blockCount(); b++) {
+      var block = f.blocks.asSlice()[b]
+      var s0 = firsts[b]
+      var s1 = firsts[b + 1]
+      if (s0 < s1) {
+        for (var g: u32 = 0; g < block.paramCount; g++) {
+          var p = f.paramAt(block, g)
+          if (p < count && f.value(p).ty == Type.Value && !objs[p]) {
+            var allObj = true
+            var anyOther = false
+            for (var k = s0; k < s1; k++) {
+              var edge = f.edges.asSlice()[intos[k]]
+              if (g >= edge.argCount) { allObj = false
+                break }
+              var a = f.edgeArg(edge, g)
+              if (a != p) {
+                anyOther = true
+                if (a >= count || !objs[a]) { allObj = false
+                  break }
+              }
+            }
+            if (allObj && anyOther) { objs[p] = true
+              prop = true }
+          }
+        }
+      }
+    }
+  }
+  return .Ok(isObj)
+}
+
+fn cmpIs(k: i32, cmp: Cmp) -> bool { return k == @cast<i32>(@cast<u8>(cmp)) }
+
+/// Constant boolean value of `v` (1 true, 0 false, -1 unknown), through `Cmp` on `ConstI32`
+/// operands and `NotBool`.
+fn constBoolOf(f: &Function, forward: &Forward, v: u32) -> i32 {
+  var cur = forward.resolve(v)
+  var invert = false
+  var steps: u32 = 0
+  while (steps < 8) {
+    if (cur == NONE || cur >= f.values.len()) return -1
+    var def = f.value(cur).def
+    if (def == NONE) return -1
+    var inst = f.inst(def)
+    if (inst.op == Op.NotBool) {
+      invert = !invert
+      cur = forward.resolve(inst.a)
+      steps = steps + 1
+      continue
+    }
+    if (inst.op == Op.Cmp) {
+      var a = forward.resolve(inst.a)
+      var b = forward.resolve(inst.b)
+      if (defOp(f, a) == Op.ConstI32 && defOp(f, b) == Op.ConstI32) {
+        var x = f.inst(f.value(a).def).k
+        var y = f.inst(f.value(b).def).k
+        var res = false
+        if (cmpIs(inst.k, Cmp.Lt)) res = x < y
+        else if (cmpIs(inst.k, Cmp.Le)) res = x <= y
+        else if (cmpIs(inst.k, Cmp.Gt)) res = x > y
+        else if (cmpIs(inst.k, Cmp.Ge)) res = x >= y
+        else if (cmpIs(inst.k, Cmp.Eq)) res = x == y
+        else if (cmpIs(inst.k, Cmp.Ne)) res = x != y
+        else return -1
+        if (invert) res = !res
+        return res ? 1 : 0
+      }
+    }
+    return -1
+  }
+  return -1
+}
+
+const I32_MIN: i64 = -2147483648
+const I32_MAX: i64 = 2147483647
+
+/// One round of local folds. Returns whether anything changed; sets `needCompact` when
+/// instructions were inserted or a branch was folded to a jump.
+fn fold(f: &mut Function, needCompact: &mut bool) -> Result<bool, AllocError> {
+  var changed = false
+  var forward = try Forward.make(f)
+  // One `arg n` per argument, at the entry.
+  var canonical = try filled<u32>(f.a, NONE, f.argumentCount)
+  var count = f.insts.len()
+  for (var i: usize = 0; i < count; i++) {
+    var inst = f.insts.asSlice()[i]
+    if (inst.op == Op.Arg) {
+      var k: usize = @cast<usize>(inst.k)
+      if (inst.block == 0 && canonical.asSlice()[k] == NONE) canonical.asMutSlice()[k] = inst.result
+    }
+  }
+  for (var i: usize = 0; i < count; i++) {
+    var inst = f.insts.asSlice()[i]
+    if (inst.op == Op.Arg && canonical.asSlice()[@cast<usize>(inst.k)] != inst.result) {
+      var k: usize = @cast<usize>(inst.k)
+      if (canonical.asSlice()[k] == NONE) {
+        var at = terminatorIndex(f, 0)
+        var v = try f.insertBefore(at, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, inst.k)
+        f.setOwnership(v, Own.Borrowed, RootKind.Argument, @cast<u32>(inst.k))
+        canonical.asMutSlice()[k] = v
+        *needCompact = true
+      }
+      try forward.replace(inst.result, canonical.asSlice()[k])
+      removeInst(f, i)
+      changed = true
+    }
+  }
+  forward.apply(f)
+  var isObj = try knownConstructObjects(f)
+  var limit = f.insts.len()
+  for (var i: usize = 0; i < limit; i++) {
+    var inst = f.insts.asSlice()[i]
+    var at = @cast<u32>(i)
+    if (readsA(inst.op)) inst.a = forward.resolve(inst.a)
+    var other = NONE
+    if (inst.op == Op.BitOr || inst.op == Op.BitXor) other = forward.resolve(inst.b)
+    if (inst.op == Op.Unbox && defOp(f, inst.a) == Op.BoxI32) {
+      var x = defOperand(f, inst.a)
+      try forward.replace(inst.result, x)
+      removeInst(f, i)
+      changed = true
+    } else if ((inst.op == Op.UnboxBool || inst.op == Op.Truthy) && defOp(f, inst.a) == Op.BoxBool) {
+      var x = defOperand(f, inst.a)
+      try forward.replace(inst.result, x)
+      removeInst(f, i)
+      changed = true
+    } else if (inst.op == Op.UnboxF64 && defOp(f, inst.a) == Op.BoxF64) {
+      var x = defOperand(f, inst.a)
+      try forward.replace(inst.result, x)
+      removeInst(f, i)
+      changed = true
+    } else if (inst.op == Op.UnboxF64 && defOp(f, inst.a) == Op.BoxI32) {
+      // An Int converts exactly: no guard left.
+      var converted = inst
+      converted.op = Op.ToF64
+      converted.a = defOperand(f, inst.a)
+      converted.exit = NONE
+      f.setInst(at, converted)
+      changed = true
+    } else if (inst.op == Op.Unbox && defOp(f, inst.a) == Op.BoxF64) {
+      // Still a guard: the double must be an int32 exactly.
+      var exact = inst
+      exact.op = Op.ExactI32
+      exact.a = defOperand(f, inst.a)
+      f.setInst(at, exact)
+      changed = true
+    } else if (inst.op == Op.ToF64 && defOp(f, inst.a) == Op.ConstI32) {
+      // Constants meet where a body is inlined with the numbers its call passes: the
+      // conversion of one is a constant, as is arithmetic on two.
+      var number = @cast<f64>(f.inst(f.value(inst.a).def).k)
+      var k = try doubleIndex(f, number)
+      var constant = inst
+      constant.op = Op.ConstF64
+      constant.a = NONE
+      constant.b = NONE
+      constant.k = k
+      f.setInst(at, constant)
+      changed = true
+    } else if (doubleArithmetic(inst.op) && defOp(f, inst.a) == Op.ConstF64 && defOp(f, forward.resolve(inst.b)) == Op.ConstF64) {
+      var x = doubleOf(f, inst.a)
+      var y = doubleOf(f, forward.resolve(inst.b))
+      var value = x + y
+      if (inst.op == Op.SubF64) value = x - y
+      else if (inst.op == Op.MulF64) value = x * y
+      else if (inst.op == Op.DivF64) value = x / y
+      var k = try doubleIndex(f, value)
+      var constant = inst
+      constant.op = Op.ConstF64
+      constant.a = NONE
+      constant.b = NONE
+      constant.k = k
+      f.setInst(at, constant)
+      changed = true
+    } else if ((inst.op == Op.Add || inst.op == Op.Sub || inst.op == Op.Mul) && defOp(f, inst.a) == Op.ConstI32 && defOp(f, forward.resolve(inst.b)) == Op.ConstI32) {
+      // Two int32 constants (an inlined body's count that its call passes as a number):
+      // the result is one when the guard would pass, and the guard stays when it would not.
+      var x = @cast<i64>(f.inst(f.value(inst.a).def).k)
+      var y = @cast<i64>(f.inst(f.value(forward.resolve(inst.b)).def).k)
+      var value = x + y
+      if (inst.op == Op.Sub) value = x - y
+      else if (inst.op == Op.Mul) value = x * y
+      var minusZero = inst.op == Op.Mul && value == 0 && (x < 0 || y < 0)
+      if (value >= I32_MIN && value <= I32_MAX && !minusZero) {
+        var constant = inst
+        constant.op = Op.ConstI32
+        constant.a = NONE
+        constant.b = NONE
+        constant.k = @cast<i32>(value)
+        constant.exit = NONE
+        constant.proven = false
+        f.setInst(at, constant)
+        changed = true
+      }
+    } else if ((inst.op == Op.Add || inst.op == Op.Sub) && isZero(f, forward.resolve(inst.b))) {
+      // x + 0 and x - 0 are x.
+      try forward.replace(inst.result, inst.a)
+      removeInst(f, i)
+      changed = true
+    } else if (inst.op == Op.Add && isZero(f, inst.a)) {
+      var second = forward.resolve(inst.b)
+      try forward.replace(inst.result, second)
+      removeInst(f, i)
+      changed = true
+    } else if (inst.op == Op.MulF64 && isOne(f, inst.a)) {
+      // 1 * x is x for every double.
+      var second = forward.resolve(inst.b)
+      try forward.replace(inst.result, second)
+      removeInst(f, i)
+      changed = true
+    } else if (inst.op == Op.MulF64 && isOne(f, forward.resolve(inst.b))) {
+      try forward.replace(inst.result, inst.a)
+      removeInst(f, i)
+      changed = true
+    } else if (inst.op == Op.Retain && f.value(inst.a).own == Own.Imm) {
+      try forward.replace(inst.result, inst.a)
+      removeInst(f, i)
+      changed = true
+    } else if (inst.op == Op.Release && !isOwned(f, inst.a)) {
+      removeInst(f, i)
+      changed = true
+    } else if (other != NONE && isZero(f, other)) {
+      // `x | 0` of an int32 is x: the conversion before it did the work.
+      try forward.replace(inst.result, inst.a)
+      removeInst(f, i)
+      changed = true
+    } else if (other != NONE && isZero(f, inst.a)) {
+      try forward.replace(inst.result, other)
+      removeInst(f, i)
+      changed = true
+    } else if ((inst.op == Op.Truthy || inst.op == Op.TagIs) && inst.a < isObj.len() && isObj.asSlice()[inst.a]) {
+      var zero = try f.insertBefore(at, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 0)
+      var folded = inst
+      folded.op = Op.Cmp
+      folded.a = zero
+      folded.b = zero
+      folded.k = inst.op == Op.Truthy ? @cast<i32>(@cast<u8>(Cmp.Eq)) : @cast<i32>(@cast<u8>(Cmp.Ne))
+      f.setInst(at, folded)
+      changed = true
+      *needCompact = true
+    } else if (inst.op == Op.NotBool) {
+      var cb = constBoolOf(f, &forward, inst.a)
+      if (cb >= 0) {
+        var zero = try f.insertBefore(at, Op.ConstI32, true, Type.I32, Own.Unboxed, NONE, NONE, 0)
+        var folded = inst
+        folded.op = Op.Cmp
+        folded.a = zero
+        folded.b = zero
+        folded.k = cb == 0 ? @cast<i32>(@cast<u8>(Cmp.Eq)) : @cast<i32>(@cast<u8>(Cmp.Ne))
+        f.setInst(at, folded)
+        changed = true
+        *needCompact = true
+      }
+    } else if (inst.op == Op.Branch) {
+      var cb = constBoolOf(f, &forward, inst.a)
+      if (cb >= 0) {
+        var jmp = inst
+        jmp.op = Op.Jump
+        jmp.a = NONE
+        if (cb == 0) jmp.edge = inst.edge + 1
+        f.setInst(at, jmp)
+        changed = true
+        *needCompact = true
+      }
+    }
+  }
+  forward.apply(f)
+  return .Ok(changed)
+}
+
+fn pure(op: Op) -> bool {
+  return op == Op.BoxI32 || op == Op.BoxBool || op == Op.ConstI32 || op == Op.Imm || op == Op.Arg || op == Op.Cmp
+    || (isNumberOp(op) && !numberOpHasExit(op)) || op == Op.ConstF64 || op == Op.TagIn
+}
+
+/// Removes pure instructions whose result nothing uses. Returns whether any went.
+/// Sets `marks[v]` for each value an instruction reads (a release's too when `releases`)
+/// and each value an exit slot or a virtual object in one names.
+fn markReads(f: &Function, marks: &mut [bool], releases: bool) {
+  var insts = f.insts.asSlice()
+  for (var i: usize = 0; i < insts.len; i++) {
+    var op = insts[i].op
+    if (op != Op.Removed && (releases || op != Op.Release)) {
+      if (readsA(op)) marks[insts[i].a] = true
+      if (readsB(op)) marks[insts[i].b] = true
+      if (readsK(op)) marks[@cast<u32>(insts[i].k)] = true
+    }
+  }
+  var slots = f.slots.asSlice()
+  var objs = f.virtualObjs.asSlice()
+  for (var i: usize = 0; i < slots.len; i++) {
+    if (slots[i].mode == SlotMode.Virtual) {
+      var vo = objs[slots[i].value]
+      for (var fk: u32 = 0; fk < vo.slotCount && fk < 8; fk++) marks[vo.fields[fk]] = true
+    } else marks[slots[i].value] = true
+  }
+}
+
+fn deadCode(f: &mut Function) -> Result<bool, AllocError> {
+  var used = try filled<bool>(f.a, false, f.values.len())
+  var marks = used.asMutSlice()
+  markReads(f, marks, true)
+  var args = f.edgeArgs.asSlice()
+  for (var i: usize = 0; i < args.len; i++) marks[args[i]] = true
+  var infos = f.values.asSlice()
+  for (var i: usize = 0; i < infos.len; i++) {
+    if (infos[i].rootKind == RootKind.Value) marks[infos[i].root] = true
+  }
+  var changed = false
+  var insts = f.insts.asMutSlice()
+  for (var i: usize = 0; i < insts.len; i++) {
+    if (pure(insts[i].op) && !marks[insts[i].result]) { insts[i].op = Op.Removed
+      changed = true }
+  }
+  return .Ok(changed)
+}
+
+/// Whether `v` is defined before block `pBlock`'s entry (so it may replace a parameter of
+/// `pBlock` without violating SSA dominance).
+fn dominatesParam(f: &Function, idom: &Vec<u32>, v: u32, pBlock: u32) -> bool {
+  var vBlock = f.value(v).block
+  if (vBlock == pBlock) return f.value(v).def == NONE
+  var doms = idom.asSlice()
+  if (pBlock >= doms.len || doms[pBlock] == NONE) return false
+  var x = pBlock
+  while (x > vBlock && x != NONE && x < doms.len) x = doms[x]
+  return x == vBlock
+}
+
+pub fn dropParams(f: &mut Function, dead: &Vec<bool>) -> Result<bool, AllocError>
+
+/// Removes block parameters (including multi-block phi cycles) whose every external incoming
+/// argument is one value. Returns whether any went.
+fn trivialParams(f: &mut Function) -> Result<bool, AllocError> {
+  var count = f.values.len()
+  var unknown = NONE
+  var varying = NONE - 1
+  var stateList = try filled<u32>(f.a, varying, count)
+  var isParamList = try filled<bool>(f.a, false, count)
+  var state = stateList.asMutSlice()
+  var isParam = isParamList.asMutSlice()
+  var anyParam = false
+  for (var b: u32 = 1; b < f.blockCount(); b++) {
+    var block = f.blocks.asSlice()[b]
+    for (var g: u32 = 0; g < block.paramCount; g++) {
+      var p = f.paramAt(block, g)
+      state[p] = unknown
+      isParam[p] = true
+      anyParam = true
+    }
+  }
+  if (!anyParam) return .Ok(false)
+  // Never replace an owned parameter that another value borrows from: replacing it with an
+  // Own.Imm value would leave the borrow pointing at a non-owned root in verification.
+  {
+    var infos = f.values.asSlice()
+    for (var v: usize = 0; v < count; v++) {
+      var info = infos[v]
+      if (info.own == Own.Borrowed && info.rootKind == RootKind.Value && info.root < count) state[info.root] = varying
+    }
+  }
+  var into = try incomingEdges(f)
+  var firsts = into.first.asSlice()
+  var intos = into.edges.asSlice()
+  var going = true
+  while (going) {
+    going = false
+    for (var b: u32 = 1; b < f.blockCount(); b++) {
+      var block = f.blocks.asSlice()[b]
+      var s0 = firsts[b]
+      var s1 = firsts[b + 1]
+      for (var g: u32 = 0; g < block.paramCount; g++) {
+        var p = f.paramAt(block, g)
+        var cur = state[p]
+        if (cur != varying) {
+          var next = unknown
+          for (var k = s0; k < s1; k++) {
+            var a = f.edgeArg(f.edges.asSlice()[intos[k]], g)
+            if (a != p) {
+              var resolved = a
+              if (isParam[a]) {
+                var sa = state[a]
+                if (sa == unknown) resolved = unknown
+                else if (sa != varying) resolved = sa
+              }
+              if (resolved != unknown && resolved != p) {
+                if (next == unknown) next = resolved
+                else if (next != resolved) { next = varying
+                  break }
+              }
+            }
+          }
+          if (next != cur) {
+            state[p] = next
+            going = true
+          }
+        }
+      }
+    }
+  }
+  var found = false
+  for (var b: u32 = 1; b < f.blockCount() && !found; b++) {
+    var block = f.blocks.asSlice()[b]
+    for (var g: u32 = 0; g < block.paramCount; g++) {
+      var s = state[f.paramAt(block, g)]
+      if (s != unknown && s != varying) { found = true
+        break }
+    }
+  }
+  if (!found) return .Ok(false)
+  var idom = try dominators(f)
+  var deadList = try filled<bool>(f.a, false, count)
+  var forward = try Forward.make(f)
+  var changed = false
+  for (var b: u32 = 1; b < f.blockCount(); b++) {
+    var block = f.blocks.asSlice()[b]
+    for (var g: u32 = 0; g < block.paramCount; g++) {
+      var p = f.paramAt(block, g)
+      var unique = state[p]
+      if (unique != unknown && unique != varying && dominatesParam(f, &idom, unique, b)) {
+        try forward.replace(p, unique)
+        deadList.asMutSlice()[p] = true
+        changed = true
+      }
+    }
+  }
+  forward.apply(f)
+  if (changed) try dropParams(f, &deadList)
+  return .Ok(changed)
+}
+
+/// Removes block parameters that nothing reads but their releases, when no edge passes them
+/// an owned value (which would then go unreleased): a loop's exit block that takes the
+/// locals the code no longer reads, as boxes or borrows. Their releases go with them.
+/// Returns whether any went.
+fn idleParams(f: &mut Function) -> Result<bool, AllocError> {
+  var count = f.values.len()
+  // Per value: read other than by a release; passed an owned value by some edge.
+  var readList = try filled<bool>(f.a, false, count)
+  var givenList = try filled<bool>(f.a, false, count)
+  var read = readList.asMutSlice()
+  var given = givenList.asMutSlice()
+  markReads(f, read, false)
+  {
+    var infos = f.values.asSlice()
+    for (var i: usize = 0; i < count; i++) {
+      var info = infos[i]
+      if (info.rootKind == RootKind.Value && info.root < count) read[info.root] = true
+    }
+  }
+  for (var e: usize = 0; e < f.edges.len(); e++) {
+    var edge = f.edges.asSlice()[e]
+    var target = f.blocks.asSlice()[edge.target]
+    for (var g: u32 = 0; g < edge.argCount && g < target.paramCount; g++) {
+      var a = f.edgeArg(edge, g)
+      read[a] = true
+      if (f.value(a).own == Own.Owned) given[f.paramAt(target, g)] = true
+    }
+  }
+  var deadList = try filled<bool>(f.a, false, count)
+  var dead = deadList.asMutSlice()
+  var any = false
+  for (var b: usize = 1; b < f.blocks.len(); b++) {
+    var block = f.blocks.asSlice()[b]
+    for (var g: u32 = 0; g < block.paramCount; g++) {
+      var p = f.paramAt(block, g)
+      if (!read[p] && !given[p]) { dead[p] = true
+        any = true }
+    }
+  }
+  f.work = f.work + @cast<u64>(f.insts.len() + f.slots.len() + f.edgeArgs.len())
+  if (!any) return .Ok(false)
+  {
+    var insts = f.insts.asMutSlice()
+    for (var i: usize = 0; i < insts.len; i++) {
+      if (insts[i].op == Op.Release && dead[insts[i].a]) insts[i].op = Op.Removed
+    }
+  }
+  try dropParams(f, &deadList)
+  return .Ok(true)
+}
+
+/// Drops the parameters marked dead and their edge arguments, block by block: the function
+/// needs no compaction for it (the dropped values stay in the table, unused, until one).
+pub fn dropParams(f: &mut Function, dead: &Vec<bool>) -> Result<bool, AllocError> {
+  var deads = dead.asSlice()
+  var args = Vec<u32>.new(f.a)
+  for (var e: usize = 0; e < f.edges.len(); e++) {
+    var edge = f.edges.asSlice()[e]
+    var target = f.blocks.asSlice()[edge.target]
+    var first = @cast<u32>(args.len())
+    for (var g: u32 = 0; g < edge.argCount; g++) {
+      if (!deads[f.paramAt(target, g)]) try args.push(f.edgeArg(edge, g))
+    }
+    f.edges.asMutSlice()[e] = Edge { target: edge.target, firstArg: first, argCount: @cast<u32>(args.len()) - first }
+  }
+  var params = try Vec<u32>.withCapacity(f.a, f.params.len())
+  for (var b: usize = 0; b < f.blocks.len(); b++) {
+    var block = f.blocks.asSlice()[b]
+    var first = @cast<u32>(params.len())
+    for (var g: u32 = 0; g < block.paramCount; g++) {
+      var p = f.paramAt(block, g)
+      if (!deads[p]) try params.push(p)
+    }
+    if (block.paramCount != 0 || block.firstParam != NONE) block.firstParam = first
+    block.paramCount = @cast<u32>(params.len()) - first
+    f.blocks.asMutSlice()[b] = block
+  }
+  f.edgeArgs = args
+  f.params = params
+  return .Ok(true)
+}
+
+// ---- parameter unboxing ----
+//
+// A block parameter whose incoming arguments are all boxes of one kind, or other such
+// parameters, carries the unboxed value instead: an i32, a bool, or a double (when the boxes
+// are `box.f64`, with `box.i32` converted on its edge). Parameters that feed one another are
+// decided together (a counter updated on one branch only). The whole function is decided
+// first and rewritten in one sweep of its instructions, edges and exit slots: a sweep per
+// parameter was quadratic on long functions.
+
+const KIND_NONE: u8 = 0
+const KIND_INT: u8 = 1
+const KIND_BOOL: u8 = 2
+const KIND_F64: u8 = 3
+
+fn kindOf(kind: &Vec<u8>, v: u32) -> u8 {
+  if (v == NONE || v >= kind.len()) return KIND_NONE
+  return kind.asSlice()[v]
+}
+
+/// Marks in `kind`, as `tag`, the parameters still unmarked that only receive `first` or
+/// `second` boxes or one another, where at least one `first` box reaches them. Returns
+/// whether any was marked.
+fn selectParams(f: &Function, into: &Incoming, first: Op, second: Op, tag: u8, kind: &mut Vec<u8>) -> Result<bool, AllocError> {
+  var n = f.values.len()
+  // 0: not a candidate; 1: candidate; 2: candidate a `first` box reaches; 3: chosen.
+  var stateList = try filled<u8>(f.a, 0, n)
+  var state = stateList.asMutSlice()
+  var firsts = into.first.asSlice()
+  var intos = into.edges.asSlice()
+  var any = false
+  for (var b: u32 = 1; b < f.blockCount(); b++) {
+    var block = f.blocks.asSlice()[b]
+    for (var g: u32 = 0; g < block.paramCount; g++) {
+      var p = f.paramAt(block, g)
+      if (f.value(p).ty == Type.Value && kind.asSlice()[p] == KIND_NONE) { state[p] = 1
+        any = true }
+    }
+  }
+  if (!any) return .Ok(false)
+  // Drop candidates fed by anything else, until none goes; then spread "a first box reaches
+  // it" forward, and "chosen" backward. Each loop settles in a few passes: one per loop depth.
+  var going = true
+  while (going) {
+    going = false
+    for (var b: u32 = 1; b < f.blockCount(); b++) {
+      var block = f.blocks.asSlice()[b]
+      for (var g: u32 = 0; g < block.paramCount; g++) {
+        var p = f.paramAt(block, g)
+        if (state[p] != 0) {
+          var last = firsts[b + 1]
+          for (var k = firsts[b]; k < last; k++) {
+            var a = f.edgeArg(f.edges.asSlice()[intos[k]], g)
+            var fits = a == p
+            if (!fits) {
+              if (f.value(a).def == NONE) fits = state[a] != 0
+              else { var o = defOp(f, a)
+                fits = o == first || o == second }
+            }
+            if (!fits) { state[p] = 0
+              going = true
+              break }
+          }
+        }
+      }
+    }
+  }
+  going = true
+  while (going) {
+    going = false
+    for (var b: u32 = 1; b < f.blockCount(); b++) {
+      var block = f.blocks.asSlice()[b]
+      for (var g: u32 = 0; g < block.paramCount; g++) {
+        var p = f.paramAt(block, g)
+        if (state[p] == 1) {
+          var last = firsts[b + 1]
+          for (var k = firsts[b]; k < last; k++) {
+            var a = f.edgeArg(f.edges.asSlice()[intos[k]], g)
+            var reached = false
+            if (a != p) {
+              if (f.value(a).def == NONE) reached = state[a] == 2
+              else reached = defOp(f, a) == first
+            }
+            if (reached) { state[p] = 2
+              going = true
+              break }
+          }
+        }
+      }
+    }
+  }
+  // Chosen: reached by a first box, and every candidate feeding a chosen one.
+  var chosen = false
+  for (var v: usize = 0; v < n; v++) { if (state[v] == 2) { state[v] = 3
+    chosen = true } }
+  if (!chosen) return .Ok(false)
+  going = true
+  while (going) {
+    going = false
+    var b = f.blockCount()
+    while (b > 1) {
+      b = b - 1
+      var block = f.blocks.asSlice()[b]
+      for (var g: u32 = 0; g < block.paramCount; g++) {
+        var p = f.paramAt(block, g)
+        if (state[p] == 3) {
+          var last = firsts[b + 1]
+          for (var k = firsts[b]; k < last; k++) {
+            var a = f.edgeArg(f.edges.asSlice()[intos[k]], g)
+            if (f.value(a).def == NONE && state[a] == 1) { state[a] = 3
+              going = true }
+          }
+        }
+      }
+    }
+  }
+  var kinds = kind.asMutSlice()
+  for (var v: usize = 0; v < n; v++) { if (state[v] == 3) kinds[v] = tag }
+  return .Ok(true)
+}
+
+fn boxOf(kind: u8) -> Op { if (kind == KIND_INT) return Op.BoxI32
+  if (kind == KIND_BOOL) return Op.BoxBool
+  return Op.BoxF64 }
+
+fn takesDouble(op: Op) -> bool
+
+/// Unboxes the parameters `kind` marks (see above). Leaves the function to compact.
+fn unboxMarked(f: &mut Function, kind: &Vec<u8>) -> Result<bool, AllocError> {
+  var forward = try Forward.make(f)
+  // The block each edge leaves.
+  var source = try filled<u32>(f.a, NONE, f.edges.len())
+  for (var b: u32 = 0; b < f.blockCount(); b++) {
+    var term = f.inst(terminatorIndex(f, b))
+    for (var e: u32 = 0; term.edge != NONE && e < edgeCount(term.op); e++) source.asMutSlice()[term.edge + e] = b
+  }
+  // Incoming boxes give their unboxed operand instead (an i32 into a double converts first).
+  var edgeTotal = f.edges.len()
+  for (var e: usize = 0; e < edgeTotal; e++) {
+    var edge = f.edges.asSlice()[e]
+    var target = f.blocks.asSlice()[edge.target]
+    for (var g: u32 = 0; g < edge.argCount; g++) {
+      var p = f.paramAt(target, g)
+      var pk = kindOf(kind, p)
+      var a = f.edgeArg(edge, g)
+      if (pk != KIND_NONE && kindOf(kind, a) == KIND_NONE) {
+        var x = defOperand(f, a)
+        if (pk == KIND_F64 && defOp(f, a) != Op.BoxF64) {
+          var at = terminatorIndex(f, source.asSlice()[e])
+          var converted = try f.insertBefore(at, Op.ToF64, true, Type.F64, Own.Unboxed, x, NONE, 0)
+          f.setEdgeArg(edge.firstArg + g, converted)
+        } else f.setEdgeArg(edge.firstArg + g, x)
+      }
+    }
+  }
+  for (var v: usize = 0; v < kind.len(); v++) {
+    var k = kind.asSlice()[v]
+    if (k != KIND_NONE) {
+      var ty = Type.F64
+      if (k == KIND_INT) ty = Type.I32
+      else if (k == KIND_BOOL) ty = Type.Bool
+      f.setType(@cast<u32>(v), ty)
+      f.setOwnership(@cast<u32>(v), Own.Unboxed, RootKind.None, NONE)
+    }
+  }
+  // Users that wanted it boxed.
+  var count = f.insts.len()
+  for (var i: usize = 0; i < count; i++) {
+    var inst = f.insts.asSlice()[i]
+    var at = @cast<u32>(i)
+    var ak = readsA(inst.op) ? kindOf(kind, inst.a) : KIND_NONE
+    if (ak == KIND_INT || ak == KIND_BOOL) {
+      var p = inst.a
+      var unboxOp = Op.UnboxBool
+      if (ak == KIND_INT) unboxOp = Op.Unbox
+      if (inst.op == unboxOp) { try forward.replace(inst.result, p)
+        removeInst(f, i) }
+      else if (inst.op == Op.Release) removeInst(f, i)
+      else if (inst.op == Op.Retain) {
+        var changed = inst
+        changed.op = boxOf(ak)
+        f.setInst(at, changed)
+        f.setOwnership(inst.result, Own.Imm, RootKind.None, NONE)
+      }
+      else if (inst.op != Op.BoxI32 && inst.op != Op.BoxBool && inst.op != Op.Add && inst.op != Op.Sub && inst.op != Op.Mul && inst.op != Op.Cmp && inst.op != Op.Branch && inst.op != Op.CallArg) {
+        var boxed = try f.insertBefore(at, boxOf(ak), true, Type.Value, Own.Imm, p, NONE, 0)
+        f.insts.asMutSlice()[i].a = boxed
+      }
+    } else if (ak == KIND_F64) {
+      var p = inst.a
+      if (inst.op == Op.UnboxF64) { try forward.replace(inst.result, p)
+        removeInst(f, i) }
+      else if (inst.op == Op.Unbox) { var exact = inst
+        exact.op = Op.ExactI32
+        f.setInst(at, exact) }
+      else if (inst.op == Op.Release) removeInst(f, i)
+      else if (inst.op == Op.Retain) {
+        var changed = inst
+        changed.op = Op.BoxF64
+        f.setInst(at, changed)
+        f.setOwnership(inst.result, Own.Imm, RootKind.None, NONE)
+      }
+      else if (inst.op != Op.BoxF64 && !takesDouble(inst.op)) {
+        var boxed = try f.insertBefore(at, Op.BoxF64, true, Type.Value, Own.Imm, p, NONE, 0)
+        f.insts.asMutSlice()[i].a = boxed
+      }
+    }
+    // The second operand: a store's value wants it boxed; so does anything not reading doubles.
+    var bk = inst.op == Op.Removed ? KIND_NONE : kindOf(kind, inst.b)
+    var boxSecond = false
+    if (bk == KIND_INT || bk == KIND_BOOL) boxSecond = inst.op == Op.GetKey || inst.op == Op.PutField || inst.op == Op.PutElem || inst.op == Op.PutKey || inst.op == Op.NewObject || inst.op == Op.CheckConstruct || (inst.op == Op.Call && calls.kindOf(inst) != 0)
+    else if (bk == KIND_F64) boxSecond = readsB(inst.op) && !takesDouble(inst.op) && inst.op != Op.InitSlot
+    if (boxSecond) {
+      var boxed = try f.insertBefore(at, boxOf(bk), true, Type.Value, Own.Imm, inst.b, NONE, 0)
+      f.insts.asMutSlice()[i].b = boxed
+    }
+    // A keyed store's key (`put.key`'s k) is a value too.
+    if (inst.op == Op.PutKey) {
+      var key = @cast<u32>(inst.k)
+      var kk = kindOf(kind, key)
+      if (kk != KIND_NONE) {
+        var boxed = try f.insertBefore(at, boxOf(kk), true, Type.Value, Own.Imm, key, NONE, 0)
+        f.insts.asMutSlice()[i].k = @cast<i32>(boxed)
+      }
+    }
+  }
+  // Edge arguments into parameters that stay boxed still want a boxed value.
+  for (var e: usize = 0; e < edgeTotal; e++) {
+    var edge = f.edges.asSlice()[e]
+    var target = f.blocks.asSlice()[edge.target]
+    for (var k: u32 = 0; k < edge.argCount; k++) {
+      var a = f.edgeArg(edge, k)
+      var ak = kindOf(kind, a)
+      if (ak != KIND_NONE && kindOf(kind, f.paramAt(target, k)) == KIND_NONE) {
+        var at = terminatorIndex(f, source.asSlice()[e])
+        var boxed = try f.insertBefore(at, boxOf(ak), true, Type.Value, Own.Imm, a, NONE, 0)
+        f.setEdgeArg(edge.firstArg + k, boxed)
+      }
+    }
+  }
+  // Exits write it unboxed.
+  {
+    var slots = f.slots.asMutSlice()
+    for (var i: usize = 0; i < slots.len; i++) {
+      var slot = slots[i]
+      if (slot.mode != SlotMode.Virtual) {
+        var k = kindOf(kind, slot.value)
+        if (k != KIND_NONE) {
+          if (k == KIND_INT) slot.mode = SlotMode.Int
+          else if (k == KIND_BOOL) slot.mode = SlotMode.Bool
+          else slot.mode = SlotMode.F64
+          slot.root = NONE
+          slots[i] = slot
+        }
+      }
+    }
+  }
+  f.work = f.work + @cast<u64>(count + f.slots.len())
+  forward.apply(f)
+  return .Ok(true)
+}
+
+/// Unboxes parameters that only receive boxed i32s or bools; when there are none, those that
+/// only receive boxed numbers with a double among them. Returns whether any was unboxed.
+fn unboxParams(f: &mut Function) -> Result<bool, AllocError> {
+  var into = try incomingEdges(f)
+  var kind = try filled<u8>(f.a, KIND_NONE, f.values.len())
+  var ints = try selectParams(f, &into, Op.BoxI32, Op.BoxI32, KIND_INT, &mut kind)
+  var bools = try selectParams(f, &into, Op.BoxBool, Op.BoxBool, KIND_BOOL, &mut kind)
+  if (!ints && !bools) {
+    if (!try selectParams(f, &into, Op.BoxF64, Op.BoxI32, KIND_F64, &mut kind)) return .Ok(false)
+  }
+  try unboxMarked(f, &kind)
+  return .Ok(true)
+}
+
+/// Gives every exit slot the mode its value's type and ownership call for. Exit slots far
+/// outnumber values (every exit names every local), so the answer is worked out once per
+/// value and each slot only looks it up. Returns whether a slot or a rebuilt object changed.
+pub fn fixSlots(f: &mut Function) -> Result<bool, AllocError> {
+  var changed = false
+  var count = f.values.len()
+  var table = try Vec<Slot>.withCapacity(f.a, count)
+  for (var v: usize = 0; v < count; v++) {
+    var value = @cast<u32>(v)
+    // A boxed i32, bool or double is written from its unboxed operand.
+    var o = defOp(f, value)
+    if (o == Op.BoxI32 || o == Op.BoxBool || o == Op.BoxF64) value = defOperand(f, value)
+    var info = f.value(value)
+    var mode = SlotMode.Dup
+    var root = NONE
+    if (info.ty == Type.I32) mode = SlotMode.Int
+    else if (info.ty == Type.F64) mode = SlotMode.F64
+    else if (info.ty == Type.Bool) mode = SlotMode.Bool
+    else if (info.own == Own.Owned) mode = SlotMode.Move
+    else if (info.own == Own.Imm) mode = SlotMode.Imm
+    else if (info.rootKind == RootKind.Argument) root = info.root
+    try table.push(Slot { value: value, mode: mode, root: root })
+  }
+  f.work = f.work + @cast<u64>(count + f.slots.len())
+  {
+    var answers = table.asSlice()
+    var slots = f.slots.asMutSlice()
+    for (var i: usize = 0; i < slots.len; i++) {
+      if (slots[i].mode != SlotMode.Virtual) {
+        var next = answers[slots[i].value]
+        if (slots[i].value != next.value || slots[i].mode != next.mode || slots[i].root != next.root) { slots[i] = next
+          changed = true }
+      }
+    }
+  }
+  for (var vi: usize = 0; vi < f.virtualObjs.len(); vi++) {
+    var vo = f.virtualObjs.asSlice()[vi]
+    var touched = false
+    for (var fk: u32 = 0; fk < vo.slotCount && fk < 8; fk++) {
+      var fv = vo.fields[fk]
+      var o = defOp(f, fv)
+      if (o == Op.BoxI32 || o == Op.BoxBool || o == Op.BoxF64) {
+        vo.fields[fk] = defOperand(f, fv)
+        touched = true
+      }
+    }
+    if (touched) { f.virtualObjs.asMutSlice()[vi] = vo
+      changed = true }
+  }
+  return .Ok(changed)
+}
+
+/// Whether `op` is a bitwise operation whose JS operand conversion is ToInt32 / ToUint32
+/// (identical 32-bit pattern for every double).
+fn isBitwiseOp(op: Op) -> bool {
+  return op == Op.BitOr || op == Op.BitAnd || op == Op.BitXor || op == Op.Shl || op == Op.Sar || op == Op.Shr || op == Op.BitNot
+}
+
+fn markUse(uses: &mut [u8], v: u32, tag: u8) {
+  if (v < uses.len && tag > uses[v]) uses[v] = tag
+}
+
+/// Converts `Op.ExactI32` to `Op.ToInt32` (with no exit) when its result is only read by
+/// bitwise ops and never appears in exits, edge arguments, or other instructions.
+fn relaxExactToInt32(f: &mut Function) -> Result<bool, AllocError> {
+  var anyExact = false
+  {
+    var insts = f.insts.asSlice()
+    for (var i: usize = 0; i < insts.len; i++) {
+      if (insts[i].op == Op.ExactI32) { anyExact = true
+        break }
+    }
+  }
+  if (!anyExact) return .Ok(false)
+  var count = f.values.len()
+  // 0: unused, 1: bitwise uses only, 2: non-bitwise / exit / edge use.
+  var useList = try filled<u8>(f.a, 0, count)
+  var uses = useList.asMutSlice()
+  {
+    var insts = f.insts.asSlice()
+    for (var i: usize = 0; i < insts.len; i++) {
+      var inst = insts[i]
+      if (inst.op != Op.Removed) {
+        var tag: u8 = isBitwiseOp(inst.op) ? 1 : 2
+        if (readsA(inst.op)) markUse(uses, inst.a, tag)
+        if (readsB(inst.op)) markUse(uses, inst.b, tag)
+        if (readsK(inst.op)) markUse(uses, @cast<u32>(inst.k), tag)
+      }
+    }
+  }
+  var args = f.edgeArgs.asSlice()
+  for (var i: usize = 0; i < args.len; i++) markUse(uses, args[i], 2)
+  var slots = f.slots.asSlice()
+  for (var i: usize = 0; i < slots.len; i++) {
+    var slot = slots[i]
+    if (slot.mode == SlotMode.Virtual) {
+      var vo = f.virtualObjs.asSlice()[slot.value]
+      for (var fk: u32 = 0; fk < vo.slotCount && fk < 8; fk++) markUse(uses, vo.fields[fk], 2)
+    } else markUse(uses, slot.value, 2)
+  }
+  var infos = f.values.asSlice()
+  for (var i: usize = 0; i < count; i++) {
+    if (infos[i].rootKind == RootKind.Value) markUse(uses, infos[i].root, 2)
+  }
+  var changed = false
+  var insts = f.insts.asMutSlice()
+  for (var i: usize = 0; i < insts.len; i++) {
+    if (insts[i].op == Op.ExactI32 && insts[i].result != NONE && insts[i].result < count && uses[insts[i].result] == 1) {
+      insts[i].op = Op.ToInt32
+      insts[i].exit = NONE
+      changed = true
+    }
+  }
+  return .Ok(changed)
+}
+
+/// The edge block `m` jumps on by when all it holds is that jump (and `inline.frame`s, which
+/// make no code: `busy` is false) and it takes no parameter; NONE for any other block and
+/// for a loop's latch (a jump back: blocks are numbered in reverse postorder), which the loop
+/// passes know their loop by.
+fn onward(f: &Function, busy: &[bool], m: u32) -> u32 {
+  var block = f.blocks.asSlice()[m]
+  if (block.paramCount != 0 || block.instCount == 0 || busy[m]) return NONE
+  var last = f.inst(block.firstInst + block.instCount - 1)
+  if (last.op != Op.Jump || f.edge(last.edge).target <= m) return NONE
+  return last.edge
+}
+/// An edge into a block that only jumps on goes where that jump goes, with its arguments:
+/// what is left of a block the translator put on an edge for its releases (Translator.edgeTo)
+/// once those became borrows or numbers. The block is unreachable then, and the edge shares
+/// the jump's arguments: the caller compacts before anything else reads the function.
+/// Instructions inserted since the last compaction are seen (each names its block), so the
+/// compaction such a rewrite needs serves this pass too. Returns whether any edge moved.
+fn passEmpty(f: &mut Function) -> Result<bool, AllocError> {
+  var blocks = f.blockCount()
+  var busyList = try filled<bool>(f.a, false, blocks)
+  var busy = busyList.asMutSlice()
+  {
+    var insts = f.insts.asSlice()
+    for (var i: usize = 0; i < insts.len; i++) {
+      var inst = insts[i]
+      if (inst.op != Op.InlineFrame && inst.op != Op.Removed && inst.op != Op.Jump) busy[inst.block] = true
+    }
+  }
+  var changed = false
+  for (var b: u32 = 0; b < blocks; b++) {
+    var block = f.blocks.asSlice()[b]
+    if (block.instCount != 0) {
+      var last = f.inst(block.firstInst + block.instCount - 1)
+      for (var e: u32 = 0; e < edgeCount(last.op); e++) {
+        var edge = f.edge(last.edge + e)
+        if (edge.argCount == 0) {
+          var next = onward(f, busy, edge.target)
+          if (next != NONE) { f.follow(last.edge + e, next)
+            changed = true }
+        }
+      }
+    }
+  }
+  return .Ok(changed)
+}
+
+fn noteReader(readers: &mut [u32], v: u32)
+
+/// A block that only branches on its one parameter (itself, or after a jump without
+/// arguments to a block that only does that) sends each jump into it where the branch would:
+/// when the block before the jump branched on the argument, straight to that side; with any
+/// other argument the jump becomes the branch. A branch whose condition is the argument it
+/// passes goes to its side too. This is what `a || b` and `a && b` leave as a condition, and
+/// an inlined function that returns one: the test made last is then the branch (and its
+/// flags the condition, x64_backend's fused compares), where the parameter was a number made
+/// of each test's flags and tested again. Loop edges stay. `f` is compacted; after a change
+/// the caller compacts (blocks are unreachable, edges share arguments). Returns whether any
+/// edge moved.
+fn threadBranches(f: &mut Function) -> Result<bool, AllocError> {
+  var blocks = f.blockCount()
+  // The branch each such block ends in, by block; NONE for the others.
+  var branchList = try filled<u32>(f.a, NONE, blocks)
+  var busyList = try filled<bool>(f.a, false, blocks)
+  var branchOf = branchList.asMutSlice()
+  var busy = busyList.asMutSlice()
+  {
+    var insts = f.insts.asSlice()
+    for (var i: usize = 0; i < insts.len; i++) {
+      var inst = insts[i]
+      if (inst.op != Op.InlineFrame && inst.op != Op.Removed && inst.op != Op.Jump && inst.op != Op.Branch) busy[inst.block] = true
+    }
+  }
+  var any = false
+  for (var m: u32 = 1; m < blocks; m++) {
+    var block = f.blocks.asSlice()[m]
+    if (block.paramCount == 1 && block.instCount != 0 && !busy[m] && f.value(f.paramAt(block, 0)).ty == Type.Bool) {
+      var p = f.paramAt(block, 0)
+      var at = block.firstInst + block.instCount - 1
+      var n = m
+      var last = f.inst(at)
+      if (last.op == Op.Jump) {
+        var on = f.edge(last.edge)
+        if (on.argCount == 0 && on.target > m) {
+          var next = f.blocks.asSlice()[on.target]
+          if (next.paramCount == 0 && next.instCount != 0 && !busy[on.target]) { n = on.target
+            at = next.firstInst + next.instCount - 1 }
+        }
+      }
+      var branch = f.inst(at)
+      if (branch.op == Op.Branch && branch.a == p) {
+        var yes = f.edge(branch.edge)
+        var no = f.edge(branch.edge + 1)
+        if (yes.argCount == 0 && no.argCount == 0 && yes.target > n && no.target > n && yes.target != no.target) { branchOf[m] = at
+          any = true }
+      }
+    }
+  }
+  if (!any) return .Ok(false)
+  // The parameter's one reader is the branch: nothing past the block misses it.
+  var readerList = try filled<u32>(f.a, 0, f.values.len())
+  var readers = readerList.asMutSlice()
+  {
+    var insts = f.insts.asSlice()
+    for (var i: usize = 0; i < insts.len; i++) {
+      var inst = insts[i]
+      if (inst.op != Op.Removed) {
+        if (readsA(inst.op)) noteReader(readers, inst.a)
+        if (readsB(inst.op)) noteReader(readers, inst.b)
+        if (readsK(inst.op)) noteReader(readers, @cast<u32>(inst.k))
+      }
+    }
+    var args = f.edgeArgs.asSlice()
+    for (var i: usize = 0; i < args.len; i++) noteReader(readers, args[i])
+    var slots = f.slots.asSlice()
+    for (var i: usize = 0; i < slots.len; i++) {
+      var slot = slots[i]
+      if (slot.mode == SlotMode.Virtual) {
+        var vo = f.virtualObjs.asSlice()[slot.value]
+        for (var fk: u32 = 0; fk < vo.slotCount && fk < 8; fk++) noteReader(readers, vo.fields[fk])
+      } else noteReader(readers, slot.value)
+    }
+    var infos = f.values.asSlice()
+    for (var i: usize = 0; i < infos.len; i++) {
+      if (infos[i].rootKind == RootKind.Value) noteReader(readers, infos[i].root)
+    }
+  }
+  // How many edges enter each block, and one of them: its terminator and which of its edges.
+  var entryList = try filled<u32>(f.a, 0, blocks)
+  var fromList = try filled<u32>(f.a, NONE, blocks)
+  var sideList = try filled<u32>(f.a, 0, blocks)
+  var entries = entryList.asMutSlice()
+  var from = fromList.asMutSlice()
+  var side = sideList.asMutSlice()
+  for (var b: u32 = 0; b < blocks; b++) {
+    var block = f.blocks.asSlice()[b]
+    if (block.instCount != 0) {
+      var at = block.firstInst + block.instCount - 1
+      var last = f.inst(at)
+      for (var e: u32 = 0; e < edgeCount(last.op); e++) {
+        var target = f.edge(last.edge + e).target
+        entries[target] = entries[target] + 1
+        from[target] = at
+        side[target] = e
+      }
+    }
+  }
+  var changed = false
+  for (var b: u32 = 0; b < blocks; b++) {
+    var block = f.blocks.asSlice()[b]
+    if (block.instCount != 0) {
+      var at = block.firstInst + block.instCount - 1
+      var last = f.inst(at)
+      for (var e: u32 = 0; e < edgeCount(last.op); e++) {
+        var edge = f.edge(last.edge + e)
+        var to = NONE
+        if (edge.argCount == 1 && edge.target > b) to = branchOf[edge.target]
+        if (to != NONE && readers[f.paramAt(f.blocks.asSlice()[edge.target], 0)] == 1) {
+          var branch = f.inst(to)
+          var given = f.edgeArg(edge, 0)
+          if (last.op == Op.Branch) {
+            // Its own condition, passed on: true on the first edge.
+            if (last.a == given) { f.follow(last.edge + e, branch.edge + e)
+              changed = true }
+          } else if (last.op == Op.Jump) {
+            var known = NONE
+            if (entries[b] == 1) {
+              var before = f.inst(from[b])
+              if (before.op == Op.Branch && before.a == given) known = side[b]
+            }
+            if (known != NONE) f.follow(last.edge, branch.edge + known)
+            else {
+              var first = f.edge(branch.edge).target
+              var second = f.edge(branch.edge + 1).target
+              var yes = try f.newEdge(first)
+              try f.newEdge(second)
+              var ends = last
+              ends.op = Op.Branch
+              ends.a = given
+              ends.edge = yes
+              f.setInst(at, ends)
+            }
+            changed = true
+          }
+        }
+      }
+    }
+  }
+  return .Ok(changed)
+}
+fn noteReader(readers: &mut [u32], v: u32) {
+  if (v != NONE && v < readers.len) readers[v] = readers[v] + 1
+}
+
+pub fn simplify(f: &mut Function) -> Result<bool, AllocError>
+
+/// `threadBranches` for as long as it moves an edge, each time with the simplification that
+/// takes the emptied blocks out. It runs once the borrows are made (ssa_opt.pipeline): until
+/// then the block after an inlined call still releases what the call held. Compacts `f`
+/// first when `loose` (removed instructions are waiting); returns whether it compacted.
+pub fn threadConditions(f: &mut Function, loose: bool) -> Result<bool, AllocError> {
+  var compacted = false
+  if (loose) { try f.compact()
+    compacted = true }
+  while (try threadBranches(f)) {
+    try f.compact()
+    try simplify(f)
+    compacted = true
+  }
+  return .Ok(compacted)
+}
+
+fn simplifyFrom(f: &mut Function, removed: bool) -> Result<bool, AllocError>
+
+/// Local folds, trivial parameters, parameter unboxing and repeated values, until none
+/// applies. Compacting copies every exit slot, so it happens only where the next pass reads
+/// what a rewrite left stale (block ranges after an insertion, parameter ranges after a
+/// removal); instructions merely removed stay in place until then.
+pub fn simplify(f: &mut Function) -> Result<bool, AllocError> { if (try simplifyFrom(f, false)) try f.compact()
+  return .Ok(true) }
+
+pub fn commonValues(f: &mut Function) -> Result<bool, AllocError>
+
+/// `simplify` of a function that may hold removed instructions (`removed`), without the last
+/// compaction: whether removed instructions are left for the caller's.
+fn simplifyFrom(f: &mut Function, removed: bool) -> Result<bool, AllocError> {
+  var going = true
+  // Removed instructions are waiting for a compaction.
+  var dirty = removed
+  // Block ranges are stale: the last round's unboxing inserted instructions.
+  var stale = false
+  // Where this round may stop: the place (below) of the last round's last change, when every
+  // pass after it then ran on the function as it is now (fixSlots changed nothing after the
+  // change). Once the passes up to it change nothing either, each pass has seen the last
+  // change and found nothing: the fixed point the whole round would end at. NONE: no stop.
+  var stopAt = NONE
+  while (going) {
+    going = false
+    var last = NONE
+    var fixed = false
+    var before = f.insts.len()
+    var needCompact = false
+    // The folds read no block range (but the entry block's terminator, which stays its
+    // range's last), so they run before the compaction the last round's unboxing left.
+    if (try fold(f, &mut needCompact)) { going = true
+      dirty = true
+      last = 0 }
+    if (stopAt == 0 && !going) return .Ok(dirty)
+    // It inserted instructions or folded a branch: block ranges and edges are stale.
+    if (needCompact || f.insts.len() != before) stale = true
+    var passed = try passEmpty(f)
+    if (passed) { going = true
+      last = 1 }
+    if (stopAt == 1 && !going) return .Ok(dirty)
+    if (stale || passed) { try f.compact()
+      dirty = false
+      stale = false }
+    if (try trivialParams(f)) { going = true
+      last = 2 }
+    if (stopAt == 2 && !going) return .Ok(dirty)
+    if (try idleParams(f)) { going = true
+      dirty = true
+      last = 3 }
+    if (stopAt == 3 && !going) return .Ok(dirty)
+    fixed = try fixSlots(f)
+    if (try deadCode(f)) { going = true
+      dirty = true
+      last = 5 }
+    if (stopAt == 5 && !going && !fixed) return .Ok(dirty)
+    if (try relaxExactToInt32(f)) { going = true
+      last = 6 }
+    if (stopAt == 6 && !going && !fixed) return .Ok(dirty)
+    if (try commonValues(f)) { going = true
+      dirty = true
+      last = 7 }
+    if (stopAt == 7 && !going && !fixed) return .Ok(dirty)
+    // Last: its insertions wait for the next round's compaction, which that round's folds
+    // and emptied edge blocks often need anyway.
+    if (try unboxParams(f)) { going = true
+      stale = true
+      last = 8 }
+    // A change before fixSlots that fixSlots then answered leaves the passes between them
+    // to run again on what it changed; a change by the last pass leaves nothing to skip.
+    stopAt = NONE
+    if (last < 4 && !fixed) stopAt = last
+    if (last > 4 && last < 8) stopAt = last
+  }
+  return .Ok(dirty)
+}
+
+fn find(parent: &mut [u32], v: u32) -> u32 {
+  var x = v
+  while (parent[x] != x) x = parent[x]
+  // Path halving is not needed at these sizes; compress fully once.
+  var y = v
+  while (parent[y] != x) { var next = parent[y]
+    parent[y] = x
+    y = next }
+  return x
+}
+
+/// The argument-web rule. Returns whether any web became borrows.
+pub fn borrowArguments(f: &mut Function) -> Result<bool, AllocError> {
+  var n = f.values.len()
+  var parentList = try Vec<u32>.withCapacity(f.a, n)
+  for (var v: usize = 0; v < n; v++) try parentList.push(@cast<u32>(v))
+  var parent = parentList.asMutSlice()
+  for (var b: u32 = 0; b < f.blockCount(); b++) {
+    var term = f.inst(terminatorIndex(f, b))
+    for (var e: u32 = 0; e < edgeCount(term.op); e++) {
+      var edge = f.edge(term.edge + e)
+      var target = f.blocks.asSlice()[edge.target]
+      for (var g: u32 = 0; g < edge.argCount; g++) {
+        var a = f.edgeArg(edge, g)
+        var p = f.paramAt(target, g)
+        if (f.value(a).ty == Type.Value && f.value(p).ty == Type.Value) {
+          var x = find(parent, a)
+          var y = find(parent, p)
+          if (x != y) parent[x] = y
+        }
+      }
+    }
+  }
+  // Per web: valid, has a retain, and its one argument root (NONE unknown, NONE - 1 mixed).
+  var mixed = NONE - 1
+  var validList = try filled<bool>(f.a, true, n)
+  var retainList = try filled<bool>(f.a, false, n)
+  var rootList = try filled<u32>(f.a, NONE, n)
+  var valid = validList.asMutSlice()
+  var retains = retainList.asMutSlice()
+  var root = rootList.asMutSlice()
+  for (var v: usize = 0; v < n; v++) {
+    var info = f.values.asSlice()[v]
+    if (info.ty == Type.Value) {
+      var w = find(parent, @cast<u32>(v))
+      var r = NONE
+      if (info.def != NONE) {
+        var def = f.inst(info.def)
+        if (def.op == Op.Retain) {
+          var source = f.value(def.a)
+          if (source.own == Own.Borrowed && source.rootKind == RootKind.Argument) { r = source.root
+            retains[w] = true }
+          else if (source.own != Own.Imm) valid[w] = false
+        } else if (info.own == Own.Borrowed) {
+          if (info.rootKind == RootKind.Argument) r = info.root
+          else valid[w] = false
+        } else if (info.own != Own.Imm) valid[w] = false
+      } else if (info.own == Own.Borrowed) {
+        if (info.rootKind == RootKind.Argument) r = info.root
+        else valid[w] = false
+      }
+      if (r != NONE) {
+        var known = root[w]
+        if (known == NONE) root[w] = r
+        else if (known != r) root[w] = mixed
+      }
+    }
+  }
+  // A returned member keeps its count.
+  for (var i: usize = 0; i < f.insts.len(); i++) {
+    var inst = f.insts.asSlice()[i]
+    if (inst.op == Op.Return && f.value(inst.a).ty == Type.Value) { var w = find(parent, inst.a)
+      valid[w] = false }
+  }
+  var changed = false
+  var forward = try Forward.make(f)
+  for (var i: usize = 0; i < f.insts.len(); i++) {
+    var inst = f.insts.asSlice()[i]
+    if (inst.op == Op.Retain) {
+      var w = find(parent, inst.result)
+      if (valid[w] && retains[w] && root[w] != mixed && root[w] != NONE) {
+        try forward.replace(inst.result, inst.a)
+        removeInst(f, i)
+        changed = true
+      }
+    }
+  }
+  forward.apply(f)
+  for (var v: usize = 0; v < n; v++) {
+    var info = f.values.asSlice()[v]
+    if (info.ty == Type.Value && info.def == NONE && info.own == Own.Owned) {
+      var w = find(parent, @cast<u32>(v))
+      if (valid[w] && retains[w] && root[w] != mixed && root[w] != NONE) {
+        f.setOwnership(@cast<u32>(v), Own.Borrowed, RootKind.Argument, root[w])
+        changed = true
+      }
+    }
+  }
+  if (!changed) return .Ok(false)
+  // Releases of what became borrows go; exit slots follow their values.
+  for (var i: usize = 0; i < f.insts.len(); i++) {
+    var inst = f.insts.asSlice()[i]
+    if (inst.op == Op.Release && !isOwned(f, inst.a)) removeInst(f, i)
+  }
+  try fixSlots(f)
+  return .Ok(true)
+}
+
+pub fn optimizeLoose(f: &mut Function) -> Result<bool, AllocError>
+
+/// The whole pipeline after translation: simplify, borrow arguments, simplify again.
+pub fn optimize(f: &mut Function) -> Result<bool, AllocError> { if (try optimizeLoose(f)) try f.compact()
+  return .Ok(true) }
+
+fn hoistConstants(f: &mut Function) -> bool
+fn handOver(f: &mut Function) -> Result<bool, AllocError>
+pub fn borrowFields(f: &mut Function) -> Result<bool, AllocError>
+
+/// `optimize` without its last compaction: whether removed instructions are left for the
+/// caller's, which may remove more first.
+pub fn optimizeLoose(f: &mut Function) -> Result<bool, AllocError> {
+  // Removed instructions wait for one compaction at the end: every pass here passes over
+  // them, and a compaction copies the whole function.
+  var loose = try simplifyFrom(f, false)
+  // Again while it finds any: a copy of a copy (a local holding `this`, read back onto the
+  // stack) is a copy of an argument only once the first became a borrow, which the next
+  // call sees without a simplification between them. It only removes instructions: block
+  // and parameter ranges stay true.
+  var found = true
+  while (found) {
+    found = false
+    while (try borrowArguments(f)) found = true
+    if (found) loose = try simplifyFrom(f, true)
+  }
+  if (hoistConstants(f)) { try f.compact()
+    loose = try simplifyFrom(f, false) }
+  // These two only remove instructions too.
+  var handed = try handOver(f)
+  var borrowed = try borrowFields(f)
+  return .Ok(loose || handed || borrowed)
+}
+
+/// `v = retain x` with `release x` behind it and only copies in between (a local that is
+/// returned: its copy, then the release at the function's end): v is x, and the count
+/// neither rises nor falls. It runs after `borrowArguments`: a copy that is returned keeps
+/// its count there, and a local that became the returned value itself would keep a count
+/// for as long as it lives. Only removes instructions; returns whether it removed any.
+fn handOver(f: &mut Function) -> Result<bool, AllocError> {
+  var forward = try Forward.make(f)
+  var count = f.insts.len()
+  var changed = false
+  for (var i: usize = 0; i < count; i++) {
+    var copy = f.insts.asSlice()[i]
+    if (copy.op == Op.Retain && copy.result != NONE && isOwned(f, forward.resolve(copy.a))) {
+      var x = forward.resolve(copy.a)
+      // The next instruction of the block that is no copy, constant or release of a third
+      // value: the hand-over when it releases x.
+      var j = i + 1
+      var open = true
+      while (open && j < count) {
+        var inst = f.insts.asSlice()[j]
+        if (inst.block != copy.block) open = false
+        else if (inst.op == Op.Release) {
+          var released = forward.resolve(inst.a)
+          if (released == x) {
+            try forward.replace(copy.result, x)
+            removeInst(f, i)
+            removeInst(f, j)
+            changed = true
+            open = false
+          } else if (released == copy.result) open = false
+        } else if (inst.op != Op.Removed && inst.op != Op.Retain && inst.op != Op.Imm && inst.op != Op.ConstI32) open = false
+        j = j + 1
+      }
+    }
+  }
+  forward.apply(f)
+  return .Ok(changed)
+}
+
+/// How many blocks one borrow may reach through (borrowFields), and how many times the
+/// pass may go over the function.
+const BORROW_BLOCKS: u32 = 32
+const BORROW_ROUNDS: u32 = 4
+/// How many blocks the borrow of a stable copy may reach through: the receiver and the
+/// arguments of an inlined call are such copies, released where the body's paths meet, and
+/// a body with inlined calls of its own is many blocks.
+const STABLE_BLOCKS: u32 = 512
+
+struct BorrowRoot
+owned struct BorrowWalk
+fn borrowRoot(f: &Function, read: Inst) -> BorrowRoot
+fn noteFirst(first: &mut [u32], v: u32, at: u32)
+
+/// A field read (or an element read, which no element store or growth may cross) can
+/// borrow its value from the object until its release, in its own block or
+/// in the blocks after it (an inlined method's receiver and closure are released where its
+/// body's paths meet). A call may replace the field through an alias. A poll may not: what
+/// it runs stores to no property, element or binding (js_interrupts.handle), so a borrow
+/// lives through a loop's latch and through the poll in front of a counted loop
+/// (ssa_opt_bounds). A named store crossed by the borrow must exit before it would destroy a
+/// field's last reference, and no other owner the value had before such a store may let
+/// go after it: the store's test counted that owner. A store to the field that was read
+/// (of the same object) ends the attempt: the field's count is likely the last. The object (or its own root) must stay
+/// live throughout the borrow. A `retain` whose copy is released the same way is the same case: the copy
+/// borrows from the retained value (or from what that borrows from) and takes no count; a
+/// copy of an owned value or of an argument stays valid across a call, which a field's
+/// value does not. A value others borrow from can borrow too: they then borrow from what
+/// it borrows from, which outlives it. Requires compacted blocks.
+/// Each read looks through at most BORROW_BLOCKS blocks.
+pub fn borrowFields(f: &mut Function) -> Result<bool, AllocError> {
+  var count = f.values.len()
+  var releasedList = try filled<bool>(f.a, false, count)
+  var firstReadList = try filled<u32>(f.a, NONE, count)
+  var escapeList = try filled<bool>(f.a, false, count)
+  // How many edges pass each value, and the parameter the last one binds it to.
+  var passList = try filled<u32>(f.a, 0, count)
+  var joinOfList = try filled<u32>(f.a, NONE, count)
+  var triedList = try filled<u32>(f.a, 0, count)
+  var released = releasedList.asMutSlice()
+  var firstRead = firstReadList.asMutSlice()
+  var escapes = escapeList.asMutSlice()
+  var passes = passList.asMutSlice()
+  var joinOf = joinOfList.asMutSlice()
+  var tried = triedList.asMutSlice()
+  {
+    var insts = f.insts.asSlice()
+    for (var i: usize = 0; i < insts.len; i++) {
+      var inst = insts[i]
+      var at = @cast<u32>(i)
+      if (readsA(inst.op)) noteFirst(firstRead, inst.a, at)
+      if (readsB(inst.op)) noteFirst(firstRead, inst.b, at)
+      if (readsK(inst.op)) noteFirst(firstRead, @cast<u32>(inst.k), at)
+      if (inst.op == Op.Release && inst.a != NONE && inst.a < count) released[inst.a] = true
+    }
+    var args = f.edgeArgs.asSlice()
+    for (var i: usize = 0; i < args.len; i++) { var e = args[i]
+      if (e < count) escapes[e] = true }
+  }
+  var blocks: usize = f.blockCount()
+  // The block each edge leaves, and each value's passes along edges.
+  var sourceList = try filled<u32>(f.a, NONE, f.edges.len())
+  var source = sourceList.asMutSlice()
+  for (var sb: u32 = 0; sb < blocks; sb++) {
+    var here = f.blocks.asSlice()[sb]
+    if (here.instCount != 0) {
+      var term = f.inst(here.firstInst + here.instCount - 1)
+      for (var e: u32 = 0; e < edgeCount(term.op); e++) {
+        source[term.edge + e] = sb
+        var edge = f.edge(term.edge + e)
+        var target = f.blocks.asSlice()[edge.target]
+        for (var g: u32 = 0; g < edge.argCount; g++) {
+          var a = f.edgeArg(edge, g)
+          if (a < count) { passes[a] = passes[a] + 1
+            joinOf[a] = f.paramAt(target, g) }
+        }
+      }
+    }
+  }
+  var into = try incomingEdges(f)
+  var walk = try BorrowWalk.make(f.a, blocks)
+  var joinReleases = Vec<u32>.new(f.a)
+  var joinStores = Vec<u32>.new(f.a)
+  var joined = Vec<u32>.new(f.a)
+  var changed = false
+  // First to last, then last to first, while either finds any: a read whose object became
+  // a borrow just before borrows from that object's root, and a read's window holds the
+  // releases of what was read after it, which are gone once those are borrows.
+  var total = @cast<u32>(f.insts.len())
+  var round: u32 = 0
+  var moved = true
+  while (round < BORROW_ROUNDS && (moved || round < 2)) {
+    moved = false
+    for (var step: u32 = 0; step < total; step++) {
+      var at = step
+      if ((round & 1) != 0) at = total - 1 - step
+      var read = f.inst(at)
+      // A read that may be stepped yields a value of its own (FIELD_STEPS).
+      var stepped = steppedRead(read)
+      if ((read.op == Op.GetField || read.op == Op.Retain || read.op == Op.GetElem) && !stepped && read.result != NONE && isOwned(f, read.result)) {
+        var r = read.result
+        var p = joinOf[r]
+        if (escapes[r] && passes[r] == 1 && p != NONE && isOwned(f, p) && released[p]
+          && !escapes[p] && tried[p] != round + 1) {
+          // A read passed to a block's parameter, and only there (`v = c ? this.v1 : this.v2`):
+          // the parameter borrows when every value passed to it is such a read of one root
+          // and each read's borrow holds until the parameter's releases.
+          tried[p] = round + 1
+          var pb = f.value(p).block
+          var block = f.blocks.asSlice()[pb]
+          var g: u32 = 0
+          while (g < block.paramCount && f.paramAt(block, g) != p) g = g + 1
+          var ok = g < block.paramCount
+          var kind = RootKind.Value
+          var root = NONE
+          joinReleases.truncate(0)
+          joinStores.truncate(0)
+          joined.truncate(0)
+          var k = into.first.asSlice()[pb]
+          while (ok && k < into.first.asSlice()[pb + 1]) {
+            var edgeAt = into.edges.asSlice()[k]
+            var from = source[edgeAt]
+            var a = f.edgeArg(f.edge(edgeAt), g)
+            var def = f.value(a).def
+            // Forward edges only: a loop's parameter is not a join of reads.
+            if (from == NONE || from >= pb || def == NONE) ok = false
+            else {
+              var d = f.inst(def)
+              ok = (d.op == Op.GetField || d.op == Op.Retain || d.op == Op.GetElem) && d.result == a && !steppedRead(d) && isOwned(f, a)
+                && passes[a] == 1 && joinOf[a] == p && !released[a]
+                && firstRead[a] == NONE
+              var fromRoot = BorrowRoot { ok: false, kind: RootKind.Value, root: NONE, stable: false }
+              if (ok) { fromRoot = borrowRoot(f, d)
+                ok = fromRoot.ok }
+              if (ok && joined.len() == 0) { kind = fromRoot.kind
+                root = fromRoot.root }
+              else if (ok && (fromRoot.kind != kind || fromRoot.root != root)) ok = false
+              if (ok) ok = try walk.walkFrom(f, d, def, p, kind, root, fromRoot.stable)
+              if (ok) {
+                try joined.push(a)
+                try joinReleases.pushSlice(walk.releases.asSlice())
+                try joinStores.pushSlice(walk.stores.asSlice())
+              }
+            }
+            k = k + 1
+          }
+          if (ok && joined.len() != 0 && joinReleases.len() != 0) {
+            for (var n: usize = 0; n < joinStores.len(); n++) {
+              var at0 = joinStores.asSlice()[n]
+              var store = f.inst(at0)
+              store.k = 0
+              f.setInst(at0, store)
+            }
+            for (var n: usize = 0; n < joined.len(); n++) f.setOwnership(joined.asSlice()[n], Own.Borrowed, kind, root)
+            f.setOwnership(p, Own.Borrowed, kind, root)
+            for (var n: usize = 0; n < joinReleases.len(); n++) removeInst(f, joinReleases.asSlice()[n])
+            changed = true
+            moved = true
+          }
+        } else {
+          var from = borrowRoot(f, read)
+          var ok = from.ok && released[r] && !escapes[r]
+            && (firstRead[r] == NONE || firstRead[r] > at)
+          if (ok) ok = try walk.walkFrom(f, read, at, r, from.kind, from.root, from.stable)
+          if (ok && walk.releases.len() != 0) {
+            for (var n: usize = 0; n < walk.stores.len(); n++) {
+              var at0 = walk.stores.asSlice()[n]
+              var store = f.inst(at0)
+              store.k = 0
+              f.setInst(at0, store)
+            }
+            f.setOwnership(r, Own.Borrowed, from.kind, from.root)
+            for (var n: usize = 0; n < walk.releases.len(); n++) removeInst(f, walk.releases.asSlice()[n])
+            changed = true
+            moved = true
+          }
+        }
+      }
+    }
+    round = round + 1
+  }
+  if (!changed) return .Ok(false)
+  // What borrowed from a value that now borrows itself borrows from that value's root: a
+  // borrow's root is an argument or an owned value.
+  var again = true
+  while (again) {
+    again = false
+    for (var v: usize = 0; v < count; v++) {
+      var info = f.values.asSlice()[v]
+      if (info.own == Own.Borrowed && info.rootKind == RootKind.Value && info.root < count) {
+        var from = f.values.asSlice()[info.root]
+        if (from.own == Own.Borrowed) { f.setOwnership(@cast<u32>(v), Own.Borrowed, from.rootKind, from.root)
+          again = true }
+      }
+    }
+  }
+  try fixSlots(f)
+  return .Ok(true)
+}
+/// What a field read or a copy (borrowFields) would borrow from: the object's root when the
+/// object borrows itself, the object when it is owned.
+struct BorrowRoot { ok: bool, kind: RootKind, root: u32, stable: bool }
+fn borrowRoot(f: &Function, read: Inst) -> BorrowRoot {
+  var object = f.value(read.a)
+  var kind = RootKind.Value
+  var root = read.a
+  var ok = object.ty == Type.Value
+  if (object.own == Own.Borrowed && (object.rootKind == RootKind.Argument || object.rootKind == RootKind.Value)) { kind = object.rootKind
+    root = object.root }
+  // An object a binding holds: it stays while nothing stores to a binding (and no
+  // call runs), as a variable's borrow does (ssa_opt_borrow).
+  else if (object.own == Own.Borrowed && object.rootKind == RootKind.Binding && read.op == Op.GetField) { kind = RootKind.Binding
+    root = NONE }
+  else if (object.own != Own.Owned) ok = false
+  // The receiver's argument root keeps the receiver alive, but a store or call
+  // can replace its field. Only an owned value or the argument itself is stable.
+  var stable = read.op == Op.Retain && (object.own == Own.Owned || defOp(f, read.a) == Op.Arg)
+  return BorrowRoot { ok: ok, kind: kind, root: root, stable: stable }
+}
+/// Whether v is borrowed, through field reads, from what an element read gave.
+fn fromElement(f: &Function, v: u32) -> bool {
+  var at = v
+  for (var n: u32 = 0; n < 16; n++) {
+    var info = f.value(at)
+    if (info.def == NONE) return false
+    var def = f.inst(info.def)
+    if (def.op == Op.GetElem) return true
+    if (def.op != Op.GetField || info.own != Own.Borrowed) return false
+    at = def.a
+  }
+  return true
+}
+
+fn sameField(f: &Function, store: Inst, read: Inst) -> bool
+fn sameObject(f: &Function, x: u32, y: u32) -> bool
+
+/// The blocks one borrow walks (borrowFields), and what it found there: the releases of the
+/// value it ends at, the stores it crosses and the releases of other values.
+owned struct BorrowWalk { seen: Vec<u32>, work: Vec<u32>, releases: Vec<u32>, stores: Vec<u32>, others: Vec<u32>, attempt: u32 }
+impl BorrowWalk {
+  fn make(a: AllocRef, blocks: usize) -> Result<BorrowWalk, AllocError> {
+    var seen = try filled<u32>(a, 0, blocks)
+    return .Ok(BorrowWalk { seen: seen, work: Vec<u32>.new(a), releases: Vec<u32>.new(a), stores: Vec<u32>.new(a), others: Vec<u32>.new(a), attempt: 0 })
+  }
+  /// Whether the value `read` (at instruction `at`) defines can borrow from root until the
+  /// releases of `subject` (the value itself, or the parameter it is passed to).
+  fn walkFrom(self: &mut Self, f: &Function, read: Inst, at: u32, subject: u32, kind: RootKind, root: u32, stableCopy: bool) -> Result<bool, AllocError> {
+    var b = read.block
+    self.attempt = self.attempt + 1
+    self.releases.truncate(0)
+    self.stores.truncate(0)
+    self.others.truncate(0)
+    self.work.truncate(0)
+    self.seen.asMutSlice()[b] = self.attempt
+    try self.work.push(b)
+    var ok = true
+    var first = true
+    var walked: u32 = 0
+    while (ok && self.work.len() != 0) {
+      var top = self.work.len() - 1
+      var w = self.work.asSlice()[top]
+      self.work.truncate(top)
+      walked = walked + 1
+      if (walked > BORROW_BLOCKS && (!stableCopy || walked > STABLE_BLOCKS)) ok = false
+      var here = f.blocks.asSlice()[w]
+      var last = here.firstInst + here.instCount
+      var j = here.firstInst
+      if (first) { j = at + 1
+        first = false }
+      var open = true
+      while (ok && open && j < last) {
+        var inst = f.inst(j)
+        if (inst.op == Op.Release && inst.a == subject) { try self.releases.push(j)
+          open = false }
+        else if (inst.op == Op.Release && kind == RootKind.Value && inst.a == root) ok = false
+        else if (inst.op == Op.Release && !stableCopy) try self.others.push(j)
+        // A pop that runs no JavaScript lets go of nothing but the Array's count of the
+        // element it pops, which the result takes over: what was read from no element may
+        // stay borrowed across it.
+        else if (calls.quietCall(inst) && !stableCopy) { if (read.op == Op.GetElem || fromElement(f, read.a)) ok = false }
+        else if (((inst.op == Op.Call || inst.op == Op.PutKey) && !stableCopy) || inst.op == Op.Return) ok = false
+        // A store to the field the value was read from (`v = this.v1; this.v1 = null`):
+        // the field's count is likely the value's last, and the store would leave
+        // every time.
+        else if (inst.op == Op.PutField && !stableCopy && read.op == Op.GetField && sameObject(f, inst.a, read.a) && sameField(f, inst, read)) ok = false
+        else if (inst.op == Op.PutField && !stableCopy) try self.stores.push(j)
+        // An element: a store to any element, or a growth, may let go of it.
+        else if (read.op == Op.GetElem && (inst.op == Op.PutElem || inst.op == Op.PutElemF64 || inst.op == Op.GrowBound)) ok = false
+        else if (kind == RootKind.Binding && (inst.op == Op.PutVar || inst.op == Op.PutScope)) ok = false
+        j = j + 1
+      }
+      if (ok && open) {
+        // The value is still held where the block ends: on to what follows it. A
+        // way back to its definition, or out of the function, is not a borrow's.
+        if (here.instCount == 0) ok = false
+        else {
+          var leaving = f.inst(last - 1)
+          var edges = edgeCount(leaving.op)
+          if (edges == 0) ok = false
+          for (var e: u32 = 0; ok && e < edges; e++) {
+            var target = f.edges.asSlice()[leaving.edge + e].target
+            if (target == b) ok = false
+            else if (self.seen.asSlice()[target] != self.attempt) { self.seen.asMutSlice()[target] = self.attempt
+              try self.work.push(target) }
+          }
+        }
+      }
+    }
+    if (ok && self.stores.len() != 0 && self.others.len() != 0) {
+      // An owner defined before a store and released after it is the store's test's: the
+      // value the last store before the release put in its field is no such owner, as that
+      // field holds it and a store never takes a last count. The order is the
+      // instructions' when the stores and those releases share one block (an owner from an
+      // earlier block comes first); over several, any other release is taken to be one.
+      var stores = self.stores.asSlice()
+      var others = self.others.asSlice()
+      var home = f.inst(stores[0]).block
+      for (var n: usize = 0; ok && n < stores.len; n++) { if (f.inst(stores[n]).block != home) ok = false }
+      for (var n: usize = 0; ok && n < others.len; n++) { if (f.inst(others[n]).block != home) ok = false }
+      for (var o: usize = 0; ok && o < others.len; o++) {
+        var j = others[o]
+        var owner = f.inst(j).a
+        var def = f.value(owner).def
+        var before = false
+        var latest: u32 = 0
+        for (var n: usize = 0; n < stores.len; n++) {
+          var at0 = stores[n]
+          if (at0 < j) {
+            if (def == NONE || def < at0) before = true
+            if (at0 >= latest) latest = at0
+          }
+        }
+        if (before && f.inst(latest).b != owner) ok = false
+      }
+    }
+    return .Ok(ok)
+  }
+}
+/// Whether `store` and `read` name one property, as far as is known: either one unnamed
+/// (a function built by hand) counts as the same.
+fn sameField(f: &Function, store: Inst, read: Inst) -> bool {
+  var a = f.fieldAtom(store)
+  var b = f.fieldAtom(read)
+  return a == 0 || b == 0 || a == b
+}
+/// Whether x and y are one object: one value, or copies (`retain`) of one.
+fn sameObject(f: &Function, x: u32, y: u32) -> bool {
+  var a = x
+  while (a != NONE && defOp(f, a) == Op.Retain) a = defOperand(f, a)
+  var b = y
+  while (b != NONE && defOp(f, b) == Op.Retain) b = defOperand(f, b)
+  return a == b
+}
+/// Records the first instruction that reads value v.
+fn noteFirst(first: &mut [u32], v: u32, at: u32) {
+  if (v >= first.len) return
+  if (first[v] == NONE) first[v] = at
+}
+
+/// Moves every `const.f64` outside the entry block into it, before its terminator, so a loop
+/// does not rebuild its double constants each iteration. Entry dominates every block, and a
+/// constant reads nothing. (i32 constants mostly become immediates, so they stay.)
+fn hoistConstants(f: &mut Function) -> bool {
+  if (f.blockCount() < 2) return false
+  // An entry block that is a jump target runs more than once: nothing to gain.
+  var edges = f.edges.asSlice()
+  for (var e: usize = 0; e < edges.len; e++) { if (edges[e].target == 0) return false }
+  var entry = f.blocks.asSlice()[0]
+  // Orders only rank instructions within a block: lift the terminator's to make room below it.
+  var at = entry.firstInst + entry.instCount - 1
+  var terminator = f.inst(at)
+  if (terminator.order < 2) { terminator.order = 2
+    f.setInst(at, terminator) }
+  var order = terminator.order
+  var moved = false
+  for (var i: usize = 0; i < f.insts.len(); i++) {
+    var inst = f.insts.asSlice()[i]
+    if (inst.op == Op.ConstF64 && inst.block != 0 && inst.result != NONE) {
+      inst.block = 0
+      inst.order = order - 1
+      f.insts.asMutSlice()[i] = inst
+      f.values.asMutSlice()[inst.result].block = 0
+      moved = true
+    }
+  }
+  return moved
+}
+
+// ---- numbers (docs/jit/doubles.md) ----
+
+/// Whether `op` reads doubles (an earlier rewrite of this parameter's unbox made it read the
+/// parameter itself).
+fn takesDouble(op: Op) -> bool {
+  return op == Op.AddF64 || op == Op.SubF64 || op == Op.MulF64 || op == Op.DivF64 || op == Op.ModF64 || op == Op.CmpF64 || op == Op.NegF64
+    || op == Op.SqrtF64 || op == Op.AbsF64 || op == Op.FloorF64 || op == Op.ToInt32 || op == Op.ExactI32
+}
+
+// ---- common values (docs/jit/ssa.md, "Common values") ----
+//
+// An instruction that repeats one which dominates it, with the same operation, operands and
+// constant, is replaced by it. That covers pure operations and guards alike: a guard's outcome
+// depends only on its operands (a tag, an overflow, a range), so once the dominating copy did
+// not exit the repeat cannot exit either. The repeated `unbox.i32` of an argument in a loop
+// condition is the case that matters: the loop no longer checks the tag each time round.
+
+/// Whether two instructions of `op` with the same operands always give the same result.
+/// Excludes what has an effect (counts, polls, terminators) and `box.f64`, whose result
+/// representation is the ABI's business.
+fn repeatable(op: Op) -> bool {
+  return op == Op.ConstI32 || op == Op.Imm || op == Op.Arg || op == Op.Unbox || op == Op.UnboxBool || op == Op.BoxI32
+    || op == Op.BoxBool || op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.Cmp || op == Op.ConstF64
+    || (isNumberOp(op) && op != Op.BoxF64) || op == Op.TagIn || op == Op.Truthy
+}
+
+fn sameInst(f: &Function, forward: &Forward, x: Inst, y: Inst) -> bool {
+  if (x.op != y.op || x.k != y.k) return false
+  if (readsA(x.op) && forward.resolve(x.a) != forward.resolve(y.a)) return false
+  if (readsB(x.op) && forward.resolve(x.b) != forward.resolve(y.b)) return false
+  // ConstI32, Imm, Arg and ConstF64 are told apart by `k` alone.
+  return f.value(x.result).ty == f.value(y.result).ty
+}
+
+/// The bucket of a repeatable instruction in commonValues' table: what sameInst compares.
+fn instHash(forward: &Forward, inst: Inst) -> u32 {
+  var h: u32 = (@cast<u32>(@cast<u8>(inst.op)) + 1) * 2654435761
+  h = (h ^ @cast<u32>(inst.k)) * 2246822519
+  if (readsA(inst.op)) h = (h ^ forward.resolve(inst.a)) * 3266489917
+  if (readsB(inst.op)) h = (h ^ forward.resolve(inst.b)) * 668265263
+  return h ^ (h >> 15)
+}
+
+fn dominates(idom: &[u32], a: u32, b: u32) -> bool {
+  // Blocks are in reverse postorder, so a dominator has the smaller index.
+  var x = b
+  while (x > a) x = idom[x]
+  return x == a
+}
+
+/// Whether the compare at `at` is what `block` ends in a branch on, with only releases
+/// between: kept, it is that branch's flags (x64_backend.fusedCompare), where taking an
+/// earlier compare's bool would make that one a number for the branch to test again.
+fn branchedOn(f: &Function, block: Block, at: u32) -> bool {
+  var last = block.firstInst + block.instCount - 1
+  var branch = f.inst(last)
+  if (branch.op != Op.Branch || branch.a != f.inst(at).result) return false
+  for (var j = at + 1; j < last; j++) { if (f.inst(j).op != Op.Release) return false }
+  return true
+}
+
+/// Replaces every repeated instruction by the one that dominates it, on a compacted function.
+/// Returns whether any went; the caller compacts. Candidates sit in a hashed table of chains,
+/// so each instruction is compared only with the ones that may repeat it.
+pub fn commonValues(f: &mut Function) -> Result<bool, AllocError> {
+  var idom = try dominators(f)
+  var forward = try Forward.make(f)
+  var size: usize = 64
+  while (size < f.insts.len() * 2) size = size * 2
+  var mask = @cast<u32>(size - 1)
+  // heads[bucket] and next[node]: chains of kept instruction indexes (kept[node]).
+  var headList = try filled<u32>(f.a, NONE, size)
+  var heads = headList.asMutSlice()
+  var next = Vec<u32>.new(f.a)
+  var kept = Vec<u32>.new(f.a)
+  var doms = idom.asSlice()
+  var changed = false
+  for (var b: u32 = 0; b < f.blockCount(); b++) {
+    var block = f.blocks.asSlice()[b]
+    for (var i = block.firstInst; i < block.firstInst + block.instCount; i++) {
+      var inst = f.inst(i)
+      if (repeatable(inst.op) && inst.result != NONE && !(inst.op == Op.Cmp && branchedOn(f, block, i))) {
+        var bucket = instHash(&forward, inst) & mask
+        var found = NONE
+        var node = heads[bucket]
+        while (node != NONE && found == NONE) {
+          var earlier = f.inst(kept.asSlice()[node])
+          if (sameInst(f, &forward, earlier, inst) && dominates(doms, earlier.block, b)) found = earlier.result
+          node = next.asSlice()[node]
+        }
+        if (found == NONE) {
+          try next.push(heads[bucket])
+          heads[bucket] = @cast<u32>(kept.len())
+          try kept.push(i)
+        } else {
+          try forward.replace(inst.result, found)
+          var gone = inst
+          gone.op = Op.Removed
+          f.setInst(i, gone)
+          changed = true
+        }
+      }
+    }
+  }
+  forward.apply(f)
+  return .Ok(changed)
+}

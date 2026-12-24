@@ -1,4 +1,4 @@
-// Ported from css-layout/src/positioned_tests.silk. The native harness exposes
+// Ported from css-layout/src/positioned_tests.original. The native harness exposes
 // generated boxes, source mappings, fragment links and scrollable overflow.
 import assert from 'node:assert/strict';
 

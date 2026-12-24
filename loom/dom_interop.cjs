@@ -1,4 +1,4 @@
-// Exercise the actual Silk page implementation with output from Vel.
+// Exercise the actual original Silk page implementation with output from Silk.
 // Usage is documented in README.md. Playwright and Chromium are test-only.
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");

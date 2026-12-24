@@ -1,0 +1,980 @@
+// Native port of the original Silk's gfx `Engine` facade (lib/gfx/modules/gfx/engine.silk
+// and surface_runtime.silk): one headless engine that owns the 3D canvas
+// engine, UI surfaces on a styled SilkUI tree, extrusion of a surface's text
+// into a custom PBR mesh, sparse draws, and UI surfaces composited over the
+// frame as overlays.
+import engine
+import modules { gfx, motion, silkui, svg, fonts, system, loomHost }
+import modules { uiRuntime }
+import webgpu { shared, GpuError, Device, DeviceRequest, Handle, NativeSurface, SurfaceCapabilities }
+import std.num { f32IsFinite }
+import gfx_svg
+import std.collections.bytes { ByteBuf }
+import webgpu_sys as sys
+import std.collections.vec { Vec }
+import std.mem { AllocRef }
+import std.mem.allocator { SyncAllocRef }
+
+pub import engine { ShaderCompileId, ShaderCompilePoll, SparseDraw, CustomMeshHandle, AlbedoHandle, CustomError, Frame, PackedInstance, PlaneRaycastHit }
+
+pub enum ApiError { Gpu(GpuError), Custom(CustomError), Ui(motion.UiHostError), OutOfMemory, Extrude, UnknownSurface, DeviceLost(u32),
+  InvalidHandle, InvalidFrame, SvgInvalid, NoFonts }
+
+// The original Silk's render targets (gfx/src/target.silk). Headless owns an offscreen
+// texture read back to the CPU. Window presents on a configured surface.
+// External renders only through renderToView into a caller texture.
+pub struct WindowTarget {
+  pub surface: Handle, pub format: u32, pub usage: u64, pub width: u32, pub height: u32,
+  pub alphaMode: u32, pub configured: bool,
+}
+impl WindowTarget {
+  pub fn configure(self: &mut Self, g: &mut Device) -> Result<bool,GpuError> {
+    var none: [0]u32 = {}
+    try g.configureSurfaceWith(self.surface,{ .width = self.width, .height = self.height, .format = self.format,
+      .usage = self.usage, .presentMode = sys.WGPUPresentMode_Fifo, .alphaMode = self.alphaMode, .viewFormats = &none })
+    self.configured = true
+    return .Ok(true)
+  }
+  pub fn resize(self: &mut Self, g: &mut Device, w: u32, h: u32) -> Result<bool,GpuError> {
+    if (w == 0 || h == 0) return .Err(.InvalidRange)
+    self.width = w
+    self.height = h
+    return self.configure(g)
+  }
+  pub fn unconfigure(self: &mut Self, g: &mut Device) -> Result<bool,GpuError> {
+    if (!self.configured) return .Ok(false)
+    self.configured = false
+    return g.unconfigureSurface(self.surface)
+  }
+}
+
+pub struct ExternalTarget { pub format: u32, pub width: u32, pub height: u32 }
+impl ExternalTarget {
+  pub fn make(format: u32, w: u32, h: u32) -> Result<Self,ApiError> {
+    if (w == 0 || h == 0) return .Err(.InvalidFrame)
+    if (format != sys.WGPUTextureFormat_BGRA8Unorm && format != sys.WGPUTextureFormat_RGBA8Unorm) return .Err(.InvalidFrame)
+    var t: ExternalTarget = { format,w,h }
+    return .Ok(t)
+  }
+}
+
+pub enum RenderTarget { Headless, Window(WindowTarget), External(ExternalTarget) }
+
+// The original Silk's WorldPlane: UI surface `surface` drawn on the local XY quad of half
+// extents halfWidth and halfHeight placed by `model`.
+pub struct WorldPlane {
+  pub surface: u32, pub model: gfx.Mat4, pub halfWidth: f32, pub halfHeight: f32, pub opacity: f32, pub doubleSided: bool,
+}
+
+pub struct EngineStats {
+  pub width: u32, pub height: u32, pub customMeshCount: usize, pub albedoTextureCount: usize,
+  pub surfaceCount: usize, pub fontEpoch: u32, pub overlayCount: usize,
+}
+
+pub struct UiExtrudeOptions { pub config: engine.ExtrudeConfig }
+impl UiExtrudeOptions {
+  // Pixels to world units at 1/100, as the original Silk's UiExtrudeOptions.defaults().
+  pub fn defaults() -> Self {
+    var c = engine.ExtrudeConfig.defaults()
+    c.scale = 0.01
+    var o: UiExtrudeOptions = { c }
+    return o
+  }
+}
+
+pub struct UiExtrudeResult {
+  pub mesh: CustomMeshHandle, pub minBounds: gfx.Vec3, pub maxBounds: gfx.Vec3,
+  pub triangleCount: usize, pub glyphCount: usize, pub lineCount: usize,
+}
+
+// The original Silk's ShapedTextExtrudeOptions (gfx content.silk).
+pub struct ShapedTextExtrudeOptions<'t> {
+  pub text: str<'t>, pub family: str<'t>, pub fontSizePx: f32, pub maxWidthPx: f32, pub rtl: bool,
+  pub weight: f32, pub variations: &'t [fonts.Variation],
+  pub depth: f32, pub bevelSize: f32, pub bevelSegments: u32, pub scale: f32,
+}
+
+pub struct ShapedTextMeshResult {
+  pub mesh: CustomMeshHandle, pub triangleCount: usize, pub glyphCount: usize, pub lineCount: usize,
+}
+
+// The original Silk's SvgExtrudeOptions.
+pub struct SvgExtrudeOptions {
+  pub mode: gfx_svg.SvgSecurityMode, pub width: u32, pub height: u32, pub depth: f32, pub bevelSize: f32,
+  pub bevelSegments: u32, pub scale: f32, pub fallbackPlane: bool,
+}
+impl SvgExtrudeOptions {
+  pub fn defaults(width: u32, height: u32) -> Self {
+    var o: SvgExtrudeOptions = { .mode = .SecureStatic, .width = width, .height = height, .depth = 0.24, .bevelSize = 0.02,
+      .bevelSegments = 2, .scale = 0.025, .fallbackPlane = false }
+    return o
+  }
+}
+
+pub struct SvgExtrudeResult {
+  pub mesh: CustomMeshHandle, pub triangleCount: usize, pub fellBackToPlane: bool,
+}
+
+owned struct SvgSurface { id: u32, markup: ByteBuf }
+
+// SVG surfaces take ids above the UI host's range.
+const SVG_SURFACE_BASE: u32 = 0x40000000
+
+struct SurfaceEntry { id: u32, width: u32, height: u32, texture: AlbedoHandle, hasTexture: bool }
+
+fn gpu<T>(r: Result<T,GpuError>) -> Result<T,ApiError> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => .Err(.Gpu(e)) }
+}
+fn custom<T>(r: Result<T,CustomError>) -> Result<T,ApiError> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => .Err(.Custom(e)) }
+}
+fn ui<T>(r: Result<T,motion.UiHostError>) -> Result<T,ApiError> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => .Err(.Ui(e)) }
+}
+
+// The original Silk's frame PointLight. withOrb draws the light as a visible sphere of
+// `radius` (0.12 by default when made visible).
+pub struct PointLight {
+  pub position: gfx.Vec3, pub color: [3]f32, pub intensity: f32, pub range: f32,
+  pub orbVisible: bool, pub orbRadius: f32,
+}
+impl PointLight {
+  pub fn make(position: gfx.Vec3, color: [3]f32, intensity: f32, range: f32) -> Self {
+    var l: Self = { .position = position, .intensity = intensity, .range = range, .orbVisible = false, .orbRadius = 0.12 }
+    for (var i: usize = 0; i < 3; i++) l.color[i] = unsafe { color[i] }
+    return l
+  }
+  pub fn withOrb(self: Self, visible: bool, radius: f32) -> Self {
+    var out = self
+    out.orbVisible = visible
+    out.orbRadius = radius
+    return out
+  }
+  fn valid(self: &Self) -> bool {
+    var p = self.position
+    if (!f32IsFinite(p.x) || !f32IsFinite(p.y) || !f32IsFinite(p.z) || !f32IsFinite(self.intensity) ||
+        self.intensity < 0 || !f32IsFinite(self.range) || self.range <= 0) return false
+    for (var i: usize = 0; i < 3; i++) if (!f32IsFinite(self.color[i])) return false
+    return !self.orbVisible || (f32IsFinite(self.orbRadius) && self.orbRadius > 0)
+  }
+}
+
+// The original Silk's ShaderGraphSpec with its customWgsl field: a graph spec and an
+// optional replacement WGSL (at most 32 KiB) using the shader graph layout.
+pub struct ShaderGraphRequest<'w> { pub spec: gfx.ShaderGraphSpec, pub customWgsl: str<'w> }
+impl ShaderGraphRequest<'static> {
+  pub fn defaults(mood: u32) -> Self {
+    var r: Self = { gfx.ShaderGraphSpec.defaults(mood), "" }
+    return r
+  }
+}
+impl<'w> ShaderGraphRequest<'w> {
+  pub fn fromSpec(spec: gfx.ShaderGraphSpec) -> Self {
+    var r: Self = { spec, "" }
+    return r
+  }
+  pub fn withCustomWgsl<'b>(self: Self, wgsl: str<'b>) -> ShaderGraphRequest<'b> {
+    var r: ShaderGraphRequest<'b> = { self.spec, wgsl }
+    return r
+  }
+}
+
+pub struct Engine<'a> {
+  a: AllocRef,
+  pub canvas: engine.CanvasEngine,
+  host: motion.UiHost,
+  tree: motion.StyledUiTree<'a>,
+  fonts: Vec<str<'a>>,
+  surfaces: Vec<SurfaceEntry>,
+  overlays: Vec<u32>,
+  fontEpoch: u32,
+  pub target: RenderTarget,
+  planes: Vec<WorldPlane>,
+  mode2Root: u32,
+  mode2Canvas: u32,
+  mode2Pixels: Vec<u32>,
+  // Font collection given to headlessWithFonts, shared with no copies.
+  collection: Option<&'a system.Collection>,
+  collectionFonts: usize,
+  registry: motion.FontRegistry,
+  svgHost: Vec<gfx_svg.SvgHost>,
+  svgSurfaces: Vec<SvgSurface>,
+  nextSvg: u32,
+}
+
+impl<'a> Engine<'a> {
+  // Offscreen engine with CPU readback. `nodes` is the node arena the UI
+  // surfaces share; it must outlive the engine.
+  pub fn headless(a: AllocRef, dawnPath: str, w: u32, h: u32, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    var c = try gpu<engine.CanvasEngine>(engine.CanvasEngine.create(a,dawnPath,sys.WGPUBackendType_Vulkan,1,w,h,false))
+    return Self.adopt(a,c,.Headless,nodes)
+  }
+
+  // Engine for an External target on its own device: frames go only through
+  // renderToView into caller textures of `format` (RGBA8 or BGRA8 unorm).
+  pub fn forExternal(a: AllocRef, dawnPath: str, format: u32, w: u32, h: u32, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    var t = try ExternalTarget.make(format,w,h)
+    var g = try gpu<Device>(Device.open(a,dawnPath,sys.WGPUBackendType_Vulkan))
+    return Self.fromReadyExternal(a,g,t,nodes)
+  }
+
+  // External target on a device opened elsewhere.
+  pub fn fromReadyExternal(a: AllocRef, g: Device, t: ExternalTarget, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    var _v = try ExternalTarget.make(t.format,t.width,t.height)
+    var c = try gpu<engine.CanvasEngine>(engine.CanvasEngine.fromDevice(a,g,1,t.width,t.height,t.format == sys.WGPUTextureFormat_BGRA8Unorm))
+    return Self.adopt(a,c,.External(t),nodes)
+  }
+
+  // Window target: opens a device compatible with the native surface and
+  // configures it. The native window must outlive the engine.
+  pub unsafe fn forWindow(a: AllocRef, dawnPath: str, native: NativeSurface, w: u32, h: u32, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    var req = try gpu<DeviceRequest>(DeviceRequest.startForSurface(a,dawnPath,{ .backendType = sys.WGPUBackendType_Vulkan },native))
+    var _w = try gpu<bool>(req.wait())
+    var empty: [0]u32 = {}
+    var _s = try gpu<bool>(req.startDevice(&empty,""))
+    var _d = try gpu<bool>(req.wait())
+    var g = try gpu<Device>(req.finish())
+    return Self.fromReadyWindow(a,g,w,h,nodes)
+  }
+
+  // Window target on a device whose compatible surface is already open.
+  pub fn fromReadyWindow(a: AllocRef, g: Device, w: u32, h: u32, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    if (w == 0 || h == 0) return .Err(.InvalidFrame)
+    var surface = match g.compatibleSurface() { .Some(s) => s, .None => { return .Err(.InvalidHandle) } }
+    var caps = try gpu<SurfaceCapabilities>(g.surfaceCapabilities(surface))
+    var format: u32 = 0
+    var formats = caps.formats()
+    for (var i: usize = 0; i < formats.len; i++) if (formats[i] == sys.WGPUTextureFormat_BGRA8Unorm) format = formats[i]
+    if (format == 0) for (var i: usize = 0; i < formats.len; i++) if (formats[i] == sys.WGPUTextureFormat_RGBA8Unorm) format = formats[i]
+    var usage = sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopyDst
+    if (format == 0 || (caps.usages & usage) != usage || caps.alphaModes().len == 0) return .Err(.Gpu(.Incompatible))
+    var t: WindowTarget = { .surface = surface, .format = format, .usage = usage, .width = w, .height = h,
+      .alphaMode = caps.alphaModes()[0], .configured = false }
+    var _c = try gpu<bool>(t.configure(&mut g))
+    var c = try gpu<engine.CanvasEngine>(engine.CanvasEngine.fromDevice(a,g,1,w,h,format == sys.WGPUTextureFormat_BGRA8Unorm))
+    return Self.adopt(a,c,.Window(t),nodes)
+  }
+
+  fn adopt(a: AllocRef, c: engine.CanvasEngine, target: RenderTarget, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    var _p = try gpu<bool>(c.setProfile(.Studio))
+    var tree = match motion.StyledUiTree.make(a) { .Ok(t) => t, .Err(_) => { return .Err(.OutOfMemory) } }
+    if let .Err(_) = tree.provide(nodes) { return .Err(.OutOfMemory) }
+    var e: Engine = { .a = a, .canvas = c, .host = motion.UiHost.makeEmpty(a,0), .tree = tree, .fonts = Vec<str<'a>>.new(a),
+      .surfaces = Vec<SurfaceEntry>.new(a), .overlays = Vec<u32>.new(a), .fontEpoch = 0, .target = target,
+      .planes = Vec<WorldPlane>.new(a), .mode2Root = 0, .mode2Canvas = 0, .mode2Pixels = Vec<u32>.new(a),
+      .collection = .None, .collectionFonts = 0, .registry = motion.FontRegistry.make(a),
+      .svgHost = Vec<gfx_svg.SvgHost>.new(a), .svgSurfaces = Vec<SvgSurface>.new(a), .nextSvg = SVG_SURFACE_BASE }
+    e.setDefaultFrame()
+    return .Ok(e)
+  }
+
+  pub fn isHeadless(self: &Self) -> bool { return match self.target { .Headless => true, _ => false } }
+  pub fn isWindow(self: &Self) -> bool { return match self.target { .Window(_) => true, _ => false } }
+  pub fn isExternal(self: &Self) -> bool { return match self.target { .External(_) => true, _ => false } }
+  pub fn format(self: &Self) -> u32 { return self.canvas.target.format() }
+
+  // Resizes the canvas target and the window or external target with it.
+  pub fn resize(self: &mut Self, w: u32, h: u32) -> Result<bool,ApiError> {
+    if (w == 0 || h == 0) return .Err(.InvalidFrame)
+    var _r = try gpu<bool>(self.canvas.resize(w,h))
+    match &mut self.target {
+      .Window(t) => { var _c = try gpu<bool>(t.resize(self.canvas.device(),w,h)) },
+      .External(t) => { t.width = w
+        t.height = h },
+      .Headless => {},
+    }
+    self.setDefaultFrame()
+    return .Ok(true)
+  }
+
+  // Unconfigures a window surface; a no-op for other targets. Teardown
+  // calls it, as the original Silk's Engine.dispose does.
+  pub fn unconfigureWindow(self: &mut Self) -> Result<bool,ApiError> {
+    return match &mut self.target {
+      .Window(t) => gpu<bool>(t.unconfigure(self.canvas.device())),
+      _ => .Ok(false),
+    }
+  }
+
+  pub fn dispose(self: &mut Self) { var _u = self.unconfigureWindow() }
+  // The original Silk's Engine.headlessWithFonts: UI text, shaped text, SVG text and
+  // SVG extrusion resolve fonts from `fonts` with no registerFont call. The
+  // registry and the SVG host share its reference-counted sources.
+  pub fn headlessWithFonts(a: AllocRef, dawnPath: str, w: u32, h: u32, nodes: &'a mut [silkui.Node],
+      fonts: &'a system.Collection) -> Result<Self,ApiError> {
+    var e = try Engine.headless(a,dawnPath,w,h,nodes)
+    e.registry = match motion.FontRegistry.fromCollection(a,fonts) { .Ok(r) => r, .Err(_) => { return .Err(.OutOfMemory) } }
+    e.collection = .Some(fonts)
+    // One view per loaded source for the UI text system. Cold sources stay unopened.
+    var last: usize = 0xffffffffffffffff
+    for (var i: usize = 0; i < fonts.len(); i++) {
+      var meta = match fonts.metadata(i) { .Some(m) => m, .None => { continue } }
+      if (meta.file == last || !fonts.sourceReady(meta.file)) continue
+      last = meta.file
+      var data = fonts.data(i)
+      if (data.len == 0) continue
+      if let .Err(_) = e.fonts.push(data) { return .Err(.OutOfMemory) }
+    }
+    e.collectionFonts = e.fonts.len()
+    if (e.collectionFonts > 0) e.fontEpoch++
+    return .Ok(e)
+  }
+
+  pub fn fontRegistry(self: &Self) -> &motion.FontRegistry { return &self.registry }
+
+  // The SVG host's shared font collection, once an SVG surface exists.
+  pub fn svgFontDatabase(self: &Self) -> Option<&system.Collection> {
+    if (self.svgHost.len() == 0) return .None
+    return self.svgHost.asSlice()[0].sourceDatabase()
+  }
+
+  // Every usable face: the shared collection's loaded faces, then registered fonts.
+  fn faces(self: &Self, out: &mut Vec<fonts.Font<'a>>) -> Result<bool,ApiError> {
+    if let .Some(col) = self.collection {
+      for (var i: usize = 0; i < col.len(); i++) {
+        var meta = match col.metadata(i) { .Some(m) => m, .None => { continue } }
+        if (!col.sourceReady(meta.file)) continue
+        if let .Some(f) = fonts.parse(col.data(i), meta.index) {
+          if let .Err(_) = out.push(f) { return .Err(.OutOfMemory) }
+        }
+      }
+    }
+    var fs = self.fonts.asSlice()
+    for (var i: usize = self.collectionFonts; i < fs.len; i++) {
+      for (var k: usize = 0; k < 256; k++) {
+        var f = match fonts.parse(fs[i],k) { .Some(v) => v, .None => { break } }
+        if let .Err(_) = out.push(f) { return .Err(.OutOfMemory) }
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn uploadMesh(self: &mut Self, mesh: &gfx.PrimitiveMesh) -> Result<CustomMeshHandle,ApiError> {
+    if (mesh.indices.len() == 0) return .Err(.Extrude)
+    return custom<CustomMeshHandle>(self.canvas.createCustomMesh(mesh.vertices.asSlice(),mesh.indices.asSlice()))
+  }
+
+  // The original Silk's Engine.extrudeShapedText.
+  pub fn extrudeShapedText(self: &mut Self, opts: &ShapedTextExtrudeOptions) -> Result<ShapedTextMeshResult,ApiError> {
+    var faces = Vec<fonts.Font<'a>>.new(self.a)
+    try self.faces(&mut faces)
+    if (faces.len() == 0) return .Err(.NoFonts)
+    var shaped: engine.ShapedTextOptions = { .text = opts.text, .family = opts.family, .fontSizePx = opts.fontSizePx,
+      .maxWidthPx = opts.maxWidthPx, .rtl = opts.rtl, .weight = opts.weight, .variations = opts.variations }
+    var cfg = engine.ExtrudeConfig.defaults()
+    cfg.depth = opts.depth
+    cfg.bevelSize = opts.bevelSize
+    cfg.bevelSegments = opts.bevelSegments
+    cfg.scale = opts.scale
+    var r = match engine.extrudeShapedTextToPbrMesh(self.a,faces.asSlice(),&shaped,cfg) { .Ok(v) => v, .Err(_) => { return .Err(.Extrude) } }
+    var mesh = try self.uploadMesh(&r.mesh)
+    var out: ShapedTextMeshResult = { .mesh = mesh, .triangleCount = r.mesh.indices.len()/3, .glyphCount = r.glyphCount, .lineCount = r.lineCount }
+    return .Ok(out)
+  }
+
+  fn ensureSvgHost(self: &mut Self) -> Result<bool,ApiError> {
+    if (self.svgHost.len() != 0) return .Ok(true)
+    var host = match self.collection {
+      .Some(col) => match gfx_svg.SvgHost.makeWithCollection(self.a,col) { .Ok(h) => h, .Err(_) => { return .Err(.OutOfMemory) } },
+      .None => gfx_svg.SvgHost.make(self.a),
+    }
+    if let .Err(_) = self.svgHost.push(host) { return .Err(.OutOfMemory) }
+    return .Ok(true)
+  }
+
+  // The original Silk's Engine.createSvgSurface: an SVG document usable as an overlay.
+  pub fn createSvgSurface(self: &mut Self, markup: &[u8], w: u32, h: u32) -> Result<u32,ApiError> {
+    if (markup.len == 0 || w == 0 || h == 0 || w > 8192 || h > 8192) return .Err(.SvgInvalid)
+    try self.ensureSvgHost()
+    var id = self.nextSvg
+    self.nextSvg++
+    var bytes = match ByteBuf.fromSlice(self.a,markup) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) } }
+    if let .Err(_) = self.svgSurfaces.push({ .id = id, .markup = bytes }) { return .Err(.OutOfMemory) }
+    if let .Err(_) = self.surfaces.push({ .id = id, .width = w, .height = h, .texture = { 0,0 }, .hasTexture = false }) { return .Err(.OutOfMemory) }
+    return .Ok(id)
+  }
+
+  fn svgIndex(self: &Self, id: u32) -> Option<usize> {
+    var s = self.svgSurfaces.asSlice()
+    for (var i: usize = 0; i < s.len; i++) if (s[i].id == id) return .Some(i)
+    return .None
+  }
+
+  // The original Silk's Engine.extrudeSvg: affine SVG geometry and text as one PBR mesh.
+  pub fn extrudeSvg(self: &mut Self, markup: &[u8], opts: SvgExtrudeOptions) -> Result<SvgExtrudeResult,ApiError> {
+    if (markup.len == 0) return .Err(.SvgInvalid)
+    try self.ensureSvgHost()
+    var faces = Vec<fonts.Font<'a>>.new(self.a)
+    try self.faces(&mut faces)
+    var cfg = engine.ExtrudeConfig.defaults()
+    cfg.depth = opts.depth
+    cfg.bevelSize = opts.bevelSize
+    cfg.bevelSegments = opts.bevelSegments
+    cfg.scale = opts.scale
+    var assets = gfx_svg.HostAssetStore.make(self.a)
+    var text = @cast<str>(markup)
+    var r = match gfx_svg.extrudeSvgToPbrMesh(&mut self.svgHost.asMutSlice()[0],text,opts.mode,opts.width,opts.height,
+        @cast<u64>(self.fontEpoch),faces.asSlice(),&assets,cfg,opts.fallbackPlane) {
+      .Ok(v) => v, .Err(_) => { return .Err(.SvgInvalid) }
+    }
+    var mesh = try self.uploadMesh(&r.mesh)
+    var out: SvgExtrudeResult = { .mesh = mesh, .triangleCount = r.mesh.indices.len()/3, .fellBackToPlane = r.fellBackToPlane }
+    return .Ok(out)
+  }
+
+  // The original Silk's defaultFrame: camera at (0, 1.5, 6) looking at the origin, one sun, no point lights.
+  pub fn setDefaultFrame(self: &mut Self) {
+    var f = Frame.make()
+    var eye = gfx.Vec3.new(0,1.5,6)
+    var target = gfx.Vec3.new(0,0.5,0)
+    var up = gfx.Vec3.new(0,1,0)
+    var aspect = @cast<f32>(self.canvas.target.width())/@cast<f32>(self.canvas.target.height())
+    var vp = gfx.mat4Mul(gfx.perspectiveRhZo(0.785,aspect,0.1,100),gfx.lookAtRh(eye,target,up))
+    f.camera.target = target
+    f.camera.up = up
+    f.camera.fovY = 0.785
+    f.camera.near = 0.1
+    f.camera.far = 100
+    f.camera.aspect = aspect
+    f.camera.inverseViewProj = match gfx.mat4Inverse(vp) { .Some(m) => m, .None => gfx.mat4Identity() }
+    f.uniforms.viewProj = vp
+    f.uniforms.eyeTime = gfx.Vec4.new(eye.x,eye.y,eye.z,0.25)
+    var d = gfx.Vec3.new(0.4,1,0.6).normalized()
+    f.uniforms.sunDirectionIntensity = gfx.Vec4.new(d.x,d.y,d.z,3)
+    f.uniforms.sunColorExposure = gfx.Vec4.new(1,1,1,1)
+    self.canvas.scene = f
+  }
+
+  pub fn width(self: &Self) -> u32 { return self.canvas.target.width() }
+  pub fn height(self: &Self) -> u32 { return self.canvas.target.height() }
+  pub fn fontEpoch(self: &Self) -> u32 { return self.fontEpoch }
+
+  // Registers font bytes for UI text. Returns the font's 1-based id.
+  pub fn registerFont(self: &mut Self, bytes: str<'a>) -> Result<u32,ApiError> {
+    if (bytes.len == 0) return .Err(.Extrude)
+    if let .Err(_) = self.fonts.push(bytes) { return .Err(.OutOfMemory) }
+    self.fontEpoch++
+    return .Ok(@cast<u32>(self.fonts.len()))
+  }
+
+  fn entry(self: &Self, id: u32) -> Result<usize,ApiError> {
+    var s = self.surfaces.asSlice()
+    for (var i: usize = 0; i < s.len; i++) if (s[i].id == id) return .Ok(i)
+    return .Err(.UnknownSurface)
+  }
+
+  // Gives the engine another node arena. Each live UI surface lays out in
+  // its own arena (the original Silk's SurfaceRuntime keeps one tree per surface), so an
+  // engine holds as many live surfaces as arenas it has been given; the
+  // arena passed at creation serves the first. Closed surfaces return theirs.
+  pub fn provideNodes(self: &mut Self, nodes: &'a mut [silkui.Node]) -> Result<bool,ApiError> {
+    if let .Err(_) = self.tree.provide(nodes) { return .Err(.OutOfMemory) }
+    return .Ok(true)
+  }
+
+  pub fn createUiSurface(self: &mut Self, w: u32, h: u32) -> Result<u32,ApiError> {
+    var id = try ui<u32>(self.host.createSurface(w,h))
+    if let .Err(_) = self.surfaces.push({ .id = id, .width = w, .height = h, .texture = { 0,0 }, .hasTexture = false }) { return .Err(.OutOfMemory) }
+    return .Ok(id)
+  }
+
+  pub fn setSurfaceScale(self: &mut Self, id: u32, scale: f32) -> Result<bool,ApiError> {
+    return ui<bool>(self.host.setSurfaceScale(id,scale))
+  }
+
+  pub fn uiApplyWire(self: &mut Self, id: u32, bytes: &[u8]) -> Result<bool,ApiError> {
+    return ui<bool>(self.host.applyWireTo(&mut self.tree,id,bytes))
+  }
+
+  pub fn uiApplyMutations(self: &mut Self, id: u32, batch: &motion.wire.Batch) -> Result<bool,ApiError> {
+    return ui<bool>(self.host.applyMutationsTo(&mut self.tree,id,batch))
+  }
+
+  fn layout(self: &mut Self, id: u32, timeSec: f64) -> Result<u32,ApiError> {
+    var _l = try ui<bool>(self.host.layoutSurface(&mut self.tree,id,self.fonts.asSlice(),timeSec))
+    return match self.host.surfaceRootId(id) { .Some(r) => .Ok(r), .None => .Err(.UnknownSurface) }
+  }
+
+  // Surface-local node under a CSS pixel, laying the surface out first.
+  pub fn uiHitTest(self: &mut Self, id: u32, x: f32, y: f32, timeSec: f64) -> Result<Option<u32>,ApiError> {
+    var hit = try ui<u32>(self.host.hitTestSurface(&mut self.tree,id,self.fonts.asSlice(),timeSec,x,y))
+    if (hit == 0) return .Ok(.None)
+    return .Ok(.Some(hit))
+  }
+
+  pub fn uiDispatchInput(self: &mut Self, id: u32, input: uiRuntime.Input) -> Result<bool,ApiError> {
+    var _r = try self.layout(id,0)
+    var root = try ui<u32>(self.host.inputRoot(id))
+    return match self.tree.dispatchInput(root,input) { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) }
+  }
+
+  // Drains the surface's events with targets mapped to surface-local ids.
+  pub fn uiTakeEvents(self: &mut Self, id: u32, out: &mut Vec<uiRuntime.Record>) -> Result<bool,ApiError> {
+    var root = match self.host.surfaceRootId(id) { .Some(r) => r, .None => { return .Err(.UnknownSurface) } }
+    var start = out.len()
+    if let .Err(_) = self.tree.takeEvents(root,out) { return .Err(.OutOfMemory) }
+    var rs = out.asMutSlice()
+    for (var i: usize = start; i < rs.len; i++) {
+      if (rs[i].target != 0) rs[i].target = try ui<u32>(self.host.localNodeOf(id,rs[i].target))
+    }
+    return .Ok(true)
+  }
+
+  // Extrudes every shaped paragraph of the surface into one custom mesh.
+  pub fn extrudeUiSurface(self: &mut Self, id: u32, opts: UiExtrudeOptions) -> Result<UiExtrudeResult,ApiError> {
+    var root = try self.layout(id,0)
+    var tree = match self.tree.tree(root) { .Some(t) => t, .None => { return .Err(.UnknownSurface) } }
+    var runs = Vec<engine.UiTextPlacement>.new(self.a)
+    var limit: u32 = 4096
+    for (var n: u32 = 1; n < limit; n++) {
+      if let .Some(p) = self.tree.paragraph(root,n) {
+        if let .Err(_) = runs.push({ .node = n, .paragraph = p }) { return .Err(.OutOfMemory) }
+      }
+    }
+    var r = match engine.extrudeUiTreeToPbrMesh(self.a,tree,self.tree.textSystem(),runs.asSlice(),opts.config) {
+      .Ok(v) => v, .Err(_) => { return .Err(.Extrude) }
+    }
+    var verts = r.mesh.vertices.asMutSlice()
+    if (verts.len == 0) return .Err(.Extrude)
+    // Pixel space has y down; world space has y up.
+    var lo = gfx.Vec3.new(1e30,1e30,1e30)
+    var hi = gfx.Vec3.new(-1e30,-1e30,-1e30)
+    for (var i: usize = 0; i < verts.len; i++) {
+      var p = verts[i].position
+      if (p.x < lo.x) lo.x = p.x
+      if (p.y < lo.y) lo.y = p.y
+      if (p.z < lo.z) lo.z = p.z
+      if (p.x > hi.x) hi.x = p.x
+      if (p.y > hi.y) hi.y = p.y
+      if (p.z > hi.z) hi.z = p.z
+    }
+    var mesh = try custom<CustomMeshHandle>(self.canvas.createCustomMesh(verts,r.mesh.indices.asSlice()))
+    var out: UiExtrudeResult = { .mesh = mesh, .minBounds = lo, .maxBounds = hi, .triangleCount = r.mesh.indices.len()/3,
+      .glyphCount = r.glyphCount, .lineCount = r.lineCount }
+    return .Ok(out)
+  }
+
+  pub fn setSparseDraws(self: &mut Self, draws: &[SparseDraw]) -> Result<bool,ApiError> {
+    return custom<bool>(self.canvas.setSparseDraws(draws))
+  }
+
+  pub fn destroyCustomMesh(self: &mut Self, h: CustomMeshHandle) -> Result<bool,ApiError> {
+    return custom<bool>(self.canvas.destroyCustomMesh(h))
+  }
+
+  // UI surfaces composited over the 3D frame, back to front.
+  pub fn setOverlaySurfaces(self: &mut Self, ids: &[u32]) -> Result<bool,ApiError> {
+    for (var i: usize = 0; i < ids.len; i++) { var _e = try self.entry(ids[i]) }
+    self.overlays.clear()
+    if let .Err(_) = self.overlays.pushSlice(ids) { return .Err(.OutOfMemory) }
+    return .Ok(true)
+  }
+
+  // Rasterizes UI or SVG surface `sid` into its albedo texture.
+  fn bakeSurface(self: &mut Self, sid: u32) -> Result<AlbedoHandle,ApiError> {
+    var at = try self.entry(sid)
+    var e = self.surfaces.asSlice()[at]
+    var n = @cast<usize>(e.width)*@cast<usize>(e.height)
+    var px = Vec<u32>.new(self.a)
+    if let .Err(_) = px.pushRepeated(0,n) { return .Err(.OutOfMemory) }
+    if let .Some(si) = self.svgIndex(sid) {
+      var faces = Vec<fonts.Font<'a>>.new(self.a)
+      try self.faces(&mut faces)
+      var markup = self.svgSurfaces.asSlice()[si].markup.asStr()
+      if (!svg.renderWithFonts(self.a,markup,@cast<usize>(e.width),@cast<usize>(e.height),px.asMutSlice(),faces.asSlice()))
+        return .Err(.SvgInvalid)
+    } else {
+      var root = try self.layout(sid,0)
+      if let .Err(_) = self.tree.rasterizeRoot(root,@cast<usize>(e.width),px.asMutSlice()) { return .Err(.OutOfMemory) }
+    }
+    return self.upload(at,px.asSlice())
+  }
+
+  // Writes packed RGBA pixels into surface entry `at`'s albedo texture.
+  fn upload(self: &mut Self, at: usize, p: &[u32]) -> Result<AlbedoHandle,ApiError> {
+    var e = self.surfaces.asSlice()[at]
+    var rgba = Vec<u8>.new(self.a)
+    if let .Err(_) = rgba.reserve(p.len*4) { return .Err(.OutOfMemory) }
+    for (var k: usize = 0; k < p.len; k++) {
+      var v = p[k]
+      if let .Err(_) = rgba.push(@cast<u8>((v>>24)&255)) { return .Err(.OutOfMemory) }
+      if let .Err(_) = rgba.push(@cast<u8>((v>>16)&255)) { return .Err(.OutOfMemory) }
+      if let .Err(_) = rgba.push(@cast<u8>((v>>8)&255)) { return .Err(.OutOfMemory) }
+      if let .Err(_) = rgba.push(@cast<u8>(v&255)) { return .Err(.OutOfMemory) }
+    }
+    if (e.hasTexture) {
+      var _u = try custom<bool>(self.canvas.updateAlbedoTexture(e.texture,e.width,e.height,rgba.asSlice()))
+      return .Ok(e.texture)
+    }
+    var t = try custom<AlbedoHandle>(self.canvas.createAlbedoTexture(e.width,e.height,rgba.asSlice()))
+    var s = &mut self.surfaces.asMutSlice()[at]
+    s.texture = t
+    s.hasTexture = true
+    return .Ok(t)
+  }
+
+  fn bakeOverlays(self: &mut Self) -> Result<bool,ApiError> {
+    var handles = Vec<AlbedoHandle>.new(self.a)
+    for (var i: usize = 0; i < self.overlays.len(); i++) {
+      var sid = self.overlays.asSlice()[i]
+      var t = try self.bakeSurface(sid)
+      if let .Err(_) = handles.push(t) { return .Err(.OutOfMemory) }
+    }
+    var _o = try custom<bool>(self.canvas.setOverlayTextures(handles.asSlice()))
+    var planes = Vec<engine.TexturedPlane>.new(self.a)
+    for (var i: usize = 0; i < self.planes.len(); i++) {
+      var p = self.planes.asSlice()[i]
+      var t = try self.bakeSurface(p.surface)
+      if let .Err(_) = planes.push({ .surfaceId = p.surface, .texture = t, .model = p.model, .halfWidth = p.halfWidth,
+        .halfHeight = p.halfHeight, .opacity = p.opacity, .doubleSided = p.doubleSided }) { return .Err(.OutOfMemory) }
+    }
+    return custom<bool>(self.canvas.setTexturedPlanes(planes.asSlice()))
+  }
+
+  // The original Silk's setWorldPlanes: every plane names a live surface, a finite model
+  // and positive finite half extents, with opacity in [0, 1].
+  pub fn setWorldPlanes(self: &mut Self, planes: &[WorldPlane]) -> Result<bool,ApiError> {
+    for (var i: usize = 0; i < planes.len; i++) {
+      var p = planes[i]
+      if let .Err(_) = self.entry(p.surface) { return .Err(.InvalidHandle) }
+      var finite = true
+      for (var k: usize = 0; k < 16; k++) if (!f32IsFinite(p.model.v[k])) finite = false
+      if (!finite || !f32IsFinite(p.halfWidth) || p.halfWidth <= 0 || !f32IsFinite(p.halfHeight) || p.halfHeight <= 0 ||
+          !f32IsFinite(p.opacity) || p.opacity < 0 || p.opacity > 1) return .Err(.InvalidFrame)
+    }
+    self.planes.clear()
+    if let .Err(_) = self.planes.pushSlice(planes) { return .Err(.OutOfMemory) }
+    return .Ok(true)
+  }
+
+  pub fn worldPlaneCount(self: &Self) -> usize { return self.planes.len() }
+
+  // Mip levels of the linear mip chain world plane `i` samples, as the original Silk's
+  // planes sample a linear RGBA16Float chain. 0 before the plane's first frame.
+  pub fn worldPlaneMipLevels(self: &Self, i: usize) -> u32 { return self.canvas.texturedPlaneMipLevels(i) }
+
+  // Nearest world plane hit by the ray. The hit's surfaceId is the plane's
+  // index in the last setWorldPlanes slice, as in the original Silk.
+  pub fn raycastWorldPlanes(self: &Self, origin: gfx.Vec3, dir: gfx.Vec3) -> Result<Option<PlaneRaycastHit>,ApiError> {
+    if (!f32IsFinite(origin.x) || !f32IsFinite(origin.y) || !f32IsFinite(origin.z) ||
+        !f32IsFinite(dir.x) || !f32IsFinite(dir.y) || !f32IsFinite(dir.z)) return .Err(.InvalidFrame)
+    if (self.planes.len() == 0) return .Ok(.None)
+    var draws = Vec<engine.SurfacePlaneDraw>.new(self.a)
+    var p = self.planes.asSlice()
+    for (var i: usize = 0; i < p.len; i++) {
+      if let .Err(_) = draws.push({ .surfaceId = @cast<u32>(i), .model = p[i].model, .halfWidth = p[i].halfWidth,
+        .halfHeight = p[i].halfHeight, .opacity = p[i].opacity, .doubleSided = p[i].doubleSided, .texture = Handle.none() }) {
+        return .Err(.OutOfMemory)
+      }
+    }
+    var hit = engine.raycastPlanes(origin,dir,draws.asSlice())
+    if (hit.hit) return .Ok(.Some(hit))
+    return .Ok(.None)
+  }
+
+  // The original Silk's Mode 2: UI surface `root` drawn over the whole target, with the 3D
+  // frame shown in the canvas nodes bound to `canvasSurfaceId`. None clears it.
+  pub fn setMode2Root(self: &mut Self, root: Option<u32>, canvasSurfaceId: u32) -> Result<bool,ApiError> {
+    match root {
+      .None => { self.mode2Root = 0
+        self.mode2Canvas = 0
+        return .Ok(true) },
+      .Some(id) => {
+        if let .Err(_) = self.entry(id) { return .Err(.InvalidHandle) }
+        self.mode2Root = id
+        self.mode2Canvas = canvasSurfaceId
+        return .Ok(true)
+      },
+    }
+  }
+
+  pub fn hasMode2Root(self: &Self) -> bool { return self.mode2Root != 0 }
+
+  // Shows the frame bound as `canvasSurfaceId` in canvas node `localNode` of
+  // surface `id`.
+  pub fn bindCanvasSurface(self: &mut Self, id: u32, localNode: u32, canvasSurfaceId: u32) -> Result<bool,ApiError> {
+    var node = match self.host.localToGlobalNode(id,localNode) { .Some(n) => n, .None => { return .Err(.InvalidHandle) } }
+    if let .Err(_) = self.tree.bindCanvasSurface(node,canvasSurfaceId) { return .Err(.OutOfMemory) }
+    return .Ok(true)
+  }
+
+  // Root events queued on every surface and not yet taken.
+  pub fn uiRootEventCount(self: &Self) -> usize { return self.tree.rootEventCount() }
+
+  pub fn uiFocusSurface(self: &mut Self, id: u32) -> Result<bool,ApiError> {
+    return ui<bool>(self.host.focusRoot(&mut self.tree,id))
+  }
+
+  pub fn setUiSurfaceEmitResizeEvents(self: &mut Self, id: u32, enabled: bool) -> Result<bool,ApiError> {
+    return ui<bool>(self.host.setSurfaceEmitResizeEvents(id,enabled))
+  }
+
+  pub fn resizeUiSurface(self: &mut Self, id: u32, w: u32, h: u32) -> Result<bool,ApiError> {
+    var at = try self.entry(id)
+    var _r = try ui<bool>(self.host.resizeSurface(id,w,h))
+    var e = self.surfaces.asSlice()[at]
+    if (e.hasTexture && (e.width != w || e.height != h)) {
+      var _d = try custom<bool>(self.canvas.destroyAlbedoTexture(e.texture))
+      self.surfaces.asMutSlice()[at].hasTexture = false
+    }
+    var s = &mut self.surfaces.asMutSlice()[at]
+    s.width = w
+    s.height = h
+    return .Ok(true)
+  }
+
+  pub fn uiLayoutSurface(self: &mut Self, id: u32, timeSec: f64) -> Result<bool,ApiError> {
+    var _r = try self.layout(id,timeSec)
+    return .Ok(true)
+  }
+
+  // Composes the Mode 2 root over the frame just read back into mode2Pixels.
+  fn composeMode2(self: &mut Self) -> Result<bool,ApiError> {
+    var id = self.mode2Root
+    var root = try self.layout(id,0)
+    var w = @cast<usize>(self.width())
+    var scene = Vec<u32>.new(self.a)
+    if let .Err(_) = scene.pushSlice(self.canvas.target.image().pixels) { return .Err(.OutOfMemory) }
+    self.mode2Pixels.clear()
+    if let .Err(_) = self.mode2Pixels.pushRepeated(0,scene.len()) { return .Err(.OutOfMemory) }
+    if let .Err(_) = self.tree.rasterizeRootWith(root,w,self.mode2Pixels.asMutSlice(),self.mode2Canvas,w,scene.asSlice()) {
+      return .Err(.OutOfMemory)
+    }
+    return .Ok(true)
+  }
+
+  fn lost<T>(self: &Self, e: GpuError) -> Result<T,ApiError> {
+    if (self.canvas.isDeviceLost()) return .Err(.DeviceLost(self.canvas.deviceLostReason()))
+    return .Err(.Gpu(e))
+  }
+
+  // Draws the frame (and the Mode 2 root) into the canvas target and reads
+  // it back for Mode 2. Window and External targets then present it.
+  fn renderHeadless(self: &mut Self) -> Result<bool,ApiError> {
+    var _o = try self.bakeOverlays()
+    if let .Err(e) = self.canvas.renderAndPresent() { return self.lost<bool>(e) }
+    if (self.mode2Root == 0) return .Ok(true)
+    return self.composeMode2()
+  }
+
+  // For GPU targets in Mode 2, the composed root becomes the only overlay of
+  // one more frame, so the target shows exactly the Mode 2 pixels.
+  fn stageMode2(self: &mut Self) -> Result<bool,ApiError> {
+    if (self.mode2Root == 0) return .Ok(false)
+    var _h = try self.renderHeadless()
+    var id = self.mode2Root
+    var at = try self.entry(id)
+    var e = self.surfaces.asSlice()[at]
+    if (e.width != self.width() || e.height != self.height()) return .Err(.InvalidFrame)
+    var px = Vec<u32>.new(self.a)
+    if let .Err(_) = px.pushSlice(self.mode2Pixels.asSlice()) { return .Err(.OutOfMemory) }
+    var t = try self.upload(at,px.asSlice())
+    var one: [1]AlbedoHandle = { t }
+    var _o = try custom<bool>(self.canvas.setOverlayTextures(&one))
+    return .Ok(true)
+  }
+
+  // The original Silk's Engine.renderToView: renders into `texture`, a caller texture of
+  // the target's format and size with CopyDst usage. Any target kind.
+  pub fn renderToView(self: &mut Self, texture: Handle) -> Result<bool,ApiError> {
+    if (self.canvas.isDeviceLost() || self.canvas.pollDeviceLost()) return .Err(.DeviceLost(self.canvas.deviceLostReason()))
+    var staged = try self.stageMode2()
+    if (!staged) { var _o = try self.bakeOverlays() }
+    if let .Err(e) = self.canvas.renderInto(texture) { return self.lost<bool>(e) }
+    return .Ok(true)
+  }
+
+  pub fn destroySurface(self: &mut Self, id: u32) -> Result<bool,ApiError> {
+    var at = try self.entry(id)
+    var e = self.surfaces.asSlice()[at]
+    for (var i: usize = 0; i < self.overlays.len(); i++) if (self.overlays.asSlice()[i] == id) return .Err(.UnknownSurface)
+    if (e.hasTexture) { var _d = try custom<bool>(self.canvas.destroyAlbedoTexture(e.texture)) }
+    if let .Some(si) = self.svgIndex(id) {
+      var _x = self.svgSurfaces.remove(si)
+    } else {
+      var _s = try ui<bool>(self.host.destroySurface(&mut self.tree,id))
+    }
+    var _r = self.surfaces.remove(at)
+    return .Ok(true)
+  }
+
+  // The original Silk's Engine.setPointLights: replaces the frame's point lights; lights
+  // made withOrb(true, r) also draw a sphere. Invalid lights or more than
+  // MAX_LIGHTS leave the frame unchanged and return InvalidFrame.
+  pub fn setPointLights(self: &mut Self, lights: &[PointLight]) -> Result<bool,ApiError> {
+    if (lights.len > engine.MAX_LIGHTS) return .Err(.InvalidFrame)
+    var packed: [engine.MAX_LIGHTS]engine.PointLight = {}
+    var radii: [engine.MAX_LIGHTS]f32 = {}
+    for (var i: usize = 0; i < lights.len; i++) {
+      var l = lights[i]
+      if (!l.valid()) return .Err(.InvalidFrame)
+      packed[i] = { gfx.Vec4.new(l.position.x,l.position.y,l.position.z,l.range),
+        gfx.Vec4.new(l.color[0],l.color[1],l.color[2],l.intensity) }
+      radii[i] = l.orbVisible ? l.orbRadius : 0
+    }
+    if (!self.canvas.scene.setPointLights(packed[..lights.len],radii[..lights.len])) return .Err(.InvalidFrame)
+    return .Ok(true)
+  }
+
+  // The original Silk's updateShaderGraphSync: compiles the spec (or its custom WGSL) and
+  // installs it for the prism orb; errors keep the last valid graph.
+  pub fn updateShaderGraphSync(self: &mut Self, req: &ShaderGraphRequest) -> Result<bool,ApiError> {
+    if (self.canvas.isDeviceLost() || self.canvas.pollDeviceLost()) return .Err(.DeviceLost(self.canvas.deviceLostReason()))
+    if (!req.spec.valid()) return .Err(.InvalidFrame)
+    return gpu<bool>(self.canvas.updateShaderGraphSync(&req.spec,req.customWgsl))
+  }
+  pub fn startShaderGraph(self: &mut Self, req: &ShaderGraphRequest) -> Result<ShaderCompileId,ApiError> {
+    if (self.canvas.isDeviceLost() || self.canvas.pollDeviceLost()) return .Err(.DeviceLost(self.canvas.deviceLostReason()))
+    if (!req.spec.valid()) return .Err(.InvalidFrame)
+    return gpu<ShaderCompileId>(self.canvas.startShaderGraph(&req.spec,req.customWgsl))
+  }
+  pub fn pollShaderGraph(self: &mut Self, id: ShaderCompileId) -> Result<ShaderCompilePoll,ApiError> {
+    return gpu<ShaderCompilePoll>(self.canvas.pollShaderGraph(id))
+  }
+
+  pub fn device(self: &mut Self) -> &mut Device { return self.canvas.device() }
+  pub fn pollDeviceLost(self: &mut Self) -> bool { return self.canvas.pollDeviceLost() }
+  pub fn isDeviceLost(self: &Self) -> bool { return self.canvas.isDeviceLost() }
+
+  // Renders to the Headless target (read back to the CPU) or presents on the
+  // Window target. External targets render only through renderToView.
+  pub fn render(self: &mut Self) -> Result<bool,ApiError> {
+    if (self.canvas.isDeviceLost() || self.canvas.pollDeviceLost()) return .Err(.DeviceLost(self.canvas.deviceLostReason()))
+    var surface = match self.target {
+      .Headless => { return self.renderHeadless() },
+      .External(_) => { return .Err(.InvalidFrame) },
+      .Window(t) => t.surface,
+    }
+    var staged = try self.stageMode2()
+    if (!staged) { var _o = try self.bakeOverlays() }
+    if let .Err(e) = self.canvas.renderToSurface(surface) { return self.lost<bool>(e) }
+    return .Ok(true)
+  }
+
+  // The last presented frame as tightly packed RGBA8.
+  pub fn readbackRgba(self: &Self, out: &mut Vec<u8>) -> Result<bool,ApiError> {
+    if (self.canvas.isDeviceLost()) return .Err(.DeviceLost(self.canvas.deviceLostReason()))
+    var px = self.canvas.target.image().pixels
+    if (self.mode2Root != 0 && self.mode2Pixels.len() == px.len) px = self.mode2Pixels.asSlice()
+    out.clear()
+    for (var i: usize = 0; i < px.len; i++) {
+      var v = px[i]
+      if let .Err(_) = out.push(@cast<u8>((v>>24)&255)) { return .Err(.OutOfMemory) }
+      if let .Err(_) = out.push(@cast<u8>((v>>16)&255)) { return .Err(.OutOfMemory) }
+      if let .Err(_) = out.push(@cast<u8>((v>>8)&255)) { return .Err(.OutOfMemory) }
+      if let .Err(_) = out.push(@cast<u8>(v&255)) { return .Err(.OutOfMemory) }
+    }
+    return .Ok(true)
+  }
+
+  pub fn stats(self: &Self) -> EngineStats {
+    var s: EngineStats = { .width = self.width(), .height = self.height(), .customMeshCount = self.canvas.liveCustomMeshCount(),
+      .albedoTextureCount = self.canvas.liveAlbedoTextureCount(), .surfaceCount = self.surfaces.len(),
+      .fontEpoch = self.fontEpoch, .overlayCount = self.overlays.len() }
+    return s
+  }
+}
+
+// The original Silk's gfx CanvasEngine: an Engine that renders into a SilkUI canvas
+// surface and hands each frame to a CanvasPresenter. Zero copy needs a
+// platform SharedImage on both the producer and the consumer device
+// (IOSurface with MTLSharedEvent fences, Darwin only). Everywhere else, and
+// when zero copy is not preferred, frames travel as CPU pixels, which is
+// the original Silk's fallback. canvas.opaque defaults to true, as in the original Silk.
+
+// The original Silk's SharedImage.supported: true when the device enabled every feature a
+// shared canvas image needs. No such features exist off Darwin.
+pub fn sharedImageSupported(g: &Device) -> bool {
+  var need = shared.imageFeatures()
+  if (need.len == 0) return false
+  for (var i: usize = 0; i < need.len; i++) if (!g.enabled(need[i])) return false
+  return true
+}
+
+// The features to request when opening a consumer device that should accept
+// shared canvas images: those of imageFeatures() the adapter offers.
+pub fn sharingFeatures(adapter: &Device, out: &mut Vec<u32>) -> Result<bool,ApiError> {
+  out.clear()
+  var need = shared.imageFeatures()
+  for (var i: usize = 0; i < need.len; i++) {
+    if (adapter.hasFeature(need[i])) { if let .Err(_) = out.push(need[i]) { return .Err(.OutOfMemory) } }
+  }
+  return .Ok(true)
+}
+
+pub struct CanvasEngine<'a> {
+  engine: Engine<'a>,
+  presenter: loomHost.canvas.CanvasPresenter,
+  sync: SyncAllocRef,
+  surface: u32,
+  zeroCopy: bool,
+  opaque: bool,
+  disposed: bool,
+}
+
+impl<'a> CanvasEngine<'a> {
+  // Opens a presenter surface and a headless engine of w x h. Zero copy is
+  // used only if preferred and both the engine's device and the presenter's
+  // consumer (consumerShares, the original Silk's presenter.setSharing) support it.
+  pub fn create(a: AllocRef, sync: SyncAllocRef, dawnPath: str, presenter: &loomHost.canvas.CanvasPresenter,
+      consumerShares: bool, w: u32, h: u32, preferZeroCopy: bool, nodes: &'a mut [silkui.Node]) -> Result<Self,ApiError> {
+    if (w == 0 || h == 0) return .Err(.InvalidFrame)
+    var e = try Engine.headless(a,dawnPath,w,h,nodes)
+    var producerShares = sharedImageSupported(e.device())
+    var surface = match presenter.open() { .Ok(id) => id, .Err(_) => { return .Err(.OutOfMemory) } }
+    var c: Self = { .engine = e, .presenter = presenter.clone(), .sync = sync, .surface = surface,
+      .zeroCopy = preferZeroCopy && producerShares && consumerShares, .opaque = true, .disposed = false }
+    return .Ok(c)
+  }
+
+  pub fn engineRef(self: &Self) -> Result<&Engine<'a>,ApiError> {
+    if (self.disposed) return .Err(.InvalidHandle)
+    return .Ok(&self.engine)
+  }
+  pub fn engineMut(self: &mut Self) -> Result<&mut Engine<'a>,ApiError> {
+    if (self.disposed) return .Err(.InvalidHandle)
+    return .Ok(&mut self.engine)
+  }
+  pub fn surfaceId(self: &Self) -> u32 { return self.surface }
+  pub fn isZeroCopy(self: &Self) -> bool { return self.zeroCopy }
+  pub fn isOpaque(self: &Self) -> bool { return self.opaque }
+  pub fn setOpaque(self: &mut Self, opaque: bool) { self.opaque = opaque }
+  pub fn width(self: &Self) -> u32 { return self.engine.width() }
+  pub fn height(self: &Self) -> u32 { return self.engine.height() }
+
+  pub fn resize(self: &mut Self, w: u32, h: u32) -> Result<bool,ApiError> {
+    if (self.disposed) return .Err(.InvalidHandle)
+    return self.engine.resize(w,h)
+  }
+
+  // Renders the engine's current scene and presents exactly one frame for
+  // this surface. The CPU frame carries premultiplied 0xRRGGBBAA pixels;
+  // opaque canvases get alpha 255.
+  pub fn renderAndPresent(self: &mut Self) -> Result<bool,ApiError> {
+    if (self.disposed) return .Err(.InvalidHandle)
+    var _r = try self.engine.render()
+    var px = self.engine.canvas.target.image().pixels
+    var w = @cast<usize>(self.engine.width())
+    var h = @cast<usize>(self.engine.height())
+    if (px.len != w*h) return .Err(.InvalidFrame)
+    var out = Vec<u32>.new(self.sync.asAllocRef())
+    if let .Err(_) = out.reserveExact(px.len) { return .Err(.OutOfMemory) }
+    for (var i: usize = 0; i < px.len; i++) {
+      var v = self.opaque ? px[i]|255u32 : px[i]
+      if let .Err(_) = out.push(v) { return .Err(.OutOfMemory) }
+    }
+    return match self.presenter.present(self.surface,w,h,out) {
+      .Ok(sent) => sent ? .Ok(true) : .Err(.InvalidFrame),
+      .Err(_) => .Err(.OutOfMemory),
+    }
+  }
+
+  // The original Silk's strict teardown: the presenter surface closes before the engine
+  // releases its device. Safe to call twice.
+  pub fn dispose(self: &mut Self) {
+    if (self.disposed) return
+    self.disposed = true
+    var _c = self.presenter.close(self.surface)
+    self.engine.dispose()
+  }
+}

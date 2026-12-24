@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure Vel modules against the Silk originals, one subsystem at a time.
+"""Measure Silk modules against the Silk originals, one subsystem at a time.
 
     python3 benchmarks/differential/run.py --list
     python3 benchmarks/differential/run.py crdt fonts --cpu 2
@@ -38,13 +38,13 @@ def git_rev(path):
 
 
 def tool_version(tool, modules):
-    if tool == "silk":
+    if tool == "original":
         try:
-            return subprocess.check_output(["silk", "--version"], text=True, cwd=modules,
+            return subprocess.check_output(["original", "--version"], text=True, cwd=modules,
                                            stderr=subprocess.DEVNULL).split()[-1]
         except (subprocess.CalledProcessError, FileNotFoundError, IndexError):
             return "unknown"
-    exe = shutil.which(os.environ.get("VEL", "vel"))
+    exe = shutil.which(os.environ.get("SILK", "silk"))
     if not exe:
         return "unknown"
     real = Path(exe).resolve()
@@ -53,7 +53,7 @@ def tool_version(tool, modules):
             return part
     versions = real.parent.parent / "versions"
     names = sorted(p.name for p in versions.iterdir()) if versions.is_dir() else []
-    return names[-1] if len(names) == 1 else os.environ.get("VEL_RELEASE", "unknown")
+    return names[-1] if len(names) == 1 else os.environ.get("SILK_RELEASE", "unknown")
 
 
 def cpu_model():
@@ -101,19 +101,19 @@ def main():
     modules = args.modules.resolve()
     if not (modules / "silk.toml").exists():
         parser.error(f"{modules} is not a silk-lang/modules checkout; pass --modules")
-    vel = shutil.which(os.environ.get("VEL", "vel"))
     silk = shutil.which(os.environ.get("SILK", "silk"))
-    if not vel or not silk:
-        parser.error("both vel and silk must be on PATH (or set VEL and SILK)")
+    original = shutil.which(harness.original_command())
+    if not silk or not original:
+        parser.error("silk must be on PATH (or set SILK), and the original Silk at ~/.silk-original/bin/silk (or set ORIGINAL_SILK)")
     backends = ("direct", "llvm") if args.backend == "both" else (args.backend,)
     meta = {
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d"),
         "host": f"{platform.system()} {platform.machine()}, {cpu_model()}",
         "cpu_pin": args.cpu,
+        "original": tool_version("original", modules),
         "silk": tool_version("silk", modules),
-        "vel": tool_version("vel", modules),
         "modules_rev": git_rev(modules),
-        "vel_modules_rev": git_rev(ROOT),
+        "silk_modules_rev": git_rev(ROOT),
     }
     failed = False
     for name in selected:
@@ -121,7 +121,7 @@ def main():
         print(f"== {name}: {module.TITLE}", flush=True)
         work = args.work.resolve() / name
         work.mkdir(parents=True, exist_ok=True)
-        ctx = Context(suite=name, modules=modules, work=work, vel=vel, silk=silk,
+        ctx = Context(suite=name, modules=modules, work=work, silk=silk, original=original,
                       backends=backends, quick=args.quick)
         report = dict(meta, suite=name, title=module.TITLE,
                       about=getattr(module, "ABOUT", ""), cases=[], skipped=[])

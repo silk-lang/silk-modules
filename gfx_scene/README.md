@@ -1,6 +1,6 @@
 # Retained 3D and 2D scenes
 
-Add `scene = { path = "../vel-modules/gfx_scene" }` to the consumer's dependencies. [The picking example](../gfx/example/src/picking.vel) builds and loads an animated GLB, extracts a render view and casts a ray with no GPU or window. See [gfx](../gfx/README.md) for supported glTF attributes, animation channels and renderer integration.
+Add `scene = { path = "../silk-modules/gfx_scene" }` to the consumer's dependencies. [The picking example](../gfx/example/src/picking.silk) builds and loads an animated GLB, extracts a render view and casts a ray with no GPU or window. See [gfx](../gfx/README.md) for supported glTF attributes, animation channels and renderer integration.
 
 - Use `Scene3D.nodeRow` for a copy of a node's cached transforms and parent index. The root parent sentinel is `0xffffffffU`. Call `updateWorldTransforms` first when you need the latest world values. Node slots are append-only.
 - `Stage2D.group` borrows the sprites and cached draws. Make changes through the stage methods so transforms and opacity invalidate the cached draws.
@@ -11,7 +11,7 @@ This package uses [gfx_math](../gfx_math/), [gfx_render](../gfx_render/), [textu
 
 ## Animation
 
-[The mixer example](../gfx/example/src/mixer.vel) creates three clips without loading a file. Call `AnimationMixer.bind` to capture a node’s rest pose and get its channel index. Repeated bindings of the same node return that index. Supply strictly increasing times and packed values to `AnimSampler.make`. A clip can share one sampler across several channels. Add clips to `mixer.clips`.
+[The mixer example](../gfx/example/src/mixer.silk) creates three clips without loading a file. Call `AnimationMixer.bind` to capture a node’s rest pose and get its channel index. Repeated bindings of the same node return that index. Supply strictly increasing times and packed values to `AnimSampler.make`. A clip can share one sampler across several channels. Add clips to `mixer.clips`.
 
 `seek` samples a single clip, updates world transforms, applies morph weights and skins CPU geometry. Use the same scene and geometry on each call. Playback reuses pose storage and resets unanimated components to their captured values. Negative looping times wrap. To sample a loaded file directly, use `GltfAsset.seek`. The renderer owns GPU uploads. Clips do not crossfade.
 

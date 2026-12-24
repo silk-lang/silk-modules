@@ -3,8 +3,8 @@
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import velStylesheets from './vite.mjs';
+import silkStylesheets from './vite.mjs';
 
 const require = createRequire(resolve('package.json'));
 const { build } = await import(pathToFileURL(require.resolve('vite')));
-await build({plugins:[velStylesheets()]});
+await build({plugins:[silkStylesheets()]});

@@ -1,6 +1,6 @@
 # SilkJS inspector
 
-This package implements part of the [SilkJS inspector at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/inspector). The [native CLI](../silkjs_runtime/native.vel) registers `node:inspector`, `node:inspector/promises` and the `node:vm` API, including their bare names. The default CLI does not register these extensions.
+This package implements part of the [SilkJS inspector at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/inspector). The [native CLI](../silkjs_runtime/native.silk) registers `node:inspector`, `node:inspector/promises` and the `node:vm` API, including their bare names. The default CLI does not register these extensions.
 
 Use only trusted scripts. Expressions execute in the application VM with access to the host's available globals and capabilities. The context API supplies bindings to expressions and functions. It offers no isolation from the application or operating system. The native CLI can open a debugger listener. Treat access to the endpoint as permission to execute code. It defaults to 127.0.0.1. Embedders must explicitly set `Inspector.allowTransport` for this capability.
 
@@ -8,15 +8,15 @@ Use only trusted scripts. Expressions execute in the application VM with access 
 
 Use `silkjs-native --inspect-brk=127.0.0.1:0 app.cjs` to publish a WebSocket URL on stderr, wait for a client and stop before the first executable statement. `--inspect-wait` waits for `Runtime.runIfWaitingForDebugger` without requesting that stop. `--inspect` starts immediately. The CLI also accepts `--inspect-port` and `--no-inspect` and reads the corresponding NODE_OPTIONS. Workers inherit the options without starting listeners.
 
-The [transport](transport.vel) runs discovery, WebSocket framing and ping handling on separate threads. Up to 16 clients can connect. Incoming messages are capped at 4 MiB per message, with 16 MiB and 4,096 entries per direction across clients. A paused VM pumps the same commands synchronously. While the guest is running, commands wait for an event loop turn. The inspector timer is unreferenced. A standalone invocation of `inspector.open()` cannot retroactively insert step locations into a script already compiled without the CLI debugger flags.
+The [transport](transport.silk) runs discovery, WebSocket framing and ping handling on separate threads. Up to 16 clients can connect. Incoming messages are capped at 4 MiB per message, with 16 MiB and 4,096 entries per direction across clients. A paused VM pumps the same commands synchronously. While the guest is running, commands wait for an event loop turn. The inspector timer is unreferenced. A standalone invocation of `inspector.open()` cannot retroactively insert step locations into a script already compiled without the CLI debugger flags.
 
 ## Using a session
 
 After [preparing the native libraries](../silkjs_native/), run from this directory.
 
 ~~~sh
-(cd ../silkjs_runtime && vel build --target silkjs-native --backend=direct -O3)
-exe=../silkjs_runtime/.vel-cache/out/silkjs-native
+(cd ../silkjs_runtime && silk build --target silkjs-native --backend=direct -O3)
+exe=../silkjs_runtime/.silk-cache/out/silkjs-native
 "$exe" --input-type=module -e '
   import { Session } from "node:inspector/promises"
   const session = new Session()
@@ -28,7 +28,7 @@ exe=../silkjs_runtime/.vel-cache/out/silkjs-native
 python3 tests.py "$exe" --upstream ../../modules/silkjs/modules/runtime/tests
 ~~~
 
-For embedding, add the three `Builtin` records in [native.vel](../silkjs_runtime/native.vel) to the array passed to `Runtime.buildWithBuiltins`. Initialize one `Inspector.make(allocator)` per runtime. Include `{ inspector.HOST, &mut instance }` among the extensions on every turn. The [provider](lib.vel) depends on the Vel JS engine and standard library. The [JS bindings](bootstrap.vel) use the runtime's EventEmitter, collections, promises and Buffer implementations. No additional compiler link flags are required. URL patterns use the built-in Vel regular-expression engine.
+For embedding, add the three `Builtin` records in [native.silk](../silkjs_runtime/native.silk) to the array passed to `Runtime.buildWithBuiltins`. Initialize one `Inspector.make(allocator)` per runtime. Include `{ inspector.HOST, &mut instance }` among the extensions on every turn. The [provider](lib.silk) depends on the Silk JS engine and standard library. The [JS bindings](bootstrap.silk) use the runtime's EventEmitter, collections, promises and Buffer implementations. No additional compiler link flags are required. URL patterns use the built-in Silk regular-expression engine.
 
 ## Supported behavior
 
@@ -38,7 +38,7 @@ For embedding, add the three `Builtin` records in [native.vel](../silkjs_runtime
 
 - Callback and promise sessions support connection, disconnection, command validation, session-local object IDs, pending promise cancellation, named notifications and `inspectorNotification`. Calls through `inspector.console` forward to the ordinary console and emit `Runtime.consoleAPICalled`.
 - Runtime commands include enable, disable, evaluate, callFunctionOn, awaitPromise, getProperties, releaseObject and releaseObjectGroup. The provider reports special numeric values, BigInt, exceptions and object previews. Property inspection reads own descriptors and skips proxy targets. By-value serialization rejects cycles and accessors.
-- The [compiler](../silkjs/bytecode.vel) emits pause markers only for scripts compiled with debugging enabled. The [VM](../silkjs/runtime.vel) snapshots initialized local slots without running getters. During a pause, listeners can inspect the top frame. Expressions evaluated through `Debugger.evaluateOnCallFrame` use live lexical slots. Writes to mutable bindings survive resume and closures created by a debugger expression can retain those slots. In-process pauses resume after listeners return. Remote pauses also wait for the debugging client. The [session example](session.mjs) covers a direct debugger statement, nested requests, repeated stops, disable and disconnection.
+- The [compiler](../silkjs/bytecode.silk) emits pause markers only for scripts compiled with debugging enabled. The [VM](../silkjs/runtime.silk) snapshots initialized local slots without running getters. During a pause, listeners can inspect the top frame. Expressions evaluated through `Debugger.evaluateOnCallFrame` use live lexical slots. Writes to mutable bindings survive resume and closures created by a debugger expression can retain those slots. In-process pauses resume after listeners return. Remote pauses also wait for the debugging client. The [session example](session.mjs) covers a direct debugger statement, nested requests, repeated stops, disable and disconnection.
 - Debugger commands cover enable, disable, getScriptSource, evaluateOnCallFrame, resume, pause requests, setting and removing breakpoints, skipping pauses and disabling breakpoints. Source metadata includes SHA-256, UTF-16 locations and per-binding context IDs. Entry scripts and ESM modules support explicit debugger statements. Dynamically bound Script and compileFunction bodies also expose declarations, expressions, returns and throws. Sessions can query possible stops in a source range, step into, over or out of calls and skip matching scripts with blackbox patterns. URL, URL-regex, hash and script-ID breakpoints accept conditions evaluated in the active frame.
 - `node:vm` supports scripts and compiled functions with live context bindings and signed diagnostic offsets. `util.getCallSites` and lazy error stacks retain compiled source identity, including late-loaded CommonJS files. Changing `Error.prepareStackTrace` before the first read changes the formatter. `Error.stackTraceLimit` applies when the error is created.
 - A cached-data Buffer carries a versioned digest over the source, code kind, parameters and parser allocation hints. A fresh process validates the hints and still parses the supplied source. No guest bytes become executable instructions. Matching in-process consumers can reuse a compiled closure from a bounded cache. Scope, offsets and dynamic import callbacks belong to the consumer.

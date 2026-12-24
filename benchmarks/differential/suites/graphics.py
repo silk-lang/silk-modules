@@ -36,18 +36,18 @@ def program(ctx, label, exe):
 
 
 def cases(ctx):
-    src = ctx.silk_copy("lib/graphics/modules/vector")
-    silk = ctx.silk_build(src / "lib/graphics/modules/vector/bench", "graphics-vector-bench")
-    programs = {"silk": program(ctx, "silk", silk)}
+    src = ctx.original_copy("lib/graphics/modules/vector")
+    original = ctx.original_build(src / "lib/graphics/modules/vector/bench", "graphics-vector-bench")
+    programs = {"original": program(ctx, "original", original)}
     for backend in ctx.backends:
-        exe = ctx.vel_target("graphics/vector/bench", None, backend, out_name="graphics_vector_bench")
+        exe = ctx.silk_target("graphics/vector/bench", None, backend, out_name="graphics_vector_bench")
         programs[backend] = program(ctx, backend, exe)
     yield Case("scene", programs, parse, expect=expected(),
                rows=[(scene, scene, "ms") for scene in SCENES],
                note="Median of 20 frames inside each process.")
     yield ("whole-image filters (graphics-vector-filter-bench)",
-           "Vel has no port of Silk's filter-bench program; filters are only measured against older Vel revisions")
+           "Silk has no port of the original Silk's filter-bench program; filters are only measured against older Silk revisions")
     yield ("UI renderer on WebGPU (graphics-ui-renderer-bench)",
-           "Vel has no matching benchmark program; graphics/ui_renderer has software Vulkan numbers without a Silk pair")
-    yield ("atlas packing, blur and dilation (graphics/bench.vel)",
+           "Silk has no matching benchmark program; graphics/ui_renderer has software Vulkan numbers without an original Silk pair")
+    yield ("atlas packing, blur and dilation (graphics/bench.silk)",
            "Silk has no program with these workloads")

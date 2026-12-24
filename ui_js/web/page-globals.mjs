@@ -19,8 +19,8 @@ const names = `document window self top parent frames location history navigatio
   CSSStyleSheet Selection Range StaticRange DOMRect DOMRectReadOnly DOMParser
   XMLSerializer Image Option ValidityState`.split(/\s+/);
 
-const define = Object.fromEntries(names.map(name => [name,'__velPage.' + name]));
-define.globalThis = '__velPage';
+const define = Object.fromEntries(names.map(name => [name,'__silkPage.' + name]));
+define.globalThis = '__silkPage';
 
 export async function adaptPage(entry) {
   const file = resolve(entry);
@@ -30,7 +30,7 @@ export async function adaptPage(entry) {
   if (result.errors.length) throw new Error(result.errors.map(e => e.message).join('\n'));
   // The host and the browser remain in the original global environment.
   // Only @silkui/core and app references go through the page object.
-  return 'const __velPage = globalThis.__ui.pageGlobals();\n' + result.code;
+  return 'const __silkPage = globalThis.__ui.pageGlobals();\n' + result.code;
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

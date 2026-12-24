@@ -1,4 +1,4 @@
-"""Compare independent Node 24.22.3 and Vel executions of the pinned SilkJS workloads."""
+"""Compare independent Node 24.22.3 and Silk executions of the pinned SilkJS workloads."""
 import argparse
 import json
 from pathlib import Path
@@ -12,7 +12,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runtime", type=Path, help="silkjs-native executable")
     parser.add_argument("--node", default="node")
-    parser.add_argument("--max-steps", type=int, help="instruction budget for long Vel fixture programs")
+    parser.add_argument("--max-steps", type=int, help="instruction budget for long Silk fixture programs")
     parser.add_argument("--modules", type=Path, default=HERE.parents[1] / "modules")
     parser.add_argument("--system-zlib", action="store_true", help="omit the Chromium byte comparisons")
     parser.add_argument("--zstd", action="store_true", help="also run the large codec-only Zstandard suite")
@@ -37,7 +37,7 @@ def main():
                 if a != b:
                     pos = next((j for j in range(min(len(a), len(b))) if a[j] != b[j]), min(len(a), len(b)))
                     detail = slice(max(pos - 40, 0), pos + 100)
-                    raise SystemExit(f"{source.name} line {i}, byte {pos}, Node {a[detail]!r}, Vel {b[detail]!r}")
+                    raise SystemExit(f"{source.name} line {i}, byte {pos}, Node {a[detail]!r}, Silk {b[detail]!r}")
             raise SystemExit(f"{source.name} has {len(actual)} lines, expected {len(expected)}")
         print(source.name, *args, len(actual), "matching lines", flush=True)
 

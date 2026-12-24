@@ -17,7 +17,7 @@ def exercise(tag, body):
     args = ",1" * arguments.count("usize")
     call = tag + ".read"
     if "pub fn minByteRange(" not in body:
-        # Valid headers are exercised separately in table_tests.vel. All
+        # Valid headers are exercised separately in table_tests.silk. All
         # selectors must reject an incomplete header or unknown feature tag.
         yield f'if (match {call}(""{args}) {{ .Err(_)=>false, _=>true }}) return 10'
         return
@@ -87,11 +87,11 @@ def main():
     modules = verify(args.source, True)
     source, count = driver(modules)
     root = HERE.parents[1]
-    compiler = os.environ.get("VEL", "vel")
+    compiler = os.environ.get("SILK", "silk")
     (root / "build").mkdir(exist_ok=True)
     with TemporaryDirectory(prefix="font-tables-", dir=root / "build") as temp:
         path = Path(temp)
-        test = path / "check.vel"
+        test = path / "check.silk"
         test.write_text(source)
         for backend in args.backend or ["direct", "llvm"]:
             exe = path / (backend+(".exe" if os.name == "nt" else ""))
@@ -100,7 +100,7 @@ def main():
             result = subprocess.run([str(exe)],cwd=root)
             if result.returncode:
                 error = result.returncode
-                name = list(modules)[error-30] if 30 <= error < 30+len(modules) else "table_tests.vel"
+                name = list(modules)[error-30] if 30 <= error < 30+len(modules) else "table_tests.silk"
                 raise SystemExit(f"{backend}: {name} failed ({error})")
             print(f"{backend}: {count} readers and wire fixtures passed", flush=True)
 

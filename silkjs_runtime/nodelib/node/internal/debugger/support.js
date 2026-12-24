@@ -1,4 +1,4 @@
-// Silk support for the Node.js v24.22.1 debugger client (MIT; see PROVENANCE.json).
+// The original Silk support for the Node.js v24.22.1 debugger client (MIT; see PROVENANCE.json).
 'use strict';
 
 // Pieces of Node's internal/util and the errors binding that the `node inspect`

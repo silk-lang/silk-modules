@@ -1,0 +1,994 @@
+// Adapted from the original Silk font-shape/src/ot.silk. Parent links are 1-based,
+// with zero for unattached glyphs.
+import fonts.buffer { Glyph }
+import fonts.parse { Font, advance }
+import fonts.plan { Plan, stepValue, everywhere }
+import fonts.accel
+import fonts.maps
+import fonts.gpos_index
+import fonts.lookup { Lookup, cached, ignored, readSubtable }
+import fonts.view { word, longWord, signedWord, fits, sub, coverage, wide, subWide }
+import fonts.context { Match, compatible, findIndexed, markUnsafe }
+import fonts.variations
+import fonts.funcs
+import fonts.gpos_scale as scale
+import fonts.aat
+import fonts.gpos_fallback as fallback
+import fonts.trace
+
+fn clamp(n: i64) -> i32 {
+  if (n > 2147483647) return 2147483647
+  if (n < -2147483648) return -2147483648
+  return @cast<i32>(n)
+}
+
+fn plus(a: i32, b: i32) -> i32 { return clamp(@cast<i64>(a) + @cast<i64>(b)) }
+fn minus(a: i32, b: i32) -> i32 { return clamp(@cast<i64>(a) - @cast<i64>(b)) }
+
+// Each set bit in the low byte contributes one signed word or device offset.
+fn valueSize(format: usize) -> usize {
+  var bits = format & 255
+  var pairs = bits - ((bits >> 1)&0x55)
+  var halves = (pairs & 0x33) + ((pairs >> 2)&0x33)
+  return ((halves + (halves >> 4)) & 15) * 2
+}
+
+fn adjust(font: &Font, plan: &Plan, t: str, pos: usize, format: usize, g: &mut Glyph) -> bool {
+  // With no ppem or variation coordinates an advance device contributes zero.
+  if (format == 4 || (format == 68 && plan.ppem == 0 && !plan.varied())) {
+    if (plan.vertical) return false
+    var delta = signedWord(t, pos)
+    if (delta == 0) return false
+    var scaled = plan.scaled ? scale.units(font, plan, false, delta) : delta
+    g.xAdvance = plus(g.xAdvance, scaled)
+    return format == 4 || scaled != 0
+  }
+  var changed = false
+  var cursor = pos
+  for (var bit: usize = 1; bit <= format && bit <= 128; bit *= 2) {
+    if ((format & bit) == 0) continue
+    var axis = bit > 8 ? bit / 16 : bit
+    if ((axis != 4 || !plan.vertical) && (axis != 8 || plan.vertical)) {
+      var y = axis == 2 || axis == 8
+      var d = bit > 8 ? scale.fractional(font, plan, y, variations.deviceFixedAxes(font, plan.axes(), sub(t, cursor), plan.ppem))
+                   : scale.units(font, plan, y, signedWord(t, cursor))
+      if (axis == 1) g.xOffset = plus(g.xOffset, d)
+      else if (axis == 2) g.yOffset = plus(g.yOffset, d)
+      else if (axis == 4) g.xAdvance = plus(g.xAdvance, d)
+      else g.yAdvance = minus(g.yAdvance, d)
+      if (d != 0) changed = true
+    }
+    cursor += 2
+  }
+  return changed
+}
+
+// Extended formats use three-byte glyphs and array counts, but four-byte
+// offsets to the principal coverage and class tables.
+struct Header {
+  kind: usize,
+  format: usize,
+  start: usize,
+  width: usize,
+  offsetSize: usize,
+  index: usize,
+}
+
+fn single(font: &Font, plan: &Plan, t: str, h: &Header, buf: &mut [Glyph], i: usize) -> bool {
+  var vf = word(t, h.start)
+  var size = valueSize(vf)
+  var pos = h.start + 2
+  if (h.format == 2) {
+    if (h.index >= wide(t, pos, h.width)) return false
+    pos += h.width + h.index * size
+  } else if (h.format != 1) return false
+  if (vf > 255 || !fits(t, pos, size)) return false
+  _ = trace.indexed(plan, buf, "positioning glyph at ", i, "")
+  _ = adjust(font, plan, t, pos, vf, &mut buf[i])
+  _ = trace.indexed(plan, buf, "positioned glyph at ", i, "")
+  return true
+}
+
+// Decode the immutable PairPos header once per lookup. Class matrices and
+// individual pair sets share value decoding, trace events and cursor rules.
+struct Pair<'a> {
+  table: str<'a>,
+  covered: str<'a>,
+  left: str<'a>,
+  right: str<'a>,
+  sets: gpos_index.Range,
+  vf1: usize,
+  vf2: usize,
+  size: usize,
+  stride: usize,
+  offset: usize,
+  rows: usize,
+  cols: usize,
+  setWidth: usize,
+  plain: bool,
+}
+
+fn decodePair<'a>(plan: &Plan, t: str<'a>) -> Pair<'a> {
+  var p: Pair = {}
+  var format = word(t, 0)
+  if (format < 1 || format > 4) return p
+  var off: usize = format > 2 ? 4 : 2
+  p.vf1 = word(t, 2 + off)
+  p.vf2 = word(t, 4 + off)
+  if (p.vf1 > 255 || p.vf2 > 255) return p
+  p.plain = p.vf2 == 0 && !plan.vertical && !plan.scaled && !trace.enabled(plan)
+    && (p.vf1 == 4 || (p.vf1 == 68 && plan.ppem == 0 && !plan.varied()))
+  p.table = t
+  p.covered = subWide(t, 2, off)
+  p.size = valueSize(p.vf1)
+  p.stride = p.size + valueSize(p.vf2)
+  p.sets = gpos_index.rows(&plan.indexes().pairs, t)
+  var at = 6 + off
+  if (format == 1 || format == 3) {
+    p.setWidth = format == 3 ? 3 : 2
+    p.rows = wide(t, at, p.setWidth)
+    p.offset = at + p.setWidth
+  } else {
+    p.left = subWide(t, at, off)
+    p.right = subWide(t, at + off, off)
+    at += 2 * off
+    p.rows = word(t, at)
+    p.cols = word(t, at + 2)
+    p.offset = at + 4
+  }
+  return p
+}
+
+// Adjacent pairs account for most kerning. Preserve markUnsafe's
+// minimum-cluster rule for reversed, repeated, and non-adjacent inputs.
+fn pairFlags(buf: &mut [Glyph], i: usize, j: usize, changed: bool) {
+  if (j != i + 1) {
+    markUnsafe(buf, i, j + 1, changed ? 3 : 2)
+  } else if (!changed) {
+    buf[i].flags = buf[i].flags | 2
+    buf[j].flags = buf[j].flags | 2
+  } else if (buf[i].cluster < buf[j].cluster) buf[j].flags = buf[j].flags | 3
+  else if (buf[j].cluster < buf[i].cluster) buf[i].flags = buf[i].flags | 3
+}
+
+fn pair(font: &Font, plan: &Plan, p: &Pair, index: usize, buf: &mut [Glyph], i: usize, j: usize) -> usize {
+  var cache = plan.indexes()
+  var right = buf[j].id
+  var values = p.table
+  var pos = p.offset
+  if (p.setWidth != 0) {
+    if (index >= p.rows) return 0
+    if (!gpos_index.maybe(&cache.pairs, &p.sets, index, right)) {
+      pairFlags(buf, i, j, false)
+      return 0
+    }
+    var w = p.setWidth
+    values = subWide(p.table, p.offset + index * w, w)
+    var count = wide(values, 0, w)
+    var step = w + p.stride
+    if (!fits(values, w, count * step)) return 0
+    var lo: usize = 0
+    var hi = count
+    while (lo < hi) {
+      var mid = (lo + hi) / 2
+      if (wide(values, w + mid * step, w) < right) lo = mid + 1
+      else hi = mid
+    }
+    pos = w + lo * step
+    if (lo == count || wide(values, pos, w) != right) {
+      pairFlags(buf, i, j, false)
+      return 0
+    }
+    pos += w
+  } else {
+    var row = index
+    var col = right < p.sets.count ? gpos_index.column(&cache.pairs, &p.sets, right) : maps.glyphClass(&cache.maps, p.right, right)
+    if (row >= p.rows || col >= p.cols) return 0
+    var cell = row * p.cols + col
+    if (p.stride != 0 && cell > values.len / p.stride) return 0
+    pos += cell * p.stride
+    if (!fits(values, pos, p.stride)) return 0
+  }
+  if (p.plain) {
+    var delta = signedWord(values, pos)
+    if (delta != 0) buf[i].xAdvance = plus(buf[i].xAdvance, delta)
+    pairFlags(buf, i, j, delta != 0)
+    return j
+  }
+  var tracing = trace.enabled(plan)
+  if (tracing) { _ = trace.pair(plan, buf, "try kerning glyphs at ", i, ",", j, "") }
+  var changed = adjust(font, plan, values, pos, p.vf1, &mut buf[i])
+  if (p.vf2 != 0 && adjust(font, plan, values, pos + p.size, p.vf2, &mut buf[j])) changed = true
+  pairFlags(buf, i, j, changed)
+  if (tracing) {
+    if (changed) { _ = trace.pair(plan, buf, "kerned glyphs at ", i, ",", j, "") }
+    _ = trace.pair(plan, buf, "tried kerning glyphs at ", i, ",", j, "")
+  }
+  return p.vf2 == 0 ? j : j + 1
+}
+
+struct Anchor {
+  x: i32,
+  y: i32,
+  valid: bool,
+}
+
+fn anchor(font: &Font, plan: &Plan, data: str) -> Anchor {
+  var p: Anchor = {}
+  var format = word(data, 0)
+  if (format == 0 || format > 3 || data.len < 6) return p
+  p.valid = true
+  p.x = signedWord(data, 2)
+  p.y = signedWord(data, 4)
+  if (format == 3 || plan.scaled) {
+    p.x = scale.fractional(font, plan, false, @cast<i64>(p.x) * 65536 + variations.deviceFixedAxes(font, plan.axes(), format == 3 ? sub(data, 6) : "", plan.ppem))
+    p.y = scale.fractional(font, plan, true, @cast<i64>(p.y) * 65536 + variations.deviceFixedAxes(font, plan.axes(), format == 3 ? sub(data, 8) : "", plan.ppem))
+  }
+  return p
+}
+
+fn skipped(l: &Lookup, g: &Glyph) -> bool {
+  return ignored(l, g) || (g.ignorable && !g.substituted)
+}
+
+fn spend(budget: &mut usize) -> bool {
+  if (*budget == 0) return false
+  *budget = *budget - 1
+  return true
+}
+
+fn previous(l: &Lookup, buf: &[Glyph], i: usize, budget: &mut usize) -> usize {
+  var j = i
+  while (j > 0 && spend(budget)) {
+    j--
+    if (!skipped(l, &buf[j])) return j
+  }
+  return buf.len
+}
+
+// Reverse existing cursive links before reparenting a glyph so that earlier
+// connections remain consistent when two lookups join in opposite directions.
+fn reverseChain(buf: &mut [Glyph], i: usize, parent: usize, vertical: bool, depth: usize) {
+  if (depth > 64 || !buf[i].cursive || buf[i].attachedTo == 0) return
+  var other = buf[i].attachedTo - 1
+  buf[i].attachedTo = 0
+  if (other == parent || other >= buf.len) return
+  reverseChain(buf, other, parent, vertical, depth + 1)
+  if (vertical) buf[other].xOffset = minus(0, buf[i].xOffset)
+  else buf[other].yOffset = minus(0, buf[i].yOffset)
+  buf[other].attachedTo = i + 1
+  buf[other].cursive = true
+}
+
+fn cursive(font: &Font, plan: &Plan, t: str, h: &Header, l: &Lookup, buf: &mut [Glyph], i: usize, budget: &mut usize) -> bool {
+  var w = h.width
+  var count = wide(t, h.start, w)
+  if (h.index >= count) return false
+  var entry = anchor(font, plan, subWide(t, h.start + w + h.index * w * 2, w))
+  if (!entry.valid) return false
+  var prev = previous(l, buf, i, budget)
+  if (prev == buf.len) {
+    markUnsafe(buf, 0, i + 1, 2)
+    return false
+  }
+  var index = maps.coverage(&plan.indexes().maps, subWide(t, 2, h.offsetSize), buf[prev].id)
+  if (index < 0 || @cast<usize>(index) >= count) return false
+  var exit = anchor(font, plan, subWide(t, h.start + 2 * w + @cast<usize>(index) * w * 2, w))
+  if (!exit.valid) {
+    pairFlags(buf, prev, i, false)
+    return false
+  }
+  if (trace.enabled(plan)) { _ = trace.pair(plan, buf, "cursive attaching glyph at ", prev, " to glyph at ", i, "") }
+
+  if (plan.vertical) {
+    if (plan.backward) {
+      var d = plus(exit.y, buf[prev].yOffset)
+      buf[prev].yAdvance = minus(buf[prev].yAdvance, d)
+      buf[prev].yOffset = minus(buf[prev].yOffset, d)
+      buf[i].yAdvance = entry.y
+    } else {
+      buf[prev].yAdvance = plus(exit.y, buf[prev].yOffset)
+      var d = plus(entry.y, buf[i].yOffset)
+      buf[i].yAdvance = minus(buf[i].yAdvance, d)
+      buf[i].yOffset = minus(buf[i].yOffset, d)
+    }
+  } else if (plan.backward) {
+    var d = plus(exit.x, buf[prev].xOffset)
+    buf[prev].xAdvance = minus(buf[prev].xAdvance, d)
+    buf[prev].xOffset = minus(buf[prev].xOffset, d)
+    buf[i].xAdvance = plus(entry.x, buf[i].xOffset)
+  } else {
+    buf[prev].xAdvance = plus(exit.x, buf[prev].xOffset)
+    var d = plus(entry.x, buf[i].xOffset)
+    buf[i].xAdvance = minus(buf[i].xAdvance, d)
+    buf[i].xOffset = minus(buf[i].xOffset, d)
+  }
+
+  var rtl = (l.flags & 1) != 0
+  var child = rtl ? prev : i
+  var parent = rtl ? i : prev
+  var shift = plan.vertical ? minus(entry.x, exit.x) : minus(entry.y, exit.y)
+  if (!rtl) shift = minus(0, shift)
+  if (buf[child].cursive && buf[child].attachedTo != 0) reverseChain(buf, child, parent, plan.vertical, 0)
+  buf[child].cursive = true
+  buf[child].attachedTo = i - prev <= (rtl ? 32767 : 32768) ? parent + 1 : 0
+  if (plan.vertical) buf[child].xOffset = shift
+  else buf[child].yOffset = shift
+  if (buf[parent].attachedTo == child + 1) {
+    buf[parent].attachedTo = 0
+    if (plan.vertical) buf[parent].xOffset = 0
+    else buf[parent].yOffset = 0
+  }
+  if (trace.enabled(plan)) { _ = trace.pair(plan, buf, "cursive attached glyph at ", prev, " to glyph at ", i, "") }
+  pairFlags(buf, prev, i, true)
+  return true
+}
+
+// Marks inherit the base's cross-stream displacement at attachment time.
+// The main-stream component is resolved later, once all advances are final.
+fn crossOffset(buf: &[Glyph], parent: usize, vertical: bool) -> i32 {
+  var i = parent
+  var offset: i32 = 0
+  for (var depth: usize = 0; i < buf.len && depth < 100; depth++) {
+    offset = plus(offset, vertical ? buf[i].xOffset : buf[i].yOffset)
+    if (!buf[i].cursive || buf[i].attachedTo == 0) break
+    i = buf[i].attachedTo - 1
+  }
+  return offset
+}
+
+// A stack of marks can reach 32,768 glyphs. Remember the preceding
+// non-mark and the already flagged span across successive attachments.
+// Neither the glyph classes nor the clusters change during GPOS.
+struct MarkScan {
+  examined: usize,
+  afterBase: usize,
+  flaggedFrom: usize,
+  flaggedEnd: usize,
+  leastCluster: usize,
+}
+
+fn attachmentBase(t: str, h: &Header, l: &Lookup, buf: &[Glyph], i: usize, scan: &mut MarkScan, budget: &mut usize) -> usize {
+  var j = i
+  if (h.kind != 6) {
+    if (i < scan.examined) scan.examined = 0
+    while (j > scan.examined && buf[j-1].glyphClass == 3 && spend(budget)) j--
+    if (j == scan.examined && j != 0) j = scan.afterBase
+    scan.examined = i
+    scan.afterBase = j
+  }
+  while (j > 0 && spend(budget)) {
+    j--
+    var g = &buf[j]
+    if (g.ignorable && !g.ligated) continue
+    if (h.kind == 6) {
+      if (g.glyphClass != 3) break
+      // Mark-to-mark parent search preserves only the filtering set and
+      // attachment type. IgnoreMarks does not apply to the parent.
+      if ((l.flags & 0xff10) != 0) {
+        var props = *l
+        props.flags = props.flags & 0xfff1
+        if (ignored(&props, g)) continue
+      }
+      if (g.ligatureId == buf[i].ligatureId) {
+        if (g.ligatureId != 0 && g.component != buf[i].component) break
+      } else if (!(g.ligatureId != 0 && g.component == 0)
+          && !(buf[i].ligatureId != 0 && buf[i].component == 0)) break
+    } else if (g.glyphClass == 3) continue
+    else if (g.multiplied && g.component != 0) {
+      // Prefer the first component of a multiple substitution unless a
+      // subsequent component has its own anchor.
+      if (h.kind == 4 && j > 0) {
+        var prev = &buf[j - 1]
+        if (prev.glyphClass == 3 || !prev.multiplied || prev.ligatureId != g.ligatureId
+            || prev.component + 1 != g.component) return j
+      }
+      if (coverage(subWide(t, h.start, h.offsetSize), g.id) < 0) continue
+    }
+    return j
+  }
+  return buf.len
+}
+
+fn flagMarks(buf: &mut [Glyph], parent: usize, i: usize, scan: &mut MarkScan) {
+  if (i == parent + 1) {
+    scan.leastCluster = buf[i].cluster < buf[parent].cluster ? buf[i].cluster : buf[parent].cluster
+    pairFlags(buf, parent, i, true)
+  } else if (scan.flaggedFrom == parent && scan.flaggedEnd == i && buf[i].cluster >= scan.leastCluster) {
+    if (buf[i].cluster > scan.leastCluster) buf[i].flags = buf[i].flags | 3
+  } else {
+    scan.leastCluster = buf[parent].cluster
+    for (var j = parent + 1; j <= i; j++) {
+      if (buf[j].cluster < scan.leastCluster) scan.leastCluster = buf[j].cluster
+    }
+    for (var j = parent; j <= i; j++) {
+      if (buf[j].cluster != scan.leastCluster) buf[j].flags = buf[j].flags | 3
+    }
+  }
+  scan.flaggedFrom = parent
+  scan.flaggedEnd = i + 1
+}
+
+fn attach(font: &Font, plan: &Plan, t: str, h: &Header, l: &Lookup, buf: &mut [Glyph], i: usize, scan: &mut MarkScan, budget: &mut usize) -> bool {
+  var parent = attachmentBase(t, h, l, buf, i, scan, budget)
+  if (parent >= i || i - parent > 32768) return false
+  var w = h.width
+  var off = h.offsetSize
+  var base = maps.coverage(&plan.indexes().maps, subWide(t, h.start, off), buf[parent].id)
+  if (base < 0) return false
+  var marks = subWide(t, h.start + off + 2, off)
+  if (h.index >= wide(marks, 0, w)) return false
+  var width = word(t, h.start + off)
+  var record = w + h.index * (w + 2)
+  var col = word(marks, record)
+  if (col >= width) return false
+  var mark = anchor(font, plan, subWide(marks, record + 2, w))
+  if (!mark.valid) return false
+  var anchors = subWide(t, h.start + 2 * off + 2, off)
+  var header = h.kind == 6 ? 2 : w
+  var row = @cast<usize>(base)
+  if (row >= wide(anchors, 0, header)) return false
+  if (h.kind == 5) {
+    anchors = subWide(anchors, w + row * w, w)
+    header = 2
+    var count = word(anchors, 0)
+    if (count == 0) return false
+    row = count - 1
+    var part = buf[i].component
+    if (part != 0 && part <= count && buf[i].ligatureId != 0
+        && buf[i].ligatureId == buf[parent].ligatureId) row = part - 1
+  }
+  if (row > anchors.len / width) return false
+  var cell = row * width + col
+  if (cell >= anchors.len / w) return false
+  var target = anchor(font, plan, subWide(anchors, header + cell * w, w))
+  if (!target.valid) return false
+  if (trace.enabled(plan)) { _ = trace.pair(plan, buf, "attaching mark glyph at ", i, " to glyph at ", parent, "") }
+  var cross = crossOffset(buf, parent, plan.vertical)
+  buf[i].xOffset = minus(target.x, mark.x)
+  buf[i].yOffset = minus(target.y, mark.y)
+  if (plan.vertical) buf[i].xOffset = plus(buf[i].xOffset, cross)
+  else buf[i].yOffset = plus(buf[i].yOffset, cross)
+  buf[i].attachedTo = parent + 1
+  buf[i].cursive = false
+  if (trace.enabled(plan)) { _ = trace.pair(plan, buf, "attached mark glyph at ", i, " to glyph at ", parent, "") }
+  flagMarks(buf, parent, i, scan)
+  return true
+}
+
+// Zero indicates no subtable matched. A successful lookup returns the first
+// glyph after the consumed inputs, including any skipped marks.
+fn position(font: &Font, plan: &Plan, l: &Lookup, buf: &mut [Glyph], i: usize,
+            step: usize, depth: usize, scan: &mut MarkScan, budget: &mut usize) -> usize {
+  var cache = plan.indexes()
+  if (depth > 64 || i >= buf.len || ignored(l, &buf[i]) || !spend(budget)) return 0
+  for (var j: usize = 0; j < l.count && spend(budget); j++) {
+    if (depth == 0 && l.count > 1 && !accel.subtable(&cache.positions, step, j, buf[i].id)) continue
+    var s = readSubtable(l, j, 9)
+    var t = s.data
+    if (s.kind == 7 || s.kind == 8) {
+      var m: Match = {}
+      m.positioning = true
+      if (!findIndexed(t, buf, s.kind == 8, l, i, &mut m, budget,
+          &cache.rules, (plan.bufferFlags & 64) != 0, &cache.maps)) continue
+      markUnsafe(buf, m.start, m.stop, 3)
+      for (var a: usize = 0; a < m.actions && spend(budget); a++) {
+        var record = m.offset + 4 * a
+        var slot = word(t, record)
+        if (slot >= m.count) continue
+        var index = word(t, record + 2)
+        var nested = cached(&cache.gpos, font.gpos, font.gdef, index)
+        _ = trace.pair(plan, buf, "start recursing to lookup ", index, " at ", m.slots[slot], "")
+        _ = position(font, plan, &nested, buf, m.slots[slot], step, depth + 1, scan, budget)
+        _ = trace.indexed(plan, buf, "end recursing to lookup ", index, "")
+      }
+      return m.end
+    }
+    if (s.kind == 0 || s.kind > 6) continue
+    var format = word(t, 0)
+    var extended = s.kind <= 2 ? format == 3 || format == 4 : format == 2
+    var offsetSize: usize = extended ? 4 : 2
+    var hit = maps.coverage(&cache.maps, subWide(t, 2, offsetSize), buf[i].id)
+    if (hit < 0) continue
+    if (extended) format = s.kind <= 2 ? format - 2 : 1
+    var h: Header = { s.kind, format, 2 + offsetSize, extended ? 3 : 2, offsetSize, @cast<usize>(hit) }
+    if (s.kind == 1) {
+      if (single(font, plan, t, &h, buf, i)) return i + 1
+    } else if (s.kind == 2) {
+      var next = i + 1
+      while (next < buf.len && skipped(l, &buf[next])) {
+        if (!spend(budget)) return 0
+        next++
+      }
+      if (next == buf.len) return 0
+      var p = decodePair(plan, t)
+      var row = p.setWidth == 0 ? maps.glyphClass(&cache.maps, p.left, buf[i].id) : h.index
+      var end = pair(font, plan, &p, row, buf, i, next)
+      if (end != 0) return end
+    } else if (format == 1) {
+      if (s.kind == 3) {
+        if (cursive(font, plan, t, &h, l, buf, i, budget)) return i + 1
+      } else if (attach(font, plan, t, &h, l, buf, i, scan, budget)) return i + 1
+    }
+  }
+  return 0
+}
+
+// Cache the second glyph once across the explicit and class subtables.
+// Charge skipped marks for each attempt, just as in the general path.
+fn pairAt(font: &Font, plan: &Plan, l: &Lookup, tables: &[Pair], step: usize,
+          buf: &mut [Glyph], i: usize, budget: &mut usize) -> usize {
+  var cache = plan.indexes()
+  if (ignored(l, &buf[i]) || !spend(budget)) return 0
+  var id = buf[i].id
+  var next: usize = 0
+  for (var j: usize = 0; j < tables.len && spend(budget); j++) {
+    var p = &tables[j]
+    // A row identifies a PairSet by coverage index or a matrix by ClassDef.
+    var row: usize = 0
+    if (p.setWidth == 0 && id < p.sets.count) {
+      var hit = gpos_index.row(&cache.pairs, &p.sets, id)
+      if (hit < 0) continue
+      row = @cast<usize>(hit)
+    } else {
+      if (!accel.subtable(&cache.positions, step, j, id)) continue
+      var hit = maps.coverage(&cache.maps, p.covered, id)
+      if (hit < 0) continue
+      row = p.setWidth == 0 ? maps.glyphClass(&cache.maps, p.left, id) : @cast<usize>(hit)
+    }
+    if (next == 0) {
+      next = i + 1
+      while (next < buf.len && skipped(l, &buf[next])) {
+        if (!spend(budget)) return 0
+        next++
+      }
+      if (next == buf.len) return 0
+    } else {
+      var cost = next - i - 1
+      if (cost > *budget) { *budget = 0
+        return 0 }
+      *budget = *budget - cost
+    }
+    var end = pair(font, plan, p, row, buf, i, next)
+    if (end != 0) return end
+  }
+  return 0
+}
+
+// GPOS cannot change the run's glyph IDs. Keep this step's three masks
+// in the loop rather than resolving the same plan entry at every glyph.
+fn candidate(d: &accel.Digest, id: usize) -> bool {
+  return ((d.a >> ((id >> 4) & 63)) & 1) != 0 && ((d.b >> (id & 63)) & 1) != 0 && ((d.c >> ((id >> 6) & 63)) & 1) != 0
+}
+
+fn selected(d: &accel.Digest, masks: &[u64], bit: u64, id: usize) -> bool {
+  if (id < masks.len) return (masks[id] & bit) != 0
+  return candidate(d, id)
+}
+
+// Mark and cursive lookups frequently contain one subtable, including
+// through ExtensionPos. Decode its header once. Both success and failure
+// advance by one, and each eligible glyph spends two lookup operations.
+fn attachmentStep(font: &Font, plan: &Plan, l: &Lookup, step: usize, buf: &mut [Glyph], budget: &mut usize) -> bool {
+  var s = readSubtable(l, 0, 9)
+  if (s.kind < 3 || s.kind > 6) return false
+  var t = s.data
+  var format = word(t, 0)
+  if (format != 1 && format != 2) return false
+  var off: usize = format == 2 ? 4 : 2
+  var h: Header = { s.kind, 1, 2 + off, format == 2 ? 3 : 2, off, 0 }
+  var covered = subWide(t, 2, off)
+  var cache = plan.indexes()
+  var d = accel.digest(&cache.positions, step)
+  var masks = accel.lowMasks(&cache.positions, plan.positions.count)
+  var bit = 1u64 << (step & 63)
+  var all = everywhere(plan, true, step) != 0
+  var scan: MarkScan = {}
+  for (var i: usize = 0; i < buf.len && *budget > 0; i++) {
+    var g = &buf[i]
+    if (!selected(&d, masks, bit, g.id) || (!all && stepValue(plan, true, step, g) == 0)) continue
+    if (l.flags != 0 && ignored(l, g)) continue
+    if (*budget < 2) { *budget = 0
+      break }
+    *budget = *budget - 2
+    var hit = maps.coverage(&cache.maps, covered, g.id)
+    if (hit < 0) continue
+    h.index = @cast<usize>(hit)
+    if (s.kind == 3) { _ = cursive(font, plan, t, &h, l, buf, i, budget) }
+    else { _ = attach(font, plan, t, &h, l, buf, i, &mut scan, budget) }
+  }
+  return true
+}
+
+// Short format 3 kerning rules. Keep the first coverage and
+// offsets for each rule and consume the same work as context.expected.
+struct Chain<'a> {
+  first: str<'a>,
+  table: str<'a>,
+  back: usize,
+  inputs: usize,
+  ahead: usize,
+  offset: usize,
+  actions: usize,
+}
+
+fn neighbor(l: &Lookup, buf: &[Glyph], i: usize, p: &gpos_index.Pairs, next: str, before: bool, budget: &mut usize) -> usize {
+  var j = i
+  while (spend(budget)) {
+    if (before) {
+      if (j == 0) return buf.len
+      j--
+    } else {
+      j++
+      if (j >= buf.len) return buf.len
+    }
+    var g = &buf[j]
+    if (l.flags != 0 && ignored(l, g)) continue
+    // Explicitly covered default ignorables win over skipping.
+    if (gpos_index.contains(p, next, g.id)) return j
+    if (!g.ignorable || g.substituted) return buf.len
+  }
+  return buf.len
+}
+
+fn chainRules(font: &Font, plan: &Plan, l: &Lookup, step: usize, buf: &mut [Glyph], budget: &mut usize, rules: &mut [Chain]) -> bool
+
+// Zeroing all 64 rules on every call costs more than shaping a short word.
+fn chainStep(font: &Font, plan: &Plan, l: &Lookup, step: usize, buf: &mut [Glyph], budget: &mut usize) -> bool {
+  if (l.count <= 4) {
+    var few: [4]Chain = {}
+    return chainRules(font, plan, l, step, buf, budget, few[..])
+  }
+  if (l.count <= 16) {
+    var some: [16]Chain = {}
+    return chainRules(font, plan, l, step, buf, budget, some[..])
+  }
+  var rules: [64]Chain = {}
+  return chainRules(font, plan, l, step, buf, budget, rules[..])
+}
+
+fn chainRules(font: &Font, plan: &Plan, l: &Lookup, step: usize, buf: &mut [Glyph], budget: &mut usize, rules: &mut [Chain]) -> bool {
+  for (var j: usize = 0; j < l.count; j++) {
+    var s = readSubtable(l, j, 9)
+    var t = s.data
+    if (s.kind != 8) return false
+    var pos = gpos_index.shortRule(t)
+    if (pos == 0) return false
+    var back = word(t, 2)
+    rules[j].first = sub(t, 6 + 2*back)
+    rules[j].back = back
+    rules[j].inputs = word(t, 4 + 2*back)
+    rules[j].ahead = word(t, 6 + 2*(back + rules[j].inputs))
+    rules[j].table = t
+    rules[j].actions = word(t, pos)
+    rules[j].offset = pos+2
+  }
+  var cache = plan.indexes()
+  var d = accel.digest(&cache.positions, step)
+  var masks = accel.lowMasks(&cache.positions, plan.positions.count)
+  var bit = 1u64 << (step & 63)
+  var filters = accel.subtables(&cache.positions, step)
+  var all = everywhere(plan, true, step) != 0
+  var scan: MarkScan = {}
+  var slots: [4]usize = {}
+  for (var i: usize = 0; i < buf.len && *budget > 0; i++) {
+    var g = &buf[i]
+    if (!selected(&d, masks, bit, g.id) || (!all && stepValue(plan, true, step, g) == 0)) continue
+    if (l.flags != 0 && ignored(l, g)) continue
+    *budget = *budget - 1
+    slots[0] = i
+    for (var j: usize = 0; j < l.count && spend(budget); j++) {
+      if ((j < filters.len && !candidate(&filters[j], g.id)) || !spend(budget)) continue
+      var r = &rules[j]
+      if (!gpos_index.contains(&cache.pairs, r.first, g.id)) continue
+      var cursor = i
+      for (var k: usize = 1; k < r.inputs; k++) {
+        cursor = neighbor(l, buf, cursor, &cache.pairs, sub(r.table, 6 + 2*(r.back + k)), false, budget)
+        if (cursor >= buf.len || !compatible(l, buf, i, cursor, budget)) { cursor = buf.len
+          break }
+        slots[k] = cursor
+      }
+      if (r.ahead >= buf.len - cursor) continue
+      var first = i
+      for (var k: usize = 0; k < r.back && first < buf.len; k++) {
+        first = neighbor(l, buf, first, &cache.pairs, sub(r.table, 4 + k*2), true, budget)
+      }
+      if (first == buf.len) continue
+      var last = cursor
+      for (var k: usize = 0; k < r.ahead && last < buf.len; k++) {
+        last = neighbor(l, buf, last, &cache.pairs, sub(r.table, 8 + 2*(r.back + r.inputs + k)), false, budget)
+      }
+      if (last == buf.len) continue
+      pairFlags(buf, first, last, true)
+      for (var a: usize = 0; a < r.actions && spend(budget); a++) {
+        var record = r.offset + 4 * a
+        var slot = word(r.table, record)
+        if (slot >= r.inputs) continue
+        var index = word(r.table, record+2)
+        var nested = cached(&cache.gpos, font.gpos, font.gdef, index)
+        _ = position(font, plan, &nested, buf, slots[slot], step, 1, &mut scan, budget)
+      }
+      i = cursor
+      break
+    }
+  }
+  return true
+}
+
+fn pairTables(font: &Font, plan: &Plan, l: &Lookup, step: usize, buf: &mut [Glyph], budget: &mut usize, tables: &mut [Pair]) -> bool
+
+fn pairStep(font: &Font, plan: &Plan, l: &Lookup, step: usize, buf: &mut [Glyph], budget: &mut usize) -> bool {
+  if (l.count <= 2) {
+    var few: [2]Pair = {}
+    return pairTables(font, plan, l, step, buf, budget, few[..])
+  }
+  var tables: [8]Pair = {}
+  return pairTables(font, plan, l, step, buf, budget, tables[..])
+}
+
+fn pairTables(font: &Font, plan: &Plan, l: &Lookup, step: usize, buf: &mut [Glyph], budget: &mut usize, tables: &mut [Pair]) -> bool {
+  var cache = plan.indexes()
+  for (var j: usize = 0; j < l.count; j++) {
+    var s = readSubtable(l, j, 9)
+    if (s.kind != 2) return false
+    tables[j] = decodePair(plan, s.data)
+  }
+  var all = everywhere(plan, true, step) != 0
+  var d = accel.digest(&cache.positions, step)
+  var masks = accel.lowMasks(&cache.positions, plan.positions.count)
+  var bit = 1u64 << (step & 63)
+  var i: usize = 0
+  while (i < buf.len && *budget > 0) {
+    var next: usize = 0
+    var id = buf[i].id
+    if (selected(&d, masks, bit, id) && (all || stepValue(plan, true, step, &buf[i]) != 0)) {
+      next = pairAt(font, plan, l, tables[..l.count], step, buf, i, budget)
+    }
+    i = next > i ? next : i + 1
+  }
+  return true
+}
+
+fn applyStep(font: &Font, plan: &Plan, step: usize, buf: &mut [Glyph], budget: &mut usize) {
+  var cache = plan.indexes()
+  var steps = &plan.positions
+  var l = cached(&cache.gpos, font.gpos, font.gdef, @cast<usize>(steps.lookups()[step]))
+  if (l.count == 0) return
+  // Only dispatch by the first extension when its kind was cached.
+  // The chosen path validates every subtable before making any changes.
+  var kind = l.kind == 9 && l.first.kind != 0 ? l.first.kind : l.kind
+  if ((kind == 8 || kind == 9) && l.count <= 64 && !trace.enabled(plan)
+      && chainStep(font, plan, &l, step, buf, budget)) return
+  if (l.count == 1 && ((kind >= 3 && kind <= 6) || kind == 9)
+      && attachmentStep(font, plan, &l, step, buf, budget)) return
+  if ((kind == 2 || kind == 9) && l.count <= 8 && pairStep(font, plan, &l, step, buf, budget)) return
+  var all = everywhere(plan, true, step) != 0
+  var d = accel.digest(&cache.positions, step)
+  var masks = accel.lowMasks(&cache.positions, plan.positions.count)
+  var bit = 1u64 << (step & 63)
+  var scan: MarkScan = {}
+  var i: usize = 0
+  while (i < buf.len && *budget > 0) {
+    var next: usize = 0
+    var id = buf[i].id
+    if (selected(&d, masks, bit, id) && (all || stepValue(plan, true, step, &buf[i]) != 0)) {
+      next = position(font, plan, &l, buf, i, step, 0, &mut scan, budget)
+    }
+    i = next > i ? next : i + 1
+  }
+}
+
+struct PenSpan {
+  start: usize,
+  end: usize,
+  x: i64,
+  y: i64,
+}
+
+// A mark's displacement depends on final advances. Resolve parents before
+// children and break cycles on entry. Cursive links transfer only the
+// displacement perpendicular to the direction of the run.
+fn resolve(plan: &Plan, buf: &mut [Glyph], i: usize, depth: usize, pen: &mut PenSpan, budget: &mut usize) {
+  if (buf[i].attachedTo == 0 || depth >= 100) return
+  var parent = buf[i].attachedTo - 1
+  buf[i].attachedTo = 0
+  if (parent >= buf.len || parent == i) return
+  resolve(plan, buf, parent, depth + 1, pen, budget)
+  if (buf[i].cursive) {
+    if (plan.vertical) buf[i].xOffset = plus(buf[i].xOffset, buf[parent].xOffset)
+    else buf[i].yOffset = plus(buf[i].yOffset, buf[parent].yOffset)
+    return
+  }
+
+  if (plan.vertical) buf[i].yOffset = plus(buf[i].yOffset, buf[parent].yOffset)
+  else buf[i].xOffset = plus(buf[i].xOffset, buf[parent].xOffset)
+  var start = parent < i ? parent : i
+  var end = parent < i ? i : parent
+  if (plan.backward) {
+    start++
+    end++
+  }
+  if (pen.start != start || pen.end > end) {
+    pen.start = start
+    pen.end = start
+    pen.x = 0
+    pen.y = 0
+  }
+  if (*budget < end - pen.end) return
+  *budget = *budget - (end - pen.end)
+  for (var k = pen.end; k < end; k++) {
+    pen.x += @cast<i64>(buf[k].xAdvance)
+    pen.y += @cast<i64>(buf[k].yAdvance)
+  }
+  pen.end = end
+  var x = pen.x
+  var y = pen.y
+  if ((parent < i) != plan.backward) {
+    x = -x
+    y = -y
+  }
+  buf[i].xOffset = clamp(@cast<i64>(buf[i].xOffset) + x)
+  buf[i].yOffset = clamp(@cast<i64>(buf[i].yOffset) + y)
+}
+
+// Legacy horizontal kern format 0 uses a sorted (left, right) key.
+// Split odd adjustments toward negative infinity for the first glyph.
+fn legacyPair(t: str, buf: &mut [Glyph], i: usize, j: usize) {
+  var key = (buf[i].id << 16) | buf[j].id
+  var lo: usize = 0
+  var hi = word(t, 6)
+  if (!fits(t, 14, hi * 6)) return
+  while (lo < hi) {
+    var mid = (lo + hi) / 2
+    var rec = 14 + 6 * mid
+    var pairKey = longWord(t, rec)
+    if (pairKey < key) lo = mid + 1
+    else if (pairKey > key) hi = mid
+    else {
+      var amount = signedWord(t, rec + 4)
+      var first = amount >> 1
+      var second = amount - first
+      buf[i].xAdvance = buf[i].xAdvance + first
+      buf[j].xAdvance = buf[j].xAdvance + second
+      buf[j].xOffset = buf[j].xOffset + second
+      return
+    }
+  }
+}
+
+pub fn legacyKern(data: str, buf: &mut [Glyph]) {
+  if (word(data, 0) != 0) return
+  var count = word(data, 2)
+  var at: usize = 4
+  for (var k: usize = 0; k < count; k++) {
+    var size = word(data, at + 2)
+    if (size < 6 || !fits(data, at, size)) break
+    var t = data[at..at + size]
+    at = at + size
+    if (word(t, 4) != 1) continue
+    var i: usize = 0
+    while (i < buf.len && buf[i].glyphClass == 3) i++
+    while (i < buf.len) {
+      var j = i + 1
+      while (j < buf.len && buf[j].glyphClass == 3) j++
+      if (j < buf.len) legacyPair(t, buf, i, j)
+      i = j
+    }
+  }
+}
+
+// Populate font metrics first. The Myanmar and USE shapers zero mark
+// advances before GPOS. With the default shaper this happens afterwards.
+pub fn applyTracked(font: &Font, plan: &Plan, buf: &mut [Glyph], successful: &mut bool, leans: &mut bool) -> i64 {
+  var zero = aat.zeroMarks(font, plan)
+  var early = zero && (plan.shaper == 3 || plan.shaper == 4)
+  var late = zero && plan.shaper == 0 && plan.script != 0x68616e67 && plan.script != 0x71616167
+  var geometric = aat.fallbackMarks(font, plan)
+  if (!plan.vertical) funcs.advances(&plan.funcs, font, buf)
+  var plain = !plan.scaled && !plan.varied()
+  match plan.funcs.horizontal { .Some(_) => { plain = false }, .None => {}, }
+  for (var i: usize = 0; i < buf.len; i++) {
+    var g = &mut buf[i]
+    if (plan.vertical) {
+      g.yAdvance = scale.advanceY(font, plan, g.id)
+      match plan.funcs.origin {
+        .Some(cb) => {
+          var origin = cb(plan.funcs.context, font, g.id)
+          g.xOffset = minus(0, origin.x)
+          g.yOffset = minus(0, origin.y)
+        },
+        .None => {
+          g.xOffset = minus(0, scale.advanceX(font, plan, g.id) / 2)
+          g.yOffset = minus(0, scale.originY(font, plan, g.id, g.yAdvance))
+        },
+      }
+    } else if (!g.customAdvance) {
+      g.xAdvance = plain ? advance(font, g.id) : scale.advanceX(font, plan, g.id)
+    }
+    if (!g.substituted && g.codepoint >= 0x2000 && g.codepoint <= 0x3000) {
+      fallback.space(font, plan, g)
+    }
+    if (g.glyphClass == 3) {
+      if (early) {
+        if (geometric && !aat.hasSubstitution(font, plan)) {
+          g.xOffset = minus(g.xOffset, g.xAdvance)
+          g.yOffset = minus(g.yOffset, g.yAdvance)
+        }
+        g.xAdvance = 0
+        g.yAdvance = 0
+      }
+    }
+  }
+
+  var budget = 65536 + 2048 * buf.len
+  var steps = &plan.positions
+  if (aat.useGpos(font, plan) && trace.table(plan, buf, "start table GPOS", steps.script)) {
+    // Unlike substitution, positioning preserves every glyph ID.
+    var live = accel.live(&plan.indexes().positions, buf, (plan.bufferFlags & 64) != 0)
+    var tracing = trace.enabled(plan)
+    var filters = &plan.indexes().positions
+    var v = steps.view()
+    var ids = v.ids
+    var stages = v.stages
+    for (var step: usize = 0; step < steps.count && budget > 0; step++) {
+      if (!tracing) {
+        step = accel.next(&live, filters, step)
+        if (step >= steps.count) break
+      }
+      if (step > 0 && stages[step-1] == stages[step] && ids[step-1] == ids[step]) continue
+      var active = accel.active(&live, filters, step)
+      if (!active && !tracing) continue
+      var index = @cast<usize>(ids[step])
+      var feature = v.required[step] ? 0 : v.tags[step]
+      if (tracing && !trace.lookup(plan, buf, "start lookup ", index, feature, "")) continue
+      if (active) applyStep(font, plan, step, buf, &mut budget)
+      if (tracing) { _ = trace.lookup(plan, buf, "end lookup ", index, feature, "") }
+    }
+    _ = trace.table(plan, buf, "end table GPOS", steps.script)
+  }
+  if (budget == 0) *successful = false
+  aat.positionTracked(font, plan, buf, leans)
+  var width: i64 = 0
+  var firstAttachment = buf.len
+  for (var i: usize = 0; i < buf.len; i++) {
+    var g = &mut buf[i]
+    var hide = g.ignorable && !g.substituted && (plan.bufferFlags & 4) == 0
+    if (hide || (late && g.glyphClass == 3)) {
+      g.xAdvance = 0
+      g.yAdvance = 0
+    }
+    if (hide) {
+      if (plan.vertical) g.yOffset = 0
+      else g.xOffset = 0
+    }
+    width += plan.vertical ? @cast<i64>(g.yAdvance) : @cast<i64>(g.xAdvance)
+    if (g.attachedTo != 0 && firstAttachment == buf.len) firstAttachment = i
+  }
+  var remaining = 65536 + 256 * buf.len
+  var pen: PenSpan = {}
+  for (var i = firstAttachment; i < buf.len; i++) {
+    if (buf[i].attachedTo != 0) resolve(plan, buf, i, 0, &mut pen, &mut remaining)
+  }
+  if (geometric && plan.shaper == 0 && plan.script != 0x74686169 && plan.script != 0x6c616f20
+      && plan.script != 0x6c616f6f && plan.script != 0x71616167
+      && trace.message(plan, buf, "start fallback mark")) {
+    fallback.position(font, plan, buf)
+    _ = trace.message(plan, buf, "end fallback mark")
+    // Geometric fallback can zero additional advances.
+    width = 0
+    for (var i: usize = 0; i < buf.len; i++) {
+      width += plan.vertical ? @cast<i64>(buf[i].yAdvance) : @cast<i64>(buf[i].xAdvance)
+    }
+  }
+  return width
+}
+
+pub fn applyChecked(font: &Font, plan: &Plan, buf: &mut [Glyph], successful: &mut bool) -> i64 {
+  var leans = false
+  return applyTracked(font,plan,buf,successful,&mut leans)
+}
+
+pub fn apply(font: &Font, plan: &Plan, buf: &mut [Glyph]) -> i64 {
+  var successful = true
+  return applyChecked(font, plan, buf, &mut successful)
+}

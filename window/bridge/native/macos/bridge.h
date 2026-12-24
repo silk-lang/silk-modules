@@ -1,6 +1,6 @@
-// The C ABI between modules/platform/window's Silk code (src/macos.silk) and the AppKit backend.
+// The C ABI between modules/platform/window's original Silk code (src/macos.silk) and the AppKit backend.
 // Every function must be called on the main thread. Strings are UTF-8 with a length and
-// no terminator. Nothing here calls back into Silk.
+// no terminator. Nothing here calls back into the original Silk.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>

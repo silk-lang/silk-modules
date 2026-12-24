@@ -1,4 +1,4 @@
-# Sourced by loom/check. All relative paths start in vel-modules.
+# Sourced by loom/check. All relative paths start in silk-modules.
 build_demo() {
   dir=.
   case "$1" in
@@ -12,8 +12,8 @@ build_demo() {
     inspectable) target=todo-inspect; dir=loom/examples/native ;;
     *) echo "Unknown demo $1" >&2; exit 2 ;;
   esac
-  (cd "$dir" && "$vel" build --target "$target" "$be" "$opt")
-  binary="$PWD/$dir/.vel-cache/out/$target"
+  (cd "$dir" && "$silk" build --target "$target" "$be" "$opt")
+  binary="$PWD/$dir/.silk-cache/out/$target"
 }
 demo() {
   pkg=${1:?expected demo package}

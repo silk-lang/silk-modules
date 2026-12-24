@@ -16,8 +16,8 @@ to return tightly packed RGBA8 pixels. These changes have **not been
 tested on Apple hardware**. No Metal performance comparison is available.
 
 On non-Darwin hosts, creation returns `GfxError.UnsupportedOnBackend`.
-Run `vel run --backend=direct` and `vel run --backend=llvm` in this directory
-to check the fallback. Run `./cross.sh` to cross-compile the darwin branch, with Silk's gate 24
+Run `silk run --backend=direct` and `silk run --backend=llvm` in this directory
+to check the fallback. Run `./cross.sh` to cross-compile the darwin branch, with the original Silk's gate 24
 kernels and checks, to arm64 and x86_64 macOS objects on any host. See the [Metal verification instructions](../../gpu/metal/README.md)
 for Apple Silicon and Intel macOS cross-compilation and the macOS hardware
 test covering 257 compute values and a 17×13 texture.

@@ -3,9 +3,9 @@ set -eu
 cd "$(dirname "$0")/.."
 out=${OUT:-build/silkjs-wasm}
 node=$(command -v "${NODE:-node}")
-vel=${VEL:-vel}
+silk=${SILK:-silk}
 kit=$out/benchkit
-"$vel" --backend=direct -O3 -o "$kit" benchkit/main.vel
+"$silk" --backend=direct -O3 -o "$kit" benchkit/main.silk
 for workload in fib closures; do
     base=$out/silkjs-wasi-bench
     "$kit" "${ROUNDS:-5}" "$base-native-direct" "$workload" \

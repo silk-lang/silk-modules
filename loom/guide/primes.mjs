@@ -1,4 +1,4 @@
-// The same compiled Vel module runs in a private worker instance. No
+// The same compiled Silk module runs in a private worker instance. No
 // shared-memory or cross-origin isolation headers are needed.
 onmessage = ({ data: module }) => {
   const { exports: guest } = new WebAssembly.Instance(module);

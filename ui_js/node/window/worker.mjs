@@ -1,4 +1,4 @@
-// Adapted from @silkui/core/src/worker.js for the Vel Node host.
+// Adapted from @silkui/core/src/worker.js for the Silk Node host.
 // The web's `Worker` on the full runtime's `node:worker_threads`: a module (or classic script)
 // on a thread of its own with `self`, `postMessage`, `onmessage` and `close`, messages as
 // `MessageEvent`s, and an uncaught exception as an `error` event. A runtime without worker

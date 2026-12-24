@@ -1,0 +1,227 @@
+// Port of silkui/window/src/app.silk. The launcher owns the window and
+// stylesheet data. The caller supplies a typed driver and renderer.
+import loom.sheets { StyleAssets, Compiler }
+import loom.host { Host }
+import loom.design { Design }
+import loom.devtools_panel { Panel, Mode, aboveDock }
+import loom.tree { Driver, Failure, allocated }
+import loom.inspector { Inspector, Targets, connected }
+import window { X11Platform, WindowOptions, Event, KeyCode }
+import silkui { Tree }
+import silkui.host { translate }
+import layout
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.json { JsonDoc, JsonId }
+import std.fs
+import std.env
+import std.time { Instant }
+import std.thread { sleepMs }
+
+pub enum TitleBar { Standard, Transparent }
+pub struct Settings {
+  pub title: str<'static>, pub width: f64, pub height: f64,
+  pub titleBar: TitleBar, pub titleBarHeight: f64, pub controlsLeft: f64, pub controlsTop: f64,
+  pub inspect: bool,
+  pub targets: Targets,
+}
+impl Settings {
+  pub fn make(title: str<'static>, width: f64, height: f64) -> Self {
+    var s: Self = { .title = title, .width = width, .height = height, .titleBar = TitleBar.Standard }
+    return s
+  }
+}
+pub owned struct SheetWatch {
+  a: AllocRef, path: ByteBuf, last: ByteBuf, slot: usize, next: u64,
+}
+impl SheetWatch {
+  pub fn make(a: AllocRef, path: str, slot: usize) -> Result<Self, Failure> {
+    var watch: Self = {
+      .a = a, .path = try allocated<ByteBuf>(ByteBuf.fromStr(a, path)), .last = ByteBuf.new(a), .slot = slot
+    }
+    return .Ok(watch)
+  }
+  pub fn poll(self: &mut Self, sheets: &mut StyleAssets) -> Result<bool, Failure> {
+    if (self.path.isEmpty()) return .Ok(false)
+    var now = Instant.now()
+    if (now.ns < self.next) return .Ok(false)
+    self.next = now.ns + 500000000
+    var value = match fs.readFile(self.a, self.path.asStr()) { .Ok(v) => v, .Err(_) => { return .Ok(false) } }
+    if (value.asStr() == self.last.asStr()) return .Ok(false)
+    if (!try allocated<bool>(sheets.adopt(self.slot, value.asStr()))) return .Ok(false)
+    self.last = value
+    return .Ok(true)
+  }
+}
+
+pub fn ms(start: u64) -> f32 { return @cast<f32>(@cast<f64>(Instant.now().ns - start) / 1000000.0) }
+
+pub struct Callbacks<A, M, R> {
+  pub restore: *fn(&JsonDoc, JsonId, &A) -> Option<A>,
+  // Return a negative number to continue. A nonnegative number is the exit status.
+  pub draw: *fn(&mut R, &mut Host<A, M>, &mut Tree, &mut [layout.Node], &StyleAssets, &mut X11Platform) -> Result<i32, Failure>,
+}
+
+pub const NO_FRAME: [1]u32 = { 0 }
+pub fn noPixels<R>(r: &R) -> &[u32] { return NO_FRAME[..0] }
+
+// A retained renderer supplies its last application frame. Presentation,
+// inspector screenshots and the optional DevTools dock share that frame.
+pub fn runDesigned<A, M, R>(a: AllocRef, settings: Settings, driver: Driver<A, M>, tree: &mut Tree,
+  scratch: &mut [layout.Node], renderer: &mut R, callbacks: Callbacks<A, M, R>, sources: &[str], path: str,
+  compiler: Compiler, pixels: *fn(&R) -> &[u32], retained: bool,
+  decorate: *fn(&mut R, &Tree, u32, &Design, f32, f32)) -> Result<i32, Failure> {
+  // Made first so that its startup record times the window from here.
+  var inspector = Inspector<A, M>.make(a, callbacks.restore)
+  var sheets = match try allocated<Option<StyleAssets>>(StyleAssets.from(a, sources, compiler)) {
+    .Some(v) => v, .None => { return .Err(.Layout) }
+  }
+  var watch = try SheetWatch.make(a, path, sheets.count())
+  var platform = match X11Platform.connect(a) { .Ok(p) => p, .Err(_) => { return .Err(.Transport) } }
+  var options = WindowOptions.make(settings.title, settings.width, settings.height)
+  var mode = Mode.Off
+  if (settings.inspect) {
+    var value = try allocated<Option<ByteBuf>>(env.get(a,"SILK_UI_DEVTOOLS"))
+    if let .Some(s) = value {
+      if (s.eqStr("window") || s.eqStr("1")) mode = Mode.Window
+      if (s.eqStr("dock") && !retained) mode = Mode.Window
+      if (s.eqStr("dock") && retained) {
+        mode = Mode.Dock
+        if (options.size.width < 820) options.size.width = 820
+        if (options.size.height < 560) options.size.height = 560
+        options.minSize.width = 820
+        options.minSize.height = 480
+      }
+    }
+  }
+  var id = match platform.openWindow(options) { .Ok(v) => v, .Err(_) => { return .Err(.Transport) } }
+  var host = Host<A, M>.make(a, driver, id, @cast<f32>(options.size.width), @cast<f32>(mode == Mode.Dock ? aboveDock(options.size.height) : options.size.height))
+  inspector.windowOpened()
+  inspector.targets = settings.targets
+  var enabled = false
+  // As the original Silk's Inspector.start: 1 or empty selects silk-ui-inspect.sock in the
+  // working directory, and the address or the reason it is off goes to stderr.
+  if (settings.inspect) enabled = try connected<bool>(inspector.server.start(true))
+  var listening = enabled
+  var panel = Panel.make(a)
+  if (try panel.open(mode,&mut platform,&mut inspector.server)) enabled = true
+  inspector.panel = panel.id
+  host.driver.history.enabled = enabled
+  var code: i32 = 0
+  platform.requestFrame(id)
+  var renders: usize = 0
+  var revision: u64 = 0
+  var swallowUp = false
+  while (true) {
+    if (try watch.poll(&mut sheets)) platform.requestFrame(id)
+    if (enabled && tree.ready()) {
+      var frame = pixels(renderer)
+      if (try panel.poll(&mut inspector.server,&mut platform) && panel.mode == Mode.Dock) {
+        try panel.present(&mut platform,id,@cast<usize>(host.width),@cast<usize>(host.height),frame)
+      }
+      if (try inspector.apply(&mut host) || try inspector.pollFrame(&mut host, tree, scratch, frame)) platform.requestFrame(id)
+    }
+    var event = match platform.nextEvent() {
+      .Some(e) => e, .None => {
+        sleepMs(5)
+        continue
+      }
+    }
+    var previous = panel.mode
+    var toggle = settings.inspect && try panel.toggleKey(&event,mode,&mut platform,&mut inspector.server)
+    if (toggle || try panel.route(&mut platform,&mut inspector.server,&mut event,@cast<f64>(host.height))) {
+      if (previous != panel.mode) {
+        inspector.panel = panel.id
+        enabled = listening || panel.mode != .Off
+        host.driver.history.enabled = enabled
+        if (panel.mode == .Off) {
+          inspector.design.clearHighlights()
+          inspector.design.pickMode(false)
+          if (!listening) inspector.server.close()
+        }
+        if (previous == .Dock || panel.mode == .Dock) {
+          var size = platform.contentSize(id)
+          if (panel.mode == .Dock) size.height = aboveDock(size.height)
+          var resized = Event.Resized(id,size,@cast<f64>(host.scale))
+          try host.native(tree,&mut platform,&resized,scratch)
+        }
+        platform.requestFrame(id)
+      }
+      if (!toggle && panel.leftApp) {
+        var leave = Event.MouseExited(id)
+        try host.native(tree,&mut platform,&leave,scratch)
+      }
+      continue
+    }
+    if (swallowUp && match &event { .MouseUp(_,_,_,_) => true, _ => false }) {
+      swallowUp = false
+      continue
+    }
+    if (enabled && inspector.design.picking) {
+      var consumed = false
+      match &event {
+        .MouseMoved(_,p,_) => { consumed = inspector.design.point(tree,p.x,p.y,false) },
+        .MouseDown(_,_,p,_,_) => {
+          consumed = inspector.design.point(tree,p.x,p.y,true)
+          swallowUp = consumed
+        },
+        .KeyDown { code: key, .. } => {
+          if (*key == KeyCode.Escape) { inspector.design.pickMode(false)
+            consumed = true }
+        },
+        _ => {},
+      }
+      if (consumed) { platform.requestFrame(id)
+        continue }
+    }
+    if (enabled && host.driver.dirty) inspector.design.suspend(tree)
+    var handled = Instant.now().ns
+    var turn = try host.native(tree, &mut platform, &event, scratch)
+    if (turn.close) break
+    var layoutMs = ms(handled)
+    if (enabled && !turn.frame) {
+      if let .Some(input) = translate(&event, 0) { try allocated<bool>(inspector.input(tree, input, layoutMs)) }
+    }
+    if (!turn.frame) continue
+    if (enabled && !inspector.design.changes.isEmpty()) {
+      var hover = host.runtime.hovered(tree)
+      if (!try allocated<bool>(inspector.design.layout(tree,hover,scratch,host.width,host.height))) return .Err(.Layout)
+    }
+    if (decorate != nullptr) (decorate)(renderer,tree,host.runtime.hovered(tree),&inspector.design,host.width,host.height)
+    var painted = Instant.now().ns
+    var result = try (callbacks.draw)(renderer, &mut host, tree, scratch, &sheets, &mut platform)
+    if (enabled) inspector.timed(layoutMs, ms(painted))
+    if (result >= 0) {
+      code = result
+      break
+    }
+    var frame = pixels(renderer)
+    if (frame.len != 0 && !try panel.present(&mut platform,id,@cast<usize>(host.width),@cast<usize>(host.height),frame)) return .Err(.Transport)
+    if (enabled) {
+      try inspector.afterFrame(&host, tree, renders != host.driver.renders || revision != inspector.design.seq)
+      revision = inspector.design.seq
+      renders = host.driver.renders
+    }
+  }
+  platform.closeWindow(id)
+  return .Ok(code)
+}
+
+pub fn runWindow<A, M, R>(a: AllocRef, settings: Settings, driver: Driver<A, M>, tree: &mut Tree,
+  scratch: &mut [layout.Node], renderer: &mut R, callbacks: Callbacks<A, M, R>, sources: &[str], path: str,
+  compiler: Compiler, pixels: *fn(&R) -> &[u32], retained: bool) -> Result<i32, Failure> {
+  return runDesigned<A,M,R>(a,settings,driver,tree,scratch,renderer,callbacks,sources,path,compiler,pixels,retained,nullptr)
+}
+
+pub fn launch<A, M, R>(a: AllocRef, settings: Settings, driver: Driver<A, M>, tree: &mut Tree,
+  scratch: &mut [layout.Node], renderer: &mut R, callbacks: Callbacks<A, M, R>, sources: &[str], path: str,
+  compiler: Compiler) -> Result<i32, Failure> {
+  return runWindow<A,M,R>(a,settings,driver,tree,scratch,renderer,callbacks,sources,path,compiler,noPixels<R>,false)
+}
+
+
+pub fn launchRetained<A, M, R>(a: AllocRef, settings: Settings, driver: Driver<A, M>, tree: &mut Tree,
+  scratch: &mut [layout.Node], renderer: &mut R, callbacks: Callbacks<A, M, R>, sources: &[str], path: str,
+  compiler: Compiler, pixels: *fn(&R) -> &[u32]) -> Result<i32, Failure> {
+  return runWindow<A,M,R>(a,settings,driver,tree,scratch,renderer,callbacks,sources,path,compiler,pixels,true)
+}

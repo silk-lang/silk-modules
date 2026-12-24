@@ -14,7 +14,7 @@ deflate, deflate-raw and Brotli.
 Follow the [native host prerequisites](../silkjs_native/). System zlib
 can produce different compressed bytes. The optional archive uses the
 [Node 24.22.3 x64 build inputs](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/zlib-differential)
-selected by Silk's differential harness. Use Linux x86-64 with SSSE3, a C
+selected by the original Silk's differential harness. Use Linux x86-64 with SSSE3, a C
 compiler, ar, Python 3 and curl. The helper verifies every downloaded or
 cached file and stores the license and static archive in `build/native/`.
 For offline builds pass `--source path/to/node/deps/zlib` from the
@@ -25,10 +25,10 @@ releases differ on concatenated Zstandard frames and truncated input.
 
 ```sh
 python3 silkjs_zlib/prepare.py
-(cd silkjs_runtime && vel build --target silkjs-native --backend=direct -O3 --cfg nodeZlib)
-python3 silkjs_zlib/check.py silkjs_runtime/.vel-cache/out/silkjs-native \
+(cd silkjs_runtime && silk build --target silkjs-native --backend=direct -O3 --cfg nodeZlib)
+python3 silkjs_zlib/check.py silkjs_runtime/.silk-cache/out/silkjs-native \
   --modules ../modules --max-steps 200000000 --zstd
-python3 silkjs_zlib/bench.py node silkjs_runtime/.vel-cache/out/silkjs-native
+python3 silkjs_zlib/bench.py node silkjs_runtime/.silk-cache/out/silkjs-native
 ```
 
 For Zstandard bytes that match Node 24 and the original (zstd 1.5.7,
@@ -37,7 +37,7 @@ and add `--cfg nodeZstd`:
 
 ```sh
 python3 silkjs_zlib/prepare_zstd.py
-(cd silkjs_runtime && vel build --target silkjs-native --backend=direct -O3 --cfg nodeZlib --cfg nodeZstd)
+(cd silkjs_runtime && silk build --target silkjs-native --backend=direct -O3 --cfg nodeZlib --cfg nodeZstd)
 ```
 
 Repeat with `--backend=llvm`. System builds omit the archive step and

@@ -1,6 +1,6 @@
 # PNG codec
 
-Add `png_codec = { path = "../vel-modules/png_codec" }` to the consumer's `[dependencies]`. The only local dependency is [rgba_image](../rgba_image/). The package uses the standard library for CRC, zlib and DEFLATE.
+Add `png_codec = { path = "../silk-modules/png_codec" }` to the consumer's `[dependencies]`. The only local dependency is [rgba_image](../rgba_image/). The package uses the standard library for CRC, zlib and DEFLATE.
 
 ## Owned bytes
 
@@ -12,4 +12,4 @@ Add `png_codec = { path = "../vel-modules/png_codec" }` to the consumer's `[depe
 
 The allocation-free entry points `inspect`, `decode`, `decodeWithMetadata`, `decodeProfile`, `encodedSize` and `encodePixels` retain the [original codec contracts](../codec/). Packed pixels are numeric `0xRRGGBBAA` words. The stored-block encoder has a deterministic output size.
 
-The [tests](../codec/vectors.vel) compare independent Silk PNG fixtures to both pixel representations and round-trip the owned result. Run `vel task check codec both` and `vel task optimized codec both` from the workspace root.
+The [tests](../codec/vectors.silk) compare independent original Silk PNG fixtures to both pixel representations and round-trip the owned result. Run `silk task check codec both` and `silk task optimized codec both` from the workspace root.

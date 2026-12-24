@@ -1,7 +1,7 @@
 """Synthetic fonts with more than 64 variation axes.
 
 Run with fonts/fixtures/axes as the output directory to refresh the
-checked-in copies that fonts/wide_axis_tests.vel reads.
+checked-in copies that fonts/wide_axis_tests.silk reads.
 
 Each font has one region on a high axis for avar2, HVAR, MVAR, gvar,
 GDEF and GPOS, a feature variation condition on the last axis, and a

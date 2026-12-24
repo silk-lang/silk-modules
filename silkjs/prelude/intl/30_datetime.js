@@ -4,7 +4,7 @@
 // intl_day_period.silk, intl_zone_name.silk, intl_algorithmic_numbers.silk
 // and the calendar arithmetic of silk.time.calendar, all pinned to QuickJS
 // intl/datetimeformat.c. CLDR tables: dtskel, dtglue, dtperiod, dtzone and
-// dtmisc (intl_gen/datetime.py). Time zones: intl_native_datetime.vel.
+// dtmisc (intl_gen/datetime.py). Time zones: intl_native_datetime.silk.
 //
 // temporalKind() classifies a value as Temporal.Instant (1), PlainDate (3),
 // PlainDateTime (4), PlainTime (5), PlainYearMonth (6), PlainMonthDay (7) or
@@ -1382,7 +1382,7 @@ function dtPartsArray(out){
   return result;
 }
 // Compiled rendering: the patterns of one formatter and zone become a
-// template that intl_native_dtrender.vel renders per date in one native
+// template that intl_native_dtrender.silk renders per date in one native
 // call. Only the Gregorian and ISO calendars with decimal digits compile;
 // dtCompileOutput returns null for anything else and renderOutput runs.
 const DT_NAMED_SYSTEMS=['hebr','hanidays','jpanyear','romanlow','hanidec'];

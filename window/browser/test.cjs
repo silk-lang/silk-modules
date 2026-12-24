@@ -30,7 +30,7 @@ async function run() {
       if (!rc && document.querySelectorAll('canvas').length !== 0) throw new Error('Canvas was retained');
       return rc;
     });
-    if (code) throw new Error('window/bridge/smoke.vel failed with code '+code);
+    if (code) throw new Error('window/bridge/smoke.silk failed with code '+code);
     console.log('Window browser smoke passed',process.argv[2]);
   });
 }

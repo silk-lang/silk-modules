@@ -50,7 +50,7 @@
 | sqlite |  |
 | web_url |  |
 
-## silkjs-vel
+## silkjs-silk
 
 | Package | Imports |
 |---|---|
@@ -69,7 +69,7 @@
 | sqlite |  |
 | web_url |  |
 
-## silkjs-vel-http
+## silkjs-silk-http
 
 | Package | Imports |
 |---|---|

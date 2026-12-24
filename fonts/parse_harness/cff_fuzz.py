@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential fuzzing of the CFF charstring evaluator against the Silk original.
 
-Builds the probe in cff_probe_silk from the given Silk sources and cff_probe.vel,
+Builds the probe in cff_probe_original from the given original Silk sources and cff_probe.silk,
 then compares (1) fonts whose charstrings, subroutines and optionally Private
 DICTs are mutated in place, including the production renderer, and (2) random
 standalone Type 1 and Type 2 programs.
@@ -165,12 +165,12 @@ def production_check(out):
 
 
 def mutation(args):
-    silk, vel, work, src, seed = args
+    original, silk, work, src, seed = args
     m = mutate(open(src, 'rb').read(), random.Random(seed))
     path = f'{work}/m{seed}.otf'
     open(path, 'wb').write(m)
-    a = run(silk, path)
-    b = run(vel, path, ('--production',))
+    a = run(original, path)
+    b = run(silk, path, ('--production',))
     main = b'\n'.join(l for l in b[1].split(b'\n') if not l.startswith(b'p=') and not l.startswith(b'production='))
     if a[1] == b'nocff\n' and main.startswith(b'font='):
         # The sfnt table reader of the original rejected the mutated header.
@@ -264,11 +264,11 @@ def build(seed):
 
 
 def programs(args):
-    silk, vel, work, seed = args
+    original, silk, work, seed = args
     path = f'{work}/p{seed}.bin'
     open(path, 'wb').write(build(seed))
-    a = run(silk, path, ('--programs',))
-    b = run(vel, path, ('--programs',))
+    a = run(original, path, ('--programs',))
+    b = run(silk, path, ('--programs',))
     if a != b:
         return path
     os.remove(path)
@@ -279,7 +279,7 @@ def main():
     global DICTS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build-reference', type=Path, required=True, metavar='FONTS', help='path to modules/lib/fonts')
-    parser.add_argument('--vel', default=os.environ.get('VEL', 'vel'))
+    parser.add_argument('--silk', default=os.environ.get('SILK', 'silk'))
     parser.add_argument('--mutations', type=int, default=2000)
     parser.add_argument('--programs', type=int, default=2000)
     parser.add_argument('--seed', type=int, default=0)
@@ -289,15 +289,15 @@ def main():
     temp = Path(tempfile.mkdtemp(prefix='cff-fuzz-'))
     shutil.copytree(args.build_reference/'modules/types', temp/'modules/types')
     shutil.copytree(args.build_reference/'modules/parse', temp/'modules/parse')
-    shutil.copytree(ROOT/'fonts/parse_harness/cff_probe_silk', temp/'cffprobe')
-    subprocess.run([os.environ.get('SILKC', 'silkc'), 'build', '--ignore-silk-version', '--ignore-warnings', '--release'],
+    shutil.copytree(ROOT/'fonts/parse_harness/cff_probe_original', temp/'cffprobe')
+    subprocess.run([os.environ.get('ORIGINAL_SILKC', 'silkc'), 'build', '--ignore-silk-version', '--ignore-warnings', '--release'],
                    cwd=temp/'cffprobe', check=True, capture_output=True)
-    silk, = (temp/'cffprobe/build').glob('*/release/cffprobe')
-    vel = temp/'vel-probe'
-    subprocess.run([args.vel, '--root', '.', '--backend=direct', '-O3', '-o', vel, 'fonts/parse_harness/cff_probe.vel'],
+    original, = (temp/'cffprobe/build').glob('*/release/cffprobe')
+    silk = temp/'silk-probe'
+    subprocess.run([args.silk, '--root', '.', '--backend=direct', '-O3', '-o', silk, 'fonts/parse_harness/cff_probe.silk'],
                    cwd=ROOT, check=True)
     fixtures = temp/'fixtures'
-    subprocess.run([args.vel, 'task', 'generate-cff', fixtures], cwd=ROOT/'fonts/maintenance', check=True, capture_output=True)
+    subprocess.run([args.silk, 'task', 'generate-cff', fixtures], cwd=ROOT/'fonts/maintenance', check=True, capture_output=True)
     fonts = []
     for path in sorted(glob.glob(str(fixtures/'*'))) + sorted(glob.glob(str(ROOT/'fonts/fixtures/*.otf'))) + sorted(glob.glob(str(ROOT/'fonts/fixtures/axes/*.otf'))):
         try:
@@ -309,9 +309,9 @@ def main():
     work.mkdir()
     failures = []
     with cf.ThreadPoolExecutor(os.cpu_count() or 4) as ex:
-        jobs = [(silk, vel, work, fonts[i % len(fonts)], args.seed+i) for i in range(args.mutations)]
+        jobs = [(original, silk, work, fonts[i % len(fonts)], args.seed+i) for i in range(args.mutations)]
         failures += [r for r in ex.map(mutation, jobs) if r]
-        jobs = [(silk, vel, work, args.seed+i) for i in range(args.programs)]
+        jobs = [(original, silk, work, args.seed+i) for i in range(args.programs)]
         failures += [r for r in ex.map(programs, jobs) if r]
     print(f'{args.mutations} font mutations over {len(fonts)} fonts and {args.programs} program sets, {len(failures)} differences')
     for f in failures[:20]:

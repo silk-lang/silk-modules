@@ -3,11 +3,11 @@
 # path for comparing release builds.
 set -eu
 cd "$(dirname "$0")"
-cli=${UI_BENCH_CLI:-.vel-cache/out/ui-bench}
+cli=${UI_BENCH_CLI:-.silk-cache/out/ui-bench}
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 "$cli" --smoke >"$log"
-expected=$(grep -c '^  "' names.vel)
+expected=$(grep -c '^  "' names.silk)
 test "$(wc -l <"$log")" -eq "$expected"
 awk '$2 != "median_ns" && $3 != "median_ns" && $4 != "median_ns" {exit 1}
      $(NF-1) != "operations" || $NF != 1 {exit 1}' "$log"

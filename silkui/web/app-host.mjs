@@ -1,5 +1,5 @@
 // Runs a Silk UI app in the page: a wasm32 build of a program whose entry
-// point runs silkui.window_host (see main.vel), adapted from ui-tree-window's
+// point runs silkui.window_host (see main.silk), adapted from ui-tree-window's
 // browser/app-host.js at f87d615.
 //
 //   import { runApp, unsupported } from './app-host.mjs';
@@ -41,7 +41,7 @@ export function unsupported(env = globalThis) {
   return undefined;
 }
 
-// The C library calls a freestanding Vel module imports: a heap over the
+// The C library calls a freestanding Silk module imports: a heap over the
 // module's memory, with size classes so freed blocks are reused.
 function heap(memoryOf) {
   let top = 0;

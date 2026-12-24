@@ -2,7 +2,7 @@
 // styles before evaluating it, including for consumers of the raw bridge.
 {
   const ui = globalThis.__ui;
-  const call = globalThis.__velUI;
+  const call = globalThis.__silkUI;
   ui.documentInput = function(a,i,b,j) {
     ui.documentActive = true;
     ui.documentRange = [a,i,b,j];
