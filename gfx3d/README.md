@@ -203,6 +203,16 @@ Windows open on macOS (Apple silicon) and on Linux, with X11 or with Wayland thr
 silk run --target gallery -O3 -- street neon speed 1920 1080 100
 ```
 
+Milliseconds for a live frame at 1920x1080 with everything on, on the virtual Apple GPU of GitHub's macOS runners, December 2026. A real Mac has not been measured.
+
+| Scene of the gallery | Every pixel | `scale = 0.67` |
+| --- | --- | --- |
+| `temple golden` | 17.5 | 9.9 |
+| `camp night` | 22.7 | 12.9 |
+| `materials studio` | 30.0 | 15.8 |
+| `street neon` | 43.6 | 21.7 |
+| `silk golden`, 742,000 triangles | 62.1 | 38.9 |
+
 What costs the most, and how to get it back: `scene.effects.scale = 0.67` draws live frames with less than half of the pixels, and earlier frames fill in the rest. It looks nearly the same, and on a Retina or 4K screen it is the first thing to try. Still pictures and films always draw every pixel. `scene.effects.quality` goes from `.Low` to `.Ultra`. Lamps with `.shadows(false)` are much cheaper than those with shadows. `scene.fog.shafts = 0.0` keeps fog but leaves out the light in the air.
 
 ## Menus and scores
