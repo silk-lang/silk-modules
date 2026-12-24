@@ -616,7 +616,7 @@ function partitionNumber(r,x){
       exponent=exponentFor(r,loc,magnitude);
       let res=formatDigits(r,c,e-exponent,neg);
       // Compact notation keeps the scale picked before rounding, as the
-      // Silk engine does (999.7M formats as 1000M).
+      // the original Silk engine does (999.7M formats as 1000M).
       if(r.notation!==3&&res.c!==BIG0&&mvMagnitude(res.c,res.e)!==magnitude-exponent){
         exponent=exponentFor(r,loc,magnitude+1);
         res=formatDigits(r,c,e-exponent,neg);

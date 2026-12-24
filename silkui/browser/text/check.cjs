@@ -1,4 +1,4 @@
-// Port of silk-ui/src/task_browser_text.silk over the original Chromium observer.
+// Port of silk-ui/src/task_browser_text.original over the original Chromium observer.
 const { readFileSync } = require('node:fs');
 const { execFileSync } = require('node:child_process');
 const path = require('node:path');

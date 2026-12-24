@@ -64,7 +64,7 @@ python3 runner/table.py              # medians of the last session in results/cp
 
 `--xbench` names the upstream `silk-ui/xbench` directory. Without it, the runner uses `$XBENCH`, and then `<vel-modules>/../modules/silk-ui/xbench`.
 
-The runner imports the upstream `runner/apps.py` and `runner/xbench.py` unchanged. It adds `vel-direct` to their `APP_TABLE`, with the launch that `silk_launch` gives a Silk app in the cpu suite:
+The runner imports the upstream `runner/apps.py` and `runner/xbench.py` unchanged. It adds `vel-direct` to their `APP_TABLE`, with the launch that `silk_launch` gives an original Silk app in the cpu suite:
 
 - `[binary, scene]`, with the binary's directory as the working directory;
 - `SILK_UI_HEADLESS=1` and `SILK_UI_BENCH=1000000`;
@@ -141,23 +141,23 @@ The engine under them differs as follows.
    - A box whose text has inline children (`b`, `i`, `k`, `a`) or more than one text child is shaped as one `silkui.text` paragraph with style spans (`TextSystem.reflowSpans`).
    - Its descendants get `display: none`, and the box gets a fixed height equal to the paragraph's height.
    - A single text child is shaped on its own and given to the tree with `Tree.setMeasurement`.
-   - Text is shaped once at a guessed width. After a layout pass, any paragraph whose box width differs is shaped again at the real width. This takes up to 8 passes, like Silk's `frameRoot` loop. In practice it takes 2 passes on the first frame.
+   - Text is shaped once at a guessed width. After a layout pass, any paragraph whose box width differs is shaped again at the real width. This takes up to 8 passes, like the original Silk's `frameRoot` loop. In practice it takes 2 passes on the first frame.
 4. **The inline `.k` box is approximate.**
    - Its horizontal padding (`0 4px`) is not part of the line: the text does not move over for it.
    - Its background and 4 px radius are painted one rectangle a line over the span's glyphs, widened by the padding.
 5. **The fragment count is not comparable.**
    - The `fragments=` figure on the `bench: first frame` line counts boxes that are not hidden, plus one for each extra line of text. Inline children have no boxes of their own.
-   - On feed it is 49,481 for vel-direct and 67,425 for Silk.
+   - On feed it is 49,481 for vel-direct and 67,425 for the original Silk.
    - `nodes=` is comparable and matches.
 6. **The first-frame timings measure similar but not equal spans.**
    - `start-to-layout-ms` starts at the program's `run`.
    - `layout-ms` covers restyle, shaping and all layout passes.
    - `paint-ms` covers the paint list.
-   - Silk's `paint-ms` is close to 0. Its frame work is counted elsewhere.
+   - The original Silk's `paint-ms` is close to 0. Its frame work is counted elsewhere.
 7. **Glyphs are rasterized at scale 1, not 2.**
-   - Silk's windowless bench works at 2.0 device pixels. vel-direct works in CSS pixels.
+   - the original Silk's windowless bench works at 2.0 device pixels. vel-direct works in CSS pixels.
    - `silkui/text_mask.vel` `MaskCache` keys glyphs at scale 1 only.
-   - Each glyph raster has a quarter of Silk's pixels.
+   - Each glyph raster has a quarter of the original Silk's pixels.
 8. **Scrolling moves a painted scroll group.**
    - A vertical scroller's content is painted inside a `uiScene` scroll group, culled to its box plus 720 px above and below (`BAND`).
    - A scroll that stays within that band only moves the group's offset with `Scene.setScroll`; there is no new paint list. A scroll past it repaints.
@@ -169,22 +169,22 @@ The engine under them differs as follows.
    - Each new glyph's alpha is copied into a CPU-side 2048×2048 atlas page. This is the "upload".
    - Pictures are decoded once and referred to by texture id. Their pixels are not copied into an atlas.
 10. **One thread.**
-    - Silk's bench uses its engine worker pools. That is why its `update` and `grow` CPU time is above its wall time.
+    - the original Silk's bench uses its engine worker pools. That is why its `update` and `grow` CPU time is above its wall time.
     - vel-direct uses no threads.
 11. **Assets are read at run time.**
     - The sheet (with base64 fonts), the corpus and the pictures are read from `out/assets` at start.
-    - Silk compiles them into its binary.
+    - The original Silk compiles them into its binary.
     - vel-direct's first paint includes reading the files, decoding the fonts and the sheet, and decoding each PNG the first time it is used.
 12. **Node storage is fixed in advance.**
     - `silkui.Tree.make` takes fixed node slices. vel-direct sizes them before start for the largest tree that the scene can reach: the dry count of the corpus items, plus spare.
-    - This is why churn's `base` mark is 129 MB against Silk's 33 MB.
+    - This is why churn's `base` mark is 129 MB against the original Silk's 33 MB.
 13. **Churn memory is not given back.**
     - `silkui/text_store.vel` `GlyphStore` (the shape cache) only grows. It has no eviction except `clear`.
     - Paragraph and node slots are reused, but their buffers keep their capacity.
     - So `empty-k` equals `full-k`, and each cycle with new text adds about 70–80 MB (268 → 352 → 420 MB).
-    - Silk gives back about 90 MB at each clear, and creeps by 13–23 MB a cycle (`empty-k` 183 → 206 → 219 MB).
+    - The original Silk gives back about 90 MB at each clear, and creeps by 13–23 MB a cycle (`empty-k` 183 → 206 → 219 MB).
 14. **The process lingers after `XB done`.**
-    - Silk's bench makes empty frames until the runner kills it.
+    - the original Silk's bench makes empty frames until the runner kills it.
     - vel-direct sleeps up to 2 s and then exits, so the last mark can still be measured.
 15. **`SILK_UI_HEADLESS` is ignored.** There is no window path at all.
 
@@ -195,9 +195,9 @@ The engine under them differs as follows.
 - The model, `update` and `view` follow upstream: one lazy keyed region per feed item and per wall cell, `scrollTo` on the scroller, and layout listeners on the scroller and the feed that report the view and content heights.
 - The script is driven by Loom subscriptions: `listen(AnimationFrame)` while a step runs and `every` for the waits between steps.
 - `loom.tree.Driver.declarative` renders and diffs the view into the `silkui.Tree`; the view's root box is the tree's root, as upstream. With `Ui.watch(true)` the Ui logs what it changed (`Ui.changes`: created, class, text, scrolled, released), and the app hands that log to the same `App` that vel-direct uses (`engine.vel`). `Ui.place` applies scroll offsets after layout; a scroll within the painted band only moves the scroll group, as in vel-direct.
-- A frame renders, applies the changes, lays out and delivers layout events until the view settles, at most 8 passes, as Silk's `frameRoot`.
+- A frame renders, applies the changes, lays out and delivers layout events until the view settles, at most 8 passes, as the original Silk's `frameRoot`.
 
-Build and run it as vel-direct (`build.sh` builds both). To compare with Silk, build `silk-loom` upstream with `tools/silk-native-build.sh` (one binary serves every scene; the runner wants it at `apps/silk-loom/out/<scene>/silk-loom`):
+Build and run it as vel-direct (`build.sh` builds both). To compare with the original Silk, build `silk-loom` upstream with `tools/silk-native-build.sh` (one binary serves every scene; the runner wants it at `apps/silk-loom/out/<scene>/silk-loom`):
 
 ```sh
 taskset -c 1-3 python3 runner/xbench_vel.py --xbench ../../../modules/silk-ui/xbench \
@@ -228,7 +228,7 @@ Node and driver frame counts match in every scene. Run with `VEL_DIRECT_TRACE=1`
 
 What is left:
 
-- **feed `scroll` is 1.1x Silk.** A scroll frame renders the view (1,000 lazy items: about 6 ms, most of it copying the ~61,000 entries of the reused regions into the new render) and then `Tree.scrollTo` moves every node under the scroller (about 1.3 ms warm, 3 to 4 ms after the render has pushed the nodes out of the cache). Silk's tree scrolls without moving its nodes; see item 8 above.
+- **feed `scroll` is 1.1x the original Silk.** A scroll frame renders the view (1,000 lazy items: about 6 ms, most of it copying the ~61,000 entries of the reused regions into the new render) and then `Tree.scrollTo` moves every node under the scroller (about 1.3 ms warm, 3 to 4 ms after the render has pushed the nodes out of the cache). The original Silk's tree scrolls without moving its nodes; see item 8 above.
 - **churn memory and first paint** are the engine's, not Loom's: see items 12 and 13 above.
 - **Layout listeners** are found by walking the whole tree after each layout pass (`Driver.observe`).
 

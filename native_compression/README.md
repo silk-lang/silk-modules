@@ -27,7 +27,7 @@ The worker currently accepts basic configuration and size pledges. Use the synch
 ## Command-line workloads
 
 * [Zstandard encoder and decoder](zstd/README.md) include compatible
-  environment options, API traces and C and Silk comparisons.
+  environment options, API traces and C and the original Silk comparisons.
 * [zlib differential tests](zlib_differential/README.md) cover fixed
   streaming call sequences, the original codec benchmark and the
   optional libdeflate-backed `Checksum` CRC-32 provider.

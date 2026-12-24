@@ -1,6 +1,6 @@
 # Vel module benchmarks
 
-For the current Vel against Silk comparison of every subsystem, see the
+For the current Vel against the original Silk comparison of every subsystem, see the
 [differential suite](differential/) and its [results](differential/RESULTS.md).
 The sections below are earlier one-off measurements, mostly between Vel revisions.
 
@@ -29,7 +29,7 @@ of changes spread from −17.0% to +36.5%. The latest run kept the large
 builds separate. Both revisions and the load changed between runs.
 
 The [React driver](#react-mount-and-streaming) still has a substantial
-performance gap against Silk. The seven-program comparison omits the VM,
+performance gap against the original Silk. The seven-program comparison omits the VM,
 browser rendering, startup, GPU memory and new APIs without prior versions.
 A separate long-gradient check used 11 alternating CPU pairs, three fills
 at 320 × 120 with 511 stops and identical pixel checksums. Binary search
@@ -69,7 +69,7 @@ The [21-pair comparison](cpu-892fdbf.csv) includes the new CSS packages, vector 
 | CSS cascade | −31.4% | −23.1% |
 | WOFF1 | −45.6% | −32.1% |
 
-The numbers compare Vel revisions. They predate the new CSS program index and further scope fixes. They cover seven programs and exclude the JavaScript VM. In particular, see [React](#react-mount-and-streaming) for a material gap against Silk.
+The numbers compare Vel revisions. They predate the new CSS program index and further scope fixes. They cover seven programs and exclude the JavaScript VM. In particular, see [React](#react-mount-and-streaming) for a material gap against the original Silk.
 
 * The [Loom template workload](../loom/dom_template_bench.vel) reduced a 350-row update from 78,192 to 18,521 bytes. Both guests passed 87 comparisons with the original browser host. On Chromium the median application time in 31 alternating pairs fell from 9.4 to 5.3 ms with the Direct fixture and 8.5 to 4.9 ms with LLVM. Encoding an update has its own cost. The template path is opt-in.
 * The checked stylesheet compiler now shares its validation pass with WebAssembly. Across 31 alternating process CPU pairs relative to aa57804, Direct medians changed by +2.2% on the large Tailwind fixture, −0.1% on the small one and +1.4% on plain CSS. LLVM medians changed by −2.8%, −0.3% and −0.5%. All six interquartile ranges crossed zero. Diagnostics matched. The new compiler removes five unsupported file-selector-button rules from the large fixture. Other records were equivalent.
@@ -89,12 +89,12 @@ The numbers compare Vel revisions. They predate the new CSS program index and fu
 | CSS cascade | −23.7% | −14.1% |
 | WOFF1 | −44.4% | −31.4% |
 
-The snapshot predates shadow selectors, analytic stroke curves and DOM template discovery. A separate 23-pair CSS run after adding shadow selectors measured −24.9% Direct and −17.1% LLVM against 87ca37a. The seven programs omit JavaScript. In particular, React mount and streaming still use considerably more CPU than Silk.
+The snapshot predates shadow selectors, analytic stroke curves and DOM template discovery. A separate 23-pair CSS run after adding shadow selectors measured −24.9% Direct and −17.1% LLVM against 87ca37a. The seven programs omit JavaScript. In particular, React mount and streaming still use considerably more CPU than the original Silk.
 
 ### Focused checks
 
 * The revised keyed diff matched the old mutation plans in 32,768 randomized cases. [31 pairs against 87ca37a](loom-primary.csv) found a 66.2% Direct and 59.5% LLVM reduction on reversal. [Additional patterns](loom-extra.csv) show the largest gains for append, prepend and update. LLVM shuffle rose 1.1% with an interquartile range from −3.6% to +7.9%.
-* In nine alternating runs on logical CPU 1, 30,000 arc joins took a median 100.325 ms in Silk, 80.859 ms in Vel Direct and 58.249 ms in Vel LLVM. All emitted 2,205,000 vertices and matched the sampled coordinate sum within 1e-8. This measures joins alone.
+* In nine alternating runs on logical CPU 1, 30,000 arc joins took a median 100.325 ms in the original Silk, 80.859 ms in Vel Direct and 58.249 ms in Vel LLVM. All emitted 2,205,000 vertices and matched the sampled coordinate sum within 1e-8. This measures joins alone.
 * For 4 × 256² pixels, the new gradient and image spans matched the previous Vel vector paint output. Across 27 interleaved trials, linear gradients fell from 1,986 to 1,030 µs Direct and 1,210 to 748 µs LLVM. Bilinear repeat with translation fell from 9,217 to 98 µs Direct and 4,780 to 47 µs LLVM.
 * The JavaScript VM now fuses discarded loads and keeps observable getters and instruction accounting. A discard-heavy loop used 7.1% less CPU Direct and 9.5% less LLVM. Together with the vector slice change, paired React mount and streaming medians fell 8.1% and 9.0% Direct (three pairs), 0.1% and 0.7% LLVM (seven pairs). Peak memory stayed similar.
 
@@ -112,7 +112,7 @@ Cold CPU fell 18% from the starting compiler. Cold peak memory rose 0.94 MiB. Wa
 
 ## CPU time at Vel modules 3933618
 
-[The 21-pair run](cpu-3933618.csv) compares 3933618 against 87ca37a on Linux x86-64. Both builds used Vel 37d77e0, `-O3` and logical CPU 2. All 26 paired CPU medians fell. The middle half of the LLVM reverse-order Loom samples spans zero (−5.5% to +3.2%). The other 25 interquartile ranges are below zero. Each run also checked the non-timing output. The comparison predates the latest geometry and fragmentation changes. The React workloads and other comparisons with Silk need independent measurements.
+[The 21-pair run](cpu-3933618.csv) compares 3933618 against 87ca37a on Linux x86-64. Both builds used Vel 37d77e0, `-O3` and logical CPU 2. All 26 paired CPU medians fell. The middle half of the LLVM reverse-order Loom samples spans zero (−5.5% to +3.2%). The other 25 interquartile ranges are below zero. Each run also checked the non-timing output. The comparison predates the latest geometry and fragmentation changes. The React workloads and other comparisons with the original Silk need independent measurements.
 
 | Workload | Direct paired median | LLVM paired median |
 |---|---:|---:|
@@ -126,7 +126,7 @@ Cold CPU fell 18% from the starting compiler. Cold peak memory rose 0.94 MiB. Wa
 
 ## CPU time at Vel modules e152450
 
-[The 21-pair run](cpu-e152450.csv) compares an isolated checkout with 87ca37a. Both builds used the same Vel compiler (sources through c8e286b), `-O3`, Linux x86-64 and logical CPU 2. The runner checked the non-timing output each time. Across the 26 workload and backend combinations, 21 paired CPU medians fell. Five rose by 0.2–3.5% in mark shaping and Loom reconciliation. All five interquartile ranges included zero. This measures changes to existing Vel modules. It does not establish parity with Silk or cover the later subgrid and font set additions.
+[The 21-pair run](cpu-e152450.csv) compares an isolated checkout with 87ca37a. Both builds used the same Vel compiler (sources through c8e286b), `-O3`, Linux x86-64 and logical CPU 2. The runner checked the non-timing output each time. Across the 26 workload and backend combinations, 21 paired CPU medians fell. Five rose by 0.2–3.5% in mark shaping and Loom reconciliation. All five interquartile ranges included zero. This measures changes to existing Vel modules. It does not establish parity with the original Silk or cover the later subgrid and font set additions.
 
 | Workload | Direct paired median | LLVM paired median |
 |---|---:|---:|
@@ -156,7 +156,7 @@ taskset -c 2 python3 benchmarks/cpu.py --baseline 87ca37a --pairs 21
 | CSS cascade | −17.6% | −4.7% |
 | WOFF1 | −46.0% | −31.8% |
 
-20 of 26 paired medians decreased. The other six rose by 0.4–1.6% in mark shaping and Loom reconciliation. All six interquartile ranges crossed zero. These figures compare two versions of the Vel implementations. They do not establish performance against Silk.
+20 of 26 paired medians decreased. The other six rose by 0.4–1.6% in mark shaping and Loom reconciliation. All six interquartile ranges crossed zero. These figures compare two versions of the Vel implementations. They do not establish performance against the original Silk.
 
 ## Wall time at Vel modules 38cac1d
 
@@ -175,7 +175,7 @@ Of 26 paired medians, 22 were lower. The four higher medians ranged from +0.7% t
 
 The subsequent single-pass ASCII shaper reduced the cost of forming ligatures. In 15 alternating pairs with the same fixture, 240,000 iterations per process, the paired median CPU change against 87ca37a was −26.2% on Direct and −12.1% on LLVM. Both versions produced checksum 2070414. The general shaper remains the fallback for unhandled input.
 
-[Geometry picking](../gfx/engine/bench/) was tested directly against Silk. After enabling LLVM LTO and inlining geometry queries, the Vel scalar loop used 9.03 ms of user CPU versus 21.18 ms for Silk. The Vel row API used 19.05 ms versus 21.62 ms for individual Silk queries. Without LTO, the earlier Vel scalar loop was slower. [UI text](../silkui/TEXT.md) covers Latin workloads and an Arabic checksum difference. [The native UI renderer](../graphics/ui_renderer/) has software Vulkan measurements without a matching Silk benchmark.
+[Geometry picking](../gfx/engine/bench/) was tested directly against the original Silk. After enabling LLVM LTO and inlining geometry queries, the Vel scalar loop used 9.03 ms of user CPU versus 21.18 ms for the original Silk. The Vel row API used 19.05 ms versus 21.62 ms for individual original Silk queries. Without LTO, the earlier Vel scalar loop was slower. [UI text](../silkui/TEXT.md) covers Latin workloads and an Arabic checksum difference. [The native UI renderer](../graphics/ui_renderer/) has software Vulkan measurements without a matching original Silk benchmark.
 
 ### Compiler costs at 4115144
 
@@ -213,9 +213,9 @@ Peak memory for the cold Vel build rose by 1.17 MiB. This workload does not meas
 
 Of 26 paired medians, 16 fell, one rounded to zero and nine rose by 0.1–3.7%. All nine increases had interquartile ranges crossing zero. The measurements do not rule out regressions.
 
-[CRDT timings and checksums](crdt-05c6267.csv) compare the seeded editor benchmark against the pinned Silk source with [a clock reporting change](crdt-clock.patch) to avoid millisecond truncation. All six checksums matched. In 33 rounds both Vel backends had lower medians on all six workloads. For example, 50 checkouts took 64.056 ms in Silk, 37.866 ms with Vel Direct, and 33.168 ms with Vel LLVM.
+[CRDT timings and checksums](crdt-05c6267.csv) compare the seeded editor benchmark against the pinned original Silk source with [a clock reporting change](crdt-clock.patch) to avoid millisecond truncation. All six checksums matched. In 33 rounds both Vel backends had lower medians on all six workloads. For example, 50 checkouts took 64.056 ms in the original Silk, 37.866 ms with Vel Direct, and 33.168 ms with Vel LLVM.
 
-[WebGPU](../gpu/bench/compare.py) compared CPU nanoseconds per frame against the original Silk release executable using Dawn, Mesa 25.0.7 Lavapipe Vulkan and two software rasterizer threads. Five pairs of five frames passed the output checks. Vel to Silk median ratios were 0.915 for draws, 0.963 for writes, 0.932 for binds, 1.312 for 10,000 rectangles and 0.896 for 100,000 rectangles. The 10,000-rectangle case changed direction over seven pairs of 15 frames. It measured 54,540 ns in Vel and 62,667 ns in Silk, ratio 0.870. The shared VM showed considerable variance. These software Vulkan numbers do not characterize discrete GPU performance.
+[WebGPU](../gpu/bench/compare.py) compared CPU nanoseconds per frame against the original Silk release executable using Dawn, Mesa 25.0.7 Lavapipe Vulkan and two software rasterizer threads. Five pairs of five frames passed the output checks. Vel to the original Silk median ratios were 0.915 for draws, 0.963 for writes, 0.932 for binds, 1.312 for 10,000 rectangles and 0.896 for 100,000 rectangles. The 10,000-rectangle case changed direction over seven pairs of 15 frames. It measured 54,540 ns in Vel and 62,667 ns in the original Silk, ratio 0.870. The shared VM showed considerable variance. These software Vulkan numbers do not characterize discrete GPU performance.
 
 The compiler comparison below was repeated with Vel 05c6267. Median cold elapsed time was 149.79 ms versus 150.77 ms on 45dbae8 and 226.43 ms for C. Cold CPU time increased from 146.39 ms to 147.94 ms, peak memory from 27.61 to 28.84 MiB, and warm elapsed time from 2.21 ms to 2.46 ms. C used 217.94 ms of cold CPU, 46.33 MiB peak memory and 2.40 ms warm elapsed.
 
@@ -231,7 +231,7 @@ The compiler comparison below was repeated with Vel 05c6267. Median cold elapsed
 
 Of 26 paired medians, 21 were lower. Five were higher, ranging from +0.4% to +4.3%. Each of those five had both positive and negative changes in the middle half of the samples. The largest increase was LLVM ligature shaping. A separate 51-pair repeat for that case measured 237 ns versus 236 ns, a paired median of −0.8%. Direct and LLVM Loom executables each had byte-identical `.text` sections across builds. These results cover specific workloads and cannot guarantee performance across the library.
 
-[The CRDT benchmark](../crdt_sync/#benchmark) compares with the Silk implementation on six workloads. The [lexer and parser benchmark](../silkjs/bench.vel) measures a fixed JavaScript corpus. Neither is included in the seven-program comparison.
+[The CRDT benchmark](../crdt_sync/#benchmark) compares with the original Silk implementation on six workloads. The [lexer and parser benchmark](../silkjs/bench.vel) measures a fixed JavaScript corpus. Neither is included in the seven-program comparison.
 
 ### Compiler comparison
 
@@ -279,7 +279,7 @@ taskset -c 2 python3 benchmarks/compare.py ../baseline . > comparison.csv
 
 ## Historical snapshot
 
-This snapshot used Vel `72-275ca8f85268` on Linux x86-64, Intel Xeon Platinum 8573C, in a shared VM. It measures the [first six benchmark programs](https://github.com/silk-lang/vel-modules/tree/3aeaa0f) on the same host. It does not compare the Silk and Vel compilers.
+This snapshot used Vel `72-275ca8f85268` on Linux x86-64, Intel Xeon Platinum 8573C, in a shared VM. It measures the [first six benchmark programs](https://github.com/silk-lang/vel-modules/tree/3aeaa0f) on the same host. It does not compare the original Silk and Vel compilers.
 
 ### Runtime at -O3
 
@@ -353,7 +353,7 @@ With Vel 139c4d6, 15 alternating Linux process CPU pairs on logical CPU 2 compar
 
 ### Vel modules 13ac8dd with Vel 41fea53
 
-The [90 process samples](react-13ac8dd.csv) compare Silk, Vel Direct and
+The [90 process samples](react-13ac8dd.csv) compare the original Silk, Vel Direct and
 Vel LLVM at `-O3` for the Vel builds. All drivers used logical CPU 3 in
 rotating order with the same production React bundle. The first six
 rounds overlapped integration builds. The next nine ran after those
@@ -361,7 +361,7 @@ builds finished. Each cell reports median process CPU time, including
 startup, evaluation and collection. Mount renders 1,000 rows. Stream
 mounts 200 rows and performs 200 measured updates.
 
-| Timing | Workload | Silk | Vel Direct | Vel LLVM |
+| Timing | Workload | Original Silk | Vel Direct | Vel LLVM |
 |---|---|---:|---:|---:|
 | during builds | mount | 634.0 ms | 2,066.8 ms | 1,274.4 ms |
 | during builds | stream | 758.4 ms | 2,253.5 ms | 2,130.6 ms |
@@ -371,39 +371,39 @@ mounts 200 rows and performs 200 measured updates.
 The two Vel builds matched Node on node, element and text counts for
 both workloads and a separate 50-row, 500-update run. The streaming
 checks also confirmed stable live object and frame counts after
-collection. React CPU time remains higher than Silk on both backends.
+collection. React CPU time remains higher than the original Silk on both backends.
 To repeat the second set, run `taskset -c 3 sh silkjs_react/compare.sh --runs 9`
-with Vel and Silk on the path.
+with Vel and the original Silk on the path.
 
 ### Earlier VM comparison
 
 The [React driver](../silkjs_react/) uses the pinned upstream bundle. In five rotating same-core trials the VM optimization for comparisons, masks and negated branches reduced process CPU on both workloads. These figures compare the VM before and after the change with the same Date and string support. They include process startup and collection. Each mount built 1,000 rows. The stream used 200 rows and 200 updates. Both matched Node's tree counts.
 
-| Workload | Silk | Direct before | Direct after | LLVM before | LLVM after |
+| Workload | Original Silk | Direct before | Direct after | LLVM before | LLVM after |
 |---|---:|---:|---:|---:|---:|
 | Mount | 443 ms | 1,429 ms | 1,300 ms | 1,119 ms | 993 ms |
 | Stream | 372 ms | 1,545 ms | 1,490 ms | 1,183 ms | 1,114 ms |
 
-Even the faster Vel builds use more than twice the CPU time of the Silk baseline on these inputs. Mount peak sampled RSS was 80.7 MiB with Silk, 97.4 MiB with Direct and 96.8 MiB with LLVM.
+Even the faster Vel builds use more than twice the CPU time of the original Silk baseline on these inputs. Mount peak sampled RSS was 80.7 MiB with the original Silk, 97.4 MiB with Direct and 96.8 MiB with LLVM.
 
 ### Object and Reflect changes at 279e364
 
 The new Object.keys and Object.is paths passed 467 selected Test262 cases. Against the Vel build before these changes, five alternating pairs put median CPU for streaming React down 3.7% Direct and 6.1% LLVM. The Direct interquartile range crossed zero. Peak streaming RSS fell about 2% on each backend.
 
-In a separate three-run comparison with Silk on logical CPU 4, the median process CPU times in milliseconds were as follows. The VM was shared and scheduling varied. Compare columns within the same run.
+In a separate three-run comparison with the original Silk on logical CPU 4, the median process CPU times in milliseconds were as follows. The VM was shared and scheduling varied. Compare columns within the same run.
 
-| Workload | Silk | Vel Direct | Vel LLVM |
+| Workload | Original Silk | Vel Direct | Vel LLVM |
 |---|---:|---:|---:|
 | Mount | 652.68 | 1,896.95 | 1,417.82 |
 | Stream | 428.14 | 1,624.84 | 1,283.12 |
 
-Streaming RSS was 40.42 MiB in Silk, 40.24 MiB in Direct and 39.73 MiB in LLVM. React CPU time remains a performance gap on both backends.
+Streaming RSS was 40.42 MiB in the original Silk, 40.24 MiB in Direct and 39.73 MiB in LLVM. React CPU time remains a performance gap on both backends.
 
 ## Offline motion export
 
-[Vel](shutter.vel) and [Silk](shutter.silk) each blend 16 pairs of opaque black and white frames at 256 × 128. Every result pixel must be (188, 188, 188, 255). The timing includes allocating output and inspecting every channel. It excludes PNG encoding.
+[Vel](shutter.vel) and [the original Silk](shutter_original.silk) each blend 16 pairs of opaque black and white frames at 256 × 128. Every result pixel must be (188, 188, 188, 255). The timing includes allocating output and inspecting every channel. It excludes PNG encoding.
 
-After warmup, 15 rotating rounds on logical CPU 2 produced median process CPU times of 201.77 ms in Silk release, 141.20 ms in Vel Direct and 111.07 ms in Vel LLVM. Vel used 139c4d6 with `-O3`. Silk used 0.1.0-dev.122 with the unmodified `lib/gfx/modules/motion/src/offline_export.silk` and `graphics-codec` from f87d615. Place the Silk driver and upstream source in a package's `src/` as `main.silk` and `offline_export.silk`, and link the codec under the alias `codec`.
+After warmup, 15 rotating rounds on logical CPU 2 produced median process CPU times of 201.77 ms in the original Silk release, 141.20 ms in Vel Direct and 111.07 ms in Vel LLVM. Vel used 139c4d6 with `-O3`. The original Silk used 0.1.0-dev.122 with the unmodified `lib/gfx/modules/motion/src/offline_export.silk` and `graphics-codec` from f87d615. Place the original Silk driver and upstream source in a package's `src/` as `main.silk` and `offline_export.silk`, and link the codec under the alias `codec`.
 
 This case benefits from the cached transfer function for opaque channels. Translucent frames and other resolutions can have different costs.
 

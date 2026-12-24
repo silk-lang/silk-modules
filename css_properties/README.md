@@ -19,8 +19,8 @@ The catalog lists 464 properties. Use `item` for enumeration and
 `lookup` for ASCII case-insensitive names and aliases. Each property
 exposes initial text, inheritance, canonical spelling and ordered targets.
 `lookupKeyword` and `keywordName` round-trip all 337 distinct spellings
-in Silk's keyword enum at f87d615, including mixed-case SVG keywords.
-Silk's separate count constant says 334.
+in the original Silk's keyword enum at f87d615, including mixed-case SVG keywords.
+The original Silk's separate count constant says 334.
 
 `longhand` returns slices of the input or static defaults. An empty
 string means the target is unrelated, invalid or unsupported. All

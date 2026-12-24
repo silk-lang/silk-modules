@@ -248,7 +248,7 @@ read counter and a pure leaf. The [erased provider](neg/erased_service.vel) and 
 probes are valid Vel programs. [The open service tail](neg/service_row_poly_tail.vel)
 executes a pure step with two different contexts and runs disk work
 without exposing the other services to the job. The extra capabilities
-are explicit generic parameters. Implicit Silk effect-row inference
+are explicit generic parameters. Implicit original Silk effect-row inference
 and suspending jobs have no equivalent in this probe.
 
 Use `Services<Row>` for cloneable singleton handles such as clocks, pools and shared state. Give the row one public `Option<T>` field per supported handle type. The row owns its handles. A replacement drops the previous handle, and each lookup clones the selected handle. A child can keep that clone in owned props or in its model after its parent removes the provider. The [service tests](services_tests.vel) check reference counts across a real child mount, props change and unmount.
@@ -396,24 +396,24 @@ Keep the session alive as long as either tree uses text saved by it. Limit recor
 
 ## DOM hydration
 
-[dom_example.vel](dom_example.vel) runs a model and view, serializes a fragment and returns browser mutations. In a fresh `Html`, call `h.hydrate()` before rendering one root element. Finish the fragment as usual. Put `h.markup()` inside the browser host's root and pass `h.mutations()` to the Silk page's mutation consumer. Both borrow their storage from the builder and stay empty until a successful finish. Use the same base path on each side.
+[dom_example.vel](dom_example.vel) runs a model and view, serializes a fragment and returns browser mutations. In a fresh `Html`, call `h.hydrate()` before rendering one root element. Finish the fragment as usual. Put `h.markup()` inside the browser host's root and pass `h.mutations()` to the original Silk page's mutation consumer. Both borrow their storage from the builder and stay empty until a successful finish. Use the same base path on each side.
 
 Node IDs start at 1 in preorder. `h.nodeId()` identifies the current open element. Call `h.listeners(flags)` alongside its attributes, using the masks from `silkui.event`. The client adopts elements marked with `data-silk-html` and text following numeric comments. Adjacent and empty text nodes keep distinct IDs. Textarea contents use a value mutation because HTML parses comments there as literal text.
 
 Hydration accepts HTML fragments, classes, layout dimensions, links, roles, placeholders, disabled and read-only flags, input values, tab indices, IDs, language, direction, ARIA and data attributes. Names beginning with `data-silk` are reserved. Unsupported attributes, SVG, multiple roots and page envelopes fail explicitly. Use static rendering for the full static widget set. In particular, widgets that emit `type`, `src` or `title` need a separate host implementation. For a live button, follow the explicit `open("button")` pattern in the example. Keep the markup valid for the HTML parser, including explicit table sections.
 
-[loom.dom](dom.vel) exposes `Batch.make(allocator)` for later updates. It encodes the 45 Silk DOM opcodes, including template definition and cloning, styles, input revisions, prevention rules, graphics, font and image resources, geometry and virtual spacers. IDs are positive. Zero means append for `insertBefore`. Supply trusted styles, resources, element choices and operations. Check `error()` before sending `bytes()`. On failure the bytes stay hidden until `clear()`, which also reuses capacity. The host chooses how to diff properties, assign stable IDs after the first view and schedule updates.
+[loom.dom](dom.vel) exposes `Batch.make(allocator)` for later updates. It encodes the 45 the original Silk DOM opcodes, including template definition and cloning, styles, input revisions, prevention rules, graphics, font and image resources, geometry and virtual spacers. IDs are positive. Zero means append for `insertBefore`. Supply trusted styles, resources, element choices and operations. Check `error()` before sending `bytes()`. On failure the bytes stay hidden until `clear()`, which also reuses capacity. The host chooses how to diff properties, assign stable IDs after the first view and schedule updates.
 
 [loom.dom_event](dom_event.vel) reads a single browser event with `decode(bytes, pathScratch)`. Its result borrows both buffers and contains `input` for `loom.dispatch`, bounds, wheel deltas, selections and transition or animation details. The record carries no URL or editable-context flag. Set `input.href` and `input.inInput` from host metadata when needed. Invalid lengths, paths that exceed scratch capacity, invalid UTF-8 and trailing bytes return `.None`.
 
-The [browser interop test](dom_interop.cjs) uses the upstream JavaScript directly. With Node, Playwright, Chromium and the Silk modules checkout alongside this repository, run the following at the repository root. Set `CHROMIUM` to override `/usr/bin/chromium`.
+The [browser interop test](dom_interop.cjs) uses the upstream JavaScript directly. With Node, Playwright, Chromium and the original Silk modules checkout alongside this repository, run the following at the repository root. Set `CHROMIUM` to override `/usr/bin/chromium`.
 
 ```sh
 vel --root "$PWD" --backend=llvm -O3 -o build/loom-dom loom/dom_example.vel
 node loom/dom_interop.cjs build/loom-dom ../modules/loom/modules/loom/dom/js/silk-ui-dom.js
 ```
 
-This checks node identity through hydration, a Chromium click passed through Silk's event encoder and Vel's model loop, and a second batch applied by Silk's JavaScript. The fixture uses stdin and stdout to exercise the protocol without requiring a Wasm adapter.
+This checks node identity through hydration, a Chromium click passed through the original Silk's event encoder and Vel's model loop, and a second batch applied by the original Silk's JavaScript. The fixture uses stdin and stdout to exercise the protocol without requiring a Wasm adapter.
 
 ### Retained ARIA and server markup
 

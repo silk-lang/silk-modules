@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the five font-parse-bench workloads with Silk's release build."""
+"""Compare the five font-parse-bench workloads with the original Silk's release build."""
 import argparse
 from pathlib import Path
 import os
@@ -21,7 +21,7 @@ def build_reference(src, work):
         dest.mkdir(parents=True)
         shutil.copyfile(src/pkg/'silk.toml', dest/'silk.toml')
         shutil.copytree(src/pkg/'src', dest/'src')
-    subprocess.run([os.environ.get('SILKC', 'silkc'), 'build', '--ignore-silk-version', '--release'],
+    subprocess.run([os.environ.get('ORIGINAL_SILKC', 'silkc'), 'build', '--ignore-silk-version', '--release'],
                    cwd=dest, check=True)
     binary, = (dest/'build').glob('*/release/'+TARGET)
     return binary
@@ -133,16 +133,16 @@ def main():
     parser.add_argument('--iterations', type=int, default=0, help='positive value enables timing')
     opts = parser.parse_args()
     if opts.refresh and not (opts.reference or opts.build_reference):
-        parser.error('--refresh requires a Silk reference')
+        parser.error('--refresh requires an original Silk reference')
     if opts.iterations < 0 or opts.rounds < 1:
         parser.error('iterations must be nonnegative and rounds positive')
     with tempfile.TemporaryDirectory(prefix='font-parse-bench-') as name:
         work = Path(name)
         tools = {}
         if opts.reference:
-            tools['Silk'] = opts.reference.resolve()
+            tools['Original'] = opts.reference.resolve()
         elif opts.build_reference:
-            tools['Silk'] = build_reference(opts.build_reference, work)
+            tools['Original'] = build_reference(opts.build_reference, work)
         for backend in ('direct', 'llvm') if opts.backend == 'both' else (opts.backend,):
             tools[backend] = build(backend, work)
         verify(opts, work, tools)

@@ -8,7 +8,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-MAGIC = b'VELSEA01'
+MAGIC = b'SILKSEA1'
 
 
 def package(runtime, blob, output):

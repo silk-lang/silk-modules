@@ -1,6 +1,6 @@
 # Font integer sets
 
-Adapted from [Fontations via Silk](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/parse/src/collections/int_set). Add `font_sets = { path = "../fonts/int_set" }` to the consuming package’s dependencies. The module has no font file or platform dependencies.
+Adapted from [Fontations via the original Silk](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/parse/src/collections/int_set). Add `font_sets = { path = "../fonts/int_set" }` to the consuming package’s dependencies. The module has no font file or platform dependencies.
 
 ```vel
 import font_sets { U32Set, encode, decode }

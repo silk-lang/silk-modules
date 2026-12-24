@@ -1,4 +1,4 @@
-"""Shared machinery for the Silk versus Vel differential benchmarks.
+"""Shared machinery for the original Silk versus Vel differential benchmarks.
 
 A suite module under suites/ builds its programs and returns Case objects.
 The harness runs every program of a case in rotating order, checks that all
@@ -17,14 +17,19 @@ import time
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-LABELS = ("silk", "direct", "llvm")
+LABELS = ("original", "direct", "llvm")
 PROCESS_METRICS = ("cpu_ms", "wall_ms", "rss_mib")
+
+
+def original_command():
+    """The original Silk's `silk`. It is not looked up on PATH, where the current compiler has that name."""
+    return os.environ.get("ORIGINAL_SILK", os.path.expanduser("~/.silk-original/bin/silk"))
 
 
 def optimize_flags(backend):
     """Vel optimization flags for a measured build.
 
-    Silk compiles optimized executables for ThinLTO, so the LLVM backend
+    The original Silk compiles optimized executables for ThinLTO, so the LLVM backend
     links with ThinLTO too. Direct has no link-time optimization.
     """
     return ("-O3", "-flto=thin") if backend == "llvm" else ("-O3",)
@@ -43,7 +48,7 @@ class Program:
 
 @dataclass
 class Case:
-    """One workload measured on Silk and on both Vel backends.
+    """One workload measured on the original Silk and on both Vel backends.
 
     parse(stdout, stderr) returns (check, metrics). check must be equal for
     every program on every run, and equal to expect when that is given.
@@ -72,23 +77,23 @@ class Context:
     modules: Path
     work: Path
     vel: str
-    silk: str
+    original: str
     backends: tuple
     quick: bool = False
     env: dict = field(default_factory=dict)
 
-    # Silk side ---------------------------------------------------------
-    def silk_copy(self, *relative, name="silk-src"):
-        """Copy directories of the Silk checkout into the work area, keeping
+    # Original Silk side ---------------------------------------------------------
+    def original_copy(self, *relative, name="original-src"):
+        """Copy directories of the original Silk checkout into the work area, keeping
         their relative layout so path dependencies still resolve."""
         target = self.work / name
         for rel in relative:
             src = self.modules / rel
             if not src.exists():
-                raise Skip(f"{src} is missing from the Silk checkout")
+                raise Skip(f"{src} is missing from the original Silk checkout")
             dst = target / rel
             if dst.exists():
-                self._pin_silk_version(dst)
+                self._pin_original_version(dst)
                 continue
             ignore = shutil.ignore_patterns("build", "node_modules", ".cache", ".git")
             if src.is_dir():
@@ -96,12 +101,12 @@ class Context:
             else:
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
-            self._pin_silk_version(dst)
+            self._pin_original_version(dst)
         return target
 
-    def _pin_silk_version(self, dst):
+    def _pin_original_version(self, dst):
         """A copied package leaves its workspace behind, and with it the
-        workspace's silk-version. Silk builds a package's tasks file even
+        workspace's silk-version. The original Silk builds a package's tasks file even
         with --ignore-silk-version, and refuses a manifest without one, so
         copy the workspace pin into each copied [package] table."""
         workspace = self.modules / "silk.toml"
@@ -123,12 +128,12 @@ class Context:
                           count=1, flags=re.M)
             manifest.write_text(text)
 
-    def silk_build(self, package_dir, binary, args=("--release",), profile="release"):
+    def original_build(self, package_dir, binary, args=("--release",), profile="release"):
         """Run silk build in package_dir and return the built executable."""
         package_dir = Path(package_dir)
         found = list(package_dir.glob(f"build/*/{profile}/{binary}"))
         if not found:
-            run_checked([self.silk, "build", *args, "--ignore-silk-version"], cwd=package_dir,
+            run_checked([self.original, "build", *args, "--ignore-silk-version"], cwd=package_dir,
                         what=f"silk build {package_dir.name}")
             found = list(package_dir.glob(f"build/*/{profile}/{binary}"))
         if not found:
@@ -183,7 +188,7 @@ def run_checked(cmd, cwd=None, what=None, env=None, timeout=3600):
 
 
 def patch_text(path, old, new, count=1):
-    """Replace text in a copied Silk source file, failing loudly on drift."""
+    """Replace text in a copied the original Silk source file, failing loudly on drift."""
     text = Path(path).read_text()
     if text.count(old) != count:
         raise Skip(f"{path}: expected {count} occurrence(s) of {old!r}")
@@ -260,8 +265,8 @@ def quartiles(values):
 
 def run_case(case, rounds, cpu, log):
     labels = [l for l in LABELS if l in case.programs]
-    if "silk" not in labels or len(labels) < 2:
-        raise Skip("needs the Silk program and at least one Vel backend")
+    if "original" not in labels or len(labels) < 2:
+        raise Skip("needs the original Silk program and at least one Vel backend")
     rounds = case.rounds or rounds
     samples = {l: [] for l in labels}
     reference = None
@@ -302,8 +307,8 @@ def run_case(case, rounds, cpu, log):
                 continue
             low, mid, high = quartiles(values)
             row[label] = {"median": mid, "p25": low, "p75": high}
-            if label != "silk" and "silk" in row:
-                base = [s[metric] for s in samples["silk"]]
+            if label != "original" and "original" in row:
+                base = [s[metric] for s in samples["original"]]
                 paired = [v / b for v, b in zip(values, base) if b > 0]
                 if paired:
                     low, mid, high = quartiles(paired)
@@ -311,13 +316,13 @@ def run_case(case, rounds, cpu, log):
         result["metrics"][metric] = row
     result["metrics"]["rss_mib"] = {l: {"median": rss[l]} for l in labels}
     for label in labels:
-        if label != "silk" and rss["silk"] > 0:
-            result["metrics"]["rss_mib"][label]["ratio"] = {"median": rss[label] / rss["silk"]}
+        if label != "original" and rss["original"] > 0:
+            result["metrics"]["rss_mib"][label]["ratio"] = {"median": rss[label] / rss["original"]}
     if not case.rows:
         return [result]
     results = []
     for row_name, metric, unit in case.rows:
-        if metric not in result["metrics"] or "silk" not in result["metrics"][metric]:
+        if metric not in result["metrics"] or "original" not in result["metrics"][metric]:
             raise Skip(f"no {metric} samples for {case.name}: {row_name}")
         keep = {metric: result["metrics"][metric], "rss_mib": result["metrics"]["rss_mib"]}
         results.append(dict(result, name=f"{case.name}: {row_name}" if case.name else row_name,

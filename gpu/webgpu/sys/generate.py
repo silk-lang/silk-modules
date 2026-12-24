@@ -1,4 +1,4 @@
-"""Generate Vel WebGPU declarations, browser imports and LP64 ABI probes from the Silk schema."""
+"""Generate Vel WebGPU declarations, browser imports and LP64 ABI probes from the original Silk schema."""
 import json
 import re
 from pathlib import Path

@@ -30,7 +30,7 @@ They port gates 1, 3, 7, 10, 12, 13, 14 and 16 and the store isolation gate of `
 
 ## Performance
 
-[The benchmark](bench/main.vel) renders 240 frames of 48 PBR spheres with three lights and studio IBL, followed by bloom, AgX and FXAA at 256 by 192. [The Silk reference](bench/reference/main.silk) runs the same frames against the unmodified Silk modules.
+[The benchmark](bench/main.vel) renders 240 frames of 48 PBR spheres with three lights and studio IBL, followed by bloom, AgX and FXAA at 256 by 192. [The original Silk reference](bench/reference/main.silk) runs the same frames against the unmodified original Silk modules.
 
 ```sh
 cd gfx_render/bench
@@ -41,7 +41,7 @@ VK_DRIVER_FILES=/opt/lavapipe/lvp_icd.json taskset -c 2,3 python3 compare.py
 
 A six-run sample with release 687 on lavapipe, on a shared four-core VM under heavy load, gave these medians in milliseconds for all 240 frames. The thread row counts only the CPU time of the recording thread, which is where the two languages differ. The other row counts the whole process including the driver.
 
-| Workload | Silk wall | Vel wall | Silk CPU | Vel CPU |
+| Workload | Original Silk wall | Vel wall | Original Silk CPU | Vel CPU |
 |---|---:|---:|---:|---:|
 | Process | 9485 | 10200 | 11937 | 12003 |
 | Recording thread | 9485 | 10200 | 186 | 190 |

@@ -1,5 +1,5 @@
 // Adapt the Vel reactor to the public engine interface while retaining the
-// generated binding for clients supplying older Silk binaries explicitly.
+// generated binding for clients supplying older the original Silk binaries explicitly.
 import {VelUi} from './velUi.ts'
 import { EngineHost } from '../assets/engine.mjs'
 import * as Api from '../generated/index.ts'

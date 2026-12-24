@@ -2,18 +2,18 @@
 import re
 
 from harness import ROOT, Case, Program, Skip, run_checked
-from suites._ui import silk_program, silk_tree, try_build
+from suites._ui import original_program, original_tree, try_build
 
 TITLE = "Silk UI tree and text"
-ABOUT = ("The FerroUI-style scenarios of Silk's `ui-bench` against [silkui/bench](../../silkui/bench/), "
+ABOUT = ("The FerroUI-style scenarios of the original Silk's `ui-bench` against [silkui/bench](../../silkui/bench/), "
          "run one scenario per process with `--iterations N NAME`, which times only the operation "
          "bodies. The value is guest time per operation. Both sides validate each scenario's result "
          "internally (geometry, counts and tree state) and the harness checks that both ran the named "
-         "scenario the same number of times; the two do not print a shared checksum. Silk runs with `SILK_UI_SERIAL_ENGINE=1`, as its README asks for backend comparisons, because the Vel port is serial. Text rows run "
+         "scenario the same number of times; the two do not print a shared checksum. The original Silk runs with `SILK_UI_SERIAL_ENGINE=1`, as its README asks for backend comparisons, because the Vel port is serial. Text rows run "
          "Silk's `ui-text-bench` against [silkui/text_bench.vel](../../silkui/text_bench.vel) with Inter "
          "and the lib-fonts corpora; they must lay out the same number of messages and glyphs.")
 
-# Operations per process, sized for about 40 ms of Silk guest time on the reference host.
+# Operations per process, sized for about 40 ms of the original Silk guest time on the reference host.
 SCENARIOS = {
     "stylesheets::Inline.create[Rows=1000]": 3,
     "stylesheets::Inline.idle[Rows=1000]": 2000,
@@ -118,9 +118,9 @@ QUICK = ("trees::Lifetime.build[Tiles=2000]", "trees::Lifetime.lay_out[Tiles=200
          "stylesheets::Inline.theme[Rows=1000]")
 # The declarative scenarios measure Loom views on the retained tree; the loom suite runs them.
 LOOM = "declarative::"
-SILK_FAILS = ("showcase::",)
-SILK_FAIL_REASON = ("upstream's fixtures/showcase.sheet predates the compiled-sheet format and the "
-                    "repository has no generator for it, so Silk's ui-bench cannot run it")
+ORIGINAL_FAILS = ("showcase::",)
+ORIGINAL_FAIL_REASON = ("upstream's fixtures/showcase.sheet predates the compiled-sheet format and the "
+                    "repository has no generator for it, so the original Silk's ui-bench cannot run it")
 # Silk UI runs style and layout on a work pool unless told not to. Vel is serial.
 SERIAL = {"SILK_UI_SERIAL_ENGINE": "1"}
 LINE = re.compile(r"^(\S.*?) operations (\d+) compute_ns (\d+)$", re.M)
@@ -158,26 +158,26 @@ def ui_bench(ctx):
     """Silk's ui-bench, after compiling its stylesheet fixtures again: the checked-in
     rows/registered/siblings .sheet files predate the compiled format dev.119 reads, which made
     every stylesheet scenario stop with "a benchmark failed to run"."""
-    modules = silk_tree(ctx) / "silk-ui/modules"
+    modules = original_tree(ctx) / "silk-ui/modules"
     stamp = modules / "bench/fixtures/.recompiled"
     if not stamp.exists():
         run_checked(["node", "bench/scripts/compile-stylesheet.mjs"], cwd=modules,
                     what="compile the ui-bench stylesheet fixtures")
         stamp.write_text("")
-    return silk_program(ctx, "silk-ui/modules/bench", "ui-bench")
+    return original_program(ctx, "silk-ui/modules/bench", "ui-bench")
 
 
 def scenario_cases(ctx, names):
-    """Cases for ui-bench scenarios, or a skip tuple when Silk's ui-bench does not build."""
+    """Cases for ui-bench scenarios, or a skip tuple when the original Silk's ui-bench does not build."""
     cwd = ROOT / "silkui/bench"
-    silk, gap = try_build(lambda: ui_bench(ctx), "ui-bench")
+    original, gap = try_build(lambda: ui_bench(ctx), "ui-bench")
     if gap:
         yield gap
         return
     vel = ctx.each_backend(lambda b: ctx.vel_target("silkui/bench", "ui-bench", b))
     for name in names:
         count = str(SCENARIOS[name])
-        programs = {"silk": Program([silk, "--iterations", count, name], cwd=cwd, env=SERIAL)}
+        programs = {"original": Program([original, "--iterations", count, name], cwd=cwd, env=SERIAL)}
         programs.update({b: Program([exe, "--iterations", count, name], cwd=cwd)
                          for b, exe in vel.items()})
         yield Case(name, programs, scenario_parser(name), primary="op_us", unit="µs")
@@ -186,9 +186,9 @@ def scenario_cases(ctx, names):
 def cases(ctx):
     names = QUICK if ctx.quick else tuple(n for n in SCENARIOS if not n.startswith(LOOM))
     yield from scenario_cases(ctx, names)
-    yield ("showcase::animate", SILK_FAIL_REASON)
+    yield ("showcase::animate", ORIGINAL_FAIL_REASON)
 
-    text, gap = try_build(lambda: silk_program(ctx, "silk-ui/modules/text/tools/bench", "ui-text-bench"),
+    text, gap = try_build(lambda: original_program(ctx, "silk-ui/modules/text/tools/bench", "ui-text-bench"),
                           "ui-text-bench")
     if gap:
         yield gap
@@ -211,13 +211,13 @@ def cases(ctx):
         ("text: labels", ["labels", "Inter", corpora / "ui-labels.txt", "5000", font], text_parse),
     ]
     for name, args, parse in runs:
-        programs = {"silk": Program([text, *args])}
+        programs = {"original": Program([text, *args])}
         programs.update({b: Program([exe, *args]) for b, exe in vel.items()})
         yield Case(name, programs, parse, primary="layout_ms",
-                   note="Vel splits text into fewer fragments than Silk, so the fragment checksums "
+                   note="Vel splits text into fewer fragments than the original Silk, so the fragment checksums "
                         "differ; messages and glyph counts must match.")
     args = ["stream", "Inter", corpora / "latin-prose.txt", "2000", font]
-    programs = {"silk": Program([text, *args])}
+    programs = {"original": Program([text, *args])}
     programs.update({b: Program([exe, *args]) for b, exe in vel.items()})
     yield Case("text: stream", programs, stream_parse,
                rows=[("short paragraph", "short_us", "µs"), ("long paragraph", "long_us", "µs")],

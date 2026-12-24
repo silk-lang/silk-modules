@@ -1,13 +1,13 @@
-// The AppKit side of AccessKit's macOS adapter in Silk.
+// The AppKit side of AccessKit's macOS adapter in the original Silk.
 //
 // Ported from AccessKit (accesskit_macos: node.rs, adapter.rs, subclass.rs, event.rs and
 // util.rs), Copyright 2022 The AccessKit Authors, under the MIT or Apache-2.0 license.
 //
-// AccessKit's elements ask the tree on every call. Here the Silk side (src/adapter.silk) sends a
+// AccessKit's elements ask the tree on every call. Here the original Silk side (src/adapter.silk) sends a
 // record per element whenever it changes (src/record.silk describes the layout), and these
 // elements answer AppKit from it. The view's class is swapped for a subclass, as AccessKit's
 // SubclassingAdapter does, so that its accessibility children are these elements. What
-// VoiceOver asks the application to do is queued for the Silk side to poll.
+// VoiceOver asks the application to do is queued for the original Silk side to poll.
 
 #import <Cocoa/Cocoa.h>
 #import <objc/runtime.h>
@@ -15,7 +15,7 @@
 #include <string.h>
 
 // AX callbacks can run inside AppKit's wait without delivering a window event.
-// The standalone AccessKit adapter also runs without Silk's window backend.
+// The standalone AccessKit adapter also runs without the original Silk's window backend.
 #include <dlfcn.h>
 static void wakeWindowLoop(void) {
     static void (*wake)(void);

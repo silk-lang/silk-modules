@@ -105,7 +105,7 @@ const deriveUpAndMatricesSync = (s: RoundedScalars): CanonicalCamera | Err.GfxEr
 
 /**
  * Canonicalizes camera scalars and vectors to IEEE-754 f32 before validating and deriving
- * WebGPU `[0, 1]` RH `viewProj` / `invViewProj` matrices matching Silk `physical.silk`.
+ * WebGPU `[0, 1]` RH `viewProj` / `invViewProj` matrices matching original Silk `physical.silk`.
  */
 export const canonicalize = (camera: Camera, aspect: number): CanonicalCamera | Err.GfxError => {
   const scalars = validateScalarsSync(camera, aspect)

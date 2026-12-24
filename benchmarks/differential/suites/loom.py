@@ -2,12 +2,12 @@
 from suites.silkui import LOOM, SCENARIOS, scenario_cases
 
 TITLE = "Loom views"
-ABOUT = ("The `declarative::ViewBenchmark` scenarios of Silk's `ui-bench`, which mount and update a "
+ABOUT = ("The `declarative::ViewBenchmark` scenarios of the original Silk's `ui-bench`, which mount and update a "
          "Loom view of list rows on the retained tree, against the same scenarios in "
          "[silkui/bench](../../silkui/bench/) built on Vel's Loom diff planner. One scenario per "
          "process with `--iterations N NAME`; the value is guest time per operation. Both sides "
          "validate the resulting tree internally and the harness checks the scenario name and "
-         "operation count. Silk runs with `SILK_UI_SERIAL_ENGINE=1`.")
+         "operation count. The original Silk runs with `SILK_UI_SERIAL_ENGINE=1`.")
 QUICK = ("declarative::ViewBenchmark.mount_list_run_once", "declarative::ViewBenchmark.reverse_rows")
 
 
@@ -18,4 +18,4 @@ def cases(ctx):
            "Silk's Loom has no standalone keyed-diff benchmark; earlier results compare it against "
            "older Vel revisions only (benchmarks/loom-primary.csv)")
     yield ("DOM templates and ARIA encoding (loom/dom_template_bench.vel, loom/aria_bench.vel)",
-           "Vel-only encoder paths with no Silk counterpart to measure against")
+           "Vel-only encoder paths with no original Silk counterpart to measure against")

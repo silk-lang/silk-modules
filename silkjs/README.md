@@ -53,7 +53,7 @@ The grammar covers expressions, patterns, functions and arrows, classes, control
 
 ## Parser validation and benchmark
 
-[Grammar tests](parser_tests.vel) port the static restriction, import attribute, module request, template and parser cursor cases from the pinned Silk engine. They also check operator precedence, nested captures, debugger scopes, diagnostic lifetime and depth rejection.
+[Grammar tests](parser_tests.vel) port the static restriction, import attribute, module request, template and parser cursor cases from the pinned original Silk engine. They also check operator precedence, nested captures, debugger scopes, diagnostic lifetime and depth rejection.
 
 [The corpus runner](corpus.vel) checks acceptance and tree links for the upstream engine scripts. With the same `modules` revision in the adjacent directory, run the following in Bash from the checkout root.
 
@@ -267,7 +267,7 @@ recorded objects together when no external roots remain.
 
 ## Packed SilkJS bytecode
 
-[The QuickJS modules](quickjs/) inspect the original packed instruction format used by the pinned Silk engine. [Stack analysis](quickjs/analyze.vel) visits reachable instructions and reports the maximum stack depth, argument mutation and diagnostic location. Reuse a `StackScratch` across functions to avoid clearing the work tables on each pass.
+[The QuickJS modules](quickjs/) inspect the original packed instruction format used by the pinned original Silk engine. [Stack analysis](quickjs/analyze.vel) visits reachable instructions and reports the maximum stack depth, argument mutation and diagnostic location. Reuse a `StackScratch` across functions to avoid clearing the work tables on each pass.
 
 [Code validation](quickjs/validate.vel) checks every instruction boundary, frame index, fusion prefix and branch destination before tracking iterator markers, catch handlers and return addresses across reachable paths. The caller supplies frame and scope sizes. Separate checks are still needed for a complete serialized object graph, including atom, class and function ownership. The Vel interpreter executes its own instruction format.
 
@@ -338,7 +338,7 @@ The table follows pinned SilkJS semantics when an insertion succeeds but hash gr
 
 Call `vm.snapshot(a, roots)` between turns with live external handles from this VM. The host can use [Runtime.snapshot](../silkjs_runtime/lib.vel) to include queued callbacks. Both return an optional owned [HeapSnapshot](heap_snapshot.vel). An active VM returns `None`. Use a separate allocator for capture and encoding. The graph survives VM teardown and can be queried by prototype node index with `graph.queryObjects(a, index)`. Capture and queries read stored links directly, without invoking user code.
 
-`graph.raw(&mut out)` writes Silk graph JSON v1. `graph.devtools(a, &mut out)` writes a Chrome DevTools snapshot with a Silk v3 extension and returns false before writing on an invalid graph or a node ID outside the JavaScript safe integer range. The compact extension records exact edge labels, strengths, conditional keys and native byte charges. DevTools treats ephemerons as weak, so its retained sizes can be conservative. A backing store is charged once even if multiple views or wrappers share it. The allocation records include numeric backing addresses. Treat snapshots as private diagnostic data.
+`graph.raw(&mut out)` writes the original Silk graph JSON v1. `graph.devtools(a, &mut out)` writes a Chrome DevTools snapshot with an original Silk v3 extension and returns false before writing on an invalid graph or a node ID outside the JavaScript safe integer range. The compact extension records exact edge labels, strengths, conditional keys and native byte charges. DevTools treats ephemerons as weak, so its retained sizes can be conservative. A backing store is charged once even if multiple views or wrappers share it. The allocation records include numeric backing addresses. Treat snapshots as private diagnostic data.
 
 IDs are scoped to one capture. A live object's pool slot preserves its ID across captures, but collection can recycle a freed slot. Byte totals cover payloads and reserved backing storage. Allocator metadata, spare slots and external host handles are outside this accounting. Names use structural labels and field positions. Unreachable objects awaiting collection appear under borrowed inventory edges.
 
@@ -365,7 +365,7 @@ build/silkjs-gc
 
 [Number](number_intrinsics.vel) exposes the shared parsing functions, all predicates and the immutable numeric constants. The optional per-realm `vm.localeNumber` hook receives the numeric primitive, locales and options. Without the hook the VM returns shortest decimal text.
 
-[Math](math_intrinsics.vel) implements all 37 method slots. Transcendental functions use the pinned split-precision algorithms from Silk, including [exponentiation](number_power.vel) shared with the power operator. Run `VEL=vel python3 -B silkjs/math_check.py` on a POSIX host. The probe checks 3,938 exact binary64 power results against the original OpenLibm oracle digest. Another 14,696 comparisons use the Silk verification threshold of four representable steps only for finite nonzero results. Signed zeros and infinities must match exactly.
+[Math](math_intrinsics.vel) implements all 37 method slots. Transcendental functions use the pinned split-precision algorithms from the original Silk, including [exponentiation](number_power.vel) shared with the power operator. Run `VEL=vel python3 -B silkjs/math_check.py` on a POSIX host. The probe checks 3,938 exact binary64 power results against the original OpenLibm oracle digest. Another 14,696 comparisons use the original Silk verification threshold of four representable steps only for finite nonzero results. Signed zeros and infinities must match exactly.
 
 ## Unicode strings
 

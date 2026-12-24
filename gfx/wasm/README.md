@@ -39,7 +39,7 @@ runGfxM1bSuite() and gfx-smoke.html exposes runGfxSmokeSuite().
 All 51 named reactor exports from lib/gfx/modules/{wasm_core,wasm_motion,
 wasm_showcase,gfx_wasm_smoke} are built from Vel. Each instance has one
 live renderer. Commands use borrowed synchronous input/output spans in
-place of the Silk webgpu C imports. Use the supplied host and wrappers
+place of the original Silk webgpu C imports. Use the supplied host and wrappers
 together. Polling observes asynchronous completion without suspending a
 Vel stack or retaining a guest buffer across memory growth.
 
@@ -102,7 +102,7 @@ after disposal, and enforces the upstream compressed and raw size budgets.
 Steady core uploads are 256 bytes per frame versus the upstream 4096-byte
 budget. Telemetry counts instrumented queue operations. Individual
 WebGPU method calls are excluded. Timings are CPU submit measurements. Matching hashes
-on SwiftShader do not establish parity with Silk, browser canvas behavior,
+on SwiftShader do not establish parity with the original Silk, browser canvas behavior,
 WebGL2, or hardware GPU performance.
 
 ## Browser suites and demos
@@ -123,17 +123,17 @@ checks the spatial UI, typography extrusion, SVG workshop and worker swarm
 demos. Set GFX_BACKEND=llvm to serve the LLVM guests. All four demos pass
 on both backends.
 
-## Browser comparison with Silk
+## Browser comparison with the original Silk
 
 Both sides ran the same M1b and M2 browser suite (`run-browser-tests.mjs`,
-Silk's `lib/gfx/web/run-browser-tests.mjs` at f87d615 built with
-`silk task build-wasm`) in headless Chromium 1243 on SwiftShader. Every run
-passed its gates and budgets. The Silk copy of the runner only gained
+the original Silk's `lib/gfx/web/run-browser-tests.mjs` at f87d615 built with
+`$ORIGINAL_SILK task build-wasm`) in headless Chromium 1243 on SwiftShader. Every run
+passed its gates and budgets. The original Silk copy of the runner only gained
 `--no-sandbox` and the profile cleanup retry that the Vel runner already has.
 Values are medians of 7 interleaved runs (Vel release 691) on a shared 4-core
 VM, so millisecond values are noisy.
 
-| Metric | Silk | Vel Direct | Vel LLVM |
+| Metric | Original Silk | Vel Direct | Vel LLVM |
 |---|---:|---:|---:|
 | core compile (ms) | 5.8 | 3.6 | 3.7 |
 | core instantiate (ms) | 0.2 | 0.6 | 0.7 |
@@ -150,7 +150,7 @@ VM, so millisecond values are noisy.
 | motion size, raw / gzip (bytes) | 11,923,386 / 4,602,054 | 573,089 / 197,710 | 624,462 / 217,977 |
 
 The call counts are instrumented host imports, and the Vel guests call a
-coarser JavaScript host than Silk's per-function WebGPU bridge, so they do not
+coarser JavaScript host than the original Silk's per-function WebGPU bridge, so they do not
 compare WebGPU work one to one. The size gap reflects that host split and how
 much code each reactor links; it is not a feature difference, since both
 sides pass the same gates. This suite does not
@@ -160,7 +160,7 @@ cover the Studio pipeline; the engine comparison below does.
 
 The `full` profile of both npm packages rendered the same scene (64 boxes and
 tori, 8 point lights, default sun and post effects, 512x512) through
-`createEngine` and `renderFrame`. Silk is `lib/gfx/packages/gfx` at f87d615
+`createEngine` and `renderFrame`. The original Silk is `lib/gfx/packages/gfx` at f87d615
 with its committed `gfx-full.wasm`; Vel is this package built from LLVM guests,
 and every Vel frame went through the Studio guest (`studioFrames` 71 of 71).
 The runs used Dawn from the `webgpu` npm package on the same SwiftShader Vulkan
@@ -168,7 +168,7 @@ driver as Chromium, not a Chromium page, and waited on
 `onSubmittedWorkDone` after each frame. Values are medians of 5 interleaved
 runs with a load average near 8, so they are noisy.
 
-| Metric | Silk | Vel LLVM |
+| Metric | Original Silk | Vel LLVM |
 |---|---:|---:|
 | createEngine (ms) | 101 | 135 |
 | first frame (ms) | 510 | 737 |
@@ -186,7 +186,7 @@ build, `node gfx/wasm/bench-engine.mjs <vel dist> <silk dist> 3` gave these
 interleaved medians. `firstCpu` is the synchronous part of the first frame and
 `firstGpu` the wait for the device to go idle.
 
-| Metric | Silk | Vel |
+| Metric | Original Silk | Vel |
 |---|---:|---:|
 | created (ms) | 295 | 288 |
 | first (ms) | 314 | 345 |
@@ -195,13 +195,13 @@ interleaved medians. `firstCpu` is the synchronous part of the first frame and
 | steady (ms) | 58 | 54 |
 | gfx-full.wasm raw / gzip (bytes) | 12148583 / 4741100 | 6310100 / 2825574 |
 
-Before the change below the Vel first frame took 391 ms. Like Silk, the Studio
+Before the change below the Vel first frame took 391 ms. Like the original Silk, the Studio
 renderer now builds the cluster pipeline, the shadow pipelines and each mood's
 environment cube on first use instead of at init. Set `BENCH_COUNT=1` to log
 the pipelines and textures each package creates, `BENCH_PROFILE=1` for main
 thread self times and `BENCH_SHOT=<prefix>` to save both canvases.
 
-The demo verifier waits `DEMO_WAIT_MS` (90 s on Linux, where Silk and Vel both
+The demo verifier waits `DEMO_WAIT_MS` (90 s on Linux, where the original Silk and Vel both
 draw the typography demo at about 0.3 fps on SwiftShader). `DEMO_CHROME_LOG=1`
 forwards Chrome's GPU log lines.
 

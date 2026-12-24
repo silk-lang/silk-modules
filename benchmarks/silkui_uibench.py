@@ -1,4 +1,4 @@
-"""Run the Silk UI ui-bench workloads in Silk and in the Vel port, one after the other per
+"""Run the Silk UI ui-bench workloads in the original Silk and in the Vel port, one after the other per
 workload on the same CPU, and write one CSV row per workload.
 
 Build the two programs first:
@@ -11,7 +11,7 @@ import argparse, csv, re, subprocess, sys
 from pathlib import Path
 
 UNITS = {"ns": 1, "us": 1e3, "ms": 1e6, "s": 1e9}
-SILK = re.compile(r"^(\S+)\s+([\d.]+) (ns|us|ms|s)\s+([\d.]+) (ns|us|ms|s)\s+(\d+)", re.M)
+ORIGINAL = re.compile(r"^(\S+)\s+([\d.]+) (ns|us|ms|s)\s+([\d.]+) (ns|us|ms|s)\s+(\d+)", re.M)
 VEL = re.compile(r"^(\S.*?) median_ns (\d+) least_ns (\d+) operations (\d+)", re.M)
 
 
@@ -20,9 +20,9 @@ def names(root):
     return re.findall(r'"([a-z_]+::[^"]+)"', text)
 
 
-def silk(program, name):
+def original(program, name):
     out = subprocess.run([program, name], capture_output=True, text=True).stdout
-    for m in SILK.finditer(out):
+    for m in ORIGINAL.finditer(out):
         if m[1] == name:
             return float(m[2]) * UNITS[m[3]], float(m[4]) * UNITS[m[5]]
     return None
@@ -42,15 +42,15 @@ def main():
     p.add_argument("--filter", default="")
     a = p.parse_args()
     root = Path(__file__).resolve().parent.parent
-    silk_bin = Path(a.modules).resolve() / "build/x86_64-unknown-linux-gnu/release/ui-bench"
+    original_bin = Path(a.modules).resolve() / "build/x86_64-unknown-linux-gnu/release/ui-bench"
     bench = root / "silkui/bench"
     vel_bin = bench / ".vel-cache/out/ui-bench"
     w = csv.writer(sys.stdout)
-    w.writerow(["workload", "silk_median_ns", "silk_least_ns", "vel_llvm_median_ns", "vel_llvm_least_ns", "vel_over_silk"])
+    w.writerow(["workload", "original_median_ns", "original_least_ns", "vel_llvm_median_ns", "vel_llvm_least_ns", "vel_over_original"])
     for name in names(root):
         if a.filter not in name:
             continue
-        s, v = silk(str(silk_bin), name), vel(str(vel_bin), bench, name)
+        s, v = original(str(original_bin), name), vel(str(vel_bin), bench, name)
         ratio = f"{v[0] / s[0]:.3g}" if s and v and s[0] > 0 else ""
         cells = lambda pair: [f"{x:.0f}" for x in pair] if pair else ["", ""]
         w.writerow([name, *cells(s), *cells(v), ratio])

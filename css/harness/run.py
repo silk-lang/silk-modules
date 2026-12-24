@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential runner: feeds the corpus to the Silk oracle and the Vel driver and
+"""Differential runner: feeds the corpus to the original Silk oracle and the Vel driver and
 compares their answers exactly.
 
   python3 css/harness/run.py [--build] [--only SUBSTRING] [--json FILE] [--examples N]
@@ -27,7 +27,7 @@ END = b"@@END"
 
 
 def build(oracle_dir, vel_out):
-    subprocess.run(["silk", "build", "--release"], cwd=oracle_dir, check=False)
+    subprocess.run(["original", "build", "--release"], cwd=oracle_dir, check=False)
     os.makedirs(os.path.dirname(vel_out), exist_ok=True)
     subprocess.run(["vel", "--root", ".", "--backend=llvm", "-O2", "-o", vel_out,
                     "css/harness/main.vel"], cwd=ROOT, check=True)

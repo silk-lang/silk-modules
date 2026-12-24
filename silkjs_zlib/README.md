@@ -14,7 +14,7 @@ deflate, deflate-raw and Brotli.
 Follow the [native host prerequisites](../silkjs_native/). System zlib
 can produce different compressed bytes. The optional archive uses the
 [Node 24.22.3 x64 build inputs](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/zlib-differential)
-selected by Silk's differential harness. Use Linux x86-64 with SSSE3, a C
+selected by the original Silk's differential harness. Use Linux x86-64 with SSSE3, a C
 compiler, ar, Python 3 and curl. The helper verifies every downloaded or
 cached file and stores the license and static archive in `build/native/`.
 For offline builds pass `--source path/to/node/deps/zlib` from the

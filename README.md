@@ -1,6 +1,6 @@
 # Vel modules
 
-Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7) for [Vel](https://github.com/silk-lang/vel). Start with [Loom](loom/) for static HTML, [layout](layout/) for geometry or the [package example](examples/packages/) for a separate application. The [port inventory](porting/) maps every upstream Silk and npm manifest and lists the remaining work. These ports are partial.
+Ports of [the original Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7) for [Vel](https://github.com/silk-lang/vel). Start with [Loom](loom/) for static HTML, [layout](layout/) for geometry or the [package example](examples/packages/) for a separate application. The [port inventory](porting/) maps every upstream Silk and npm manifest and lists the remaining work. These ports are partial.
 
 ## Quick start
 

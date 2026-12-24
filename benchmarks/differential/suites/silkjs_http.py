@@ -1,4 +1,4 @@
-"""HTTP/1 request parsing: Silk's parser against the Vel port."""
+"""HTTP/1 request parsing: the original Silk's parser against the Vel port."""
 from harness import ROOT, Case, Program, Skip
 
 TITLE = "SilkJS HTTP/1 parser"
@@ -17,14 +17,14 @@ def cases(ctx):
     parser = ctx.modules / SOURCE
     if not parser.exists():
         raise Skip(f"{parser} is missing")
-    project = ctx.work / "silk-http-parser-bench"
+    project = ctx.work / "original-http-parser-bench"
     (project / "src").mkdir(parents=True, exist_ok=True)
     (project / "silk.toml").write_text('[package]\nname = "http-parser-bench"\nversion = "1.0.0"\n')
     main = parser.read_bytes() + b"\n" + (ROOT / "silkjs_http/bench.silk.in").read_bytes()
     target = project / "src/main.silk"
     if not target.exists() or target.read_bytes() != main:
         target.write_bytes(main)
-    programs = {"silk": Program([ctx.silk_build(project, "http-parser-bench")])}
+    programs = {"original": Program([ctx.original_build(project, "http-parser-bench")])}
     for backend in ctx.backends:
         programs[backend] = Program([ctx.vel_target("silkjs_llhttp", "bench-vel", backend)])
     yield Case("500,000 requests", programs, lambda out, err: ("500000 messages", {}),

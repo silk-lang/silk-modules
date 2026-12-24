@@ -1,4 +1,4 @@
-"""Build the Silk reference workloads against an unmodified modules checkout."""
+"""Build the original Silk reference workloads against an unmodified modules checkout."""
 import os
 from pathlib import Path
 import shlex
@@ -11,7 +11,7 @@ root = Path(__file__).resolve().parent
 modules = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root.parents[2] / "modules"
 gfx = modules / "lib/gfx/modules"
 version = tomllib.loads((modules / "silk.toml").read_text())["workspace"]["silk-version"]
-work = root / ".vel-cache/silk"
+work = root / ".vel-cache/original"
 src = work / "src"
 if src.exists():
     shutil.rmtree(src)
@@ -31,5 +31,5 @@ lines.append(f'ui_assets = {{ path = "{modules / "silk-ui/modules/assets"}", pac
 (work / "silk.toml").write_text("\n".join(lines) + "\n")
 for file in (root / "reference").glob("*.silk"):
     shutil.copyfile(file, src / file.name)
-compiler = shlex.split(os.environ.get("SILK", "silk"))
+compiler = shlex.split(os.environ.get("ORIGINAL_SILK", os.path.expanduser("~/.silk-original/bin/silk")))
 subprocess.run(compiler + ["build", "--release"], cwd=work, check=True)

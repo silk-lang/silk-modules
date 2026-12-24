@@ -169,7 +169,7 @@ The full JSPI and WebGPU canvas runtime, automatic component-to-tree
 generation, native system font discovery, platform title bar customizations,
 Metal HUD, complete accessibility, full inspector editing and upstream
 binary stylesheet compatibility remain open. No timing comparison with
-the Silk implementation has been established.
+the original Silk implementation has been established.
 
 ## Ghostty terminal
 

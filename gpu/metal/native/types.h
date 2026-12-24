@@ -10,7 +10,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 
-// Native APIs use SDK records directly; Silk stores the same C field layout.
+// Native APIs use SDK records directly; the original Silk stores the same C field layout.
 // Upstream uses this shorter name for MTLVertexAmplificationViewMapping.
 typedef MTLVertexAmplificationViewMapping VertexAmplificationViewMapping;
 

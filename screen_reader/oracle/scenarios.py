@@ -1,4 +1,4 @@
-"""Reader scenarios shared by the Silk oracle and the Vel tests."""
+"""Reader scenarios shared by the original Silk oracle and the Vel tests."""
 
 def label(text, row, x=0.0, **kw):
     d = {'role': 'Label', 'value': text, 'row': row, 'x': x}

@@ -162,7 +162,7 @@ callbacks and JavaScript views are done with the payload. On failure,
 `hostAllocate` returns the null pointer.
 
 [The example exports](../host_tests.vel) use the same `webgpu_alloc` and
-`webgpu_free` names as the Silk host. In a guest application use your
+`webgpu_free` names as the original Silk host. In a guest application use your
 own allocator in place of the test heap. Run `sh gpu/check_host.sh` from
 the repository root with Vel, wasm-ld and Node on PATH. It tests both
 wasm32 backends for alignment, independent payloads, zero-sized requests,

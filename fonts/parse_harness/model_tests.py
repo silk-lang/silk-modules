@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check model APIs on the original Fontations fixture bytes via the pinned Silk source."""
+"""Check model APIs on the original Fontations fixture bytes via the pinned original Silk source."""
 import argparse
 import os
 from pathlib import Path

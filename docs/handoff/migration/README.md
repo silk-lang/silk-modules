@@ -1,6 +1,6 @@
 # Migration reference files
 
-Copies of the planning files kept outside the repository during the Silk to Vel migration (Dec 16 to 18, 2026). They are snapshots: the status in `../HANDOFF.md` is newer where the two differ.
+Copies of the planning files kept outside the repository during the original Silk to Vel migration (Dec 16 to 18, 2026). They are snapshots: the status in `../HANDOFF.md` is newer where the two differ.
 
 | File | What it is |
 |---|---|
@@ -11,4 +11,4 @@ Copies of the planning files kept outside the repository during the Silk to Vel 
 | `fonts-parity-audit.md` | Audit of the fonts port against the original `lib/fonts`. |
 | `loom-guide-shots-ref/` | Reference PNGs rendered by the original Silk `ui-docs-shots` for the Loom guide apps (see `../notes/loom-guide-shots.md`). |
 | `compiler-repros/` | Small Vel programs that reproduced compiler bugs (`compiler-bugs/`) and codegen performance gaps (`compiler-perf/`, each with a README and a C equivalent) found while porting CSS layout, plus `v0075-static-field-repro.vel`. Most are fixed in vel releases 711 to 730; they stay useful as regression checks. |
-| `css-layout-silk_to_vel.py` | The Silk to Vel source translator used for the file-by-file `css_layout/` port (rules in `css_layout/PORTING.md`). Reusable for other faithful ports. |
+| `css-layout-silk_to_vel.py` | The original Silk to Vel source translator used for the file-by-file `css_layout/` port (rules in `css_layout/PORTING.md`). Reusable for other faithful ports. |

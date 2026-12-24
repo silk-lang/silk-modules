@@ -92,13 +92,13 @@ python3 inspector_goldens.py --exact
 
 [inspector_goldens.py](inspector_goldens.py) selects elements and tabs by hit
 testing the rendered panel. It drives the native Todo example and compares
-the twelve inspector scenes with the Silk tree and CPU image fixtures. The
-Program scenarios supply the journal from Silk's `Inspected.reportProgram`
+the twelve inspector scenes with the original Silk tree and CPU image fixtures. The
+Program scenarios supply the journal from the original Silk's `Inspected.reportProgram`
 through a typed in-process interface. The socket and generic view-batch
 paths have separate tests.
 
 The Frames check first verifies counters taken from the live Vel display
-list. It then replays [two protocol replies](frames.jsonl) from the Silk
+list. It then replays [two protocol replies](frames.jsonl) from the original Silk
 reference host to compare the same timeline and statistics. Internal
 counters such as style cache hits and layout probes depend on the host
 implementation. The optional fourth argument supplies a recording in JSON
@@ -106,7 +106,7 @@ Lines format with the `stats` and `frames` replies. Omit it for live metrics.
 
 To regenerate the reference replies from the sibling modules checkout
 at `f87d615`, run `python3 record_frames.py --silkc /path/to/silkc` with
-Silk 0.1.0-dev.122. The recorder builds a temporary copy that excludes the
+the original Silk 0.1.0-dev.122. The recorder builds a temporary copy that excludes the
 unrelated window integration tests. It records the replies from the live
 protocol and runs the original golden assertions.
 
@@ -147,7 +147,7 @@ at curved edges.
 Use Pillow and the original modules checkout alongside vel-modules.
 `--snapshot` writes the CPU reference image. `--describe` records the
 example's semantic tree using unsnapped CSS geometry. The optional
-`--scene` flag applies the actions from the Silk golden tests before
+`--scene` flag applies the actions from the original Silk golden tests before
 the first presentation.
 
 ```sh
@@ -164,7 +164,7 @@ Supply `--source DIR`, `--examples-source DIR` and `--devtools-source DIR`
 to override the three upstream directories. Use `--strict` to enforce the
 upstream per-channel tolerance of two or `--exact` for byte equality of
 decoded RGBA. Both verify the text snapshots byte for byte. Both optimized
-backends matched every text snapshot and all 11,734,400 channels at Silk
+backends matched every text snapshot and all 11,734,400 channels at the original Silk
 `f87d615`. The overlay comparison selects a button by label and hovers
 a heading in the local semantic tree. The socket round trip runs separately
 in the DevTools task.
@@ -199,7 +199,7 @@ builds used `-O3 --cfg allocChecks` and the same compiler.
 | Counter | 8.52 | 6.44 | 4.26 | 3.71 |
 
 The baseline used the native examples from Vel modules `4b25756`.
-Silk application performance remains unmeasured.
+The original Silk application performance remains unmeasured.
 
 Interactive GPU rendering keeps the atlas, shape plans, shaped label runs
 and instance buffers between frames. The native window requests a new

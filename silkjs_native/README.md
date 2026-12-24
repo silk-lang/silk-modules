@@ -21,7 +21,7 @@ silkjs_runtime/.vel-cache/out/silkjs-native -p "require('crypto').hash('sha256',
 sh silkjs_runtime/native_tests.sh
 ```
 
-The Python helper reads the pinned [Silk tree](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/native)
+The Python helper reads the pinned [the original Silk tree](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/native)
 via `git archive`. It defaults to a sibling `../modules` clone or fetches
 the revision into the build cache. Set `--modules PATH` to select a checkout
 containing the pinned commit. The helper uses the selected revision's

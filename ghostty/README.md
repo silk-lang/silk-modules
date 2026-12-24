@@ -65,7 +65,7 @@ The PTY and window targets were run on Linux x86_64 only. The macOS
 each platform's libraries, but neither has been run on a real machine yet.
 Their C sources compile with `-Werror` for arm64 and x86_64 macOS and Windows,
 and the Vel packages compile for both. There is no cross-platform performance
-comparison with the Silk implementation yet.
+comparison with the original Silk implementation yet.
 
 ## Timing
 

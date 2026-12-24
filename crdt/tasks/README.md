@@ -17,7 +17,7 @@ at the first failure. The default runs both direct and LLVM. Append `direct` or
 `llvm` to select one. The build writes optimized binaries in
 `build/crdt/<backend>/` relative to the repository root.
 
-| Silk package | Vel source | Action after checking |
+| Original Silk package | Vel source | Action after checking |
 | --- | --- | --- |
 | crdt-btree | [crdt_btree](../../crdt_btree/tests.vel) | Run tests |
 | crdt-core | [crdt](../tests.vel) | Run tests |
@@ -52,8 +52,8 @@ sibling directory and supply its executable. On Linux x86-64, run the
 following from the Vel modules checkout.
 
 ```sh
-(cd ../modules && silk build --package crdt-server --release)
-export CRDT_SILK_SERVER="$PWD/../modules/build/x86_64-unknown-linux-gnu/release/crdt-server"
+(cd ../modules && $ORIGINAL_SILK build --package crdt-server --release)
+export CRDT_ORIGINAL_SERVER="$PWD/../modules/build/x86_64-unknown-linux-gnu/release/crdt-server"
 vel task crdt loopback both --pinned
 python3 crdt/tasks/bench_server.py --rounds 7
 python3 crdt/tasks/bench_server.py --rounds 7 --shared

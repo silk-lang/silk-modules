@@ -1,6 +1,6 @@
 # SVG rendering in WebAssembly
 
-[The guest](main.vel) ports the [Silk SVG Wasm interface](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/svg/modules/tools/wasm) to Vel. [The ES module](svg.mjs) exposes `SvgRenderer`, `SvgRenderError` and `unpremultiply` in browsers and Node.
+[The guest](main.vel) ports the [the original Silk SVG Wasm interface](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/svg/modules/tools/wasm) to Vel. [The ES module](svg.mjs) exposes `SvgRenderer`, `SvgRenderError` and `unpremultiply` in browsers and Node.
 
 ## Build and verify
 
@@ -36,4 +36,4 @@ Set `options.time` to a finite number of seconds to sample animations. Omit it f
 
 `svg_render(svgLength, fontsLength, width, height, viewportWidth, viewportHeight)` receives XML in input slot 0 and repeated little-endian u32 byte lengths plus font bytes in slot 1. Output kind 1 contains the width and height as two little-endian u32 values. Kind 0 contains premultiplied sRGB RGBA8 bytes. Status values 0 through 4 mean success, invalid document, invalid font, too large and out of memory. Errors in the inner renderer can be reported as invalid documents. The Vel [host runtime](../../fonts/wasm/runtime.mjs) provides `env.input`, `env.output`, math and allocator callbacks and copies all results before releasing temporary memory.
 
-The original `svg_render` export renders static markup. The additional `svg_render_at` export takes the same arguments followed by the sampling time in seconds as an f64. The guest reads embedded data resources and has no filesystem or network access. The CPU [scope and limits](../README.md#scope-and-limits) apply. Output is capped at 2²⁶ pixels. Root sizing handles absolute and percentage dimensions from attributes and inline styles. Embedded stylesheet sizing, font-relative units, collection face expansion and exact generic family precedence remain incomplete. Tests run under Node. Throughput relative to Silk remains unverified.
+The original `svg_render` export renders static markup. The additional `svg_render_at` export takes the same arguments followed by the sampling time in seconds as an f64. The guest reads embedded data resources and has no filesystem or network access. The CPU [scope and limits](../README.md#scope-and-limits) apply. Output is capped at 2²⁶ pixels. Root sizing handles absolute and percentage dimensions from attributes and inline styles. Embedded stylesheet sizing, font-relative units, collection face expansion and exact generic family precedence remain incomplete. Tests run under Node. Throughput relative to the original Silk remains unverified.

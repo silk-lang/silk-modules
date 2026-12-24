@@ -1,10 +1,10 @@
-# Silk to Vel modules migration: handoff
+# Original Silk to Vel modules migration: handoff
 
 Status as of 2026-12-18. This folder is self-contained: everything the earlier work kept in private notes is copied here. Start with this file, then read the note for the area you work on in `notes/`.
 
 ## Goal
 
-Port every module in `silk-lang/modules` (pinned at `f87d615`) to Vel in this repository (`silk-lang/vel-modules`) with **full feature parity with Silk and similar performance**. "Similar" is measured by the differential benchmarks in `benchmarks/differential/`: the better Vel backend must be at or below **1.10x** Silk time on every workload (at or below 0.95x counts as faster).
+Port every module in `silk-lang/modules` (pinned at `f87d615`) to Vel in this repository (`silk-lang/vel-modules`) with **full feature parity with the original Silk and similar performance**. "Similar" is measured by the differential benchmarks in `benchmarks/differential/`: the better Vel backend must be at or below **1.10x** the original Silk time on every workload (at or below 0.95x counts as faster).
 
 ## Standing rules
 
@@ -20,9 +20,9 @@ Port every module in `silk-lang/modules` (pinned at `f87d615`) to Vel in this re
 |---|---|---|
 | SVG | At parity (pixel identical on resvg/W3C except 1px rounding; 9 of 11 CPU workloads within 1.1x) | `notes/svg-parity.md` |
 | Fonts, including shaping speed | At parity on LLVM (all rows <=1.08x); direct backend still 1.15-1.33x on code/cjk/emoji/arabic rows | `notes/fonts-parity.md`, `notes/fonts-shaping-speed.md` |
-| Graphics and codecs | At parity (byte exact; codecs faster than Silk) | `notes/graphics-parity.md` |
+| Graphics and codecs | At parity (byte exact; codecs faster than the original Silk) | `notes/graphics-parity.md` |
 | GFX 3D | At parity (32 of 33 gate rows; darwin row needs a real Mac) | `notes/gfx3d.md` |
-| CSS and layout | At parity: `css_layout/` byte identical on 1,027 fixtures, 1.04x Silk at -O3 (PR 300) | `notes/css-layout-parity.md` |
+| CSS and layout | At parity: `css_layout/` byte identical on 1,027 fixtures, 1.04x the original Silk at -O3 (PR 300) | `notes/css-layout-parity.md` |
 | Silk UI inspector and accessibility | At parity (macOS/Windows native a11y unverified) | `notes/accessibility-inspector-parity.md` |
 | Silk UI text service and docs | At parity, Vel 3-4x faster | `notes/silkui-text-docs-parity.md` |
 | Silk UI tree styling | At parity except ui-bench `append_row` (layout bound) | `notes/silkui-tree-styling.md`, `notes/silkui-uibench-styled.md` |
@@ -31,13 +31,13 @@ Port every module in `silk-lang/modules` (pinned at `f87d615`) to Vel in this re
 | Silk UI JS bridges | Done; WebView macOS run pending | `notes/ui-js-bridges.md` |
 | Loom | Core parity, benchmarks, guide apps (16 of 17 shots), navigation/Notes/Mirror, DevTools scenes. Open: last guide shot (inbox-tailwind strict), DevTools end-of-field editing, frames scene engine counters | `notes/loom-parity.md`, `notes/loom-view-conversions.md`, `notes/loom-guide-shots.md`, `notes/loom-devtools-ui.md`, `notes/loom-navigation-notes-mirror.md` |
 | SilkJS Intl | 1 Test262 failure left (per-realm intrinsics) | `notes/silkjs-intl.md` |
-| SilkJS Temporal | All 6,619 Test262 tests pass; native port near Silk speed | `notes/silkjs-temporal.md` |
+| SilkJS Temporal | All 6,619 Test262 tests pass; native port near the original Silk speed | `notes/silkjs-temporal.md` |
 | SilkJS package manager | At parity (26/26 harness, identical real install) | `notes/silkjs-pm-parity.md` |
 | SilkJS Node and web APIs | Original Node library embedded; compat harness 70-75 of 93 | `notes/silkjs-node-api-parity.md`, `notes/silkjs-node-compat-progress.md`, `notes/silkjs-nodelib-host.md` |
 | SilkJS standard objects | Typed arrays and Array generic paths remain (~1,676 built-ins failures at last full sweep) | `notes/silkjs-standard-objects.md`, `migration/test262-failures-by-owner.md` |
 | SilkJS parser and VM | ~210 language failures, ~94 of them `import defer` (not in the original either) | `notes/silkjs-parser-vm.md` |
 | SilkJS RegExp | 24 failures left, all VM-wide; speed PR open | `notes/silkjs-regexp-parity.md` |
-| SilkJS speed | About 2x slower than Silk on React; JIT compiles functions but gives no speedup yet | `notes/silkjs-performance.md`, `notes/silkjs-interpreter-speed.md`, `notes/silkjs-runtime-perf.md`, `migration/silkjs-jit-plan.md` |
+| SilkJS speed | About 2x slower than the original Silk on React; JIT compiles functions but gives no speedup yet | `notes/silkjs-performance.md`, `notes/silkjs-interpreter-speed.md`, `notes/silkjs-runtime-perf.md`, `migration/silkjs-jit-plan.md` |
 | vel compiler | Direct backend and LLVM speedups and bug fixes released (up to 730) | `notes/vel-compiler-notes.md`, `notes/vel-direct-*.md`, `notes/vel-llvm-perf.md`, `notes/vel-windows.md` |
 | macOS and Windows real-machine verification | Not started; needs real hardware | see "Remaining gaps" |
 
@@ -49,7 +49,7 @@ Port every module in `silk-lang/modules` (pinned at `f87d615`) to Vel in this re
 
 ## Remaining gaps, in priority order
 
-1. **SilkJS speed** (about 2x Silk on React). Next steps: a shared per-site property read cache usable by both the `tier` loop and the JIT, a cheaper `jitCall`/`CallFast` path, `invokeAs` prologue spills, native Promise (promise chains are 40-70x slower than Node). Measure with callgrind instruction totals on the React driver (`stream BUNDLE 100 60`).
+1. **SilkJS speed** (about 2x the original Silk on React). Next steps: a shared per-site property read cache usable by both the `tier` loop and the JIT, a cheaper `jitCall`/`CallFast` path, `invokeAs` prologue spills, native Promise (promise chains are 40-70x slower than Node). Measure with callgrind instruction totals on the React driver (`stream BUNDLE 100 60`).
 2. **SilkJS standard objects and parser/VM leftovers** (typed arrays, Array generic receivers, Function caller/arguments; `super()` in eval, with/compound assignment reference timing, module namespace internals, per-realm JS prelude built-ins).
 3. **Silk UI**: churn first frame (17 vs 13 ms) and churn memory; protocol/hosts tree paint to Scene + compositor; ui-bench `append_row` (css_layout flex-column relayout carries nothing between frames).
 4. **Loom**: make native-inbox-tailwind shot strict, DevTools end-of-field editing, switch the real DevTools window to `loom/devtools_ui`.
@@ -90,7 +90,7 @@ SilkJS native runtime build and Node compat harness: `notes/vel-modules-build-se
 - Private Vel functions have no symbols: for profiling, build a scratch copy with `fn` replaced by `pub fn`, or relink LLVM objects with clang. Under valgrind PIE binaries load at 0x108000.
 - Compare Test262 runs by the set of failing paths, against a runner built from current main, not by totals. Cap memory (`ulimit -v`) and use `-j 3` at most on 16 GB.
 - SilkJS has two dispatch loops (`instructions` and `tier` in `silkjs/runtime.vel`) plus JIT helpers; opcode semantic changes must go into all of them.
-- Silk's own downloader (`silk use`) fails TLS behind HTTPS proxies: download toolchain and Dawn archives with curl.
+- The original Silk's own downloader (`$ORIGINAL_SILK use`) fails TLS behind HTTPS proxies: download toolchain and Dawn archives with curl.
 - Vel language gotchas collected across areas: declare functions and types before use (fields and params may now name later types), `inline`/`double`/`run`/`memo`/`switch`/`auto`/`owned`/`default` are keywords, Option has no `==`, append new fields at the END of hot generic structs (older direct releases disagreed on offsets), f32 through fn pointers was broken before release 698.
 - Wasm32 guests: no std.io/fs/env/thread; gate host code with `static if (Target.os != TargetOs.Freestanding)`; the Loom canvas guest has no libm fmin/fmax.
 

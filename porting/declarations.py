@@ -47,21 +47,21 @@ def main():
     parser.add_argument('modules', type=Path, help='Silk modules checkout')
     args = parser.parse_args()
     inventory = csv.DictReader(sys.stdin)
-    if not inventory.fieldnames or 'silk_file' not in inventory.fieldnames:
+    if not inventory.fieldnames or 'original_file' not in inventory.fieldnames:
         parser.error('expected the output of vel task inventory on stdin')
     indexes = {}
     out = csv.writer(sys.stdout, lineterminator='\n')
-    out.writerow(['silk_file', 'line', 'package', 'kind', 'name',
+    out.writerow(['original_file', 'line', 'package', 'kind', 'name',
                   'manifest_coverage', 'vel_directories', 'same_name_locations'])
     for row in inventory:
         dirs = row['vel_directories'].split()
         for directory in dirs:
             if directory not in indexes:
                 indexes[directory] = candidates(directory)
-        for line, kind, symbol in declarations(args.modules / row['silk_file']):
+        for line, kind, symbol in declarations(args.modules / row['original_file']):
             hits = dict.fromkeys(location for directory in dirs
                                  for location in indexes[directory].get((kind, symbol), ()))
-            out.writerow([row['silk_file'], line, row['package'], kind, symbol,
+            out.writerow([row['original_file'], line, row['package'], kind, symbol,
                           row['manifest_coverage'], row['vel_directories'], ' '.join(hits)])
 
 

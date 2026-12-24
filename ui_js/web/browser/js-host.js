@@ -356,7 +356,7 @@ export class JsHost {
       // Sheets from the original Silk compiler (SILKCSS) convert to VCS1
       // inside the guest, once, before validation and installation.
       const head = String.fromCharCode(...bytes.subarray(0,7));
-      if (head === 'SILKCSS' || head === 'VELCSS\0') {
+      if (head === 'SILKCSS' || head === 'SILKSHT') {
         const length = guest.legacy_stylesheet(bytes.length);
         if (!length) throw new SyntaxError('Invalid Silk stylesheet');
         bytes = new Uint8Array(guest.memory.buffer,guest.stylesheet(0),length).slice();

@@ -11,7 +11,7 @@ Mapped on 2026-12-16 from the four repositories. Nothing was built or run for th
 | vel-modules main | `fa18025`. It only has the 20 or so original modules, already converted to the modern Vel syntax (PR 6, merged Dec 15). |
 | Compiler the port was verified with | `silk-lang/vel` branch `local-package-resolution` at `671aa3c`. 79 commits that are not on vel main, and it sits 238 commits behind main. |
 | vel main | `67e58db`. Legacy syntax and the `vel migrate` tool were removed here (PRs 3, 4, 5 on Dec 14 and 15). |
-| The previous session's own notes | `porting/README.md`, `porting/TESTS.md`, `porting/VERIFICATION.md` on `port-module-parity`. The catalog lists all 292 source manifests as "partial" and none as "open". All 4,094 named Silk tests have a reviewed Vel counterpart. |
+| The previous session's own notes | `porting/README.md`, `porting/TESTS.md`, `porting/VERIFICATION.md` on `port-module-parity`. The catalog lists all 292 source manifests as "partial" and none as "open". All 4,094 named original Silk tests have a reviewed Vel counterpart. |
 
 The main finding is that the port cannot be compiled by today's compiler. The whole branch is written in the old syntax (about 8,400 C-style casts such as `(u8)x`, and no `@cast<u8>(x)` at all), and it relies on 79 compiler and standard library commits that never reached vel main. Items 1 and 2 fix that and everything else builds on them.
 
@@ -37,7 +37,7 @@ These come from the "Remaining work by subsystem" table in `porting/README.md`. 
 
 **6. SilkJS package manager.** Parallel acquisition, incremental install, lifecycle scripts, nested peer contexts.
 
-**7. SilkJS performance.** The verification notes name React mount and streaming as the biggest known gap against Silk. The port has no JIT. The source repository has an open pull request (modules PR 2) that brings a JIT into SilkJS, which is not part of the pinned revision. The owner confirmed the JIT is in scope, so this item includes porting it.
+**7. SilkJS performance.** The verification notes name React mount and streaming as the biggest known gap against the original Silk. The port has no JIT. The source repository has an open pull request (modules PR 2) that brings a JIT into SilkJS, which is not part of the pinned revision. The owner confirmed the JIT is in scope, so this item includes porting it.
 
 **8. CSS and layout.** Extend CSSOM and Typed OM, selector and property grammar, nested rules, imports and at-rules. Layout still lacks complete inline formatting, bidi, mixed writing modes, floats, tables, multicolumn, fragmentation and some grid, subgrid and scrollport cases. 303 of 317 browser cases match with default fonts.
 
@@ -55,7 +55,7 @@ These come from the "Remaining work by subsystem" table in `porting/README.md`. 
 
 **15. macOS and Windows verification.** Everything so far ran on Linux x86-64 with software Vulkan. Unverified on real machines: Win32 and AppKit window adapters, accessibility, GPU surface sharing, SQLite on Windows x64 and macOS, physical GPUs. The macOS half can run on a real Mac.
 
-**16. Root tooling and benchmarks.** Packaging, cross-platform test plans, WASI comparisons, and the full differential engine, UI, rendering and workload benchmarks against Silk.
+**16. Root tooling and benchmarks.** Packaging, cross-platform test plans, WASI comparisons, and the full differential engine, UI, rendering and workload benchmarks against the original Silk.
 
 ## Already handled elsewhere, not repeated here
 
@@ -64,7 +64,7 @@ Cluster strict round-robin ordering, the EventSource 12 second limit under load 
 ## Decisions from the owner (2026-12-16)
 
 - The SilkJS JIT (modules PR 2) is in scope. Item 7 therefore includes porting the JIT, not only tuning the interpreter.
-- "Done" means full feature parity and similar performance to Silk. Items 4 to 16 are all required, and each subsystem thread should finish with a measured comparison against Silk, recorded the way `porting/VERIFICATION.md` does.
+- "Done" means full feature parity and similar performance to the original Silk. Items 4 to 16 are all required, and each subsystem thread should finish with a measured comparison against the original Silk, recorded the way `porting/VERIFICATION.md` does.
 
 ## Status update (2026-12-16, evening)
 

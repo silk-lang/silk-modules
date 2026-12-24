@@ -35,7 +35,7 @@ void *silk_task_x11_open(const char *name, const unsigned char *cookie, size_t c
     if (!open_display || !set_authorization || !capture->get_image || !capture->destroy_image || !capture->close_display) {
         free(capture); dlclose(library); return NULL;
     }
-    /* This connection runs in the Silk process, whose environment is deliberately
+    /* This connection runs in the original Silk process, whose environment is deliberately
        unchanged. Authorize it explicitly rather than relying on XAUTHORITY. */
     set_authorization("MIT-MAGIC-COOKIE-1", 18, (char *)cookie, (int)cookie_length);
     capture->display = open_display(name);

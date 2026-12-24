@@ -1,6 +1,6 @@
 # SilkJS SQLite runtime
 
-This optional package connects the [SilkJS VM](../silkjs/) to the [SQLite binding](../sqlite/). It ports part of [Silk's SQLite capability](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/sqlite) and the [node:sqlite wrapper](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/ext/node/internal/sqlite). The ordinary engine has no SQLite link dependency.
+This optional package connects the [SilkJS VM](../silkjs/) to the [SQLite binding](../sqlite/). It ports part of [the original Silk's SQLite capability](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/sqlite) and the [node:sqlite wrapper](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/ext/node/internal/sqlite). The ordinary engine has no SQLite link dependency.
 
 ## Running
 
@@ -37,7 +37,7 @@ db.close()
 
 [The runtime CLI](../silkjs_runtime/) composes this provider with its event loop. Its host calls `callScoped` with one VM until `close()`. Callback registrations use a stable slot whose VM pointer is valid only during each native call. This lets the owning runtime move between turns. Standalone clients should use `host.run`.
 
-By default only `:memory:` may be opened. The provider denies additional attachments and backups to files. `SqliteDatabase.withFiles(alloc)` allows native paths accessible to the process. Use trusted applications and input databases. This implementation uses SQLite's platform VFS. It has no Silk capability-backed virtual filesystem, process isolation, SQL time budget or separate quota for VM result objects.
+By default only `:memory:` may be opened. The provider denies additional attachments and backups to files. `SqliteDatabase.withFiles(alloc)` allows native paths accessible to the process. Use trusted applications and input databases. This implementation uses SQLite's platform VFS. It has no original Silk capability-backed virtual filesystem, process isolation, SQL time budget or separate quota for VM result objects.
 
 ## Coverage
 

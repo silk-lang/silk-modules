@@ -41,6 +41,6 @@ vel run --target tests --backend=llvm --cfg allocChecks -O3
 PLAYWRIGHT_CHROMIUM_EXECUTABLE=/usr/bin/chromium node agent/test.mjs
 ```
 
-[The Vel checks](tests.vel) adapt the upstream headless, wire and agent suites and add duplicate ID handling, repeated close, stale replies, inline title history, signed scrolling and exact base64 output. The [JS window suite](../ui_js/window/webview_tests.vel) tests shell delivery, promises and typed screenshot readback. Comparative performance against Silk has yet to be measured.
+[The Vel checks](tests.vel) adapt the upstream headless, wire and agent suites and add duplicate ID handling, repeated close, stale replies, inline title history, signed scrolling and exact base64 output. The [JS window suite](../ui_js/window/webview_tests.vel) tests shell delivery, promises and typed screenshot readback. Comparative performance against the original Silk has yet to be measured.
 
 [The Node host](../ui_js/node/README.md#webview) also uses this package and provides an optional offline Chromium backend for live page operations. Run its npm application check separately from the standalone page-agent tests.

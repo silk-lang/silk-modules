@@ -4,7 +4,7 @@
 
 ## Running
 
-On x86-64 Linux, use a C11 compiler, a C++ linker, curl, tar, sha256sum and a Vulkan adapter with WebGPU support. From the repository root, build a local library from the same Dawn v20261027.184652 release pinned in Silk. The preparation script verifies the SHA-256 digest before extracting anything. It writes the archive, headers, libraries and objects under `build/gpu/`. The rest of the repository can run without this download.
+On x86-64 Linux, use a C11 compiler, a C++ linker, curl, tar, sha256sum and a Vulkan adapter with WebGPU support. From the repository root, build a local library from the same Dawn v20261027.184652 release pinned in the original Silk. The preparation script verifies the SHA-256 digest before extracting anything. It writes the archive, headers, libraries and objects under `build/gpu/`. The rest of the repository can run without this download.
 
 ```sh
 sh gpu/prepare.sh
@@ -42,7 +42,7 @@ Windows linking and GPU execution remain unverified.
 
 On hosts with Chromium's SwiftShader installation, select software Vulkan by setting `VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json` in the environment. The headless suite requires no display. For the optional window test, set `VEL_GPU_X11=1` on an isolated, unobscured 24-bit X11 screen such as Xvfb. The test maps an Xlib window, configures the swapchain, presents, verifies the color through XGetImage, and repeats after resizing.
 
-The [six WGSL workloads](shaders) and [reference PNGs](expected) come from `modules/lib/native/modules/gpu/webgpu/{examples/shaders,tests/pixels/expected}`. The [test driver](main.vel) uses the channel tolerance of 2 from Silk's `task_pixels.silk`. The triangle allows 48 edge pixels above tolerance, MSAA allows 128 and the other workloads allow zero. The test also reads all 4,096 compute values as little-endian 32-bit integers. Local SwiftShader runs matched five references byte for byte and had a maximum channel difference of 1 in MSAA.
+The [six WGSL workloads](shaders) and [reference PNGs](expected) come from `modules/lib/native/modules/gpu/webgpu/{examples/shaders,tests/pixels/expected}`. The [test driver](main.vel) uses the channel tolerance of 2 from the original Silk's `task_pixels.silk`. The triangle allows 48 edge pixels above tolerance, MSAA allows 128 and the other workloads allow zero. The test also reads all 4,096 compute values as little-endian 32-bit integers. Local SwiftShader runs matched five references byte for byte and had a maximum channel difference of 1 in MSAA.
 
 ## Coverage
 
@@ -52,4 +52,4 @@ The [extension suite](webgpu/tests) tests asynchronous adapter and device reques
 
 The full native pixel driver currently targets x86-64 Linux. The convenience API records one active command encoder per device. The extended descriptors support multiple vertex streams, color targets, stage-specific shader constants and depth-only pipelines. The [raw bindings](webgpu/sys) expose all 202 functions and the full descriptors. This workspace uses SwiftShader to verify pixels and Mesa lavapipe for benchmarks. Physical hardware throughput remains unverified.
 
-The [benchmark package](bench) ports the five CPU workloads and provides an interleaved comparison against a local Silk release build. It checks the final storage bytes or every rendered channel before emitting a timing record. On Linux x86-64, a second comparison measures recording thread CPU time to help distinguish submission costs from scheduling delays.
+The [benchmark package](bench) ports the five CPU workloads and provides an interleaved comparison against a local original Silk release build. It checks the final storage bytes or every rendered channel before emitting a timing record. On Linux x86-64, a second comparison measures recording thread CPU time to help distinguish submission costs from scheduling delays.

@@ -10,12 +10,12 @@ from harness import Case, Program, Skip
 from suites._silkjs_runtime import ENV, runtimes
 
 TITLE = "SilkJS package manager"
-ABOUT = ("`silkjs install` of a generated project with only local dependencies on Silk's `silkjs` and Vel's "
+ABOUT = ("`silkjs install` of a generated project with only local dependencies on the original Silk's `silkjs` and Vel's "
          "`silkjs-native`. The project depends on 120 `file:` directories and 120 `file:` "
          "tarballs, 40 files each, so the work is hashing, extraction, the store and linking "
          "`node_modules`. Every run must write the same `sjs.lock` and the same installed tree. "
          "Times are whole processes, including a small shell wrapper that resets the state. "
-         "Vel also writes a `node_modules/.sjs-managed` marker that Silk does not; the tree check "
+         "Vel also writes a `node_modules/.sjs-managed` marker that original Silk does not; the tree check "
          "leaves that one file out.")
 PACKAGES = 120
 FILES = 40

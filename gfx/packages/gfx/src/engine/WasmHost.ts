@@ -91,7 +91,7 @@ const mapFontError = (
   })
 }
 
-/** Maps a generated Silk WASM bindgen error or defect into a domain `GfxError`. */
+/** Maps a generated the original Silk WASM bindgen error or defect into a domain `GfxError`. */
 export const mapBindgenError = (
   operation: string,
   err: unknown,

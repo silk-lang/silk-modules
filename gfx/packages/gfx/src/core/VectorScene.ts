@@ -297,7 +297,7 @@ export const trimPolyline = (
   return out
 }
 
-/** Trims `commands` to normalized `[start, end]` + `offset` (matching Silk `trim_path`). */
+/** Trims `commands` to normalized `[start, end]` + `offset` (matching original Silk `trim_path`). */
 export const trimPath = (
   commands: readonly PathCommand[],
   range: TrimRange,

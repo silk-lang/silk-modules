@@ -19,25 +19,25 @@ The default case is 0. N defaults to 10,000 and accepts 64–1,000,000. Measured
 
 The final readback checks each byte of a 64×64 RGBA8 target against the independent rounded-rectangle distance formula, tolerating one unit of UNORM rounding. The writes test checks all 16 bytes exactly. The canonical FNV-1a checksum is 15506621279517942565 for rendering and 16712008635831575701 for writes. Only successful checks emit JSON. Callgrind markers are not implemented.
 
-## Compare with Silk
+## Compare with the original Silk
 
-The following example assumes a sibling checkout of modules and its pinned Silk compiler, with Clang available. Run from `gpu/bench`.
+The following example assumes a sibling checkout of modules and its pinned original Silk compiler, with Clang available. Run from `gpu/bench`.
 
 ```sh
-(cd ../../../modules/lib/native/modules/gpu/webgpu/bench && silk build --release --backend llvm)
+(cd ../../../modules/lib/native/modules/gpu/webgpu/bench && $ORIGINAL_SILK build --release --backend llvm)
 vel build --backend=llvm -O3
 python3 compare.py \
-  --silk ../../../modules/build/x86_64-unknown-linux-gnu/release/gpu-webgpu-bench \
+  --original ../../../modules/build/x86_64-unknown-linux-gnu/release/gpu-webgpu-bench \
   --frames 10 --repeats 3 > ../../build/gpu/comparison.jsonl
 ```
 
-[compare.py](compare.py) alternates which implementation runs first. It checks the workload identity, frame and operation counts and canonical checksum on every invocation, saves the original measurements on stdout, and prints median nanoseconds per frame, the observed range and the Vel/Silk ratio on stderr. A ratio above 1 means Vel took longer. Use `--vel` to override the default binary path and `--cases draws writes binds` to select workloads. Use a quiet host, especially for software Vulkan. The measurements do not separate driver, scheduling and wrapper costs.
+[compare.py](compare.py) alternates which implementation runs first. It checks the workload identity, frame and operation counts and canonical checksum on every invocation, saves the original measurements on stdout, and prints median nanoseconds per frame, the observed range and the Vel/original ratio on stderr. A ratio above 1 means Vel took longer. Use `--vel` to override the default binary path and `--cases draws writes binds` to select workloads. Use a quiet host, especially for software Vulkan. The measurements do not separate driver, scheduling and wrapper costs.
 
 ## Short repeat for software Vulkan
 
 On Debian 13 x86-64 with libLLVM 19, the optional [lavapipe setup](lavapipe.sh) extracts the pinned Mesa 25.0.7 driver under `build/gpu/` and prints its ICD path. The script checks the package hash and loads the library once to check its runtime dependencies. It leaves the host driver configuration unchanged.
 
-From the repository root with the Silk release binary built as above, run the following. Both children inherit the same software adapter and worker count.
+From the repository root with the original Silk release binary built as above, run the following. Both children inherit the same software adapter and worker count.
 
 ```sh
 sh gpu/prepare.sh
@@ -45,7 +45,7 @@ sh gpu/prepare.sh
 export VK_DRIVER_FILES="$(sh gpu/bench/lavapipe.sh)"
 export LP_NUM_THREADS=2
 python3 gpu/bench/compare.py \
-  --silk ../modules/build/x86_64-unknown-linux-gnu/release/gpu-webgpu-bench \
+  --original ../modules/build/x86_64-unknown-linux-gnu/release/gpu-webgpu-bench \
   --frames 5 --repeats 3 --cases rects100k > build/gpu/rects100k.jsonl
 ```
 
@@ -86,23 +86,23 @@ The main comparison uses elapsed monotonic time. On a shared machine,
 descheduling during queue submission can dominate the interval. Use
 [thread_compare.sh](thread_compare.sh) for an additional comparison that
 measures CPU time consumed by the recording thread. The script reuses the
-Silk benchmark's compiled object. It recompiles only its C support and
+the original Silk benchmark's compiled object. It recompiles only its C support and
 callback bridge, substitutes `CLOCK_THREAD_CPUTIME_ID` in the support timer
 and links against the same Dawn shared library used by Vel. It builds the
 Vel benchmark with `--cfg threadCpu` to select the same clock. Other driver
 threads and GPU work are excluded. Results from the two clocks are separate
 measurements.
 
-On Linux x86-64, build the release Silk benchmark and Dawn library as
-described above. Set `SILK_BENCH_OBJECT` to the absolute path of the Silk
-object that defines `main` and references `bench_begin`. The Silk build's
+On Linux x86-64, build the release original Silk benchmark and Dawn library as
+described above. Set `ORIGINAL_BENCH_OBJECT` to the absolute path of the original Silk
+object that defines `main` and references `bench_begin`. The original Silk build's
 `gpu-webgpu-bench.units/link` lists the object paths. The following
 example runs from the Vel modules repository root.
 
 ```sh
 export VK_DRIVER_FILES="$(sh gpu/bench/lavapipe.sh)"
 export LP_NUM_THREADS=2
-export SILK_BENCH_OBJECT=/absolute/path/to/compiled-benchmark.o
+export ORIGINAL_BENCH_OBJECT=/absolute/path/to/compiled-benchmark.o
 sh gpu/bench/thread_compare.sh --frames 5 --repeats 3 >build/gpu/thread.jsonl
 ```
 

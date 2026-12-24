@@ -21,7 +21,7 @@
 
 'use strict';
 
-// Node v24.22.3 implementation, adapted to Silk's private native host.
+// Node v24.22.3 implementation, adapted to the original Silk's private native host.
 const host = require('internal/host');
 
 const {

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Cross-compiles the darwin branch of gate 24 (main.vel with Silk's kernels and
+# Cross-compiles the darwin branch of gate 24 (main.vel with the original Silk's kernels and
 # checks) to arm64 and x86_64 Mach-O objects with LLVM. It stages gpu/metal as
 # the `metal` module beside this package, the layout gpu/metal/check.py uses.
 # Usage: gfx/metal_escape/cross.sh [vel]

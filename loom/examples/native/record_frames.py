@@ -1,4 +1,4 @@
-"""Record real stats and frames replies from the Silk DevTools test.
+"""Record real stats and frames replies from the original Silk DevTools test.
 
 This builds a temporary, headless copy. It changes no file in modules.
 The original tree and pixel assertions still have to pass before recording.

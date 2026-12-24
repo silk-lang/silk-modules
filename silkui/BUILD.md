@@ -10,7 +10,7 @@ Use the repository root as the `modules` dependency in the app manifest. The roo
 ## Migrating precompiled styles
 
 `uiBuildStyles.asset` and the optional final `extra` input to `emit` accept
-compact VCS1, VELCSS and [compiler-produced SILKCSS](../css/README.md#reading-existing-stylesheet-assets).
+compact VCS1, SILKSHT and [compiler-produced SILKCSS](../css/README.md#reading-existing-stylesheet-assets).
 The build emits compact sheets in input order. For an existing SILKUIST
 update containing a mix of formats, `uiStyleLoader.decodeInto` places the
 converted trees in caller storage. `Watch.poll` stages and validates the

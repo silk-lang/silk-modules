@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Mechanical Silk -> Vel pre-translator for accelerating self-hosting ports.
+"""Mechanical the original Silk -> Vel pre-translator for accelerating self-hosting ports.
 
-Performs comment- and string-aware deterministic rewrites from Silk (.silk)
+Performs comment- and string-aware deterministic rewrites from the original Silk (.silk)
 source files to draft Vel (.vel) files, and prints a concise checklist of
 remaining manual migration spots.
 
@@ -232,7 +232,7 @@ SPECIAL_SNAKE_NAMES = {
 
 
 def camel_to_snake(name: str) -> str:
-    """Convert a Silk CamelCase module name to Vel snake_case."""
+    """Convert an original Silk CamelCase module name to Vel snake_case."""
     if name in SPECIAL_SNAKE_NAMES:
         return SPECIAL_SNAKE_NAMES[name]
     # Handle known compiler prefixes cleanly so AArch64Emit -> aarch64_emit, X86Emit -> x86_emit.
@@ -244,7 +244,7 @@ def camel_to_snake(name: str) -> str:
 
 
 def tokenize(src: str) -> List[Token]:
-    """Lossless comment- and string-aware tokenizer for Silk/Vel source."""
+    """Lossless comment- and string-aware tokenizer for original/Vel source."""
     tokens: List[Token] = []
     n = len(src)
     i = 0
@@ -798,7 +798,7 @@ def pass_imports(tokens: List[Token], stats: TransformStats, snake_imports: bool
 
 
 def pass_strip_impl_copy(tokens: List[Token], stats: TransformStats) -> List[Token]:
-    """Strip Silk `impl[<...>] Copy for <Type> {}` boilerplate."""
+    """Strip the original Silk `impl[<...>] Copy for <Type> {}` boilerplate."""
     out: List[Token] = []
     n = len(tokens)
     i = 0
@@ -890,7 +890,7 @@ def pass_basic_tokens(tokens: List[Token], stats: TransformStats, has_length_fie
                 i += 1
                 continue
 
-        # 4. Strip Silk `move ` keyword (but preserve `move ||` / `move effect`)
+        # 4. Strip the original Silk `move ` keyword (but preserve `move ||` / `move effect`)
         if tok.kind == "IDENT" and tok.text == "move":
             nxt = next_sig(tokens, i + 1)
             if nxt is not None and not (
@@ -997,7 +997,7 @@ def pass_basic_tokens(tokens: List[Token], stats: TransformStats, has_length_fie
                         continue
                     stats.add_manual("length_field_collision", tokens[nxt].line)
 
-        # 9. Silk postfix deref `ident.*` -> `*ident` (and `&mut ident.*` -> `&mut *ident`)
+        # 9. The original Silk postfix deref `ident.*` -> `*ident` (and `&mut ident.*` -> `&mut *ident`)
         if tok.kind == "OP" and tok.text == ".*":
             # Walk back in `out` across simple identifier/field chain `a.b.c`
             k = len(out) - 1
@@ -1024,7 +1024,7 @@ def pass_basic_tokens(tokens: List[Token], stats: TransformStats, has_length_fie
 
 
 def pass_option_result(tokens: List[Token], stats: TransformStats) -> List[Token]:
-    """Rewrite Silk Option<T>.some/none/Some/None and Result<T,E>.succeed/fail/Success/Failure to Vel enum syntax."""
+    """Rewrite the original Silk Option<T>.some/none/Some/None and Result<T,E>.succeed/fail/Success/Failure to Vel enum syntax."""
     out: List[Token] = []
     n = len(tokens)
     i = 0
@@ -1195,7 +1195,7 @@ def pass_option_result(tokens: List[Token], stats: TransformStats) -> List[Token
 
 
 def pass_numeric_ops(tokens: List[Token], stats: TransformStats) -> List[Token]:
-    """Rewrite Silk numeric constants (`usize.ZERO`), casts (`u32.toUsize`), and bit/wrapping ops recursively."""
+    """Rewrite the original Silk numeric constants (`usize.ZERO`), casts (`u32.toUsize`), and bit/wrapping ops recursively."""
     def rewrite_once(toks: List[Token]) -> Tuple[List[Token], bool]:
         out: List[Token] = []
         changed = False
@@ -1322,7 +1322,7 @@ def pass_numeric_ops(tokens: List[Token], stats: TransformStats) -> List[Token]:
 
 
 def pass_struct_literals(tokens: List[Token], stats: TransformStats) -> List[Token]:
-    """Rewrite Silk struct literals `TypeName { a: x, b: y }` -> Vel compound literals `(TypeName){ .a = x, .b = y }`."""
+    """Rewrite the original Silk struct literals `TypeName { a: x, b: y }` -> Vel compound literals `(TypeName){ .a = x, .b = y }`."""
     def is_struct_lit_pos(toks: Sequence[Token], idx: int) -> bool:
         prv = prev_sig(toks, idx)
         if prv is None:
@@ -1444,7 +1444,7 @@ def pass_struct_literals(tokens: List[Token], stats: TransformStats) -> List[Tok
 
 
 def pass_let_bindings(tokens: List[Token], stats: TransformStats) -> List[Token]:
-    """Rewrite Silk `let [mut] x [: T] = expr` into Vel declarations."""
+    """Rewrite the original Silk `let [mut] x [: T] = expr` into Vel declarations."""
     out: List[Token] = []
     n = len(tokens)
     i = 0
@@ -1503,7 +1503,7 @@ def pass_let_bindings(tokens: List[Token], stats: TransformStats) -> List[Token]
 
 
 def pass_if_while_parens(tokens: List[Token], stats: TransformStats) -> List[Token]:
-    """Wrap Silk `if cond {` / `while cond {` conditions in `(...)`."""
+    """Wrap the original Silk `if cond {` / `while cond {` conditions in `(...)`."""
     out: List[Token] = []
     n = len(tokens)
     i = 0
@@ -1829,7 +1829,7 @@ def pass_match_commas_and_semicolons(tokens: List[Token], stats: TransformStats)
         nxt = next_sig(tokens, i + 1) if tok.kind == "NEWLINE" else None
         if nxt is not None:
             nt = tokens[nxt]
-            # `*name = ..` / `*name.f = ..` on its own line is a dereference statement (Silk `name.* =`).
+            # `*name = ..` / `*name.f = ..` on its own line is a dereference statement (the original Silk `name.* =`).
             deref_stmt = False
             if nt.kind == "OP" and nt.text == "*":
                 k = next_sig(tokens, nxt + 1)
@@ -1873,7 +1873,7 @@ ERROR_VARIANTS: Dict[str, Tuple[str, bool]] = {
     "AssertionError": ("Assertion", True),
 }
 
-# Silk `T.f(...)` -> num.vel function, by (type, member).
+# Original Silk `T.f(...)` -> num.vel function, by (type, member).
 NUM_FN_NAMES = {
     "max", "min", "abs", "floor", "ceil", "round", "trunc", "sqrt", "copysign",
     "isNaN", "isFinite", "isInfinite", "leadingZeros", "trailingZeros",
@@ -1900,7 +1900,7 @@ INT_BITS = {"u8": 8, "u16": 16, "u32": 32, "u64": 64, "usize": 64, "i8": 8, "i16
 
 
 def conversion_is_exact(src: str, dst: str) -> bool:
-    """Whether Silk `src.toDst` can never trap, so `@cast` is the same operation."""
+    """Whether the original Silk `src.toDst` can never trap, so `@cast` is the same operation."""
     if src == dst:
         return True
     if dst in ("f32", "f64"):
@@ -1922,7 +1922,7 @@ def pass_profile_text_pre(src: str) -> str:
     src = src.replace("@inlineAlways", "[[gnu::always_inline]]")
     src = src.replace("@inlineNever", "[[gnu::noinline]]")
     # Vel has no size-optimization attribute ([[gnu::minsize]] parses but is ignored).
-    src = re.sub(r"^(\s*)@optimizeSize\s*$", r"\1// Silk @optimizeSize: Vel has no equivalent attribute.", src, flags=re.M)
+    src = re.sub(r"^(\s*)@optimizeSize\s*$", r"\1// the original Silk @optimizeSize: Vel has no equivalent attribute.", src, flags=re.M)
     src = re.sub(r"^(\s*)(pub\s+)?type\s+(\w+)(\s*<[^=]*>)?\s*=\s*(.+?)\s*$",
                  lambda m: f"{m.group(1)}{m.group(2) or ''}type {m.group(3)}{m.group(4) or ''} = {m.group(5)};",
                  src, flags=re.M)
@@ -2464,7 +2464,7 @@ def _block_end(src: str, open_at: int) -> int:
 def pass_profile_items(src: str, stats: TransformStats) -> str:
     """Item-level rewrites: interface method receivers and defaults, `Debug` impls, and
     error structs, which live in `errors.vel` and are re-exported."""
-    # Interfaces: the receiver is `self`; a Silk default body becomes a comment.
+    # Interfaces: the receiver is `self`; an original Silk default body becomes a comment.
     out = []
     pos = 0
     for m in re.finditer(r"(?m)^(pub )?interface \w+[^{]*\{", src):
@@ -2494,7 +2494,7 @@ def pass_profile_items(src: str, stats: TransformStats) -> str:
                 default = detokenize(pass_vel_statements(tokenize(default)))
                 indent = re.match(r"^\s*", ln).group(0)
                 new_lines.append(f"{dm.group(1)};")
-                new_lines.append(f"{indent}// Silk default, which every impl now writes out:")
+                new_lines.append(f"{indent}// the original Silk default, which every impl now writes out:")
                 new_lines.extend(f"{indent}//   {b}" for b in (default or "{}").split("\n"))
                 stats.interface_defaults += 1
                 k += 1
@@ -2787,7 +2787,7 @@ def _operand_end(prev):
     return prev is not None and (re.match(r'[A-Za-z_\d]', prev) or prev in (')', ']'))
 def fix_bitwise_precedence(text: str) -> str:
     """Silk binds `&`, `^`, `|` tighter than comparisons; C (and Vel) the other way round.
-    Parenthesize the bitwise side of every comparison so Vel groups as Silk did."""
+    Parenthesize the bitwise side of every comparison so Vel groups as the original Silk did."""
     toks = [(m.start(), m.end(), m.group()) for m in _PREC_TOK.finditer(text)]
     sig = [t for t in toks if not t[2].isspace() and not t[2].startswith('//')]
     n = len(sig)
@@ -2841,7 +2841,7 @@ def fix_bitwise_precedence(text: str) -> str:
 def pass_profile_text_post(src: str, stats: TransformStats) -> str:
     """Statement-level forms easiest on text: `return if (c) { a } else { b }` -> `?:`,
     `;` after file-scope `const`."""
-    # Silk auto-dereferences a binding taken from `match &opt`. In Vel the binding is a reference,
+    # Original Silk auto-dereferences a binding taken from `match &opt`. In Vel the binding is a reference,
     # so an `Option<&T>` field is matched by value: its payload is already a reference.
     # Array repeat `[x; N]` -> `{x, x, ...}` (Vel array literals are brace lists).
     def _repeat(m: "re.Match[str]") -> str:
@@ -2865,7 +2865,7 @@ def pass_profile_text_post(src: str, stats: TransformStats) -> str:
         kind = array_fields.get(m.group(3))
         return f"{m.group(1)}var {m.group(2)}: {kind} = " if kind else m.group(0)
     src = re.sub(r"(?m)^(\s*)(\w+) := (?=[\w.]+\.(\w+);)", _typed_copy, src)
-    # Silk `Slice.view(values, offset, length)` -> `sliceView(..)` from support.vel; an array
+    # Original Silk `Slice.view(values, offset, length)` -> `sliceView(..)` from support.vel; an array
     # argument `&array` is lent as `array[..]`.
     src = re.sub(r"\bSlice\.view(<[^<>()]*>)?\(&(?:mut )?([\w.]+)\s*,", r"sliceView\1(\2[..],", src)
     src = re.sub(r"\bSlice\.view(<[^<>()]*>)?\(", r"sliceView\1(", src)
@@ -2889,7 +2889,7 @@ def pass_profile_text_post(src: str, stats: TransformStats) -> str:
         r"return \.Ok\((.+?)\);?\s*\},?\s*\)\s*\|> Effect\.catch<(\w+)>\(\s*effect \|(\w+): \w+\|\s*->\s*\w+\s*\{\s*"
         r"return \.Ok\((.+?)\);?\s*\},?\s*\);",
         _catch, src)
-    # Silk `drop expr` discards a value: `_ := expr;`.
+    # Original Silk `drop expr` discards a value: `_ := expr;`.
     src = re.sub(r"(^|[{;]\s*|^\s+)drop (?!run\b)(?=[\w.(&*])", r"\1_ := ", src, flags=re.M)
     # A decimal literal above i64's range needs an unsigned suffix (C0012 otherwise).
     src = re.sub(r"(?<![\w.])(\d{19,20})(?![\w.])",
@@ -2915,7 +2915,7 @@ def pass_profile_text_post(src: str, stats: TransformStats) -> str:
     src = "".join(chunks)
     # `Intrinsic.replace(place, value)` is std.mem.ops `replace(&mut place, value)`.
     src = re.sub(r"\bIntrinsic\.replace\((?:&mut )?", "replace(&mut ", src)
-    # Silk lends a reference parameter again with `&mut name`; in Vel the parameter already
+    # Original Silk lends a reference parameter again with `&mut name`; in Vel the parameter already
     # is the reference.
     out_lines = []
     ref_params: Set[str] = set()
@@ -3000,7 +3000,7 @@ def collect_manual_checklist(tokens: Sequence[Token], stats: TransformStats) -> 
             if nxt is not None and tokens[nxt].kind == "IDENT" and tokens[nxt].text == "let":
                 stats.add_manual("if_or_while_let", tok.line)
 
-        # Silk `List<T>.` / `Bytes.` / `Slice.`
+        # Original Silk `List<T>.` / `Bytes.` / `Slice.`
         if tok.kind == "IDENT" and tok.text in ("List", "Bytes", "Slice"):
             nxt = next_sig_same_line(tokens, i + 1)
             if nxt is not None and tokens[nxt].kind == "OP" and tokens[nxt].text in ("<", "."):
@@ -3038,7 +3038,7 @@ def collect_manual_checklist(tokens: Sequence[Token], stats: TransformStats) -> 
                                     break
                             m += 1
 
-        # Remaining unconverted Silk struct literals `TypeName { ... }` (excluding fn return types / decl headers)
+        # Remaining unconverted original Silk struct literals `TypeName { ... }` (excluding fn return types / decl headers)
         if tok.kind == "IDENT" and tok.text[:1].isupper() and tok.text not in ("Self", "Option", "Result"):
             nxt = next_sig_same_line(tokens, i + 1)
             if nxt is not None and tokens[nxt].kind == "OP" and tokens[nxt].text == "{":
@@ -3074,7 +3074,7 @@ def pass_vel_statements(tokens: List[Token]) -> List[Token]:
 
 
 def translate_silk_to_vel(src: str, snake_imports: bool = True) -> Tuple[str, TransformStats]:
-    """Run all deterministic Silk -> Vel passes on `src` and return `(vel_src, stats)`."""
+    """Run all deterministic original Silk -> Vel passes on `src` and return `(vel_src, stats)`."""
     stats = TransformStats()
     profile = PROFILE == "css-layout"
     f32_literals = profile and not re.search(r"\bf64\b", src)
@@ -3347,7 +3347,7 @@ def prepare_plan_slice(slice_src: str, upstream_src: str) -> str:
 
 def main(argv: Sequence[str]) -> int:
     global CURRENT_SOURCE
-    parser = argparse.ArgumentParser(description="Mechanical Silk -> Vel pre-translator.")
+    parser = argparse.ArgumentParser(description="Mechanical the original Silk -> Vel pre-translator.")
     parser.add_argument("input", nargs="?", help="Input .silk file or directory")
     parser.add_argument("-o", "--output", help="Output .vel file or directory (default: stdout for single file)")
     parser.add_argument("--no-snake-imports", action="store_true", help="Do not snake_case project module imports")
@@ -3399,8 +3399,8 @@ def main(argv: Sequence[str]) -> int:
     if not args.output and not args.dry_run:
         parser.error("-o/--output directory is required when input is a directory (or pass --dry-run)")
 
-    silk_files = sorted(in_path.rglob("*.silk"))
-    if not silk_files:
+    original_files = sorted(in_path.rglob("*.silk"))
+    if not original_files:
         print(f"warning: no .silk files found under {in_path}", file=sys.stderr)
         return 0
 
@@ -3409,7 +3409,7 @@ def main(argv: Sequence[str]) -> int:
     total_rewrites = 0
     out_root = Path(args.output) if args.output else None
 
-    for sf in silk_files:
+    for sf in original_files:
         rel = sf.relative_to(in_path)
         out_name = camel_to_snake(sf.stem) + ".vel"
         src = sf.read_text(encoding="utf-8")

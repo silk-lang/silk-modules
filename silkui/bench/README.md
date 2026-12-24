@@ -21,7 +21,7 @@ Filters are substrings except for the exact name required by `--iterations`.
 * The log-line workload keeps ten immutable text variants alive because
   SilkUI borrows text. Each timed edit replaces a 360 KiB text value, shapes
   the visible prefix and ellipsis, runs layout and assembles glyph masks.
-  Input construction is outside the measured loop, unlike Silk.
+  Input construction is outside the measured loop, unlike the original Silk.
 * The showcase uses all 241 nodes, 94 attributes and 39 animations from the
   pinned fixture. It cascades the decoded Tailwind sheet, lays out at
   1040 × 720 and builds a device scene at 2× with retained glyph tiles.

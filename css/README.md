@@ -1,6 +1,6 @@
 # CSS for Vel
 
-This port follows Silk's [css-properties](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/properties) and [css-style](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/style). The [MIT license](LICENSE) from css-properties is included. The parser borrows the source text and stores matched declarations in a caller-supplied array. There is no heap allocation in the library.
+This port follows the original Silk's [css-properties](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/properties) and [css-style](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/style). The [MIT license](LICENSE) from css-properties is included. The parser borrows the source text and stores matched declarations in a caller-supplied array. There is no heap allocation in the library.
 
 ## Style an element
 
@@ -201,7 +201,7 @@ The [optional Chromium comparison](../ui_js/bench/stylesheets/) checks the compu
 
 For a top-down tree walk, [AncestorFilter](ancestor_filter.vel) tracks ancestor names in 4 KiB of counters. Call `clear` once, then push the element, ID and individual class keys before visiting children. Pop the same keys on the way back up. Use `ancestorKey(NameKind.Element, tag)` for a case-insensitive tag key. Classes and IDs are case-sensitive. Compute `ancestorKeys(selector)` once. If `keys.mayMatch(&filter)` is false, that selector cannot match the subject. Otherwise use the regular matcher. For comma-separated alternatives, `collectArmAncestors` writes separate hints into caller storage. Unknown and escaped names can cause extra matches to be checked.
 
-The `:dir()` pseudo-class uses the closest explicit `dir=ltr` or `dir=rtl` in the path. As in Silk, `auto` defers to the parent and the root defaults to left-to-right.
+The `:dir()` pseudo-class uses the closest explicit `dir=ltr` or `dir=rtl` in the path. As in the original Silk, `auto` defers to the parent and the root defaults to left-to-right.
 
 `matchesTarget(selectors, path, target, states)` matches generated content and host parts. The final element in `path` is the origin. For `button:hover::before:active`, supply `hover` on the button and `active` in the target state string. `matches` continues to select the element itself. The [target tests](target_tests.vel) cover the two upstream pseudo-element groups, including mixed lists and specificity.
 
@@ -234,7 +234,7 @@ values through `Cascade.priorityAt`. For compiled sheets, set
 `Conditions.target` and `targetStates` to resolve individual generated boxes
 and host parts separately from their origin. `CompiledSheet.sharing()`
 combines positional sharing bounds over the rule tree. With no embedding
-stylesheet host, implicit scopes follow the Silk root convention. This can
+stylesheet host, implicit scopes follow the original Silk root convention. This can
 differ from Chromium for embedded stylesheets.
 
 ## Standalone packages
@@ -276,7 +276,7 @@ and error recovery for malformed tokens are still open.
 ## Reading existing stylesheet assets
 
 Use `cssSheetLegacy.native(bytes,limits)` to borrow a compact VCS1 tree
-or its versioned VELCSS envelope. To migrate a compiler-produced SILKCSS
+or its versioned SILKSHT envelope. To migrate a compiler-produced SILKCSS
 sheet, call `cssSheetLegacy.stage(a,bytes,limits,storage)` and pass the
 returned byte range to `cssSheetLegacy.take(storage[..n])` for validation.
 Keep the compact result for subsequent loads. The [importer](sheet_legacy.vel)

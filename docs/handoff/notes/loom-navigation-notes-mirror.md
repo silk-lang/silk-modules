@@ -1,10 +1,10 @@
 ---
 name: Loom Notes, Mirror and navigation on loom.ui
-description: Read before touching loom.ui Notes/Mirror/navigation views, windows hook, Silk oracles or ui_paint
+description: Read before touching loom.ui Notes/Mirror/navigation views, windows hook, the original Silk oracles or ui_paint
 ---
 From work "Convert Loom navigation, Notes and Mirror views", Dec 17 (verify). vel-modules PR 164.
 
-- No upstream goldens for these: oracles made with original Silk, stored in loom/examples/native/oracle/ (*.txt + *.png + the .silk sources). Navigation oracle = loom-navigation/tests/src/oracle.silk (add `import oracle as _oracle` in tests.silk and codec/vector deps); run `silk test` with a fresh `--cache-dir` each edit. goldens.py runs notes/mirror/navigation scenes against ORACLE; `--only <prefix>`.
+- No upstream goldens for these: oracles made with original Silk, stored in loom/examples/native/oracle/ (*.txt + *.png + the .silk sources). Navigation oracle = loom-navigation/tests/src/oracle.silk (add `import oracle as _oracle` in tests.silk and codec/vector deps); run `$ORIGINAL_SILK test` with a fresh `--cache-dir` each edit. goldens.py runs notes/mirror/navigation scenes against ORACLE; `--only <prefix>`.
 - Windows hook: loom/ui_windows.vel + loom/ui_window_host.vel (WindowSet); Driver/Surface hook fields appended at struct END.
 - Navigation: loom/ui_navigation.vel (Stack<S>, Screens passed to methods) + loom/navigation_reader.vel; test loom-navigation-ui-tests.
 - Native App holding one more Scene by value gives bogus V0075 at App.make on release 690 (any Scene type). Workaround: raw pointer field + App.nav()/navMut().

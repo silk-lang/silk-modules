@@ -10,7 +10,7 @@ inspector's queued input, restyles, lays out and paints with
 `loom/retained_styled.vel`, and presents the pixels. Window input goes to
 the tree through `silkui.host.translate`.
 
-With `inspector.state.liveFrames` on, the host does what Silk's window host
+With `inspector.state.liveFrames` on, the host does what the original Silk's window host
 does for the inspector:
 
 * A `screenshot` waits for the next frame. The host asks the window for a

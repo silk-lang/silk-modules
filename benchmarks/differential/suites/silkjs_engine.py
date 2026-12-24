@@ -1,4 +1,4 @@
-"""JavaScript engine workloads on the Silk and Vel SilkJS engines."""
+"""JavaScript engine workloads on the original Silk and Vel SilkJS engines."""
 import importlib.util
 import json
 import math
@@ -10,7 +10,7 @@ from harness import ROOT, Case, Program, Skip, run_checked
 
 TITLE = "SilkJS engine"
 ABOUT = (
-    "The same JavaScript files on Silk's release `silkjs-engine` CLI (built as one codegen unit with "
+    "The same JavaScript files on the original Silk's release `silkjs-engine` CLI (built as one codegen unit with "
     "`silk task release`, the build its README says to measure) and on the Vel `silkjs` CLI from "
     "[silkjs_runtime](../../silkjs_runtime/), run with `--max-steps` raised so the step budget never "
     "ends a run. Macro programs are checked against the C QuickJS outputs in `macro/expected.json`. "
@@ -39,19 +39,19 @@ for (var s = 0; s < BenchmarkSuite.suites.length; s++) {
 MICRO_LINE = re.compile(r"^\s*(\w+)\s+(\d+)\s+([0-9.]+)\s*$")
 
 
-def silk_engine(ctx):
+def original_engine(ctx):
     """The one-unit release CLI; falls back to `silk build --release`."""
-    src = ctx.silk_copy(ENGINE, "silkjs/modules/benchkit")
+    src = ctx.original_copy(ENGINE, "silkjs/modules/benchkit")
     package = src / ENGINE
-    marker = ctx.work / "silk-one-unit.done"
+    marker = ctx.work / "original-one-unit.done"
     if not marker.exists():
         try:
-            run_checked([ctx.silk, "task", "release"], cwd=package, what="silk task release",
+            run_checked([ctx.original, "task", "release"], cwd=package, what="silk task release",
                         timeout=5400)
             marker.write_text("1\n")
         except Skip:
             pass
-    return ctx.silk_build(package, "silkjs-engine")
+    return ctx.original_build(package, "silkjs-engine")
 
 
 def vel_cli(ctx, backend):
@@ -97,14 +97,14 @@ def load_object_cases():
 
 
 def cases(ctx):
-    silk = silk_engine(ctx)
+    original = original_engine(ctx)
     clis = {backend: vel_cli(ctx, backend) for backend in ctx.backends}
     bench = ctx.modules / ENGINE / "bench"
     scripts = ctx.work / "scripts"
     scripts.mkdir(exist_ok=True)
 
     def programs(script):
-        result = {"silk": Program([silk, script], cwd=scripts)}
+        result = {"original": Program([original, script], cwd=scripts)}
         for backend, exe in clis.items():
             result[backend] = Program([exe, STEPS, script], cwd=scripts)
         return result
@@ -143,7 +143,7 @@ def cases(ctx):
         yield checked(f"object {name}", script, parse=stdout_check, expect=want.decode() + "\n")
 
     yield ("lexer and parser corpus",
-           "silkjs/bench.vel times Vel's internal Lexer and Parser API, which has no Silk driver; "
+           "silkjs/bench.vel times Vel's internal Lexer and Parser API, which has no original Silk driver; "
            "parse cost through the CLI is covered by macro parse and macro startup")
 
     # QuickJS microbench with a shorter calibration loop.
@@ -157,7 +157,7 @@ def cases(ctx):
     if ctx.quick:
         for prog in progs.values():
             prog.argv += ["prop_", "array_read", "string_build", "sort_bench"]
-    job = subprocess.run([str(a) for a in progs["silk"].argv], cwd=scripts, capture_output=True,
+    job = subprocess.run([str(a) for a in progs["original"].argv], cwd=scripts, capture_output=True,
                          text=True, timeout=1800)
     if job.returncode:
         yield ("microbench", f"Silk run failed: {job.stderr.strip()[-200:]}")

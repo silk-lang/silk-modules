@@ -1,6 +1,6 @@
 # SilkJS TLS
 
-This port implements the in-memory TLS operations from [silkjs-runtime-silktls at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/silktls). See [the upstream license](../silkjs_runtime/LICENSE.silkjs). The [Vel provider](lib.vel) uses the existing [pinned OpenSSL 3.5.4 bindings](../silkjs_openssl/) and [memory BIOs](engine.vel). Upstream's library-free Silk TLS engine has no direct Vel equivalent. Vel's standard TLS module uses OpenSSL and requires a connected socket.
+This port implements the in-memory TLS operations from [silkjs-runtime-silktls at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/silktls). See [the upstream license](../silkjs_runtime/LICENSE.silkjs). The [Vel provider](lib.vel) uses the existing [pinned OpenSSL 3.5.4 bindings](../silkjs_openssl/) and [memory BIOs](engine.vel). Upstream's library-free the original Silk TLS engine has no direct Vel equivalent. Vel's standard TLS module uses OpenSSL and requires a connected socket.
 
 ## Build and test
 

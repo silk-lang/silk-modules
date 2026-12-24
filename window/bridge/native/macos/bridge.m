@@ -1,11 +1,11 @@
 // The AppKit backend of modules/platform/window. See README.md, "How the macOS backend works".
 //
-// Silk owns the event loop and pulls events with silk_macos_next_event. AppKit, though,
+// The original Silk owns the event loop and pulls events with silk_macos_next_event. AppKit, though,
 // runs loops of its own during a live resize, while a menu is open and in other tracking
 // modes, and only returns to its caller when they end. To keep handing events and frames to
-// Silk from inside those loops, AppKit runs on a second stack of the main thread (a fiber).
+// the original Silk from inside those loops, AppKit runs on a second stack of the main thread (a fiber).
 // silk_macos_next_event switches to that stack; the fiber switches back as soon as an event
-// is queued, from wherever AppKit happens to be. Silk handles the event, draws if it was a
+// is queued, from wherever AppKit happens to be. The original Silk handles the event, draws if it was a
 // frame, and calls silk_macos_next_event again, which resumes AppKit where it stopped.
 //
 // Set SILK_WINDOW_FIBER=0 to pump AppKit on the caller's stack instead. Events and frames
@@ -170,7 +170,7 @@ static BOOL inFiber;
 static BOOL topLevelWait;
 static BOOL pollWait;
 static BOOL timedOut;
-// Set by silk_macos_wake from any thread; the loop returns to Silk when it sees it.
+// Set by silk_macos_wake from any thread; the loop returns to the original Silk when it sees it.
 static atomic_int woken;
 static void *userStack;
 static void *appStack;
@@ -221,7 +221,7 @@ static NSUInteger push_texts(SilkWindowEvent event, NSArray<NSData *> *texts) {
 
 static NSUInteger push(SilkWindowEvent event) { return push_texts(event, @[]); }
 
-// Returns to Silk when events are waiting, if AppKit is running on its fiber. Called at the
+// Returns to the original Silk when events are waiting, if AppKit is running on its fiber. Called at the
 // end of every handler, wherever in AppKit's loops it runs.
 static void flush(void) {
     if (!fiberMode || !inFiber || queue.count == 0) return;
@@ -485,7 +485,7 @@ static void push_resize(SilkView *view) {
 
 - (void)updateLayer {
     // AppKit asks for contents, for example when the window is first shown. This runs
-    // inside Core Animation's commit, so the frame waits for the next switch to Silk
+    // inside Core Animation's commit, so the frame waits for the next switch to the original Silk
     // rather than being drawn from here.
     if (!self.frameRequested) push_frame(self, CACurrentMediaTime());
 }
@@ -566,7 +566,7 @@ static BOOL window_visible(NSWindow *window) {
     [super updateTrackingAreas];
 }
 
-// Whether `windowPoint` hits a native subview (such as a WKWebView) rather than the Silk view.
+// Whether `windowPoint` hits a native subview (such as a WKWebView) rather than the original Silk view.
 static BOOL pointer_over_subview(SilkView *view, NSPoint windowPoint) {
     if (!view || view.subviews.count == 0) return NO;
     NSPoint inSuper = view.superview ? [view.superview convertPoint:windowPoint fromView:nil] : windowPoint;
@@ -838,7 +838,7 @@ static void fill_key(SilkWindowEvent *out, NSEvent *e, NSMutableArray<NSData *> 
     flush();
 }
 
-// NSTextInputClient. Silk keeps the text; the view keeps only the composition and the
+// NSTextInputClient. The original Silk keeps the text; the view keeps only the composition and the
 // caret rectangle the app last reported, which is all the input method needs.
 
 static NSString *plain(id string) {
@@ -1145,7 +1145,7 @@ static void appkit_main(void *unused) {
     }
 }
 
-// Without a fiber: dispatch what AppKit has until an event for Silk is queued.
+// Without a fiber: dispatch what AppKit has until an event for the original Silk is queued.
 static void pump_on_caller(void) {
     @autoreleasepool {
         NSDate *until = wait_until();

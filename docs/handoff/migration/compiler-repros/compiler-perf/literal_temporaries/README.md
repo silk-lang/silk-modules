@@ -39,9 +39,9 @@ The plain-local case from the older `stack_slot_reuse` repro is fixed in 716+ (s
 README). Frames stay large because most of css_layout's big temporaries have this shape:
 sret results, literal temporaries and copies. In `layoutText`, 35 of 760 allocas carry
 lifetime markers. Frames, llvm -O2 (prologue `sub rsp`), before and after this branch's source
-changes, against Silk's release build:
+changes, against the original Silk's release build:
 
-| function | Vel 723, before | Vel 723, port/cssperf | Silk |
+| function | Vel 723, before | Vel 723, port/cssperf | Original Silk |
 | --- | --- | --- | --- |
 | engine.compute | 29304 | 26888 | 13672 |
 | layoutBlockPassWith (flat instance) | 20296 | 4408 | 3976 |
@@ -53,6 +53,6 @@ changes, against Silk's release build:
 
 Splitting `layoutBlockPassWith` into fragmentable and flat instances (PORTING.md §15) cut
 its frame from 20.3 KB to 4.4 KB. It made harness compute about 3% faster at llvm -O2.
-Across the harness corpus Vel still runs 2.76M Ir of memset against Silk's 0.24M, and it has
-about 2.3x Silk's L1 write misses (cache simulation on a 102-fixture subset: 519K against
+Across the harness corpus Vel still runs 2.76M Ir of memset against the original Silk's 0.24M, and it has
+about 2.3x the original Silk's L1 write misses (cache simulation on a 102-fixture subset: 519K against
 223K). Most of both comes from these temporaries.

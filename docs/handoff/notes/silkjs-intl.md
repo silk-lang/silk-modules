@@ -9,6 +9,6 @@ From "Complete Intl in SilkJS", Dec 17 2026 (vel-modules PR 95). Verify, things 
 - Hosts: test262 host pushes intlSource before temporalSource; silkjs_runtime bootstrap installs it eagerly (+3-4 ms startup); ui_js/bridge.vel prelude includes it. Regenerate `silkjs-image` / `silkjs-native-image` after VM or prelude changes.
 - Temporal handshake: Intl leaves hidden `__intlTemporal` while `__temporal` exists; silkjs/temporal/engine_intl.mjs + polyfill shim call it. Temporal toLocaleString uses engine Intl.
 - Result: intl402 1/3,341 failing (FallbackSymbol/per-realm: host realms share intrinsics).
-- Perf: PR 153 (rounds 1+2): dtf_format 0.71x, number_tolocale 0.72x, nf_currency 0.87x, duration 1.07x; rest 1.2-3.7x, empty loop 9.1x (VM-bound). Differential suite `intl` (21 workloads, checks match Silk). Next: native DateTimeFormat rendering, collator sort, ListFormat.
+- Perf: PR 153 (rounds 1+2): dtf_format 0.71x, number_tolocale 0.72x, nf_currency 0.87x, duration 1.07x; rest 1.2-3.7x, empty loop 9.1x (VM-bound). Differential suite `intl` (21 workloads, checks match the original Silk). Next: native DateTimeFormat rendering, collator sort, ListFormat.
 - Use the vel release CI pins (or latest) and rm -rf .vel-cache dirs after switching, or package checks give false failures.
-- Behaviour deliberately follows Silk: DisplayNames data only en/fr; Segmenter sentence = whole input; RelativeTimeFormat built-in names for 11 languages.
+- Behaviour deliberately follows the original Silk: DisplayNames data only en/fr; Segmenter sentence = whole input; RelativeTimeFormat built-in names for 11 languages.

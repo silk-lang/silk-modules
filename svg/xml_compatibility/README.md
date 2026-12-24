@@ -2,7 +2,7 @@
 
 This package brings the original [SVG XML compatibility cases](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/svg/xml-compatibility)
 to Vel. It adapts the XML 1.0 reader and nonvalidating internal subset logic
-from Silk's `silk.xml.document` to Vel's `std.xml.XmlDoc`. The standard
+from the original Silk's `silk.xml.document` to Vel's `std.xml.XmlDoc`. The standard
 library's default DTD policy remains unchanged.
 
 Use `Document.parse(allocator, source)` for a namespace-aware, owned tree.

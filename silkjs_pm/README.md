@@ -4,7 +4,7 @@ The package manager of the SilkJS runtime, translated module by module from the 
 [silk-lang/modules `silkjs/modules/pm/src`](https://github.com/silk-lang/modules/tree/main/silkjs/modules/pm/src).
 It is part of the runtime executable: `silkjs install`, `add`, `remove`, `update`, `ci`, `run`,
 `exec` and `dlx` run [`cli.execute`](cli.vel) before the JavaScript engine starts. Each Vel file
-names the Silk file it comes from, and keeps its functions, its messages and its tests.
+names the original Silk file it comes from, and keeps its functions, its messages and its tests.
 
 | Command | What it does |
 |---|---|
@@ -162,7 +162,7 @@ list under `packages`. The packages are installed together:
 - `npm/` is what is specific to the npm ecosystem: manifests, registry metadata, the registry
   client, `.npmrc`, workspaces, the resolver, the lockfile, the `node_modules` layout, install
   scripts and the commands.
-- `host/` gives what Silk passes in through effects and services: the HTTP interface, the thread
+- `host/` gives what the original Silk passes in through effects and services: the HTTP interface, the thread
   pool, child processes, and the environment and clock.
 - `cli.vel` is the command line, and `lib.vel` what other packages use.
 - `network/` is a separate package with the native HTTP client (std.http over TCP and TLS, with
@@ -186,4 +186,4 @@ requests the registry saw:
 python3 parity/run.py --port path/to/silkjs --ref path/to/pm [-k scenario] [-v]
 ```
 
-The reference `pm` is built in the modules checkout with `cd silkjs/modules/pm && silk build --release`.
+The reference `pm` is built in the modules checkout with `cd silkjs/modules/pm && $ORIGINAL_SILK build --release`.

@@ -1,9 +1,9 @@
-# Silk UI against Silk
+# Silk UI against the original Silk
 
 Measured on 2026-12-17 at vel-modules `2233566` with Vel release 687 (LLVM, `-O3`) and the
-pinned Silk `0.1.0-dev.119+69cd26ea5991` (`--release`) on the Silk modules checkout `f87d615`.
+pinned original Silk `0.1.0-dev.119+69cd26ea5991` (`--release`) on the original Silk modules checkout `f87d615`.
 Linux x86-64, a 4-core cloud container. These are single medians on a shared host: run to run,
-Silk medians moved by up to 2× on some workloads, so treat ratios between 0.5 and 2 as noise
+the original Silk medians moved by up to 2× on some workloads, so treat ratios between 0.5 and 2 as noise
 and read the large ones.
 
 Two suites:
@@ -17,9 +17,9 @@ Two suites:
 ## ui-bench
 
 Rerun Dec 17 19:30 UTC on main bfd3daf (after PR 254, silkui layout on css_layout) with Vel 715,
-LLVM -O3, `taskset -c 3`. 94 workloads ran on both (Silk's `showcase::animate` fails on a stale
+LLVM -O3, `taskset -c 3`. 94 workloads ran on both (the original Silk's `showcase::animate` fails on a stale
 upstream fixture). Vel is faster on 76, within 0.8 to 1.25× on 8 and slower on 10: the six
-`trees::Propagation` rows, whose Silk steady numbers do no work (see the table), and four below.
+`trees::Propagation` rows, whose the original Silk steady numbers do no work (see the table), and four below.
 
 The Vel port does not do the same work everywhere, so read each ratio with its workload:
 
@@ -28,17 +28,17 @@ The Vel port does not do the same work everywhere, so read each ratio with its w
   large wins there (`Lifetime.*` 5 to 300×, `PanelMeasureArrange.canvas`, `ellipsis_long_line`)
   are partly work it skips.
 - The stylesheet workloads (PR 230) and the `stylesheets::Inline.*` and `trees::Propagation.*`
-  workloads (Dec 17) style the tree through `silkui.styled.Styled`, as Silk's tree does. Inline
+  workloads (Dec 17) style the tree through `silkui.styled.Styled`, as the original Silk's tree does. Inline
   rows set inline declarations; their hover background is one `!important` sheet rule, standing in
   for upstream's `setStyleFor(Hover)`. Propagation builds the 2,000-tile wall from inline
   declarations and lays it out with `Shaping.frame`, so labels are shaped from their inherited
   fonts. Rows in the table below that predate this still describe the old app-side styling.
 - The stylesheet `idle` check used to verify every row on each frame. It now checks the same five
-  rows as Silk, which made `idle` go from 15 to 460× slower to about 6× faster.
+  rows as the original Silk, which made `idle` go from 15 to 460× slower to about 6× faster.
 
-| Group | Silk | Vel LLVM | Vel ÷ Silk | Why |
+| Group | Original Silk | Vel LLVM | Vel ÷ the original Silk | Why |
 |---|---:|---:|---:|---|
-| `trees::Propagation.*` (inherited font, colour, visibility, direction on 12,000 nodes, through Styled and Shaping since Dec 17) | first step: 51–63 ms family, weight, visibility, direction; 37 ms size; 9–13 ms colour | 8.8–9.1 ms (four rows); 2.3 ms size; 2.9 ms colour (main 751b041, after PR 279) | ≈0.15–0.33× | Compared against Silk's first step (`ui-bench --iterations 1`), median of 3. Silk's steady steps (10–14 µs) do no work: the styling thread found the canvas keeps its stale computed value after the second flip, so later steps resolve one node and skip layout. Every Vel step restyles, reshapes and lays out, and checks that the change reached the tiles. The CSV keeps the steady Silk numbers |
+| `trees::Propagation.*` (inherited font, colour, visibility, direction on 12,000 nodes, through Styled and Shaping since Dec 17) | first step: 51–63 ms family, weight, visibility, direction; 37 ms size; 9–13 ms colour | 8.8–9.1 ms (four rows); 2.3 ms size; 2.9 ms colour (main 751b041, after PR 279) | ≈0.15–0.33× | Compared against the original Silk's first step (`ui-bench --iterations 1`), median of 3. The original Silk's steady steps (10–14 µs) do no work: the styling thread found the canvas keeps its stale computed value after the second flip, so later steps resolve one node and skip layout. Every Vel step restyles, reshapes and lays out, and checks that the change reached the tiles. The CSV keeps the steady original Silk numbers |
 | `stylesheets::Tailwind.has_class` | 0.44 ms | 0.76 ms | 1.73× | Was 1.03× before PR 254 (Vel 0.40 ms); reported to the layout thread |
 | `ScrollAnchoring.resize_above` (2,000 rows) | 0.45 ms | 0.76 ms | 1.68× | Was 1.02× before PR 254; reported to the layout thread |
 | `stylesheets::Tailwind.append_row` | 2.2 ms | 3.5 ms | 1.61× | Was 2.66× |
@@ -81,10 +81,10 @@ at scale 1 and runs on one thread.
 
 Where Vel is behind:
 
-- **Churn memory after a clear**: 257-271 MB against Silk's 185-217. Node slots and glyph pages
+- **Churn memory after a clear**: 257-271 MB against the original Silk's 185-217. Node slots and glyph pages
   the tree has touched stay resident after the nodes go. Start-up no longer fills the node pools
   (PR 251: first paint 55 to 17 ms, base memory 130 to 15 MB), and scrolling is lazy (PR 231), so
-  scroll and pan are now well below Silk.
+  scroll and pan are now well below the original Silk.
 - **Shaping** is about a quarter of `feed`: `Analysis.analyze`, `FontState.fallback` and the cmap
   lookups in `fonts/parse.vel`.
 
@@ -93,7 +93,7 @@ Where Vel is behind:
 ```sh
 # Silk (in the modules checkout; refresh the compiled sheets first)
 (cd silk-ui/modules && node bench/scripts/compile-stylesheet.mjs)
-(cd silk-ui && silk build --release --manifest-path modules/bench/silk.toml)
+(cd silk-ui && $ORIGINAL_SILK build --release --manifest-path modules/bench/silk.toml)
 # Vel (from the vel-modules root)
 (cd silkui/bench && vel build --target ui-bench --backend=llvm -O3)
 taskset -c 3 python3 benchmarks/silkui_uibench.py --modules ../modules > benchmarks/silkui-uibench.csv

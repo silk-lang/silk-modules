@@ -38,9 +38,9 @@ def git_rev(path):
 
 
 def tool_version(tool, modules):
-    if tool == "silk":
+    if tool == "original":
         try:
-            return subprocess.check_output(["silk", "--version"], text=True, cwd=modules,
+            return subprocess.check_output(["original", "--version"], text=True, cwd=modules,
                                            stderr=subprocess.DEVNULL).split()[-1]
         except (subprocess.CalledProcessError, FileNotFoundError, IndexError):
             return "unknown"
@@ -102,15 +102,15 @@ def main():
     if not (modules / "silk.toml").exists():
         parser.error(f"{modules} is not a silk-lang/modules checkout; pass --modules")
     vel = shutil.which(os.environ.get("VEL", "vel"))
-    silk = shutil.which(os.environ.get("SILK", "silk"))
-    if not vel or not silk:
-        parser.error("both vel and silk must be on PATH (or set VEL and SILK)")
+    original = shutil.which(harness.original_command())
+    if not vel or not original:
+        parser.error("vel must be on PATH (or set VEL), and the original Silk at ~/.silk-original/bin/silk (or set ORIGINAL_SILK)")
     backends = ("direct", "llvm") if args.backend == "both" else (args.backend,)
     meta = {
         "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d"),
         "host": f"{platform.system()} {platform.machine()}, {cpu_model()}",
         "cpu_pin": args.cpu,
-        "silk": tool_version("silk", modules),
+        "original": tool_version("original", modules),
         "vel": tool_version("vel", modules),
         "modules_rev": git_rev(modules),
         "vel_modules_rev": git_rev(ROOT),
@@ -121,7 +121,7 @@ def main():
         print(f"== {name}: {module.TITLE}", flush=True)
         work = args.work.resolve() / name
         work.mkdir(parents=True, exist_ok=True)
-        ctx = Context(suite=name, modules=modules, work=work, vel=vel, silk=silk,
+        ctx = Context(suite=name, modules=modules, work=work, vel=vel, original=original,
                       backends=backends, quick=args.quick)
         report = dict(meta, suite=name, title=module.TITLE,
                       about=getattr(module, "ABOUT", ""), cases=[], skipped=[])

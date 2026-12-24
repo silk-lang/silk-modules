@@ -1,4 +1,4 @@
-"""Provision the exact db-sqlite archive and compiler options used by Silk."""
+"""Provision the exact db-sqlite archive and compiler options used by the original Silk."""
 import argparse
 from hashlib import sha256
 import os

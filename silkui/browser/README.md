@@ -51,7 +51,7 @@ Before the layout updates, on this shared Linux host, the previous Vel implement
 | Direct | 137.94, 131.08 | 137.07, 132.79 |
 | LLVM | 149.97, 140.44 | 151.01, 139.84 |
 
-Wall-clock results varied with contention. An unpinned LLVM run took 140.98 ms before and 152.86 ms after, a larger variation than the pinned pairs. The timings do not establish a speedup or performance parity with Silk.
+Wall-clock results varied with contention. An unpinned LLVM run took 140.98 ms before and 152.86 ms after, a larger variation than the pinned pairs. The timings do not establish a speedup or performance parity with the original Silk.
 
 For the switch from fixed positions to automatic layout, two pinned runs alternated the old and new Wasm guests and reversed their initial order between runs. After four warmups, the median per-thread CPU times over 31 samples were as follows. All four benchmark images, including the scrolled inbox, matched between versions. Both versions transferred 320,512 texture bytes per sample.
 

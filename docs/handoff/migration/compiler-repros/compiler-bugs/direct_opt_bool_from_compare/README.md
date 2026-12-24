@@ -25,7 +25,7 @@ although `target == group` held.
 
 Seen as: the css_layout harness built with the direct backend at -O1 or -O2 wrote a
 TEXT_LINE_CONTINUED line record before every run of a line, so 52 of the 1,027 layout fixtures
-(every one with several runs on a line) differed from Silk in `texts`. The -O0 direct build
+(every one with several runs on a line) differed from the original Silk in `texts`. The -O0 direct build
 and every llvm build were identical.
 
 Workaround (inline_layout.vel): `if (target == group) { opened = true; }`.

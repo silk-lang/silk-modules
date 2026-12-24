@@ -1,6 +1,6 @@
 # SVG render test harness
 
-[The native executable](main.vel) ports the file-based [Silk SVG renderer CLI](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/svg/svg-render-test-harness). It parses the document with [XML compatibility](../xml_compatibility/), resolves the intrinsic viewport, renders in Vel and writes a straight-alpha RGBA PNG.
+[The native executable](main.vel) ports the file-based [the original Silk SVG renderer CLI](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/svg/svg-render-test-harness). It parses the document with [XML compatibility](../xml_compatibility/), resolves the intrinsic viewport, renders in Vel and writes a straight-alpha RGBA PNG.
 
 Run from the repository root with Vel on PATH or set `VEL` to an absolute compiler path.
 
@@ -38,4 +38,4 @@ python3 svg/render_harness/compare.py build/svg-render-test-harness-llvm --repor
 
 Both optimized native backends pass all 663 local manifest cases at the pinned revision. These include 73 painting, 17 structure, 26 color, 90 text, 90 image, 157 filter, 63 animation and 10 malformed-input cases. [Seventy additional source and reference pairs](fixtures.pairs) are bundled here so the native renderer and WebAssembly tests can exercise the new features without a separate checkout.
 
-The runner does not implement a browser. Nested documents cannot request more files, HTML layout in foreignObject is absent, media fragments and some composite SVG view transformations are incomplete, and system font fallback can differ from Silk. Reference SVGs use the same renderer, so this check complements the [immediate and retained tests](../tests.vel) and independent pixel assertions in the smoke test.
+The runner does not implement a browser. Nested documents cannot request more files, HTML layout in foreignObject is absent, media fragments and some composite SVG view transformations are incomplete, and system font fallback can differ from the original Silk. Reference SVGs use the same renderer, so this check complements the [immediate and retained tests](../tests.vel) and independent pixel assertions in the smoke test.

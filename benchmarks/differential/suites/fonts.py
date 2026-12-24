@@ -6,12 +6,12 @@ import subprocess
 from harness import ROOT, Case, Program, Skip
 
 TITLE = "Fonts"
-ABOUT = ("Shaping runs Silk's `font-shape-bench` against the Vel port in [fonts/tools](../../fonts/tools/) "
+ABOUT = ("Shaping runs the original Silk's `font-shape-bench` against the Vel port in [fonts/tools](../../fonts/tools/) "
          "over the corpora in `modules/lib/fonts/modules/shape/bench/corpora`, by line and by word. "
          "Parsing runs `font-parse-bench` against [fonts/parse_bench](../../fonts/parse_bench/). "
          "Times are the programs' own `compute_ns`, per pass over the corpus or per parse iteration. "
          "Call counts, glyph counts and checksums must match. The full font matrix comes from the pinned "
-         "downloads of Silk's `fetch-fonts.sh`; without network access the subset fonts in "
+         "downloads of the original Silk's `fetch-fonts.sh`; without network access the subset fonts in "
          "`fonts/fixtures` are used instead.")
 STATS = re.compile(r"calls (\d+) glyphs (\d+) ns/call \d+\.\d ns/glyph \d+\.\d checksum (\d+)\n")
 TIMER = re.compile(r"compute_ns (\d+)\n")
@@ -68,11 +68,11 @@ def parse_parser(iterations):
     return parse
 
 
-def silk_tools(ctx):
-    src = ctx.silk_copy("lib/fonts/modules/types", "lib/fonts/modules/parse", "lib/fonts/modules/shape")
+def original_tools(ctx):
+    src = ctx.original_copy("lib/fonts/modules/types", "lib/fonts/modules/parse", "lib/fonts/modules/shape")
     base = src / "lib/fonts/modules"
-    return (ctx.silk_build(base / "shape/bench", "font-shape-bench"),
-            ctx.silk_build(base / "parse/bench", "font-parse-bench"))
+    return (ctx.original_build(base / "shape/bench", "font-shape-bench"),
+            ctx.original_build(base / "parse/bench", "font-parse-bench"))
 
 
 def name_of(font):
@@ -80,9 +80,9 @@ def name_of(font):
 
 
 def cases(ctx):
-    silk_shape, silk_parse = silk_tools(ctx)
-    shape = {"silk": silk_shape}
-    parse = {"silk": silk_parse}
+    original_shape, original_parse = original_tools(ctx)
+    shape = {"original": original_shape}
+    parse = {"original": original_parse}
     for backend in ctx.backends:
         shape[backend] = ctx.vel_target("fonts/tools", "font-shape-bench", backend)
         parse[backend] = ctx.vel_target("fonts/parse_bench", "font-parse-bench", backend)

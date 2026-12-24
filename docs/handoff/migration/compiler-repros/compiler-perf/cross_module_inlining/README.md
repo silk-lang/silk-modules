@@ -38,7 +38,7 @@ module. On the 823 benchmark fixtures (callgrind, only inside `engine.compute`):
 
 | build | instructions | compute time (benchcorpus.py, sum of medians) |
 | --- | --- | --- |
-| Silk release (`silk build --release --backend llvm`) | 283 M | 7.05 ms |
+| Original Silk release (`$ORIGINAL_SILK build --release --backend llvm`) | 283 M | 7.05 ms |
 | Vel llvm -O2 | 419 M | 11.3-11.7 ms |
 | Vel llvm -O2 -flto=thin | | 8.07 ms |
 | Vel llvm -O2 -flto=full | 295 M | 7.38 ms |

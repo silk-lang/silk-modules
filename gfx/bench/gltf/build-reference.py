@@ -1,4 +1,4 @@
-"""Build the Silk glTF reference against an unmodified modules checkout.
+"""Build the original Silk glTF reference against an unmodified modules checkout.
 
 Also writes fixtures/ribbon.glb with make_ribbon.py, which both programs load.
 """
@@ -16,7 +16,7 @@ gfx = modules / "lib/gfx/modules"
 version = tomllib.loads((modules / "silk.toml").read_text())["workspace"]["silk-version"]
 (root / "fixtures").mkdir(exist_ok=True)
 subprocess.run([sys.executable, str(root / "make_ribbon.py"), str(root / "fixtures/ribbon.glb")], check=True)
-work = root / ".vel-cache/silk"
+work = root / ".vel-cache/original"
 src = work / "src"
 if src.exists():
     shutil.rmtree(src)
@@ -36,5 +36,5 @@ for file in (root / "reference").glob("*.silk"):
 (src / "paths.silk").write_text(
     f'pub const RIBBON_DIR: &[u8] = b"{root / "fixtures"}"\n'
     'pub const RIBBON_FILE: string = "/ribbon.glb"\n')
-compiler = shlex.split(os.environ.get("SILK", "silk"))
+compiler = shlex.split(os.environ.get("ORIGINAL_SILK", os.path.expanduser("~/.silk-original/bin/silk")))
 subprocess.run(compiler + ["build", "--release"], cwd=work, check=True)

@@ -4,7 +4,7 @@
 markers for named locals. `eightTemporaries` now has a 264-byte frame, the same as clang's,
 and `oneTemporary` has 232 bytes. The 1784-byte measurements below are from before 716.
 Temporaries that the compiler makes itself are still unmarked: sret results, struct-literal
-temporaries and copies. That is why css_layout's frames are still 1.5-2.5x Silk's. See
+temporaries and copies. That is why css_layout's frames are still 1.5-2.5x the original Silk's. See
 `../literal_temporaries` for the current repro and frame table.
 
 The llvm backend emits no `llvm.lifetime.start`/`llvm.lifetime.end` (`--dump=llvm` of the
@@ -32,9 +32,9 @@ Frame of `eightTemporaries` (bytes):
 
 ## Effect on css_layout
 
-Frames of the recursive layout functions, Vel llvm -O2 -flto=full against Silk release:
+Frames of the recursive layout functions, Vel llvm -O2 -flto=full against the original Silk release:
 
-| function | Vel | Silk |
+| function | Vel | Original Silk |
 | --- | --- | --- |
 | engine.compute | 18888 | 13672 |
 | layoutBlockPassWith | 14216 | 3976 |
@@ -44,7 +44,7 @@ Frames of the recursive layout functions, Vel llvm -O2 -flto=full against Silk r
 | contentAlgorithm | 2888 | 984 |
 | layoutNode | 2728 | 1160 |
 
-Each level of box nesting therefore touches about three times the stack Silk's does. On the
+Each level of box nesting therefore touches about three times the stack the original Silk's does. On the
 fixtures we simulated (callgrind `--cache-sim=yes`), Vel's full-LTO build executes the same
-number of instructions as Silk's (within 3%) but has 1.3-2.1x the L1 write misses, concentrated
+number of instructions as the original Silk's (within 3%) but has 1.3-2.1x the L1 write misses, concentrated
 in these functions, and runs 4-13% slower at steady state (300 layouts, min time).

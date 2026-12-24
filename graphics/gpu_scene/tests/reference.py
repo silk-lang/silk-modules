@@ -1,4 +1,4 @@
-"""Generate compressed CPU reference frames and packed scenes using Silk.
+"""Generate compressed CPU reference frames and packed scenes using the original Silk.
 
 Only the test driver changes. The upstream CPU rasterizer, filter routines,
 fixture builders, and scene recorder remain the original Silk implementations.
@@ -80,7 +80,7 @@ pub fn main() -> i32 {
 }
 '''
 (tmp / 'src/main.silk').write_text(body)
-subprocess.run([os.environ.get('SILK', 'silk'), 'build', '--release'], cwd=tmp, check=True)
+subprocess.run([os.environ.get('ORIGINAL_SILK', os.path.expanduser('~/.silk-original/bin/silk')), 'build', '--release'], cwd=tmp, check=True)
 exe = next((tmp / 'build').glob('*/release/graphics-scene-reference'))
 data = subprocess.check_output([exe], cwd=tmp)
 (root / 'reference.zlib').write_bytes(zlib.compress(data, 9))

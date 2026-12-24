@@ -1,6 +1,6 @@
 # Display-ready colors and orientation
 
-Import `codec.icc` to decode to row-major premultiplied sRGB `0xRRGGBBAA`. These entry points adapt [Silk's image decoding](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/decode.silk) and [ICC conversion](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/icc.silk). The raw PNG and JPEG decoders remain available for callers that manage color separately.
+Import `codec.icc` to decode to row-major premultiplied sRGB `0xRRGGBBAA`. These entry points adapt [the original Silk's image decoding](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/decode.silk) and [ICC conversion](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/icc.silk). The raw PNG and JPEG decoders remain available for callers that manage color separately.
 
 ## Decode an image
 
@@ -51,7 +51,7 @@ fn display(data: &[u8], pixels: &mut [u32], scratch: &mut [i32],
 
 ## Reuse a transform
 
-Use `icc.fromProfile(data)` for the rendering intent in the ICC header, `icc.fromProfileWith(data, intent)` to choose an intent, or `icc.fromPng(info.gamma, info.chromaticities)` for a PNG without an iCCP or sRGB chunk. These return `Option<Transform>`. A profile transform borrows its profile bytes, so keep them alive and unchanged. `icc.apply(&transform, pixels)` converts premultiplied words in place, preserving alpha. It unpremultiplies translucent samples before transforming them. `icc.isIdentity(&transform)` checks the single-channel and gray ramps at 8-bit precision. A multidimensional LUT can change mixed colors even when these ramps match. As in Silk's `decodeSrgb`, the display-ready entry points skip any transform that passes this check, so an sRGB profile leaves samples, including translucent ones, unchanged.
+Use `icc.fromProfile(data)` for the rendering intent in the ICC header, `icc.fromProfileWith(data, intent)` to choose an intent, or `icc.fromPng(info.gamma, info.chromaticities)` for a PNG without an iCCP or sRGB chunk. These return `Option<Transform>`. A profile transform borrows its profile bytes, so keep them alive and unchanged. `icc.apply(&transform, pixels)` converts premultiplied words in place, preserving alpha. It unpremultiplies translucent samples before transforming them. `icc.isIdentity(&transform)` checks the single-channel and gray ramps at 8-bit precision. A multidimensional LUT can change mixed colors even when these ramps match. As in the original Silk's `decodeSrgb`, the display-ready entry points skip any transform that passes this check, so an sRGB profile leaves samples, including translucent ones, unchanged.
 
 `icc.deviceColor(data, intent, components)` returns `Option<RGB>` with unquantized `r`, `g` and `b` values between 0 and 1. Inputs are normalized device components in profile order. Their count must match the profile. `icc.headerIntent(data)` reads the intent, defaulting to perceptual when it is missing or out of range.
 
@@ -60,18 +60,18 @@ Use `icc.fromProfile(data)` for the rendering intent in the ICC header, `icc.fro
 - RGB matrix and gray tone reproduction curves support identity, gamma, sampled tables and parametric types 0 through 4. Pixel transforms tabulate these curves once per channel.
 - AToB tables support lut8Type, lut16Type and lutAToBType with XYZ or Lab connection space. The intent's table takes priority, followed by A2B0 and then a matrix or gray model. Absolute colorimetric uses A2B1 without media-white scaling.
 - Device-color LUTs accept one to eight input channels and three connection-space outputs. Pixel transforms are limited to one or three input channels and the formats supported by the raw decoders. Profile and CLUT sizes are bounded to 16 MiB. No output-profile conversion, proofing or black-point compensation is provided.
-- As in Silk, the profile header's declared size only has to fit the buffer, and tags are bounded by the bytes present.
+- As in the original Silk, the profile header's declared size only has to fit the buffer, and tags are bounded by the bytes present.
 - Unsupported or malformed ICC contents return `.None` from the transform builders and leave decoded samples unchanged. This fallback applies only after successful extraction of the profile from its container.
 
 Run `vel task check codec both` and `vel task optimized codec both`. [The color tests](icc_tests.vel) cover matrix and gray profiles, all three LUT formats, alpha preservation, rendering intents, PNG color precedence, EXIF rotation, short buffers and invalid data.
 
-## Comparison with Silk
+## Comparison with the original Silk
 
-Profile coverage matches Silk's [icc.silk](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/icc.silk) at the pinned revision. Neither implementation offers output profiles, proofing or black-point compensation.
+Profile coverage matches the original Silk's [icc.silk](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/icc.silk) at the pinned revision. Neither implementation offers output profiles, proofing or black-point compensation.
 
-[The comparison script](compare.py) also times `decodeSrgb` (`image_codec.decodeOwnedSrgb` in Vel) on a 512 by 384 image with two embedded profiles: a matrix and gamma 1.8 profile, and an 8-bit 9-point CLUT (`mft1`) profile with a Lab connection space. Silk and both Vel backends produced identical bytes for all four files. Median milliseconds per decode, including decoding, conversion and, for JPEG, orientation, on the host and settings described in the [JPEG notes](JPEG.md#comparison-with-silk):
+[The comparison script](compare.py) also times `decodeSrgb` (`image_codec.decodeOwnedSrgb` in Vel) on a 512 by 384 image with two embedded profiles: a matrix and gamma 1.8 profile, and an 8-bit 9-point CLUT (`mft1`) profile with a Lab connection space. The original Silk and both Vel backends produced identical bytes for all four files. Median milliseconds per decode, including decoding, conversion and, for JPEG, orientation, on the host and settings described in the [JPEG notes](JPEG.md#comparison-with-silk):
 
-| Input | Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |
+| Input | Original Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |
 |---|---:|---:|---:|
 | JPEG, matrix profile | 19.719 | 11.983 | 13.543 |
 | PNG, matrix profile | 20.717 | 15.927 | 16.764 |

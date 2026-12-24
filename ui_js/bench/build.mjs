@@ -10,7 +10,7 @@ const dir = resolve(src,'../../build/js-bench');
 const modules = resolve(process.argv[2] || join(src,'node_modules'));
 if (!existsSync(join(modules,'vite'))) throw new Error('Pass the JS workspace node_modules path');
 mkdirSync(dir,{recursive:true});
-for (const item of ['app','npm-check.mjs','package.json','vite.silk.config.js','vite.web.config.js']) cpSync(join(src,item),join(dir,item),{recursive:true});
+for (const item of ['app','npm-check.mjs','package.json','vite.original.config.js','vite.web.config.js']) cpSync(join(src,item),join(dir,item),{recursive:true});
 const link = join(dir,'node_modules');
 const current=lstatSync(link,{throwIfNoEntry:false});
 if (!current) symlinkSync(modules,link,'dir');
@@ -25,5 +25,5 @@ if (process.argv[3]) {
 process.chdir(dir);
 const require = createRequire(join(dir,'package.json'));
 const { build } = await import(pathToFileURL(require.resolve('vite')));
-await build({configFile:'vite.silk.config.js',plugins:[velStylesheets()]});
+await build({configFile:'vite.original.config.js',plugins:[velStylesheets()]});
 await build({configFile:'vite.web.config.js'});

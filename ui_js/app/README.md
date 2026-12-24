@@ -38,7 +38,7 @@ For a separate project, run `VEL=vel sh ui_js/packages/compiler/build.sh`
 in this checkout, then run `node /path/to/vel-modules/ui_js/packages/bundle.mjs`
 in the application directory. Keep the project's Vite config and dependencies.
 For rebuilds, add [velStylesheets](../packages/vite.mjs) alongside the
-Silk plugin and use Vite's normal build watch mode.
+the original Silk plugin and use Vite's normal build watch mode.
 
 ## Native calls
 

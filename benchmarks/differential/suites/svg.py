@@ -28,9 +28,9 @@ OUTLIER_LIMIT = 0.02
 HELPER = Path(__file__).with_name("_svg_render.py")
 
 
-def silk_cli(ctx):
-    src = ctx.silk_copy("lib/svg", "lib/graphics", "lib/fonts", "lib/css")
-    return ctx.silk_build(src / "lib/svg/svg-render-test-harness", "svg-render-test-harness")
+def original_cli(ctx):
+    src = ctx.original_copy("lib/svg", "lib/graphics", "lib/fonts", "lib/css")
+    return ctx.original_build(src / "lib/svg/svg-render-test-harness", "svg-render-test-harness")
 
 
 def workloads(ctx):
@@ -89,7 +89,7 @@ def cases(ctx):
         from PIL import Image  # noqa: F401
     except ImportError:
         raise Skip("the pixel comparison needs the Python packages numpy and Pillow")
-    exes = {"silk": silk_cli(ctx)}
+    exes = {"original": original_cli(ctx)}
     for backend in ctx.backends:
         exes[backend] = ctx.vel_file("svg/render_harness/main.vel", backend)
     directory, manifest = workloads(ctx)
@@ -112,10 +112,10 @@ def cases(ctx):
                 problem = f"{label} renderer exited {job.returncode}"
                 break
             digests[label] = hashlib.sha256(png.read_bytes()).hexdigest()
-            if label != "silk":
+            if label != "original":
                 problem = difference(out / f"{name}-silk.png", png)
                 if problem:
-                    problem = f"Vel {label} output is not equivalent to Silk: {problem}"
+                    problem = f"Vel {label} output is not equivalent to the original Silk: {problem}"
                     break
             programs[label] = Program(["python3", HELPER, digests[label], *args])
         size = manifest.get(name, {}).get("config", {}).get("size", 900)

@@ -1,7 +1,7 @@
 """Extract the core descriptor tables using the pinned upstream registry itself.
 
-Run with Python 3 and Silk dev.122. Only temporary copies of the engine and
-its benchkit dependency are built. Caches managed by Silk may be reused.
+Run with Python 3 and the original Silk dev.122. Only temporary copies of the engine and
+its benchkit dependency are built. Caches managed by the original Silk may be reused.
 """
 import argparse
 import hashlib
@@ -73,7 +73,7 @@ pub effect fn main() -> i32 ! WriterError {
 }
 """
     (d/'main.silk').write_text(text.replace('  let mut selected: usize = 0',''))
-    data = subprocess.check_output([os.environ.get("SILK", "silk"), "run"], cwd=package)
+    data = subprocess.check_output([os.environ.get("ORIGINAL_SILK", os.path.expanduser("~/.silk-original/bin/silk")), "run"], cwd=package)
 
 if hashlib.sha256(data).hexdigest() != "a14bd81261132c7445aeef7c146aa9ab9b804188ac214fe5986583a97ff7d7e7":
     raise ValueError("Descriptor tables differ from SilkJS f87d615")

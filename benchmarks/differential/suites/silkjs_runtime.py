@@ -1,4 +1,4 @@
-"""The Node-compatible runtime: cold start and script workloads on Silk's silkjs and Vel's silkjs-native."""
+"""The Node-compatible runtime: cold start and script workloads on the original Silk's silkjs and Vel's silkjs-native."""
 from pathlib import Path
 
 from harness import Case
@@ -10,7 +10,7 @@ ABOUT = ("Silk's release `silkjs` runtime (modules/silkjs/modules/runtime) again
          "the upstream `bench/coldstart` scripts, timed as whole processes. Script workloads in "
          "[runtime_js/workloads.cjs](suites/runtime_js/workloads.cjs) time their own loop after a "
          "warmup and print a checksum that every runtime must match. Vel runs with `--max-steps` "
-         "raised: its default VM instruction budget stops long scripts, which Silk does not do. "
+         "raised: its default VM instruction budget stops long scripts, which the original Silk does not do. "
          "Compression and node:sqlite workloads have their own sections.")
 COLD = ("empty.js", "hello.js", "cjs.cjs", "esm.mjs", "fsread.cjs", "local.cjs", "net.cjs", "timer.js")
 SCRIPTS = ("sha256-4m", "hmac-small", "aes-gcm", "base64", "hex", "utf8-decode", "text-encoder",
@@ -26,7 +26,7 @@ def parse_cold(out, err):
 def cases(ctx):
     found, skipped = runtimes(ctx)
     yield from skipped
-    cold = ctx.silk_copy("silkjs/modules/runtime/bench/coldstart") / "silkjs/modules/runtime/bench/coldstart/cases"
+    cold = ctx.original_copy("silkjs/modules/runtime/bench/coldstart") / "silkjs/modules/runtime/bench/coldstart/cases"
     for name in COLD:
         programs = {label: program(label, exe, name, cwd=cold) for label, exe in found.items()}
         yield Case(f"cold start {Path(name).stem}", programs, parse_cold, primary="wall_ms",

@@ -1,4 +1,4 @@
-// Exact native oracle from the pinned Silk font-shape-wasm smoke suite.
+// Exact native oracle from the pinned original Silk font-shape-wasm smoke suite.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { Harfrust, type ShapeResult } from '../src/index.ts'

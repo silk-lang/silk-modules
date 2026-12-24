@@ -38,7 +38,7 @@ The Vel integration checks run the actual bundled application code in a
 Node process connected over binary pipes to the Vel tree.
 
 [The Vel Vite plugin](vite.mjs) runs after Vite emits CSS. It uses
-the installed Silk plugin's asset resolver and reporting functions,
+the installed original Silk plugin's asset resolver and reporting functions,
 then replaces the CSS with an `app.vcs` sheet produced by the
 [Vel Wasm compiler](compiler/). This avoids a second compilation in the
 original plugin's final hook. A project built with the original plugin

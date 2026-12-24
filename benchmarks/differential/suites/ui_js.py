@@ -17,5 +17,5 @@ def cases(ctx):
            "error V0075 (reference lifetime does not satisfy required lifetime bound)")
     yield ("headless: React counter through Node",
            "needs the pinned npm workspace (vel task ui-packages) and the vite bundles from "
-           "ui_js/bench/build.mjs on the Vel side and modules/js/bench's vite build on the Silk side; "
+           "ui_js/bench/build.mjs on the Vel side and modules/js/bench's vite build on the original Silk side; "
            "not provisioned by this suite")

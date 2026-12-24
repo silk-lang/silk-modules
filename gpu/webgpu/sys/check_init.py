@@ -51,7 +51,7 @@ def run(directory):
         for path, typ in leaves(name):
             value = next(values)
             expr = f'x{index}{path}'
-            # Silk deliberately gives otherwise unspecified callback modes a
+            # Original Silk deliberately gives otherwise unspecified callback modes a
             # usable default. The native C macros leave this required enum zero.
             if path.endswith(".mode") and (name.endswith("CallbackInfo") or
                     name == "WGPUDeviceDescriptor" and path == ".deviceLostCallbackInfo.mode"):

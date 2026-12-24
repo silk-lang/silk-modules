@@ -1,4 +1,4 @@
-"""Regenerate the built-in schemas from the pinned Silk ui-inspect-mcp binary.
+"""Regenerate the built-in schemas from the pinned original Silk ui-inspect-mcp binary.
 
 The tool entries keep the binary's exact bytes, spaces included, so that
 tools/list matches the original byte for byte."""

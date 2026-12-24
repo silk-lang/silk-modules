@@ -5,7 +5,7 @@ Use this adapter with a live `silkui.Tree` and the [protocol package](../ui_insp
 * `hitPath` reports the element path. `pick` can select an individual text fragment. Synthetic inputs use the visible portion of a target and skip covered or scrolled-out targets.
 * `view.inspectNode` includes layout boxes, listener flags and current states. Pass a `Details` record with the host's declarations per state and the inspector's edits, and `cascade.Sources` with the stylesheets and the node's selector path. The style section then lists each state's block, the edits and the matching rules, highest priority first, and marks hidden declarations `/* overridden */`. `cascade.rulesJson` writes the same rules for the `styles` command.
 * [computed.vel](computed.vel) cascades the node's and its ancestors' blocks into computed longhands (`fromBlocks`). Without declarations, `usedDeclarations` derives them from the used layout style and paint.
-* [describe.vel](describe.vel) writes Silk's `describe` text for `snapshot`, with optional paint styles.
+* [describe.vel](describe.vel) writes the original Silk's `describe` text for `snapshot`, with optional paint styles.
 * `overlay.Overlay.compose` draws a highlight or a selection ring into a caller-owned premultiplied RGBA frame. Pass a copy to preserve a retained frame. `Overlay.composeScene` does the same for a `graphics.ui_scene` frame: it replays the frame into a second scene and appends the highlight layer, so a GPU host can draw both in one pass. The adapter exposes the single border box available per node in `silkui.Tree`.
 * [Loom replay](../loom/replay.vel) captures mutations, inputs, frame boundaries, event checkpoints and time advances, including text in mutable source buffers.
 
@@ -19,7 +19,7 @@ vel run --target loom-host-tests --backend=direct -O3 --cfg allocChecks
 
 ## Inspector goldens
 
-Run this standalone comparison from the repository root with the Silk modules checkout at `../modules`.
+Run this standalone comparison from the repository root with the original Silk modules checkout at `../modules`.
 
 ```sh
 vel --root . --backend=direct -O3 --cfg allocChecks -o build/inspect-goldens ui_inspect_live/goldens.vel
@@ -30,4 +30,4 @@ build/inspect-goldens
 
 For the visual comparison the test takes [an unmarked inbox](inbox@2x.png) as the application frame. Vel constructs a separate retained layer with the selection ring, wash and outline through `Overlay.paintHighlight`. The CPU compositor draws that layer over the frame and the test checks every channel against the upstream `highlight.png` within tolerance 2. This isolates inspector rendering from the host's font and layout renderer.
 
-The unmarked frame is a 720 × 880 CPU snapshot from an isolated copy of `silk-ui/modules/inspect/tests/src/goldens.silk` (source SHA-256 `446c979e220501dd75ec166d171f74e2f200fa78ed0470f436a1942c47098410`). To reproduce, remove the two `run highlight.*.append` statements in the isolated copy and make the empty highlight immutable. Run `goldenHighlightAndInspectBody` with the system allocator under Silk 0.1.0-dev.122 and `SILK_UPDATE_GOLDENS=1` from a temporary directory containing `modules/inspect/tests/goldens`. Save the generated PNG there as `inbox@2x.png`. Leave the original golden files unchanged.
+The unmarked frame is a 720 × 880 CPU snapshot from an isolated copy of `silk-ui/modules/inspect/tests/src/goldens.silk` (source SHA-256 `446c979e220501dd75ec166d171f74e2f200fa78ed0470f436a1942c47098410`). To reproduce, remove the two `run highlight.*.append` statements in the isolated copy and make the empty highlight immutable. Run `goldenHighlightAndInspectBody` with the system allocator under the original Silk 0.1.0-dev.122 and `SILK_UPDATE_GOLDENS=1` from a temporary directory containing `modules/inspect/tests/goldens`. Save the generated PNG there as `inbox@2x.png`. Leave the original golden files unchanged.

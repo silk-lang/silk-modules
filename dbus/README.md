@@ -1,6 +1,6 @@
 # D-Bus for Vel
 
-Independent package adapted from [Silk D-Bus](https://github.com/silk-lang/modules/tree/f87d615/silk-ui/modules/dbus). A neighboring package can add `dbus = { path = "../dbus" }` under `[dependencies]` and import `dbus`.
+Independent package adapted from [the original Silk D-Bus](https://github.com/silk-lang/modules/tree/f87d615/silk-ui/modules/dbus). A neighboring package can add `dbus = { path = "../dbus" }` under `[dependencies]` and import `dbus`.
 
 ## Messages
 
@@ -27,4 +27,4 @@ vel run --target bench --backend=direct -O3
 
 [Tests](tests.vel) adapt the three upstream wire, message and address suites. Additional cases cover every prefix of a frame, concatenated frames, malformed wire values, nesting limits, big-endian values and dictionaries. The private daemon test exercises 160 queued replies, an interleaved blocking call, a signal, an error reply and an expired deadline.
 
-The benchmark measures a 161-byte GetNameOwner encode, decode and body read with reused storage, one warmup and the median of nine 10,000-iteration batches. On this shared Linux workspace at `-O3` the self-hosted compiler produced 3,354 ns per round trip with direct and 1,824 ns with LLVM. These are local baselines excluding socket I/O. There is no comparable Silk measurement yet.
+The benchmark measures a 161-byte GetNameOwner encode, decode and body read with reused storage, one warmup and the median of nine 10,000-iteration batches. On this shared Linux workspace at `-O3` the self-hosted compiler produced 3,354 ns per round trip with direct and 1,824 ns with LLVM. These are local baselines excluding socket I/O. There is no comparable original Silk measurement yet.

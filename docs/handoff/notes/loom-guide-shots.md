@@ -4,7 +4,7 @@ description: Read before work on loom/guide native apps, loom-guide-shots, guide
 ---
 From work "Render Loom guide apps through loom.ui" (Dec 17; verify).
 
-- Oracle: upstream silk-ui/docs/shots. Silk toolchain 0.1.0-dev.119 (silk-toolchain.md), Dawn curl'd and webgpu/sys/silk.toml url pointed at file:// locally (never commit), `silk build --manifest-path silk-ui/docs/shots/silk.toml` (~2 min), run `ui-docs-shots <dir>` -> 17 PNGs. Reference copies: ../migration/loom/guide-shots-ref/.
+- Oracle: upstream silk-ui/docs/shots. The original Silk toolchain 0.1.0-dev.119 (silk-toolchain.md), Dawn curl'd and webgpu/sys/silk.toml url pointed at file:// locally (never commit), `$ORIGINAL_SILK build --manifest-path silk-ui/docs/shots/silk.toml` (~2 min), run `ui-docs-shots <dir>` -> 17 PNGs. Reference copies: ../migration/loom/guide-shots-ref/.
 - Port: loom/guide/views (loom.ui views), loom/guide/native/{scene,paint,shots,windows}.vel, shots.py compares with native/expected. PR 118 (13 exact) and PR 265 (merged d42b5a1: pad, pad-closing, plans-sheet, 16 exact, loom.ui stylesheets). inbox-tailwind not strict: `width:min(100%,26rem)`; min()/max() sizes landed via silkui on css_layout (PR 254), so it can likely be made strict now.
 - calc() `infinity` in css/values.vel expr is a real infinity (2^25 constant broke svg used_patterns case 31); css.written saturates at 2^25.
 - `sh loom/check goldens` runs shots + window --check (CHROMIUM=/opt/pw-browsers/chromium, xvfb, VK_ICD_FILENAMES lvp).

@@ -1,4 +1,4 @@
-"""Compare the release Silk crdt-bench binary with both Vel -O3 backends."""
+"""Compare the release original Silk crdt-bench binary with both Vel -O3 backends."""
 import argparse
 import csv
 from pathlib import Path
@@ -24,12 +24,12 @@ def sample(program):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("silk_bench", type=Path)
+    parser.add_argument("original_bench", type=Path)
     parser.add_argument("--rounds", type=int, default=21)
     args = parser.parse_args()
     if args.rounds < 3:
         parser.error("Use at least three rounds")
-    programs = [args.silk_bench.resolve(), Path("build/crdt_sync/bench-O3-direct"),
+    programs = [args.original_bench.resolve(), Path("build/crdt_sync/bench-O3-direct"),
                 Path("build/crdt_sync/bench-O3-llvm")]
     timings = [[] for _ in programs]
     for program in programs:
@@ -39,7 +39,7 @@ def main():
             i = (n + offset) % 3
             timings[i].append(sample(programs[i]))
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(("case", "checksum", "silk_ms", "direct_ms", "llvm_ms"))
+    writer.writerow(("case", "checksum", "original_ms", "direct_ms", "llvm_ms"))
     for j, name in enumerate(CASES):
         writer.writerow((name, EXPECTED[j],
                          *(round(median(run[j] for run in group), 3) for group in timings)))

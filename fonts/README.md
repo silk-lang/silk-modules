@@ -1,6 +1,6 @@
 # Fonts
 
-Native Vel text shaping based on [Silk Fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/shape). The library takes borrowed font bytes and a UTF-8 run and returns glyphs, clusters, advances, offsets and flags. It uses Vel’s Unicode modules. No system fonts, external shaper or FFI are required.
+Native Vel text shaping based on [the original Silk Fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/shape). The library takes borrowed font bytes and a UTF-8 run and returns glyphs, clusters, advances, offsets and flags. It uses Vel’s Unicode modules. No system fonts, external shaper or FFI are required.
 
 The [WebAssembly package](wasm/) exposes shaping, glyph names, variable axes and outlines in browsers and Node.
 
@@ -17,9 +17,9 @@ build/shape fonts/fixtures/NotoSerif-Regular.subset.ttf 'office' --features=-lig
 build/shape fonts/fixtures/RobotoFlex.subset.ttf 'AV' --variations=wght=700 --show-extents
 ```
 
-[The renderer](render.vel) produces `build/type.png`. The [shape command](shape.vel) accepts a string or `--text-file=PATH`. It defaults to character clusters like the Silk harness. Pass `--utf8-clusters` for byte offsets.
+[The renderer](render.vel) produces `build/type.png`. The [shape command](shape.vel) accepts a string or `--text-file=PATH`. It defaults to character clusters like the original Silk harness. Pass `--utf8-clusters` for byte offsets.
 
-The [shaping tools](tools/) inspect space and word boundaries, check line growth and concatenation and compare benchmark output with Silk. Run `(cd fonts/tools && vel task check)` for the bundled cases.
+The [shaping tools](tools/) inspect space and word boundaries, check line growth and concatenation and compare benchmark output with the original Silk. Run `(cd fonts/tools && vel task check)` for the bundled cases.
 
 ## Inspect a font file
 
@@ -45,7 +45,7 @@ Use `fonts.parse.parseModel(data, index)` for table queries on a complete face o
 
 The parser also exposes [embedded bitmap locations and payloads](bitmap_strike.vel), [math constants and kerning](math_table.vel), and [variable composite components and transforms](varc.vel). The components reference packed axis values, conditions and variation indexes in the original font.
 
-The [font parser harness](parse_harness/) verifies directory, core table, layout graph, variation, AAT, CFF/CFF2, model, phase 2 and full format 9 dumps against Silk. Run `python3 fonts/parse_harness/check.py` for direct and LLVM checks using the bundled reference hashes.
+The [font parser harness](parse_harness/) verifies directory, core table, layout graph, variation, AAT, CFF/CFF2, model, phase 2 and full format 9 dumps against the original Silk. Run `python3 fonts/parse_harness/check.py` for direct and LLVM checks using the bundled reference hashes.
 
 ## Generate fixtures and run the parser benchmarks
 
@@ -62,9 +62,9 @@ vel task check-wasm both
 vel task bench-library --iterations 5 --rounds 7
 ```
 
-Use `generate-color-fonts` without flags to write the COLR, sbix and CBDT examples to `build/fonts/generated`. The Silk generator uses a different table order and compressed PNG stream from the bundled files. The no-path check verifies its three output checksums. Pass `--check DIR` to compare exact bytes in a directory.
+Use `generate-color-fonts` without flags to write the COLR, sbix and CBDT examples to `build/fonts/generated`. The original Silk generator uses a different table order and compressed PNG stream from the bundled files. The no-path check verifies its three output checksums. Pass `--check DIR` to compare exact bytes in a directory.
 
-The [parser benchmark](parse_bench/) reads the best cmap over the Unicode range, scans all 65,536 horizontal advances, decodes every TrueType glyph and exercises CFF outlines and subfont selection. It verifies checksums before reporting timings. Pass `--build-reference /path/to/modules/lib/fonts` to compare the five workloads to Silk and `--fonts DIR` for additional full fonts. The optional `--harfrust DIR` compares the two CFF workloads on all OTF files under `DIR/tests/fonts`.
+The [parser benchmark](parse_bench/) reads the best cmap over the Unicode range, scans all 65,536 horizontal advances, decodes every TrueType glyph and exercises CFF outlines and subfont selection. It verifies checksums before reporting timings. Pass `--build-reference /path/to/modules/lib/fonts` to compare the five workloads to the original Silk and `--fonts DIR` for additional full fonts. The optional `--harfrust DIR` compares the two CFF workloads on all OTF files under `DIR/tests/fonts`.
 
 ## Shape text
 
@@ -130,7 +130,7 @@ For repeated runs, the plan can resolve common Latin glyphs, ordered ligatures a
 
 `Buffer.clear()` retains the initialized input and output storage. Only the current run is visible through `glyphData()`. Newly exposed slots are overwritten or zeroed before use.
 
-Like Silk, a plan keeps at most 65,536 lookup steps per layout table and drops the rest. It holds 512 steps, 64 user features, 64 variation axes and 64 bytes of language inline and moves larger sets to the heap, so `Options.moreFeatures` (filled with `appendFeature`) and `Options.moreVariations` take any number of settings. Context is five scalars on each side. Check `Run.successful` before using the output. Exhausting the GSUB or GPOS lookup budget can return a partial run with `successful` set to false. Indexed plans can skip impossible lookups and finish within the budget where an unindexed run would stop early. The malformed-font campaign exercises checked reads and work limits but cannot guarantee safety on arbitrary input.
+Like the original Silk, a plan keeps at most 65,536 lookup steps per layout table and drops the rest. It holds 512 steps, 64 user features, 64 variation axes and 64 bytes of language inline and moves larger sets to the heap, so `Options.moreFeatures` (filled with `appendFeature`) and `Options.moreVariations` take any number of settings. Context is five scalars on each side. Check `Run.successful` before using the output. Exhausting the GSUB or GPOS lookup budget can return a partial run with `successful` set to false. Indexed plans can skip impossible lookups and finish within the budget where an unindexed run would stop early. The malformed-font campaign exercises checked reads and work limits but cannot guarantee safety on arbitrary input.
 
 `fonts.glyf.loadAt` accepts variation coordinates. Use `fonts.outline.drawAt` and `fonts.vector.appendRunAt` with the same normalized coordinates as the shaping plan. The default `draw` and `appendRun` use the default instance. Custom implementations of `PathSink` must supply `curveTo(cx0, cy0, cx1, cy1, x, y)` for cubic segments. Recorder uses opcode 3 for this operation. See [webfonts](../webfonts/) for WOFF 1 and 2.
 
@@ -154,9 +154,9 @@ For raw TrueType points, `outlineToPathFrom(points, .ScanForward, sink)` looks t
 - [Generated table readers](tables/) cover 52 OpenType families. Import individual modules such as `fonts.tables.cmap` to read borrowed layouts, record ranges and format unions. Arrays use byte slices, with native integers for offsets and fixed-point wire values. See the [API scope and reproduction commands](tables/README.md).
 - The [Wasm wrapper](wasm/) exposes shaping and font information.
 
-## Verify against Silk
+## Verify against the original Silk
 
-The [corpus runner](suite.vel) compares serialized glyph output byte for byte with every record in Silk’s unmodified `shaping.bin`. It needs the matching HarfRust fixture files. From this checkout, use a separate reference clone.
+The [corpus runner](suite.vel) compares serialized glyph output byte for byte with every record in the original Silk’s unmodified `shaping.bin`. It needs the matching HarfRust fixture files. From this checkout, use a separate reference clone.
 
 ```sh
 git clone https://github.com/silk-lang/modules.git build/silk-modules
@@ -167,7 +167,7 @@ vel task shaping "$base/tests/shaping.bin" "$base/test-data/harfrust/harfrust" b
 vel task shaping "$base/tests/shaping.bin" "$base/test-data/harfrust/harfrust" both full
 ```
 
-The pinned [HarfRust revision](https://github.com/harfbuzz/harfrust/tree/1503ff054384cc1d6a701b5ffbdc2f24118a2790) supplies the fonts. No Rust build is needed. All 6,090 portable cases run without a skip list. The Silk corpus excludes 129 cases requiring Apple system fonts.
+The pinned [HarfRust revision](https://github.com/harfbuzz/harfrust/tree/1503ff054384cc1d6a701b5ffbdc2f24118a2790) supplies the fonts. No Rust build is needed. All 6,090 portable cases run without a skip list. The original Silk corpus excludes 129 cases requiring Apple system fonts.
 
 `debug` uses `-O0` and `release` uses `-O3`. Both run four long-input regressions, six work-limit checks, eight trace integrations and 120 malformed inputs in addition to the corpus. `full` uses `-O3` and expands the malformed checks to 11,546 probes across 502 fonts. Choose `direct`, `llvm` or `both`.
 
@@ -177,7 +177,7 @@ The pinned [HarfRust revision](https://github.com/harfbuzz/harfrust/tree/1503ff0
 
 ### Compare line-by-line shaping
 
-The [corpus benchmark](shaping_bench.vel) accepts the same arguments as Silk’s shaping harness. Each invocation loads the files, reuses plans and a growable buffer across lines, and prints a 64-bit hash and glyph count. The hash covers glyph IDs, byte clusters, both advances and both offsets. Use the same input and pass count for each implementation. With the reference checkout above, this example prints `9974614153055148840 87428`.
+The [corpus benchmark](shaping_bench.vel) accepts the same arguments as the original Silk’s shaping harness. Each invocation loads the files, reuses plans and a growable buffer across lines, and prints a 64-bit hash and glyph count. The hash covers glyph IDs, byte clusters, both advances and both offsets. Use the same input and pass count for each implementation. With the reference checkout above, this example prints `9974614153055148840 87428`.
 
 ```sh
 vel --root "$PWD" --backend=llvm -O3 -o build/shaping-bench fonts/shaping_bench.vel
@@ -187,7 +187,7 @@ build/shaping-bench --bench "$data/fonts/Roboto-Regular.ttf" "$data/texts/en-wor
 
 ## Sources and licenses
 
-The Vel modules adapt Silk's `parse`, `shape`, `outline`, `faces` and `collection` sources. See [Fontations MIT](LICENSE-MIT), [Apache 2.0](LICENSE-APACHE) and [HarfBuzz / harfrust MIT](LICENSE-shape) notices. The Noto Sans, Noto Serif and Roboto Flex subsets are unchanged copies from [Silk's test-support fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/test-support/fonts), distributed under the SIL Open Font License for [Noto](fixtures/Noto-LICENSE-OFL.txt) and [Roboto Flex](fixtures/RobotoFlex-LICENSE-OFL.txt).
+The Vel modules adapt the original Silk's `parse`, `shape`, `outline`, `faces` and `collection` sources. See [Fontations MIT](LICENSE-MIT), [Apache 2.0](LICENSE-APACHE) and [HarfBuzz / harfrust MIT](LICENSE-shape) notices. The Noto Sans, Noto Serif and Roboto Flex subsets are unchanged copies from [the original Silk's test-support fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/test-support/fonts), distributed under the SIL Open Font License for [Noto](fixtures/Noto-LICENSE-OFL.txt) and [Roboto Flex](fixtures/RobotoFlex-LICENSE-OFL.txt).
 
 
-The CFF font subsets come from Silk font-parse's [generated fixtures](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/parse/src/generated_cff_fixtures.silk). Noto Serif Display (Copyright 2022 The Noto Project Authors), Noto Sans CJK JP (Copyright 2014–2021 Adobe, reserved name Source) and Cantarell (Copyright 2019 The Cantarell Project Authors) use the [SIL Open Font License 1.1](fixtures/Noto-LICENSE-OFL.txt). The four small color fixtures come from Silk font-raster's tests. The raster tests verify palette and layer compositing, bitmap scaling, glyph upload reuse, and frame eviction. CFF tests compare command fingerprints from fontTools RecordingPen.
+The CFF font subsets come from the original Silk font-parse's [generated fixtures](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/parse/src/generated_cff_fixtures.silk). Noto Serif Display (Copyright 2022 The Noto Project Authors), Noto Sans CJK JP (Copyright 2014–2021 Adobe, reserved name Source) and Cantarell (Copyright 2019 The Cantarell Project Authors) use the [SIL Open Font License 1.1](fixtures/Noto-LICENSE-OFL.txt). The four small color fixtures come from the original Silk font-raster's tests. The raster tests verify palette and layer compositing, bitmap scaling, glyph upload reuse, and frame eviction. CFF tests compare command fingerprints from fontTools RecordingPen.

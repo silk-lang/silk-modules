@@ -240,4 +240,4 @@ current text intact. There is no system menu, platform file picker,
 automatic appearance subscription or macOS/Windows launcher. Browser and
 native fonts, spacing, cursor behavior and accessibility can differ from
 SilkUI. The tests check interactions and steady heap use across 1,000
-Album updates. They do not establish pixel or timing parity with Silk.
+Album updates. They do not establish pixel or timing parity with the original Silk.

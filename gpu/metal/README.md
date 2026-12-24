@@ -15,7 +15,7 @@ and use `into_raw` to transfer ownership. Command buffers and encoders are
 borrowed despite their `new_` names. Keep the autorelease pool on its
 creating thread until borrowed handles are no longer used.
 
-The public names match the Silk package, with `defaultValue()` replacing
+The public names match the original Silk package, with `defaultValue()` replacing
 the reserved word `default`. The 703 constants and 21 value records are
 portable on tested 64-bit hosts. The raw API is enabled on Darwin.
 `--cfg metalProbe` is for compile-only checks of these declarations.

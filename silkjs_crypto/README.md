@@ -23,7 +23,7 @@ compare against the OpenSSL provider too.
 
 Most primitives come from Vel's standard library. The compatibility
 implementations of SM3, RIPEMD-160 and scrypt use code adapted from
-[Silk](https://github.com/silk-lang/silk) under the [Silk license](LICENSE-silk).
+[the original Silk](https://github.com/silk-lang/silk) under the [the original Silk license](LICENSE-silk).
 Legacy digest support exists for compatibility. This implementation
 has no independent cryptographic audit, constant-time validation or
 guarantee of erasure. Derivation runs synchronously. Asynchronous worker

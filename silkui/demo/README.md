@@ -34,6 +34,6 @@ xvfb-run -a -s '-screen 0 1280x900x24' sh check.sh
 
 ## Limits
 
-The demo uses one X11 window and thread. The upstream inspector server, separate platform thread, draggable scrollbar thumbs, independent application GPU devices and cross-device texture sharing are outside this example. The inbox has 45 additional row slots. Virtual rows use 84 slots and a maximum viewport height of 2,048 pixels. Feed articles use a fixed height. The bundled fonts are subsets. The 512 by 512 glyph texture can fill with enough distinct characters or styles. Theme changes, platform input methods beyond the X11 backend and Silk performance comparisons remain open.
+The demo uses one X11 window and thread. The upstream inspector server, separate platform thread, draggable scrollbar thumbs, independent application GPU devices and cross-device texture sharing are outside this example. The inbox has 45 additional row slots. Virtual rows use 84 slots and a maximum viewport height of 2,048 pixels. Feed articles use a fixed height. The bundled fonts are subsets. The 512 by 512 glyph texture can fill with enough distinct characters or styles. Theme changes, platform input methods beyond the X11 backend and the original Silk performance comparisons remain open.
 
 The [Linux accessibility example](../../accesskit/unix/ui/) runs independently of the visual compositor.

@@ -10,7 +10,7 @@ let parser;
 let warned = false;
 
 function parseTypeScript(source, options) {
-  // Amaro's bundled Wasm runs in this realm's Silk WebAssembly implementation.
+  // Amaro's bundled Wasm runs in this realm's original Silk WebAssembly implementation.
   // Loading lazily avoids compiling the parser for programs without TypeScript.
   if (parser === undefined) {
     // Node's assertTypeScript, when it loads the parser: Amaro is WebAssembly.

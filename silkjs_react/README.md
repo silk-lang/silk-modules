@@ -15,7 +15,7 @@ python3 tests.py "$bench/dist/bundle.js" --full
 python3 "$bench/run.py" --engine "Vel=$exe" --runs 3
 ~~~
 
-Repeat with --backend=llvm. Omitting --full runs two small workloads. [compare.sh](compare.sh) copies the original engine and benchkit to a temporary directory and builds the release driver there. It also builds both Vel drivers at -O3, verifies their counters against Node and runs a [rotating comparison](compare.py). It requires a local Silk compiler on PATH. The standalone release build uses --ignore-silk-version for Silk dev.122. Supply an absolute SILK_DRIVER path to reuse an existing release binary.
+Repeat with --backend=llvm. Omitting --full runs two small workloads. [compare.sh](compare.sh) copies the original engine and benchkit to a temporary directory and builds the release driver there. It also builds both Vel drivers at -O3, verifies their counters against Node and runs a [rotating comparison](compare.py). It requires a local original Silk compiler on PATH. The standalone release build uses --ignore-silk-version for the original Silk dev.122. Supply an absolute SILK_DRIVER path to reuse an existing release binary.
 
 ~~~sh
 VEL=/absolute/path/to/vel sh compare.sh --runs 5
@@ -39,20 +39,20 @@ On x86-64 Linux, direct and LLVM builds at -O3 matched Node's counters on the fo
 
 The streaming tests also compare live object and frame counts after warmup and after the last update. Neither count grew for either workload. These checks cover one application with the no-op host. They do not prove compatibility for arbitrary React applications or a bound on a single synchronous execution.
 
-## Comparison with Silk
+## Comparison with the original Silk
 
 A Linux x86-64 run used the original Silk dev.122 release driver with LTO and both Vel backends at -O3. These are medians of five trials per workload. The comparison rotated all five processes, including two earlier Vel binaries retained for a before-and-after measurement. The host had four CPUs shared with concurrent builds. Process CPU is the sum of child user and system time from getrusage. Process times include program startup, warmup where applicable, the measured work, collection and teardown. The application columns use the internal clocks for cold mount through commit and the mean of 200 measured updates. Resident memory is the maximum of phase samples in each process.
 
 | Workload | Driver | Process CPU ms | Process wall ms | Cold mount ms | Update µs | Sampled peak MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 1,000 mount | Silk | 761 | 1,987 | 1,468 | — | 80.7 |
+| 1,000 mount | Original Silk | 761 | 1,987 | 1,468 | — | 80.7 |
 | 1,000 mount | Vel direct | 3,164 | 6,205 | 4,787 | — | 138.0 |
 | 1,000 mount | Vel LLVM | 2,093 | 4,083 | 3,289 | — | 137.6 |
-| 200 × 200 stream | Silk | 744 | 2,354 | — | 5,034 | 40.4 |
+| 200 × 200 stream | Original Silk | 744 | 2,354 | — | 5,034 | 40.4 |
 | 200 × 200 stream | Vel direct | 3,488 | 7,622 | — | 26,375 | 51.4 |
 | 200 × 200 stream | Vel LLVM | 2,585 | 7,612 | — | 25,998 | 50.9 |
 
-The optimized Vel builds still consume more CPU and memory than Silk in both workloads. The shared host's scheduling and clock speeds vary substantially. These timings do not establish small differences between backends.
+The optimized Vel builds still consume more CPU and memory than the original Silk in both workloads. The shared host's scheduling and clock speeds vary substantially. These timings do not establish small differences between backends.
 
 The earlier Vel builds used a 48-byte property slot and dispatched argument initialization, many named property operations and all case comparisons individually. The new implementation uses a 32-byte slot, bounded constructor capacity hints, direct argument initialization, combined bytecode operations, dense integer jump tables and fewer visits to primitive values during tracing. The same application bundle and host checks were used throughout.
 
@@ -63,11 +63,11 @@ The earlier Vel builds used a 48-byte property slot and dispatched argument init
 | 200 × 200 stream | direct | 4,939 | 3,488 | 29.4% | 64.6 | 51.4 |
 | 200 × 200 stream | llvm | 3,701 | 2,585 | 30.2% | 64.2 | 50.9 |
 
-The collector retains pool capacity between calls. It can keep idle pages until VM teardown. The comparison script builds the current Vel code. To include a prior version, pass its driver binaries to compare.py alongside the current binaries and Silk.
+The collector retains pool capacity between calls. It can keep idle pages until VM teardown. The comparison script builds the current Vel code. To include a prior version, pass its driver binaries to compare.py alongside the current binaries and the original Silk.
 
 ## Follow-up on VM storage
 
-A three-pair CPU comparison against the preceding VM implementation used the same bundle, workload sizes and optimized compiler on Linux. Reusing VM storage reduced median CPU time on the 1,000-item mount by 6.8% on Direct and 4.8% on LLVM, and on the 200 × 200 stream by 2.2% and 3.5%. Sampled peak RSS fell by 5.8% and 5.9% on mount and 3.8% on both streaming runs. The small sample and shared machine limit precision. The gap to Silk remains open.
+A three-pair CPU comparison against the preceding VM implementation used the same bundle, workload sizes and optimized compiler on Linux. Reusing VM storage reduced median CPU time on the 1,000-item mount by 6.8% on Direct and 4.8% on LLVM, and on the 200 × 200 stream by 2.2% and 3.5%. Sampled peak RSS fell by 5.8% and 5.9% on mount and 3.8% on both streaming runs. The small sample and shared machine limit precision. The gap to the original Silk remains open.
 
 ## JIT
 

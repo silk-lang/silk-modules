@@ -114,7 +114,7 @@ room for 296 meshes. The SK3D v1 packet limit stays at 256. A frame
 supports 24 point lights and eight combined text, SVG and path slots.
 Text uses one loaded face per host. Extruded SVG uses one material. The engine's shadow and post filters apply.
 
-The host renders with the engine's default Studio profile, the Silk frame
+The host renders with the engine's default Studio profile, the original Silk frame
 pipeline, as upstream does. World planes and pixel layers are decoded from
 sRGB to linear light, tone mapped and encoded again, so a plane shows the
 ACES (or, with `withAgx`, AgX) mapping of its colour, not the raw bytes.
@@ -220,7 +220,7 @@ The original visual and throughput baselines have not been established.
 ## Hosted Loom planes
 
 `UiPlaneSpec.loom(width,height,widthWorld,heightWorld,factory)` puts a
-live Loom component on a keyed world plane, as Silk's
+live Loom component on a keyed world plane, as the original Silk's
 `UiPlaneSpec.loom` with `HostedUi.component` does. Build the factory
 with `HostedUiFactory.component<State,Msg>(description)`, where the
 description holds the initial state, the program, the tree view, the
@@ -242,10 +242,10 @@ text layer shapes every text node of the root in document order, one line
 per node (its value, else its label), at 70 percent of the tallest line
 box, capped so the lines share the layer height. Set the family with
 `UiText3dSpec.withFontFamily`. It defaults to sans-serif. When the
-device is lost, the host closes every hosted root, as Silk's
+device is lost, the host closes every hosted root, as the original Silk's
 `closeHostedOnDeviceLoss` does, and remounts them on the next scene.
 
-Silk hosted roots emit font, stylesheet, image and icon mutations and
+The original Silk hosted roots emit font, stylesheet, image and icon mutations and
 the bridge strips the four it cannot serve: declared and loaded font
 faces, font stylesheets and stylesheets loaded by URL. In the port a
 component declares its resources with
@@ -266,7 +266,7 @@ its laid-out bounds, takes props from the shell model and sends its
 outputs back as shell messages. `Hybrid3dHarness` mounts both for
 tests, clicks by test id or by position and follows layout and scale
 changes. `mountWithSetup` runs a hook on the headless host before the
-first frame, as Silk's scheduler setup hook does, and
+first frame, as the original Silk's scheduler setup hook does, and
 `Test3dHarness.mountRun3dWithSetup` does the same for a single scene.
 `runHybrid` opens the window for a hybrid app. See
 `studioApp` in the [typed examples](examples/api_examples.vel),

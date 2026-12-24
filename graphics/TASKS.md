@@ -13,7 +13,7 @@ argument. For example, run `vel task graphics vector llvm`.
 
 | Command after `vel task graphics` | Coverage |
 | --- | --- |
-| `check` | Verify embedded GPU scene shaders, run vector, meshopt and rounded box tests and six exact Silk image checks, exercise the gfx example and Metal fallback |
+| `check` | Verify embedded GPU scene shaders, run vector, meshopt and rounded box tests and six exact original Silk image checks, exercise the gfx example and Metal fallback |
 | `vector` | Vector tests and per-scene timing with the same six image checks |
 | `jpeg` | Generate four independent JPEGs with Pillow, check baseline and progressive agreement, write per-sample timings to `build/jpeg/{direct,llvm}.json` |
 | `native` | Run all four Dawn suites below |
@@ -32,7 +32,7 @@ For custom inputs run
 `python3 graphics/bench/jpeg.py llvm input.jpg --samples 5 --iterations 10 --warmup 2 --output report.json`.
 Pillow is only required for generation. The [codec notes](../codec/JPEG.md)
 explain timing boundaries and reference comparisons. The [vector benchmark](vector/bench)
-also supports a sibling Silk executable. Use the same CPU affinity, inputs and
+also supports a sibling original Silk executable. Use the same CPU affinity, inputs and
 build settings on an idle host when comparing timings.
 
 ## Preparing optional tools
@@ -70,6 +70,6 @@ build settings on an idle host when comparing timings.
 
 These task groups cover the local Vel artifacts. CI toolchain provisioning,
 DXC and GLFW installation, Windows runtime deployment, artifact discovery,
-the Silk browser CDP transport, all codec metadata and PNG fixture writers,
+the original Silk browser CDP transport, all codec metadata and PNG fixture writers,
 Callgrind reports, additional WGSL generators and automatic baseline
 replacement remain outside this dispatcher.

@@ -25,7 +25,7 @@ fn main() -> i32 {
 
 The borrowed stores above retain source strings and backing arrays. Keep them alive for the lifetime of the store. A successful typed setter or list append can retain its output buffer as declaration text. Use separate buffers for subsequent edits. Read-only serialization uses temporary caller storage and returns `.None` if it runs out of space.
 
-* `css.cssom.lookup` and `item` expose 464 properties, initial values, inheritance and ordered shorthand targets from Silk. Names use ASCII case folding. Custom names retain case.
+* `css.cssom.lookup` and `item` expose 464 properties, initial values, inheritance and ordered shorthand targets from the original Silk. Names use ASCII case folding. Custom names retain case.
 * `StyleDeclaration.parse` resolves duplicates and important priorities. `setCssText` stages a replacement in caller scratch. `setProperty`, `removeProperty` and `clear` report whether the declaration block changed. A read-only block rejects mutations. `get` reads stored entries directly. `getPropertyValue` reconstructs supported shorthands.
 * `MediaList` stores comma-separated queries and evaluates them with `Media`. `StyleSheet` stores top-level rules. `item` maps a live index to a stable ID for `rule`. Deleted and replaced rules remain readable and consume slots. Size the array for the total number of inserted rules. `beginReplace` blocks edits until `cancelReplace` or `finishReplace`. An oversized replacement leaves the live list intact. Replacement ignores imports.
 * `StyleSheet.apply` matches enabled sheets directly into a cascade, including nested styles and media blocks. Use `rulesFor(id)` and the returned iterator’s `nextNested()` to inspect child rules and post-rule declaration runs. For layer processing, serialize with `cssText` and call `Cascade.layeredSheet`.
@@ -173,7 +173,7 @@ value substitution and serial and worker resolution.
 
 `css.sheet_archive.encode` and `decode` add a version and property catalog
 fingerprint to the compact Vel rule tree. Persistent archives use the
-`VELCSS` envelope. Keep using `CompiledSheet.encoded` for direct access
+`SILKSHT` envelope. Keep using `CompiledSheet.encoded` for direct access
 to the existing in-memory format. The decoders check lengths and nesting
 before making the tree available for adoption.
 
@@ -181,8 +181,8 @@ The SILKCSS version 9 header and keyframe section are available separately
 through `readHeader`, `writeHeader`, `readKeyframes` and `writeKeyframes`.
 Pass the enclosing section counts in `Bounds` to validate all references.
 `css.sheet_tokens`, `css.sheet_values` and `css.sheet_colors` implement
-the Silk token, written-value and color program sections. Whole SILKCSS
-archives with Silk selector programs require conversion before use with
+the original Silk token, written-value and color program sections. Whole SILKCSS
+archives with the original Silk selector programs require conversion before use with
 the native tree. The section readers borrow binary input and caller storage.
 Consult [the binary tests](sheet_binary_tests.vel) and
 [archive examples](sheet_archive_tests.vel) for lifetime and error handling.

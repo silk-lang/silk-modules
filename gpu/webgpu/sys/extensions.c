@@ -1,4 +1,4 @@
-// Derived from Silk gpu-webgpu-sys/native/callbacks.c at f87d6157.
+// Derived from the original Silk gpu-webgpu-sys/native/callbacks.c at f87d6157.
 // Vel passes string-view records by address to avoid target-specific by-value ABI rules.
 #include <webgpu/webgpu.h>
 

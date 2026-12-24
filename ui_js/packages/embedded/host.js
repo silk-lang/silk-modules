@@ -139,7 +139,7 @@
     else {
       // Sheets from the original Silk plugin convert once to VCS1.
       const head = typeof bytes === "string" ? bytes.slice(0,7) : String.fromCharCode(...bytes.subarray(0,7));
-      if (head === "SILKCSS" || head === "VELCSS\0") bytes = __velUI(119,bytes,true);
+      if (head === "SILKCSS" || head === "SILKSHT") bytes = __velUI(119,bytes,true);
       sheets.set(id,{_text:bytes});
     }
     if (rootId) {

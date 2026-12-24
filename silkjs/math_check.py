@@ -1,4 +1,4 @@
-"""Exercise the Silk Math and exponentiation corpora on Direct and LLVM.
+"""Exercise the original Silk Math and exponentiation corpora on Direct and LLVM.
 
 The power digest covers the little-endian words from the independent pinned
 OpenLibm e_pow.c oracle in verify_number_power.py, including its ECMAScript

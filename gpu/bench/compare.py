@@ -1,4 +1,4 @@
-"""Interleave Vel and Silk executions against the same adapter and fixtures."""
+"""Interleave Vel and the original Silk executions against the same adapter and fixtures."""
 import argparse
 import json
 import os
@@ -10,7 +10,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 CASES = ("draws", "writes", "binds", "rects10k", "rects100k")
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--silk", type=Path, required=True, help="release gpu-webgpu-bench executable")
+parser.add_argument("--original", type=Path, required=True, help="release gpu-webgpu-bench executable")
 parser.add_argument("--vel", type=Path, default=HERE / ".vel-cache/out/webgpu_bench")
 parser.add_argument("--frames", type=int, default=10)
 parser.add_argument("--count", type=int, default=10000)
@@ -21,13 +21,13 @@ if not 1 <= args.frames <= 10000 or not 64 <= args.count <= 1000000:
     parser.error("--frames must be in [1,10000] and --count in [64,1000000]")
 if args.repeats < 1:
     parser.error("--repeats must be positive")
-programs = {"silk": args.silk.resolve(strict=True), "vel": args.vel.resolve(strict=True)}
+programs = {"original": args.original.resolve(strict=True), "vel": args.vel.resolve(strict=True)}
 for case in args.cases:
     actual_count = {"rects10k": 10000, "rects100k": 100000}.get(case, args.count)
     env = dict(os.environ, BENCH_CASE=str(CASES.index(case)), BENCH_FRAMES=str(args.frames), BENCH_N=str(args.count))
     samples = {language: [] for language in programs}
     for iteration in range(args.repeats):
-        order = ["vel", "silk"] if iteration % 2 else ["silk", "vel"]
+        order = ["vel", "original"] if iteration % 2 else ["original", "vel"]
         for language in order:
             proc = subprocess.run([programs[language]], cwd=HERE, env=env, check=True, stdout=subprocess.PIPE)
             row = json.loads(proc.stdout)
@@ -40,5 +40,5 @@ for case in args.cases:
             print(json.dumps(row), flush=True)
     medians = {k: statistics.median(v) for k,v in samples.items()}
     summary = "   ".join(f"{k} {medians[k]:.0f} [{min(v):.0f}, {max(v):.0f}]" for k, v in samples.items())
-    print(f"{case:10}  ns/frame   {summary}   ratio {medians['vel']/medians['silk']:.3f}",
+    print(f"{case:10}  ns/frame   {summary}   ratio {medians['vel']/medians['original']:.3f}",
           file=sys.stderr, flush=True)

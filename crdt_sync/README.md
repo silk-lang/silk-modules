@@ -1,6 +1,6 @@
 # Causal document sync
 
-This module implements the [Silk document delta format](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/crdt/modules/core/src/doc.silk) and [sync protocol v1](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/crdt/modules/sync/src/sync.silk). Use the recent standard library described in the [root README](../README.md).
+This module implements the [the original Silk document delta format](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/crdt/modules/core/src/doc.silk) and [sync protocol v1](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/crdt/modules/sync/src/sync.silk). Use the recent standard library described in the [root README](../README.md).
 
 ## Editing
 
@@ -59,11 +59,11 @@ with an optional upstream Silk executable.
 
 ## Benchmark
 
-Run `vel task bench crdt_sync both` at the repository root. [bench.vel](bench.vel) implements the [Silk benchmark](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/crdt/modules/bench/src/main.silk) at its default 20,000-byte target, seed 88172645463325252. It types a character at a time, changes the insertion point, backspaces and marks some words. Every workload checks its result against the Silk checksum.
+Run `vel task bench crdt_sync both` at the repository root. [bench.vel](bench.vel) implements the [the original Silk benchmark](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/crdt/modules/bench/src/main.silk) at its default 20,000-byte target, seed 88172645463325252. It types a character at a time, changes the insertion point, backspaces and marks some words. Every workload checks its result against the original Silk checksum.
 
-The table predates the contiguous memory log and the single-tip sync optimization. It reports median milliseconds for 33 rounds on Linux x86-64, logical CPU 2. The [comparison script](../benchmarks/crdt.py) rotates launch order, discards one warmup per program and verifies every checksum. Both Vel builds used the self-hosted compiler `da019c7` with `-O3`. The Silk version was dev.119 with release optimization. Its original display rounds to whole milliseconds, so the [timing patch](../benchmarks/crdt-clock.patch) reports the existing clock delta in nanoseconds. It changes no workloads. [Results in CSV](../benchmarks/crdt.csv).
+The table predates the contiguous memory log and the single-tip sync optimization. It reports median milliseconds for 33 rounds on Linux x86-64, logical CPU 2. The [comparison script](../benchmarks/crdt.py) rotates launch order, discards one warmup per program and verifies every checksum. Both Vel builds used the self-hosted compiler `da019c7` with `-O3`. The original Silk version was dev.119 with release optimization. Its original display rounds to whole milliseconds, so the [timing patch](../benchmarks/crdt-clock.patch) reports the existing clock delta in nanoseconds. It changes no workloads. [Results in CSV](../benchmarks/crdt.csv).
 
-| Workload | Checksum | Silk | Vel direct | Vel LLVM |
+| Workload | Checksum | Original Silk | Vel direct | Vel LLVM |
 | --- | ---: | ---: | ---: | ---: |
 | Type | 20001 | 13.603 | 12.232 | 9.051 |
 | Remote replay | 20001 | 9.288 | 9.268 | 7.552 |
@@ -72,16 +72,16 @@ The table predates the contiguous memory log and the single-tip sync optimizatio
 | Spans ×100 | 66300 | 39.56 | 30.224 | 15.45 |
 | Memory save and load | 20001 | 16.624 | 7.026 | 5.335 |
 
-Direct remote replay was effectively tied with Silk. The other medians were lower on both Vel backends. These measurements cover a single editor workload. They exclude SQLite, network traffic and concurrent writers.
+Direct remote replay was effectively tied with the original Silk. The other medians were lower on both Vel backends. These measurements cover a single editor workload. They exclude SQLite, network traffic and concurrent writers.
 
-To repeat, use a temporary copy of the upstream CRDT workspace so the clock change is isolated. From the Vel modules checkout with Silk and Vel on the path, run the following commands.
+To repeat, use a temporary copy of the upstream CRDT workspace so the clock change is isolated. From the Vel modules checkout with the original Silk and Vel on the path, run the following commands.
 
 ```sh
 work=$(mktemp -d)
 cp -R ../modules/lib/crdt/modules/{bench,core,btree} "$work/"
 printf '[workspace]\nsilk-version = "0.1.0-dev.119+69cd26ea5991"\nmembers = ["bench", "core", "btree"]\n' > "$work/silk.toml"
 patch -d "$work" -p1 < benchmarks/crdt-clock.patch
-(cd "$work" && silk run --manifest-path bench/silk.toml --release -- 20000)
+(cd "$work" && $ORIGINAL_SILK run --manifest-path bench/silk.toml --release -- 20000)
 vel task bench crdt_sync both
 taskset -c 2 python3 benchmarks/crdt.py "$work/build/x86_64-unknown-linux-gnu/release/crdt-bench" --rounds 33
 ```

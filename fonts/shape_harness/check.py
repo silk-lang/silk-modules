@@ -28,7 +28,7 @@ def reference(src, work):
         dest.mkdir(parents=True)
         shutil.copyfile(src/pkg/'silk.toml', dest/'silk.toml')
         shutil.copytree(src/pkg/'src', dest/'src')
-    subprocess.run([os.environ.get('SILKC', 'silkc'), 'build', '--ignore-silk-version', '--release'],
+    subprocess.run([os.environ.get('ORIGINAL_SILKC', 'silkc'), 'build', '--ignore-silk-version', '--release'],
                    cwd=dest, check=True)
     binary, = (dest/'build').glob('*/release/'+TARGET)
     return binary
@@ -85,7 +85,7 @@ def cases():
     yield 'wide-cff2', ['wide-129.otf', 'AB', '--variations='+every(129, 0.75)]
     yield 'wide-trace', ['wide-129.ttf', 'AB', '--variations='+every(129, 1), '--trace', '--no-glyph-names']
     # More than 512 lookup steps, 16384 feature lookups, 64 features and 64
-    # language bytes, and Silk's limit of 65536 steps per table.
+    # language bytes, and the original Silk's limit of 65536 steps per table.
     yield 'lookups-20000', ['lookups-20000.ttf', 'AB']
     yield 'steps-65536', ['steps-65536.ttf', 'AC']
     dummies = ','.join(f'zz{i:02d}' for i in range(69))
@@ -131,16 +131,16 @@ def main():
     parser.add_argument('--harfrust', type=Path, help='root containing HarfRust tests/fonts')
     opts = parser.parse_args()
     if opts.refresh and not (opts.reference or opts.build_reference):
-        parser.error('--refresh requires a Silk reference')
+        parser.error('--refresh requires an original Silk reference')
     if bool(opts.suite) != bool(opts.harfrust):
         parser.error('--suite and --harfrust must be used together')
     with tempfile.TemporaryDirectory(prefix='font-shape-test-') as name:
         work = Path(name)
         tools = {}
         if opts.reference:
-            tools['Silk'] = opts.reference.resolve()
+            tools['Original'] = opts.reference.resolve()
         elif opts.build_reference:
-            tools['Silk'] = reference(opts.build_reference, work/'silk')
+            tools['Original'] = reference(opts.build_reference, work/'original')
         for backend in ('direct', 'llvm') if opts.backend == 'both' else (opts.backend,):
             tools[backend] = work/backend
             subprocess.run([os.environ.get('VEL', 'vel'), '--root', '.', '--backend='+backend,

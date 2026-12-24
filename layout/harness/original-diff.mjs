@@ -34,7 +34,7 @@ function run(cli,input) {
   return {status:p.status??-1,out:p.stdout};
 }
 
-export function silkDiff({cli,silk,root,only,json,strict}) {
+export function originalDiff({cli,original,root,only,json,strict}) {
   const sections=['sources','boxes','fragments','texts','viewportOverflow'];
   const matched=Object.fromEntries(sections.map(s=>[s,0]));
   const fields=new Map();
@@ -44,11 +44,11 @@ export function silkDiff({cli,silk,root,only,json,strict}) {
     if (!file.endsWith('.json')||!file.includes(only)) continue;
     const name=dir+'/'+file.slice(0,-5);
     const input=JSON.parse(readFileSync(join(root,dir,file),'utf8')).input;
-    const a=run(silk,input),b=run(cli,input);
+    const a=run(original,input),b=run(cli,input);
     total++;
     if (a.status!==0||b.status!==0) {
       if (a.status===b.status) {identical++;for (const s of sections) matched[s]++;}
-      else {status++;failures.push({name,silkStatus:a.status,velStatus:b.status});}
+      else {status++;failures.push({name,originalStatus:a.status,velStatus:b.status});}
       continue;
     }
     const expected=JSON.parse(a.out),actual=JSON.parse(b.out);

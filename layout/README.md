@@ -1,6 +1,6 @@
 # Layout
 
-A Vel port of the core algorithms from [Silk css-layout](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/layout), under its [MIT license](LICENSE). The engine computes horizontal CSS box geometry in caller-owned memory. A single import provides the tree, computed styles, measurements and line fitting. Font shaping and CSS parsing are optional.
+A Vel port of the core algorithms from [the original Silk css-layout](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/layout), under its [MIT license](LICENSE). The engine computes horizontal CSS box geometry in caller-owned memory. A single import provides the tree, computed styles, measurements and line fitting. Font shaping and CSS parsing are optional.
 
 ## Start with a row
 
@@ -236,7 +236,7 @@ vel task check integration both
 vel task bench layout both
 ```
 
-[tests.vel](tests.vel) identifies the upstream specification fixtures used for expected geometry. It also checks cache invalidation, bounds, overflow handling, text breaks and reflow. The benchmark adapts the upstream `bench/first-layout` grids and nested documents to fixed measurements. It times only compute, excludes construction and edits, discards one warmup, then reports median nanoseconds across nine fresh trees. Each sample checks expected geometry. The grid case has 2,000 four-column tables with three rows each and times a second compute after editing one cell. The flex case has 100 alternating row and column chains of depth 32. The measured leaves and simpler document wrappers make these useful Vel workloads, with no direct performance comparison to the full Silk engine.
+[tests.vel](tests.vel) identifies the upstream specification fixtures used for expected geometry. It also checks cache invalidation, bounds, overflow handling, text breaks and reflow. The benchmark adapts the upstream `bench/first-layout` grids and nested documents to fixed measurements. It times only compute, excludes construction and edits, discards one warmup, then reports median nanoseconds across nine fresh trees. Each sample checks expected geometry. The grid case has 2,000 four-column tables with three rows each and times a second compute after editing one cell. The flex case has 100 alternating row and column chains of depth 32. The measured leaves and simpler document wrappers make these useful Vel workloads, with no direct performance comparison to the full original Silk engine.
 
 ## Differential tests
 

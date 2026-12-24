@@ -220,7 +220,7 @@ def differences(name, left, right, verbose):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", required=True, help="the SilkJS executable built from Vel")
-    parser.add_argument("--ref", help="the original pm executable built from Silk")
+    parser.add_argument("--ref", help="the original pm executable built from the original Silk")
     parser.add_argument("--record", action="store_true", help="with --ref: write expected/ from the original")
     parser.add_argument("-k", default="", help="only scenarios whose name contains this")
     parser.add_argument("-v", action="store_true", help="show the differing lines")

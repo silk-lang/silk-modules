@@ -6,7 +6,7 @@ Run with fontTools installed (`pip install fonttools`):
 ColorCases.ttf holds COLR version 1 graphs at the renderer's limits (depth, node budget,
 cycles, degenerate gradients and transforms, every composite mode) and version 0 layer
 lists with missing and empty layers. ColorStrikes.ttf has CBDT strikes where the closest
-strike lacks a glyph. color-cases.txt holds what Silk font-raster draws for them.
+strike lacks a glyph. color-cases.txt holds what the original Silk font-raster draws for them.
 """
 import os
 import struct

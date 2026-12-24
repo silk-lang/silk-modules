@@ -7,11 +7,12 @@ benchmark="$source_dir/engine/bench/react"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 compiler=${VEL:-vel}
-original=${SILK_DRIVER:-}
+silk=${ORIGINAL_SILK:-$HOME/.silk-original/bin/silk}
+original=${ORIGINAL_DRIVER:-}
 if [ -z "$original" ]; then
   cp -R "$source_dir/engine" "$source_dir/benchkit" "$work/"
   driver="$work/engine/bench/react/driver"
-  (cd "$driver" && silk build --release --ignore-silk-version)
+  (cd "$driver" && "$silk" build --release --ignore-silk-version)
   original=$(find "$driver/build" -path '*/release/silkjs-react-bench' -type f -print -quit)
   test -x "$original"
 fi

@@ -1,4 +1,4 @@
-"""Compare native Gallery, Counter, Todo, Notes, Mirror and navigation trees and CPU images with Silk goldens.
+"""Compare native Gallery, Counter, Todo, Notes, Mirror and navigation trees and CPU images with the original Silk goldens.
 
 Notes, Mirror and the navigation reader have no upstream goldens; oracle/ holds the same describe text and CPU
 images made by the original Silk (oracle/oracle.silk inside upstream loom/tests,

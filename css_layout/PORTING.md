@@ -1,4 +1,4 @@
-# Porting css-layout from Silk to Vel
+# Porting css-layout from the original Silk to Vel
 
 This is the checklist for porting one upstream file. Read it once, then use it as a reference.
 Upstream is `modules/lib/css/modules/layout/src` and `modules/lib/css/modules/properties/src`.
@@ -27,7 +27,7 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 
 ## 2. Syntax table
 
-| Silk | Vel |
+| Original Silk | Vel |
 | --- | --- |
 | `let x = e` / `let mut x = e` | `var x = e` |
 | `let x: T = e` | `var x: T = e` |
@@ -47,7 +47,7 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `"\u{5d0}"` | `"\u05d0"`, `"\U0001f600"` past U+FFFF (the translator); both are UTF-8 |
 | `type Size = Size2<f32>` | `type Size = Size2<f32>` |
 | `enum(u8) Kind { .. }` | `enum Kind : u8 { .. }` |
-| `enum Kind { A, B }` whose size shows (a struct size a test asserts) | `enum Kind : u8 { .. }`: Silk lays out a field-less enum in one byte, Vel in four |
+| `enum Kind { A, B }` whose size shows (a struct size a test asserts) | `enum Kind : u8 { .. }`: the original Silk lays out a field-less enum in one byte, Vel in four |
 | `union U { A { x: T }, B }` | `enum U { A { x: T }, B }` |
 | `impl Copy for T {}` | delete it (plain structs copy) |
 | `x.length` on a slice | `x.len` |
@@ -66,8 +66,8 @@ If you see an error that cannot be right, run `rm -rf .vel-cache` and build agai
 | `@inline` (a hint) | `inline fn` (`pub inline fn`); a prototype stays a plain `fn f(..)` |
 | `string<'static>` | `str<'static>` |
 | `Intrinsic.replace(place, v)` | `replace(&mut place, v)` from `std.mem.ops` |
-| `Slice.view(s, offset, n)` | `sliceView(s, offset, n)` from `support.vel` (traps like Silk) |
-| `String.slice(s, offset, n)`, `String.isCharBoundary(s, i)` | unchanged: `support.vel` ports them (they trap like Silk) |
+| `Slice.view(s, offset, n)` | `sliceView(s, offset, n)` from `support.vel` (traps like the original Silk) |
+| `String.slice(s, offset, n)`, `String.isCharBoundary(s, i)` | unchanged: `support.vel` ports them (they trap like the original Silk) |
 | `Intrinsic.layoutOf<T>().bytes` | `Type.sizeOf<T>()` |
 | `Reflect` field loops | `static for (f in Type.fields<T>()) { .. &Type.field(self, f) .. }` |
 | `Kind.value(x)` (enum discriminant) | `@cast<u32>(x)`, at the width the caller converts to |
@@ -105,7 +105,7 @@ struct: `OutOfMemory`, `Text(TextError)`, `Fragmentation(FragmentationError)`, `
 
 ## 4. Allocator scheme
 
-Silk passes the allocator as a hidden effect. Vel passes it as an explicit `alloc: AllocRef`.
+The original Silk passes the allocator as a hidden effect. Vel passes it as an explicit `alloc: AllocRef`.
 
 - `effect fn f(a: A) -> T ! E ? &mut Allocator` becomes
   `fn f(alloc: AllocRef, a: A) -> Result<T, LayoutError>`.
@@ -115,12 +115,12 @@ Silk passes the allocator as a hidden effect. Vel passes it as an explicit `allo
   `try t.changes().log(alloc, x)`.
 - A function that returned `()` returns `Result<Unit, LayoutError>` and ends with `return .Ok({})`.
 - An effect function that does not allocate but can fail keeps no `alloc` and returns `Result`.
-- `List<T>` (`list.vel`) is a port of the Silk list. Growing methods take `alloc`
+- `List<T>` (`list.vel`) is a port of the original Silk list. Growing methods take `alloc`
   (`append`, `reserve`, `reserveExact`, `appendSlice`, `insert`, ...). The list remembers the
-  allocator of its storage and frees through it when dropped. The growth policy is Silk's:
+  allocator of its storage and frees through it when dropped. The growth policy is the original Silk's:
   4 elements, then doubling. `clear`, `truncate`, `pop` and reads take no allocator.
-- `RawBuffer<T>` (`raw_buffer.vel`) replaces the Silk intrinsic raw buffer. It frees its storage on drop.
-- Assigning a new value to an owned field drops the old one, as in Silk.
+- `RawBuffer<T>` (`raw_buffer.vel`) replaces the original Silk intrinsic raw buffer. It frees its storage on drop.
+- Assigning a new value to an owned field drops the old one, as in the original Silk.
 - A test makes its own allocator:
   `var allocator = makeSystemAllocator()` followed by `var alloc = AllocRef.from(&mut allocator)`.
   `Effect.provideMut<Allocator>(&mut x)` pipes disappear.
@@ -130,7 +130,7 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 
 ## 5. Generics and interfaces
 
-- Bounds keep their Silk spelling: `fn f<M: Measure + TextMeasure>(m: &M)`.
+- Bounds keep their original Silk spelling: `fn f<M: Measure + TextMeasure>(m: &M)`.
 - Forward references between generics need no prototype. Vel resolves the names in a generic
   body where the generic is instantiated, so a generic may call any function of its module,
   generic or not, defined later. Only a non-generic caller needs its callee declared first.
@@ -151,7 +151,7 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
   per concrete type: `impl Equal for Size2<f32>`.
 - A public generic function cannot use a private item (V0029). Make the helper `pub`.
   This applies to helpers called from generic impls too.
-- `support.vel` replaces the Silk stdlib types css-layout uses: `Point2`, `Size2`, `Insets`,
+- `support.vel` replaces the original Silk stdlib types css-layout uses: `Point2`, `Size2`, `Insets`,
   `Corners`, `Rgba` (generic, with the `f32` methods), `Equal`, `Hash.combine`, `String`,
   `trap` and `sliceView`.
 - Style equality uses `static for` over the fields and calls `equals` on each.
@@ -160,16 +160,16 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 
 - `'_` does not exist. Leave the lifetime out: `TextContext` instead of `TextContext<'_, '_>`,
   `BoxTree<S>` instead of `BoxTree<'_, S>` (the translator does both).
-- Named lifetimes keep their Silk form: `struct Pass<'pass, 'source>`.
+- Named lifetimes keep their original Silk form: `struct Pass<'pass, 'source>`.
 - `f(self, self.x)` is a two-phase borrow, which Vel rejects (V0071). Read the value first:
   `var x = self.x` followed by `f(self, x)`. The same holds for `self.list.grow(alloc, self.next())`.
-- A reference parameter is lent again as itself. Silk `g(&input)` with `input: &Input` becomes
-  `g(input)`. Silk `&mut out` with `out: &mut T` becomes `out`.
+- A reference parameter is lent again as itself. The original Silk `g(&input)` with `input: &Input` becomes
+  `g(input)`. The original Silk `&mut out` with `out: &mut T` becomes `out`.
 - `match &self.opt` binds a reference in Vel. For an `Option<&T>` field, match by value:
   `match self.rects { .Some(value) => value[i], .None => .. }`.
 - `var r = s.arrayField` through a shared reference gives a const local. Write the type:
   `var r: [8]f32 = s.arrayField` (compiler-bugs/inferred_local_keeps_const).
-- Silk `drop pass` ends the borrows a `LayoutPass` holds of `output`. In Vel put the pass in a
+- The original Silk `drop pass` ends the borrows a `LayoutPass` holds of `output`. In Vel put the pass in a
   block `{ .. }`; what is used after it is declared before the block and assigned inside. A
   relayout loop that returns after `drop pass` breaks out of the loop to the block's end instead
   (engine `compute`, fragment_flow `computeFragmented`). `tools/scope_pass.py` writes the block
@@ -187,7 +187,7 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 - `Result` constructors are `.Ok(x)` and `.Err(e)`. The unit value is `{}`: `.Ok({})`.
 - Match arms end with `,`: `.Some(v) => v, .None => 0,`.
 - A block arm yields its final expression. Use `_ = expr` to discard the value of a final call.
-- Silk `return Intrinsic.trap(msg)` (a `never` value) becomes `trap(msg)` followed on the next line by `unsafe { @unreachable() }`;
+- The original Silk `return Intrinsic.trap(msg)` (a `never` value) becomes `trap(msg)` followed on the next line by `unsafe { @unreachable() }`;
   the translator writes it. An arm `None => Intrinsic.trap(..)` that yields a reference becomes a
   statement `match` with `return` in the other arm, then the trap (`ContributionMemos.ensure`).
 - `if let .Some(v) = e { .. }` with no `else` becomes `match e { .Some(v) => { .. }, _ => {}, }`
@@ -212,7 +212,7 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 
 ## 8. Numbers and floats
 
-- Silk binds `&`, `|`, `^` tighter than comparisons; Vel looser. The translator parenthesizes
+- The original Silk binds `&`, `|`, `^` tighter than comparisons; Vel looser. The translator parenthesizes
   the bitwise side. Before it was fixed, two lifetimes on one line (`<'a, 'b>`) read as a char
   literal and hid every comparison after them, so `core` had 28 sites like
   `inherited & 1 == 0` and `engine_base` one. `tools/fix_precedence.py <m>.vel` lists the
@@ -221,15 +221,15 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 - C rules apply to mixed arithmetic. `x + 1.0` with `x: f32` is computed in `f64`. Every
   `f32` literal needs the `f` suffix: `1.0f`, `0.5f`, `1.0e30f`. The translator adds it when the
   file has no `f64`.
-- Precedence differs. Silk binds `&`, `^` and `|` tighter than comparisons; C and Vel bind them
-  looser. Silk `flags & BIT != 0` must become `(flags & BIT) != 0`. Vel gives no warning. The
+- Precedence differs. The original Silk binds `&`, `^` and `|` tighter than comparisons; C and Vel bind them
+  looser. The original Silk `flags & BIT != 0` must become `(flags & BIT) != 0`. Vel gives no warning. The
   translator adds the parentheses; check any expression you write by hand.
-- Silk integer `+`, `-` and `*` trap on overflow by default. Vel wraps. A ported program gives
-  the same result whenever Silk would not have trapped. The `wrapping*` functions map to plain
+- The original Silk integer `+`, `-` and `*` trap on overflow by default. Vel wraps. A ported program gives
+  the same result whenever the original Silk would not have trapped. The `wrapping*` functions map to plain
   operators.
 - Exact conversions are `@cast<T>(x)`. Conversions that can lose a value use the trapping
-  functions of `num.vel`, so a bad value traps as it does in Silk.
-- `num.vel` follows the Silk definitions of `min`, `max`, `abs`, `floor`, `ceil`, `round`,
+  functions of `num.vel`, so a bad value traps as it does in the original Silk.
+- `num.vel` follows the original Silk definitions of `min`, `max`, `abs`, `floor`, `ceil`, `round`,
   `trunc` and `sqrt`: NaN propagates through `min` and `max`, and `round` rounds half away from
   zero (`floatFunctionsFollowSilk` tests this). Do not use C library functions instead.
 - A decimal literal above `i64` needs a suffix: `9223372036854775808u64`.
@@ -243,7 +243,7 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 
 ## 9. Stdlib name map
 
-| Silk | Vel |
+| Original Silk | Vel |
 | --- | --- |
 | `silk.collections.list { List }` | `list { List }` |
 | `silk.mem.allocator { Allocator, OutOfMemoryError }` | `std.mem.allocator { AllocRef }` and `errors { LayoutError, Unit }` |
@@ -261,7 +261,7 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 | `Intrinsic.trap(msg)` | `trap(msg)` from `support` |
 | `Intrinsic.replace` | `std.mem.ops { replace }` |
 | `Pointer.*` | raw pointers by hand, inside `unsafe` |
-| `List.sort` | `try list.sort(alloc)`: Silk's stable merge sort (runs of 24, then merges), on `<` of `T` |
+| `List.sort` | `try list.sort(alloc)`: the original Silk's stable merge sort (runs of 24, then merges), on `<` of `T` |
 
 ## 10. Module names, the DAG and the split rule
 
@@ -300,7 +300,7 @@ owns several lists, a struct with two lifetimes, an error through three calls, a
 
 ## 11. Tests
 
-- A Silk `test effect fn name()` becomes `fn name() -> Result<Unit, LayoutError>` that ends with
+- An original Silk `test effect fn name()` becomes `fn name() -> Result<Unit, LayoutError>` that ends with
   `return .Ok({})`.
 - `run Testing.expect(c, "msg")` becomes `try expect(c, "msg")`.
 - Each test file ends with `pub fn run<File>(runner: &mut Runner)` that calls
@@ -339,7 +339,7 @@ From the repository root (`css_layout/mod.vel` is the package surface, `import c
 - `python3 silk_to_vel.py <in>.silk -o <out>.vel` translates one file and prints a checklist of
   the forms it could not rewrite. `--upstream` prepares a plan slice. `--module-root` sets the
   directory for `_base` routing. `--dry-run` prints the checklist only.
-- A line that starts with `|`, `&` or `^` continues the expression above it, as in Silk.
+- A line that starts with `|`, `&` or `^` continues the expression above it, as in the original Silk.
 - What remains by hand, by frequency: `.length` fields of imported structs, slice literals of
   temporaries (`&[a, b]`, `&[]`), untyped array bindings, `Pointer` code, private helpers of
   public generics (V0029), and `Effect` pipelines other than map then catch.
@@ -393,7 +393,7 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   alloc, @cast<*M>(&mut Type.payload(&mut forked, .Some))); ... }`, and sets the tag back to
   `.None` before anything can drop it when the result is `false` or `.Err`
   (parallel_base `appendForkedChunk`).
-- Silk `static name: T` parameters (compile-time values) do not exist in Vel; they become
+- The original Silk `static name: T` parameters (compile-time values) do not exist in Vel; they become
   ordinary parameters (the translator drops `static`). A function that keeps one compiles
   alone as a generic but fails at its first instantiation with errors at the caller.
 - A multi-line `return if c { a } else { b }` is left as it is by the translator; write
@@ -404,7 +404,7 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
 - A value whose type carries a lifetime parameter, popped or returned from a `&mut` method,
   keeps the receiver borrowed while it lives: `var last = list.pop()` followed by `list.length()` is V0071
   when the element type is `PreparedInline<'source>` (`pop_keeps_lifetime_receiver_borrowed`).
-  For Silk's pop then `Intrinsic.replace(&mut list.asMutSlice()[i], last)` use
+  For the original Silk's pop then `Intrinsic.replace(&mut list.asMutSlice()[i], last)` use
   `list.popReplace(i)` (list.vel), which does both. `list.get(i)` has the same effect; read
   `list.asSlice()[i]` instead (inline_layout analyzeAnchors).
 - An interface method called by its interface name takes the receiver first and the allocator
@@ -425,7 +425,7 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
   group; } } if (!opened) { .. }` runs the guarded block when the comparison held
   (`direct_opt_bool_from_compare`). inline_layout `emitTextLine` writes
   `if (target == group) { opened = true }`. Found by the harness (css_layout/harness): a
-  direct -O1 build differed from Silk on 52 fixtures, -O0 and llvm on none. To find such a
+  direct -O1 build differed from the original Silk on 52 fixtures, -O0 and llvm on none. To find such a
   site in the harness, `--out-dir` units do not help (the generic engine is one unit,
   `main.o`, with calls resolved inside it); rewrite candidate sites on a scratch copy and
   bisect over them (`/home/user/port/harness_tools/site_bisect.py`).
@@ -437,24 +437,24 @@ Each has a minimal repro in `/home/user/port/compiler-bugs` or is shown here.
 ## 15. Performance deviations
 
 These change the form of the translation, never its behaviour. The harness output stays
-byte-identical to Silk's. Measurement tools are in `/home/user/port/perf_tools` and the
+byte-identical to the original Silk's. Measurement tools are in `/home/user/port/perf_tools` and the
 compiler repros in `/mnt/project-files/migration/css-layout/compiler-perf`.
 
-- Silk `return run f(..)` is `return f(..)`, not `return .Ok(try f(..))`. Both return the
+- The original Silk `return run f(..)` is `return f(..)`, not `return .Ok(try f(..))`. Both return the
   callee's error or value unchanged, but both backends copy the payload twice for
   `.Ok(try ..)` (a 240-byte `Result<Layout, LayoutError>` per call level), and return the
   callee's `Result` in place for `return f(..)` (`try_result_copies`).
   `perf_tools/ok_try.py --write <m>.vel` rewrites the form.
 - Vel 723 inlines small callees from other modules (one level deep, none that return a large
   aggregate, within a per-caller budget), returns `Result`s in place and marks named locals'
-  lifetimes. On the 823 benchmark fixtures llvm -O2 was then 1.12x Silk's release
+  lifetimes. On the 823 benchmark fixtures llvm -O2 was then 1.12x the original Silk's release
   compute time and -O3 1.08x, without LTO. The changes below bring them to about 1.09x and
   1.04x (`/mnt/project-files/migration/css-layout/compiler-perf` has the measurements and
   the repros of what remains).
 - `layoutBlockPassWith` (block.silk) is one always-inlined body, `layoutBlockPassBody`, with two
   out-of-line instances, `layoutBlockPassFlat` and `layoutBlockPassFragmentable`, one per value of
   `fragmentable`. In the flat one every fragmentation path folds away with its stack slots:
-  its frame is 4.4 KB instead of 18.7 KB, near Silk's 4 KB, and as each nested block adds one
+  its frame is 4.4 KB instead of 18.7 KB, near the original Silk's 4 KB, and as each nested block adds one
   frame, the recursion touches far fewer cache lines (3% of compute time on its own).
 - `ResumeStore.set` takes the state by reference (`&ResumeState`, 400 bytes). Passed by value
   each call site kept its own copy in the caller's frame.
@@ -472,7 +472,7 @@ compiler repros in `/mnt/project-files/migration/css-layout/compiler-perf`.
 - What remains is mostly the backend's code for aggregates: call-result and struct-literal
   temporaries still get no `llvm.lifetime` markers (`literal_temporaries`; the named-local
   case in `stack_slot_reuse` is fixed in 723), so frames
-  are larger than Silk's (`compute` 27 KB against 14 KB, `gridWithScratch` 11 KB against 5 KB),
+  are larger than the original Silk's (`compute` 27 KB against 14 KB, `gridWithScratch` 11 KB against 5 KB),
   struct literals are zeroed and built in a temporary and then copied (`literal_temporaries`),
   and cross-module inlining stops at large aggregates and callers that used up their budget
   (`cross_module_limits`). Rewriting more sites by hand would move the port further from

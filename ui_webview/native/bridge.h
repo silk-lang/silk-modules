@@ -1,8 +1,8 @@
-// The C ABI between ui-webview's Silk code (src/bridge.silk) and the native web view
+// The C ABI between ui-webview's the original Silk code (src/bridge.silk) and the native web view
 // backends: WKWebView on macOS (macos/bridge.m) and WebView2 on Windows (windows/bridge.c).
 // Every function must be called on the thread platform-window runs on (the main thread), after
 // its platform has started. Strings are UTF-8 with a length and no terminator. Nothing here
-// calls back into Silk: events queue here, and each one wakes platform-window's nextEvent.
+// calls back into the original Silk: events queue here, and each one wakes platform-window's nextEvent.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -105,7 +105,7 @@ uint8_t silk_webview_next_event(SilkWebViewEvent *event);
 // The `index`th string of the event last returned, valid until the next call to
 // silk_webview_next_event. NULL past the last one.
 const uint8_t *silk_webview_event_text(size_t index, size_t *length);
-// Queues an event Silk made itself (an Unsupported, a refused ref), in order with the rest.
+// Queues an event the original Silk made itself (an Unsupported, a refused ref), in order with the rest.
 void silk_webview_queue(uint32_t view, uint32_t kind, uint32_t request, uint32_t flags,
                         const uint8_t *text, size_t length);
 

@@ -1,6 +1,6 @@
 # Stylesheet fixtures
 
-These files come from [Silk css-style at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/style/fixtures/stylesheets). See the [original fixture notes](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/style/fixtures/stylesheets/README.md) for reproduction instructions.
+These files come from [the original Silk css-style at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/style/fixtures/stylesheets). See the [original fixture notes](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/css/modules/style/fixtures/stylesheets/README.md) for reproduction instructions.
 
 Tailwind CSS 4.3.5 generated both bundles. The large input used julia-script/t3code at 0080084c7109b0c0e9dff2904674b2ce75f76f2a. The smaller input used SilkUI’s sample page. Both retain their upstream license notices.
 

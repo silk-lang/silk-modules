@@ -108,7 +108,7 @@ function queryObjects(ctor, options = {}) {
   return matches.map(value => inspect(value, { __proto__: null, depth: 0 }));
 }
 function cachedDataVersionTag() {
-  // This tags Silk bytecode, using the same build identity as vm.Script and the
+  // This tags the original Silk bytecode, using the same build identity as vm.Script and the
   // module cache. It does not claim interoperability with V8 cachedData.
   return Buffer.from(host.cacheBuildIdentity, 'hex').readUInt32LE(0);
 }

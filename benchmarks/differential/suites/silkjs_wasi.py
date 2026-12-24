@@ -80,13 +80,13 @@ def vel_guest(ctx, kind):
     return out
 
 
-def silk_guest(ctx, src, wasm):
+def original_guest(ctx, src, wasm):
     package = src / PACKAGE / "bench"
     if not wasm:
-        return ctx.silk_build(package, "silkjs-wasi-bench")
+        return ctx.original_build(package, "silkjs-wasi-bench")
     found = list(package.glob("build/wasm32-wasip1/release/silkjs-wasi-bench.wasm"))
     if not found:
-        run_checked([ctx.silk, "build", "--release", "--ignore-silk-version", "--target", "wasm32-wasip1", "--backend", "llvm"],
+        run_checked([ctx.original, "build", "--release", "--ignore-silk-version", "--target", "wasm32-wasip1", "--backend", "llvm"],
                     cwd=package, what="silk build wasm32-wasip1", timeout=5400)
         found = list(package.glob("build/wasm32-wasip1/release/silkjs-wasi-bench.wasm"))
     if not found:
@@ -101,11 +101,11 @@ def first_error(reason):
 
 
 def cases(ctx):
-    src = ctx.silk_copy(PACKAGE, "silkjs/modules/benchkit")
+    src = ctx.original_copy(PACKAGE, "silkjs/modules/benchkit")
     rows = [("compute", "compute_ms", "ms"), ("process CPU", "cpu_ms", "ms")]
 
-    silk = silk_guest(ctx, src, wasm=False)
-    native = {"silk": silk}
+    original = original_guest(ctx, src, wasm=False)
+    native = {"original": original}
     for backend in ctx.backends:
         native[backend] = vel_guest(ctx, "native-" + backend)
     for name in WORKLOADS:
@@ -115,7 +115,7 @@ def cases(ctx):
     node = node_exe()
     runner = ROOT / "silkjs_wasm/run.mjs"
     try:
-        guests = {"silk": silk_guest(ctx, src, wasm=True)}
+        guests = {"original": original_guest(ctx, src, wasm=True)}
     except Skip as reason:
         for name in WORKLOADS:
             yield (f"WebAssembly {name}", f"Silk wasm32-wasip1 build failed: {first_error(reason)}")

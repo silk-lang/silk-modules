@@ -20,8 +20,8 @@ and the Vel side was run on this branch with `vel task graphics gfx both`
 | gates 17, 18 | `motion/gates` | covered |
 | gate 19, backend capabilities and WebGl2Sdr graph checks (m4) | `gfx_render/tests/main.vel` `gateBackendValidation` | covered, added here |
 | gates 20, 21, 22 | `gfx/engine/example` | covered |
-| gate 23, trim paths, extruded text, shader graph | `gfx/shader_checks.vel`, motion binding tests, `gfx/engine/example/shaped_tests.vel`, `gfx/engine/example/gate23_tests.vel`, `gfx_render/tests/gate23.vel` | covered: trim ratios, TypeMismatch and cycle rejection, byte-exact WGSL, Dawn compile and the Fresnel rim render, beveled "Hab" over 200 triangles, the trim path PNG through the gpu_scene renderer as in Silk (within 9 levels of Silk's PNG, 2 pixels over 8) and the gold "Hab" PNG, extruded at 1.25 units per em with Silk's unscaled depth and bevel, with Silk's gold pixel count (more than 1200, which the floor alone passes) plus the text area (10000 to 10600 warm pixels, Silk 10309) and mean text colour within 4 levels of Silk's (182.0, 180.3, 155.0): Silk renders the gold pale beige too, AgX desaturating the metallic highlights |
-| gate 24, Metal escape hatch | `gfx/metal_escape/main.vel` | Linux branch covered; the darwin branch carries Silk's kernels and checks and cross-compiles for arm64 and x86_64 macOS (`gfx/metal_escape/cross.sh`), not run on Apple hardware |
+| gate 23, trim paths, extruded text, shader graph | `gfx/shader_checks.vel`, motion binding tests, `gfx/engine/example/shaped_tests.vel`, `gfx/engine/example/gate23_tests.vel`, `gfx_render/tests/gate23.vel` | covered: trim ratios, TypeMismatch and cycle rejection, byte-exact WGSL, Dawn compile and the Fresnel rim render, beveled "Hab" over 200 triangles, the trim path PNG through the gpu_scene renderer as in the original Silk (within 9 levels of the original Silk's PNG, 2 pixels over 8) and the gold "Hab" PNG, extruded at 1.25 units per em with the original Silk's unscaled depth and bevel, with the original Silk's gold pixel count (more than 1200, which the floor alone passes) plus the text area (10000 to 10600 warm pixels, the original Silk 10309) and mean text colour within 4 levels of the original Silk's (182.0, 180.3, 155.0): the original Silk renders the gold pale beige too, AgX desaturating the metallic highlights |
+| gate 24, Metal escape hatch | `gfx/metal_escape/main.vel` | Linux branch covered; the darwin branch carries the original Silk's kernels and checks and cross-compiles for arm64 and x86_64 macOS (`gfx/metal_escape/cross.sh`), not run on Apple hardware |
 | M0 gates 1, 2, 3 | `gfx_render/tests`, `motion/gates`, engine example (overlay part) | covered |
 | M1 gates 1, 2, 4 | `motion/gates`, engine example (world planes) | covered |
 | M1 gate 3, frame DAG with Mode 2 canvas node and backdrop filter chrome | `gfx/dag_checks.vel` (DAG), `gfx/api/tests/targets_tests.vel` (Mode 2) | covered |
@@ -33,7 +33,7 @@ and the Vel side was run on this branch with `vel task graphics gfx both`
 | gfx-api gate A, headless UI, extrusion, sparse draw and overlay at scale 2 | `gfx/api/tests/main.vel` | covered, added here |
 | gfx-api gate B, collection-only font registration | `gfx/api/tests/main.vel` | covered |
 | gfx-api gate C, cold zero-copy SVG fonts | `gfx/api/tests/main.vel` | covered, plus a check that the cold lazy source stays unopened |
-| gfx-api gate D, CanvasEngine shared image negotiation | `gfx/api/tests/canvas_tests.vel`, `gfx/engine/example` RGBA and BGRA canvas tests | covered on Linux with Silk's assertions: feature negotiation against a consumer device, opaque default, one CPU frame per present through a Loom `CanvasPresenter`, resize, teardown order and the CPU-only engine. The zero-copy import branch needs IOSurface and runs only on Apple hardware |
+| gfx-api gate D, CanvasEngine shared image negotiation | `gfx/api/tests/canvas_tests.vel`, `gfx/engine/example` RGBA and BGRA canvas tests | covered on Linux with the original Silk's assertions: feature negotiation against a consumer device, opaque default, one CPU frame per present through a Loom `CanvasPresenter`, resize, teardown order and the CPU-only engine. The zero-copy import branch needs IOSurface and runs only on Apple hardware |
 | gfx-api gate E, device loss | `gfx/api/tests/main.vel`, engine example | covered |
 | gfx-api gate F, input dispatch and events | `gfx/api/tests/main.vel` | covered, added here |
 | gfx-api gate G, raycast | engine example | covered |
@@ -59,7 +59,7 @@ module compared with the port.
 - engine (77): `ERR_*` codes, `Raw*` structs and `*Owned` exports of the Wasm
   bindgen layer. The Wasm build exports its own ABI from `gfx/wasm`; these
   names are internal plumbing.
-- scene_pipeline (72): internals of the Silk frame pipeline. The port
+- scene_pipeline (72): internals of the original Silk frame pipeline. The port
   reimplements them in `gfx/engine` (studio, sparse, planes, overlay, postfx).
   No observable behaviour is missing apart from what the gates above list.
 - gfx (51): the native `Engine` facade. Now present in `gfx/api`:
@@ -106,8 +106,8 @@ module compared with the port.
 
 ## Fixed on this branch
 
-- Gate 19 ported with Silk's assertions.
-- Gate 24 darwin branch gained Silk's invalid source check and kernels.
+- Gate 19 ported with the original Silk's assertions.
+- Gate 24 darwin branch gained original Silk's invalid source check and kernels.
 - `gfx/api`: native Engine facade and gfx-api gates A, D (CPU path), E and F.
 - `CanvasEngine.setOverlayTextures`: engine textures composited over the frame.
 - Overlay bind groups that sample engine textures are built with the custom

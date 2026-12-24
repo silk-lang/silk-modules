@@ -130,7 +130,7 @@ let styled = false, rootId;
 // Preserve the validated byte block while the constructed sheet is alive.
 const compiledSheets = new WeakMap();
 
-const legacyPrefixes = [Buffer.from('SILKCSS\0'), Buffer.from('VELCSS\0\0')];
+const legacyPrefixes = [Buffer.from('SILKCSS\0'), Buffer.from('SILKSHT\0')];
 function legacySheet(data) {
   return legacyPrefixes.some(prefix=>data.length>=8 && data.subarray(0,8).equals(prefix));
 }

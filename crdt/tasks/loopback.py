@@ -119,14 +119,14 @@ def rows(database):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=["direct", "llvm", "both"], default="both", nargs="?")
-    parser.add_argument("--silk", type=Path, default=os.environ.get("CRDT_SILK_SERVER"),
+    parser.add_argument("--original", type=Path, default=os.environ.get("CRDT_ORIGINAL_SERVER"),
                         help="include an upstream Silk crdt-server in the restart rotation")
     args = parser.parse_args()
     backends = ["direct", "llvm"] if args.backend == "both" else [args.backend]
     servers = {name: ROOT / "build" / "crdt" / name / "crdt-server" for name in backends}
     clients = [ROOT / "build" / "crdt" / name / "crdt-interop" for name in backends]
-    if args.silk:
-        servers["silk"] = args.silk.resolve()
+    if args.original:
+        servers["original"] = args.original.resolve()
     names = list(servers)
     baseline = None
     with tempfile.TemporaryDirectory() as work:

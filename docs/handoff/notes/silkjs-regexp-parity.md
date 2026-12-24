@@ -12,4 +12,4 @@ Dec 16-17 (verify, things move).
 - PR 117 (OPEN at handoff): regex-side V8 bench costs (subject conversion, Cache.acquireKeyed memo, patternMethod dispatch, patternFresh result fields, direct lastIndex read, split fast path only for undefined/number limit). On main f40c8bb + Vel 715: main 9.35G, with PR 8.48G. Rebase on latest main, re-measure, merge when CI green.
 - Profiling inside a function: callgrind --dump-instr=yes plus a script mapping addresses to objdump of the relinked binary (PIE, subtract base = first counted addr - nm addr).
 - Main moves fast: diff Test262 failure lists against a runner built from a `git worktree` of origin/main.
-- Original engine release build: install Silk toolchain per silk-toolchain.md, then `silk build --release` in modules/silkjs/modules/engine (about 2.5 min).
+- Original engine release build: install the original Silk toolchain per silk-toolchain.md, then `$ORIGINAL_SILK build --release` in modules/silkjs/modules/engine (about 2.5 min).

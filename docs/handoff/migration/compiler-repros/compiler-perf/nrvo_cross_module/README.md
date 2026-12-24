@@ -28,6 +28,6 @@ Measured on `caller` (Vel 723, 2026-12-17):
 sites (`var key = cacheKey(...)`) each paid two memcpys and two slots. The port now copies the
 input in place (`var key = *input; normalizeKey(shape, &mut key, free);`). See PORTING.md §15,
 "Performance deviations". On the harness corpus, memcpy still costs 21.7M Ir in Vel against
-10.6M in Silk (callgrind, 823 compute fixtures). These sites were the largest group of that
+10.6M in the original Silk (callgrind, 823 compute fixtures). These sites were the largest group of that
 gap that was fixed in source. Together with the `FragmentInput.continuous` and
 `ResumeStore.set` changes, the fix made compute about 1.7% faster at llvm -O2.

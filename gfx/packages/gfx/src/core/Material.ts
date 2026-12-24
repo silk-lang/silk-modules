@@ -7,7 +7,7 @@ export interface Rgba {
   readonly a: number
 }
 
-/** Physically-based material matching Silk's `PhysicalMaterial`. */
+/** Physically-based material matching original Silk's `PhysicalMaterial`. */
 export interface PhysicalMaterial {
   readonly baseColor: Rgba
   readonly emissive: Vec3.Vec3

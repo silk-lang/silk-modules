@@ -1,7 +1,7 @@
 # Cross-module inlining limits that remain in release 723
 
 Release 714 imports small functions from other modules. Three limits remain. Each one costs
-css_layout calls or copies that Silk's build does not have.
+css_layout calls or copies that original Silk's build does not have.
 
 1. **A large sret result is not inlined, even with `[[gnu::always_inline]]`.**
    `kmod.midZero` returns an 81-field `Mid` (328 bytes) and contains no calls. `main.fill`
@@ -41,6 +41,6 @@ Measured (Vel 723, 2026-12-17):
   from and compared with literal values in place (PORTING.md §15). `Layout.zero()` still goes
   through a temporary at its call sites.
 - `StoredInput.pack` (4.4M Ir on the corpus) is not inlined into its callers.
-- At the default -O2 the harness corpus runs 296M Ir in Vel against 283.5M in Silk (+4.4%).
+- At the default -O2 the harness corpus runs 296M Ir in Vel against 283.5M in the original Silk (+4.4%).
   `-flto=full` removes these limits: with it, compute measured 5.39 ms against 5.716 ms
   without, before this branch's source changes.

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build the Silk counterpart of bench.vel next to a modules checkout.
+"""Build the original Silk counterpart of bench.vel next to a modules checkout.
 
-usage: python3 silk_bench.py /path/to/modules [output-directory]
+usage: python3 original_bench.py /path/to/modules [output-directory]
 
 The program reuses the scene builders of gpu_scene/tests/src/main.silk and
 replaces its entry point with the loops of bench.vel. Build and run it with
@@ -265,7 +265,7 @@ def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     modules = os.path.abspath(sys.argv[1])
-    out = sys.argv[2] if len(sys.argv) > 2 else "build/gpu_scene_silk_bench"
+    out = sys.argv[2] if len(sys.argv) > 2 else "build/gpu_scene_original_bench"
     lib = os.path.join(modules, "lib")
     source = open(os.path.join(lib, "graphics/modules/gpu_scene/tests/src/main.silk")).read()
     head = source[:source.index("effect fn program() -> i32")]

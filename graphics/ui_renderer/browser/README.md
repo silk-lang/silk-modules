@@ -29,7 +29,7 @@ try {
 }
 ```
 
-The host supports quads, shadows, glyphs, images, underlines, A8 paths, scroll placement, affine layers, masks, blending and filter passes. It uses full-size surfaces per layer and uploads all active streams for every sample. Reusing the device avoids recompiling pipelines across samples. Live canvas presentation, projective transforms, combined layer masking and backdrop blur, caching retained uploads and performance comparison with the Silk browser runtime remain open.
+The host supports quads, shadows, glyphs, images, underlines, A8 paths, scroll placement, affine layers, masks, blending and filter passes. It uses full-size surfaces per layer and uploads all active streams for every sample. Reusing the device avoids recompiling pipelines across samples. Live canvas presentation, projective transforms, combined layer masking and backdrop blur, caching retained uploads and performance comparison with the original Silk browser runtime remain open.
 
 ## Renderer fixtures
 
@@ -56,7 +56,7 @@ The fixtures include glyphs, checker images, vector icons, gradients,
 shadows, borders, effects, scrolling, nested layers, masks and elliptical
 corners. The guest uses a 4 × 4 coverage grid for vector icons and
 precomputes color ramps using the CSS conversion library. Remaining
-differences from the Silk fixtures include substitute ramp spaces for HSL
+differences from the original Silk fixtures include substitute ramp spaces for HSL
 and Display P3, affine tilt in place of perspective, alternate blend
 modes in the nested strip and separate passes for masking and backdrop
 blur. These differences affect the source scene on both rendering paths.

@@ -1,6 +1,6 @@
 """Intl.DateTimeFormat tables: CLDR patterns, names and calendars.
 
-The original engine compiles CLDR 48 into binary Silk tables (intl_date_skeleton_data,
+The original engine compiles CLDR 48 into binary the original Silk tables (intl_date_skeleton_data,
 intl_datetime_glue_data, intl_day_period_data, intl_zone_name_data,
 intl_default_numbering_data) and keeps the calendar tables of the Chinese, Dangi,
 Umm al-Qura and Persian calendars in the standard library (silk.time.calendar_data).
@@ -29,7 +29,7 @@ NONE24 = 0xFFFFFF
 
 
 def literals(path: Path):
-    """Every `fn NAME() -> &'static [u8]` of a generated Silk file as bytes."""
+    """Every `fn NAME() -> &'static [u8]` of a generated the original Silk file as bytes."""
     text = path.read_text()
     out = {}
     for match in re.finditer(r"pub fn (\w+)\(\) -> &'static \[u8\] \{\s*return b\"((?:[^\"\\]|\\.)*)\"", text):
@@ -270,8 +270,8 @@ def misc(src: Path, silk: Path, out: dict):
 
 
 def tables(args, out: dict, headers: dict):
-    src = args.silk / 'silkjs' / 'modules' / 'engine' / 'src'
-    silk = args.silk.parent / 'silk' if not hasattr(args, 'silkstd') or args.silkstd is None else args.silkstd
+    src = args.original / 'silkjs' / 'modules' / 'engine' / 'src'
+    silk = args.original.parent / 'silk' if not hasattr(args, 'silkstd') or args.silkstd is None else args.silkstd
     skeletons(src, out)
     glue(src, out)
     periods(src, out)

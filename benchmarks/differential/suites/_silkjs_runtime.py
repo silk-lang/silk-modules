@@ -1,5 +1,5 @@
 """Shared setup for the suites that run JavaScript on the two Node-compatible runtimes:
-Silk's `silkjs` executable (modules/silkjs/modules/runtime) against Vel's `silkjs-native`
+The original Silk's `silkjs` executable (modules/silkjs/modules/runtime) against Vel's `silkjs-native`
 (silkjs_runtime). Imported by silkjs_runtime.py, compression.py and sqlite.py."""
 import json
 import os
@@ -11,7 +11,7 @@ from harness import Case, Program, ROOT, Skip, optimize_flags, run_checked
 
 HERE = Path(__file__).resolve().parent
 WORKLOADS = HERE / "runtime_js" / "workloads.cjs"
-# Vel's VM stops a script after a default instruction budget, which Silk and Node do not have.
+# Vel's VM stops a script after a default instruction budget, which the original Silk and Node do not have.
 # Lift it so long workloads finish; the gap itself is listed in the suite notes.
 VEL_FLAGS = ("--max-steps", "1000000000000")
 ENV = {"SILKJS_PREPARSE_THREADS": "0", "NODE_OPTIONS": "", "BUN_OPTIONS": ""}
@@ -23,17 +23,17 @@ def shared_dir(ctx):
     return path
 
 
-def silk_runtime(ctx):
-    """The release Silk runtime. Building it takes 10 to 15 minutes and about 8 GB, and needs
+def original_runtime(ctx):
+    """The release original Silk runtime. Building it takes 10 to 15 minutes and about 8 GB, and needs
     Clang 22 or newer and the runtime's native dependencies, so it is found rather than built:
-    $SILKJS_SILK, or build/differential/silkjs_runtime/silkjs."""
-    candidates = [os.environ.get("SILKJS_SILK"), shared_dir(ctx) / "silkjs"]
+    $SILKJS_ORIGINAL, or build/differential/silkjs_runtime/silkjs."""
+    candidates = [os.environ.get("SILKJS_ORIGINAL"), shared_dir(ctx) / "silkjs"]
     for candidate in candidates:
         if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
             return Path(candidate).resolve()
-    raise Skip("no Silk runtime: build it with `python3 tools/build.py --release --output "
+    raise Skip("no original Silk runtime: build it with `python3 tools/build.py --release --output "
                "<vel-modules>/build/differential/silkjs_runtime/silkjs` in "
-               "modules/silkjs/modules/runtime (Clang 22+ via SILK_CLANG), or set SILKJS_SILK")
+               "modules/silkjs/modules/runtime (Clang 22+ via SILK_CLANG), or set SILKJS_ORIGINAL")
 
 
 def vel_runtime(ctx, backend):
@@ -61,8 +61,8 @@ def vel_runtime(ctx, backend):
 
 
 def runtimes(ctx):
-    """({label: executable}, [skip tuples]) for silk and every Vel backend that builds."""
-    found = {"silk": silk_runtime(ctx)}
+    """({label: executable}, [skip tuples]) for the original and every Vel backend that builds."""
+    found = {"original": original_runtime(ctx)}
     skipped = []
     for backend in ctx.backends:
         try:
@@ -75,7 +75,7 @@ def runtimes(ctx):
 
 
 def program(label, exe, *args, cwd=None):
-    flags = VEL_FLAGS if label != "silk" else ()
+    flags = VEL_FLAGS if label != "original" else ()
     return Program([exe, *flags, *args], cwd=cwd, env=ENV)
 
 

@@ -4,7 +4,7 @@ The freestanding wasm32 guest uses the same [202-function WebGPU schema](../webg
 as the native library. The [browser host](host.mjs), [schema](generated_schema.mjs),
 [host tests](host.test.mjs), [sample runner](runner.mjs), [canvas test](canvas-test.mjs)
 and [fixtures](fixtures.json) come from
-[Silk's WebGPU browser package](https://github.com/silk-lang/modules/tree/f87d6157/lib/native/modules/gpu/webgpu/browser).
+[the original Silk's WebGPU browser package](https://github.com/silk-lang/modules/tree/f87d6157/lib/native/modules/gpu/webgpu/browser).
 The host runs as standard ECMAScript modules. Vel imports live under
 `env`. The two runners instantiate the Vel guest with those imports.
 

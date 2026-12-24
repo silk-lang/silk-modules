@@ -1,6 +1,6 @@
 # SVG host and 3D meshes
 
-This package ports [the Silk graphics SVG host](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/gfx/modules/svg/src) to Vel. [The manifest](vel.toml) connects the CPU SVG and font libraries, [SVG GPU](../../svg/gpu/), [WebGPU](../../gpu/webgpu/) and [extrusion](../extrude/). Use the path dependency name `gfx_svg`. [The tests](tests/main.vel) include executable examples.
+This package ports [the original Silk graphics SVG host](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/gfx/modules/svg/src) to Vel. [The manifest](vel.toml) connects the CPU SVG and font libraries, [SVG GPU](../../svg/gpu/), [WebGPU](../../gpu/webgpu/) and [extrusion](../extrude/). Use the path dependency name `gfx_svg`. [The tests](tests/main.vel) include executable examples.
 
 ## Textures and documents
 
@@ -35,4 +35,4 @@ vel run --backend=direct -O3
 vel run --backend=llvm -O3
 ```
 
-The adapted M0, M1 and M2 tests from `gfx/modules/tests/src` cover font-backed and fontless texture readback, LRU capacity, secure and host-supplied images, animation positions, epoch invalidation, hit testing, affine extrusion, typed filter rejection and the fallback slab. Additional checks exercise document replacement, text meshes, even-odd holes, overlapping regions and dashed strokes. M0 reads the baked texture directly. Composition over a 3D scene, hardware throughput and Silk performance parity remain unverified.
+The adapted M0, M1 and M2 tests from `gfx/modules/tests/src` cover font-backed and fontless texture readback, LRU capacity, secure and host-supplied images, animation positions, epoch invalidation, hit testing, affine extrusion, typed filter rejection and the fallback slab. Additional checks exercise document replacement, text meshes, even-odd holes, overlapping regions and dashed strokes. M0 reads the baked texture directly. Composition over a 3D scene, hardware throughput and the original Silk performance parity remain unverified.

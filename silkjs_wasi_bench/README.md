@@ -24,4 +24,4 @@ The expected stdout lines are `fib checksum 75025` and `closures checksum 273000
 | Direct Wasm under Node | 329.1 | 523.1 | 40740 | 58096 |
 | LLVM WASI under Node | 361.2 | 568.5 | 43368 | 59596 |
 
-The two guest adapters use different allocation and host-call implementations. These figures compare whole command configurations. They do not isolate compiler output or establish parity with Silk.
+The two guest adapters use different allocation and host-call implementations. These figures compare whole command configurations. They do not isolate compiler output or establish parity with the original Silk.

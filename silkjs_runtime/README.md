@@ -95,7 +95,7 @@ signal and `--watch-preserve-output` retains the previous terminal output.
 
 ## Package commands
 
-The CLI integrates [silkjs_pm](../silkjs_pm/), the Vel translation of the Silk package manager. From a directory with a package.json, these commands install dependencies, change them, and run scripts and commands. The examples below assume a workspace with a package named `app`.
+The CLI integrates [silkjs_pm](../silkjs_pm/), the Vel translation of the original Silk package manager. From a directory with a package.json, these commands install dependencies, change them, and run scripts and commands. The examples below assume a workspace with a package named `app`.
 
 ```sh
 "$exe" install
@@ -367,7 +367,7 @@ listens on an IP address or localhost and provides `url`, `pendingRequests`,
 `ref()`, `unref()` and `stop(force)`. The handler can return a Response
 or a promise. The adapter buffers incoming bodies before calling the
 handler. It streams outgoing ReadableStreams with backpressure, preserving
-the HTTP pipeline order. The native direct-write fast path in Silk has
+the HTTP pipeline order. The native direct-write fast path in the original Silk has
 no separate Vel implementation yet.
 
 Run `sh network_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`

@@ -13,7 +13,7 @@ CLDR 48.0.0 data: Unicode License V3, https://www.unicode.org/license.txt'''
 
 
 def tables(args, out, headers):
-    src = Path(args.silk) / 'silkjs' / 'modules' / 'engine' / 'src'
+    src = Path(args.original) / 'silkjs' / 'modules' / 'engine' / 'src'
     text = (src / 'intl_list_data.silk').read_text()
     locales = names(byte_function(text, 'locales'))
     table = byte_function(text, 'table')

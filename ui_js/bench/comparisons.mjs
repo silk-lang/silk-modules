@@ -12,7 +12,7 @@ const source=resolve(process.argv[2]||join(root,'../modules/silk-ui/xbench'));
 const workspace=join(output,'node_modules');
 const require=createRequire(join(output,'package.json'));
 const {build}=await import(pathToFileURL(require.resolve('vite')));
-const {default:silk}=await import(pathToFileURL(require.resolve('@silkui/vite')));
+const {default:original}=await import(pathToFileURL(require.resolve('@silkui/vite')));
 const copy=(from,to)=>cpSync(from,to,{recursive:true,
   filter:file=>!['node_modules','target','build','dist','dist-web','dist-silk'].includes(basename(file))});
 const js=dirname(realpathSync(workspace));

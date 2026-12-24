@@ -1,4 +1,4 @@
-"""Compare the release Silk and Vel UI text tools on the upstream data."""
+"""Compare the release original Silk and Vel UI text tools on the upstream data."""
 import argparse
 import json
 import math
@@ -117,7 +117,7 @@ def line_totals(runs):
 
 def compare_corpora(modules, programs):
     """Whole corpora must agree line by line: glyphs, width and source range. Run boundaries
-    inside a line may differ, because Silk itemizes a wrapped line's first token again (see
+    inside a line may differ, because the original Silk itemizes a wrapped line's first token again (see
     TEXT.md); those paragraphs are counted, not failed."""
     ui = modules / "silk-ui"
     cases = corpus_cases(modules)

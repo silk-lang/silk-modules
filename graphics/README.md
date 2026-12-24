@@ -1,6 +1,6 @@
 # CPU graphics
 
-This Vel port draws from [Silk graphics](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules), principally `geometry`, `vector`, `codec` and `atlas`. It also adapts the affine and angle algorithms from Silk's standard library under the [Silk license](LICENSE-silk). The [SVG renderer](../svg) and [Gfx math](../gfx) use the same primitives.
+This Vel port draws from [the original Silk graphics](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules), principally `geometry`, `vector`, `codec` and `atlas`. It also adapts the affine and angle algorithms from the original Silk's standard library under the [the original Silk license](LICENSE-silk). The [SVG renderer](../svg) and [Gfx math](../gfx) use the same primitives.
 
 ## Paths and transforms
 
@@ -8,7 +8,7 @@ This Vel port draws from [Silk graphics](https://github.com/silk-lang/modules/tr
 
 Use [Path](path.vel) to retain absolute segments, or pass the segment slice from [the SVG parser](svg_geometry.vel) directly to [bounds](bounds.vel) and [markers](markers.vel). Start an owned path with a move. `append` returns `.Ok(false)` for an invalid sequence or a nonfinite coordinate. An allocation error also leaves the previous endpoint and subpath intact. Close resolves to the subpath start. Clearing the path keeps its capacity. Signed radii and rotation in degrees survive storage until [arc resolution](arcs.vel).
 
-The six geometry test files cover all 67 named tests from the pinned Silk package, including malformed input, extreme scales, transformed curve extrema, and marker placement.
+The six geometry test files cover all 67 named tests from the pinned original Silk package, including malformed input, extreme scales, transformed curve extrema, and marker placement.
 
 ## Projective paths and lengths
 
@@ -69,7 +69,7 @@ For rectangular textures, use `ShelfAllocator.new(alloc, width, height)` with ge
 
 [Document](editor.vel) retains rectangles, ellipses and shared atlas images with stable IDs. Use `Node.rect` and set `kind` to 1 for an ellipse or the value returned by `addTile` for an image. Flag bits 1, 2 and 4 hide a node, disable hits and enable gradients respectively. Use `hit` in world coordinates. `paint` clears and finishes a scene using the camera zoom and device scale. The optional culling pass skips blocks of 64 elements, recomputing bounds only for dirty blocks. A tile view changes the painted rectangle and an image source changes its texture coordinates. Both preserve hit geometry. Atlas allocations stay with the caller.
 
-[drawScene](scene_cpu.vel) composites a finished scene over supplied premultiplied pixels. Supply a slice of `SceneTexture` values keyed by the tile's texture number. Glyphs use the low alpha byte. Missing textures draw nothing. Rectangles, rounded clips, borders, shadows, sRGB gradients, underlines, A8 paths, sprites, scroll groups and affine, filtered and masked layers are supported. Scrolling can be updated after finishing. Nested layers use full-size temporary buffers and are limited to 63 levels. Affine sampling uses bilinear filtering on the original framebuffer. Fractional coverage, wave, dash and shadow rasterization can differ from Silk.
+[drawScene](scene_cpu.vel) composites a finished scene over supplied premultiplied pixels. Supply a slice of `SceneTexture` values keyed by the tile's texture number. Glyphs use the low alpha byte. Missing textures draw nothing. Rectangles, rounded clips, borders, shadows, sRGB gradients, underlines, A8 paths, sprites, scroll groups and affine, filtered and masked layers are supported. Scrolling can be updated after finishing. Nested layers use full-size temporary buffers and are limited to 63 levels. Affine sampling uses bilinear filtering on the original framebuffer. Fractional coverage, wave, dash and shadow rasterization can differ from the original Silk.
 
 After finishing a scene, [surfacePlacements](scene_placement.vel) reports visible surface clips, corner radii and occlusion by later primitives. Only unobstructed surfaces in the root layer with compatible clips can be promoted. For CPU animation, assign nonzero IDs with `pushTaggedEffectLayer` or `pushTaggedTransformLayer` and pass the current overrides to `drawSceneWithOverrides`. The [GPU renderer](ui_renderer/) has its own submission path. CPU override checks cover affine transforms and leave projective and GPU override behavior unverified.
 
@@ -112,7 +112,7 @@ coverage and sparse surfaces. [Pixmap](pixmap.vel) implements packed RGBA
 operations. For repeated [filter](filter.vel) operations, reuse a `BlurPlan`
 or a displacement table and pass the affected region to the bounded variants.
 The [check map](../porting/checks.csv) includes all 177 named tests in
-the pinned Silk vector sources. Hardware and performance coverage remains
+the pinned original Silk vector sources. Hardware and performance coverage remains
 workload-specific.
 
 ## Retained scene paths and gradients
@@ -123,7 +123,7 @@ Call `beginFrame` once per frame. Change the id whenever the path changes.
 An id of zero requests an uncached draw clipped to the current mask.
 `rasterizeWork` and `insertPreRasterized` support preparing paths outside
 the draw loop. Entries store a dense 8-bit coverage mask. Memory costs can
-differ from Silk's sparse strips. See the [cache tests](path_cache_tests.vel).
+differ from the original Silk's sparse strips. See the [cache tests](path_cache_tests.vel).
 
 The [gradient adapter](scene_gradients.vel) interpolates CSS colors before
 submitting ordinary stops to the scene. The [override API](scene_properties.vel)

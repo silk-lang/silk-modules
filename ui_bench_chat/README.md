@@ -36,7 +36,7 @@ transcript or pass a message count for a different workload. Restore the
 1,000-message fixture before running [the checks](check.py).
 
 Vel compiles the source bench.css and chat.css with its CSS compiler.
-Silk's precompiled sheet format differs. The first layout pass obtains
+The original Silk's precompiled sheet format differs. The first layout pass obtains
 the available widths from flex and grid. The second applies paragraph
 measurements. The cache matches exact bytes, font style, width, wrapping
 and whitespace. The analysis and shaping counters cover paragraphs that
@@ -69,11 +69,11 @@ nine rounds with two layouts per process and `--no-timing` was as follows.
 
 | Build | CPU per layout including setup | Style and layout wall time |
 | --- | ---: | ---: |
-| Silk release | 678.04 ms | 689.23 ms |
+| Original Silk release | 678.04 ms | 689.23 ms |
 | Vel Direct -O3 | 570.88 ms | 542.64 ms |
 | Vel LLVM -O3 | 494.80 ms | 457.32 ms |
 
-Shared load affects wall times. Setup and cache boundaries differ. Silk
+Shared load affects wall times. Setup and cache boundaries differ. The original Silk
 reads its compiled stylesheet and creates a fresh font collection per
 layout. Vel compiles the CSS and parses fonts once per process. Every
 layout creates a fresh tree and text system. Provider counters reflect

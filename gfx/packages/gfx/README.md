@@ -3,7 +3,7 @@
 The TypeScript API, worker protocol, optional Effect service and declarative
 Effect UI bindings are adapted from the upstream lib/gfx/packages/gfx
 workspace. The bundled core and full reactors are built with Vel. When
-a caller supplies a Silk binary, the original generated bindings still
+a caller supplies an original Silk binary, the original generated bindings still
 handle it.
 
 | Import | Use |
@@ -78,7 +78,7 @@ surface cycles, SVG extrusion and a textured sparse draw. Direct and LLVM
 produced matching frame hashes in headless SwiftShader tests.
 
 Remaining differences include browser swapchain and dedicated worker
-execution on hardware, exact Silk frame and timing comparisons, partial
+execution on hardware, exact original Silk frame and timing comparisons, partial
 UI mutation coverage inherited from the web guest, approximate UI text
 measurement, and limited font fallback and multiline extrusion. UI
 surfaces currently composite from the guest's layout records. World

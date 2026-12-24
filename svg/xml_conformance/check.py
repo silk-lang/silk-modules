@@ -1,4 +1,4 @@
-"""Run Vel against the W3C XML 1.0 Fifth Edition suite with Silk's selection policy."""
+"""Run Vel against the W3C XML 1.0 Fifth Edition suite with the original Silk's selection policy."""
 
 import argparse
 from collections import Counter

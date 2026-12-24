@@ -1,4 +1,4 @@
-"""Regenerate the UI benchmark data from the pinned Silk sources."""
+"""Regenerate the UI benchmark data from the pinned original Silk sources."""
 import io
 import json
 from pathlib import Path

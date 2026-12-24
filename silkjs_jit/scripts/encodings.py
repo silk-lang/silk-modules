@@ -10,7 +10,7 @@ checked-in tests need no LLVM to run.
     python3 silkjs_jit/scripts/encodings.py --check   # exit 1 if the checked-in file is stale
 
 llvm-mc is $LLVM_MC, else the one beside $SILK_CLANG, else `llvm-mc` on PATH. The case list is
-the Silk script's, so a fixture file converted from asm_x64_fixtures.silk by
+the original Silk script's, so a fixture file converted from asm_x64_fixtures.silk by
 scripts/fixtures_to_vel.py (which renders with `render_vel` below) is byte-identical to this
 script's output when both used the same llvm-mc release.
 """

@@ -29,10 +29,10 @@ sources = read(args.sources)
 decl = read(args.declarations)
 pool = defaultdict(list)
 for row in decl:
-    pool[row["silk_file"]].append([int(row["line"]), row["kind"], row["name"], row["same_name_locations"]])
+    pool[row["original_file"]].append([int(row["line"]), row["kind"], row["name"], row["same_name_locations"]])
 files = defaultdict(list)
 for row in sources:
-    files[row["source_manifest"]].append([row["silk_file"], pool[row["silk_file"]]])
+    files[row["source_manifest"]].append([row["original_file"], pool[row["original_file"]]])
 fields = ["package", "source_manifest", "coverage", "kind", "vel_directories"]
 data = [[row[key] for key in fields] + [files[row["source_manifest"]]] for row in catalog]
 if sum(len(row[-1]) for row in data) != len(sources):
@@ -44,13 +44,13 @@ if args.tests:
     from test_cases import FIELDS
 
     tests = read(args.tests, FIELDS)
-    source = {row["silk_file"]: row for row in sources}
+    source = {row["original_file"]: row for row in sources}
     seen = set()
     by_file = defaultdict(list)
     suites = {}
     stems = {}
     for case in tests:
-        file, manifest = case["silk_file"], case["source_manifest"]
+        file, manifest = case["original_file"], case["source_manifest"]
         if file not in source or any(source[file][key] != case[key] for key in
                                     ("package", "source_manifest", "vel_directories")):
             parser.error(f"test and source inventories disagree for {file}")
@@ -120,7 +120,7 @@ if args.backlog:
         parser.error("--backlog requires both --tests and --companions")
     with args.backlog.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["subsystem", *fields, "silk_files", "other_entries", "public_declarations",
+        writer.writerow(["subsystem", *fields, "original_files", "other_entries", "public_declarations",
                          "no_same_name_candidate", "named_tests", "reviewed_test_mappings",
                          "unreviewed_tests", "subsystem_notes"])
         for name, manifest, status, kind, dirs, items, _ in data:
@@ -135,7 +135,7 @@ if args.backlog:
 
 html = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Silk to Vel · Port inventory</title>
+<title>the original Silk to Vel · Port inventory</title>
 <style>
 *{box-sizing:border-box}[hidden]{display:none!important}#views{margin-bottom:14px}#out{overflow-wrap:anywhere}select,input{max-width:100%}body{margin:0;background:#f6f7f5;color:#182722;font:15px/1.5 system-ui,sans-serif}
 main{width:min(1140px,94%);margin:38px auto}h1{font-size:clamp(28px,5vw,46px);margin:0;letter-spacing:-.04em}
@@ -153,16 +153,16 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:5px 1
 </style>
 <main><small>SILK MODULES · f87d615</small><h1>Port inventory</h1>
 <p>TOTALS</p>
-<p>A partial port has a Vel counterpart with outstanding work or verification. Filter by package type, then expand a file to compare public names. Links open the pinned Silk source.</p>
+<p>A partial port has a Vel counterpart with outstanding work or verification. Filter by package type, then expand a file to compare public names. Links open the pinned original Silk source.</p>
 <section aria-label="Review scope">
 <select id="area" aria-label="Subsystem"><option value="">All subsystems</option></select>
 <button id="review" hidden>Review unmapped tests</button><button id="reset">Reset filters</button>
 </section>
 <p id="work" hidden></p>
-<nav id="views" aria-label="Inventory view" hidden><button id="declarations">Public declarations</button><button id="tests">Silk tests</button><button id="companions">Other tracked files</button></nav>
+<nav id="views" aria-label="Inventory view" hidden><button id="declarations">Public declarations</button><button id="tests">the original Silk tests</button><button id="companions">Other tracked files</button></nav>
 <nav id="filters" aria-label="Package types"></nav>
 <section><input type="search" id="search" aria-label="Search" placeholder="Find a package, source path or declaration">
-<select id="order" aria-label="Sort"><option>Most Silk files</option><option>Most declarations</option><option>Package name</option></select>
+<select id="order" aria-label="Sort"><option>Most the original Silk files</option><option>Most declarations</option><option>Package name</option></select>
 <select id="locations" aria-label="Vel test locations" hidden>
 <option value="all">All tests</option>
 <option value="reviewed">Reviewed suite mapping</option><option value="unreviewed">No reviewed mapping</option><option value="exact">Same function name</option>
@@ -172,7 +172,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:5px 1
 <select id="bytes" aria-label="Content match" hidden><option value="">All contents</option><option value="same">Identical in Vel</option><option value="different">No identical copy</option></select>
 <label id="missingLabel"><input type="checkbox" id="missing" style="min-width:auto"> Only declarations without a name match</label></section>
 <p class="dim" id="count" aria-live="polite"></p>
-<p class="dim" id="testNote" hidden>Reviewed mappings link whole files or individual tests to Vel checks. A missing mapping means the comparison is still open. Each test links to its Silk declaration. Vel locations come from mapped test files. A function or file name may point to a helper or an unrelated check. These results do not measure port coverage or test outcomes.</p>
+<p class="dim" id="testNote" hidden>Reviewed mappings link whole files or individual tests to Vel checks. A missing mapping means the comparison is still open. Each test links to its original Silk declaration. Vel locations come from mapped test files. A function or file name may point to a helper or an unrelated check. These results do not measure port coverage or test outcomes.</p>
 <p class="dim" id="declarationNote">Candidate locations have the same declaration kind and name. Renames can leave empty results. A name match alone cannot verify behavior or performance.</p>
 <p class="dim" id="companionNote" hidden>Files are grouped by the nearest manifest. A Git object match shows identical bytes or a shared submodule revision. Rewritten code and generated fixtures can have different bytes. A matching file may still need integration.</p>
 <div id="out"></div></main>
@@ -226,7 +226,7 @@ function view(mode){
  $('declarations').setAttribute('aria-pressed',!tests&&!companions);
  $('companions').setAttribute('aria-pressed',companions);
  $('category').hidden=$('bytes').hidden=$('companionNote').hidden=!companions;
- $('order').options[0].textContent=companions?'Most files':'Most Silk files';
+ $('order').options[0].textContent=companions?'Most files':'Most the original Silk files';
  $('tests').setAttribute('aria-pressed',tests);
  $('missingLabel').hidden=tests||companions;$('locations').hidden=!tests;
  $('declarationNote').hidden=tests||companions;$('testNote').hidden=!tests;
@@ -340,11 +340,11 @@ $('category').onchange=$('bytes').onchange=update;
 $('tests').onclick=()=>view('tests');$('declarations').onclick=()=>view('declarations');
 $('search').oninput=update;$('locations').onchange=update;$('missing').onchange=update;$('order').onchange=update;view('declarations');
 </script></html>"""
-totals = f"{len(data):,} manifests · {len(sources):,} Silk files · {len(decl):,} public declaration lines"
+totals = f"{len(data):,} manifests · {len(sources):,} the original Silk files · {len(decl):,} public declaration lines"
 payload = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c")
 if args.tests:
     reviewed = sum(bool(t.get("reviewed_checks")) for t in tests)
-    totals += f" · {len(tests):,} Silk test declarations · {len(tests)-reviewed:,} without reviewed mappings"
+    totals += f" · {len(tests):,} the original Silk test declarations · {len(tests)-reviewed:,} without reviewed mappings"
 if args.companions:
     totals += f" · {sum(map(len, companions.values())):,} other tracked entries"
 for key, obj in (("NOTES", notes), ("AREAS", areas)):

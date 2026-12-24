@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate zero-copy Vel layouts from pinned Silk Fontations field ranges."""
+"""Generate zero-copy Vel layouts from pinned original Silk Fontations field ranges."""
 
 import argparse
 import hashlib
@@ -30,7 +30,7 @@ BLOBS = {"ScalarArray", "ComputedArray", "VarLenArray", "MathValueRecord",
 
 
 def computed(match):
-    """Variable record widths supplied to the Silk ComputeSize trait."""
+    """Variable record widths supplied to the original Silk ComputeSize trait."""
     name, args = match.groups()
     values = re.findall(r"\b\w+Value\b", args)
     if name in ("InstanceRecord", "DeviceRecord"):

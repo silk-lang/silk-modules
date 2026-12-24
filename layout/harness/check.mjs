@@ -12,7 +12,7 @@ import {containmentContracts} from './containment.mjs';
 import {gridPositionedContracts} from './grid-contracts.mjs';
 import {retainedContracts, gridFragmentContracts} from './retained.mjs';
 import {blockContracts, engineContracts, positionedContracts} from './contracts.mjs';
-import {silkDiff} from './silk-diff.mjs';
+import {originalDiff} from './original-diff.mjs';
 const here=dirname(fileURLToPath(import.meta.url));
 const args=process.argv.slice(2);
 const option=(flag,fallback)=>args.includes(flag)?args[args.indexOf(flag)+1]:fallback;
@@ -612,6 +612,6 @@ else if (task==='fuzz-updates') fuzz();
 else if (task==='scene-updates') await sceneUpdates();
 else if (task==='bench'||task==='bench-updates'||task==='bench-scenes') await bench(task!=='bench');
 else if (task==='chrome-diff') await chrome();
-else if (task==='silk-diff') silkDiff({cli,silk:resolve(option('--silk',join(here,'../../../modules/build/x86_64-unknown-linux-gnu/dev/css-layout-test-harness'))),
+else if (task==='original-diff') originalDiff({cli,original:resolve(option('--original',join(here,'../../../modules/build/x86_64-unknown-linux-gnu/dev/css-layout-test-harness'))),
   root,only,json,strict:args.includes('--strict')});
 else throw Error('Unknown command '+task);

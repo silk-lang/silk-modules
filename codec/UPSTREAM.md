@@ -1,8 +1,8 @@
 # Graphics codec test inventory
 
-The [upstream source directory](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src) has 126 named tests in 18 files. Counts below refer to Silk. Vel combines related checks and uses different error types and caller-provided buffers in some paths. This table records where to investigate a mismatch. Matching a test family alone does not establish public API parity.
+The [upstream source directory](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src) has 126 named tests in 18 files. Counts below refer to the original Silk. Vel combines related checks and uses different error types and caller-provided buffers in some paths. This table records where to investigate a mismatch. Matching a test family alone does not establish public API parity.
 
-| Silk files (without `.silk`) | Named tests | Vel checks |
+| Original Silk files (without `.silk`) | Named tests | Vel checks |
 |---|---:|---|
 | png_decode_tests, png_invalid_tests | 62 | [Sample and rejection vectors](vectors.vel) and [pinned profile-size test](check_vectors.py) |
 | tests | 6 | [Encoder, ownership, alpha and block boundaries](png_encode_tests.vel) |
@@ -13,7 +13,7 @@ The [upstream source directory](https://github.com/silk-lang/modules/tree/f87d61
 | jpeg_idct_tests | 2 | [Direct sum and clipping](jpeg_idct_tests.vel) |
 | jpeg_decode_tests, jpeg_progressive_scan_tests, jpeg_progressive_image_tests | 13 | [Owned and caller-buffer pixels, scan ordering and restarts](jpeg_decode_tests.vel) and [reference images](jpeg_fixture_tests.vel) |
 
-Run from the Vel modules root with the pinned Silk checkout alongside it.
+Run from the Vel modules root with the pinned original Silk checkout alongside it.
 
 ~~~sh
 vel task check codec both

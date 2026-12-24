@@ -1,4 +1,4 @@
-// Run with Node 24 in a checkout with the Silk modules repository adjacent
+// Run with Node 24 in a checkout with the original Silk modules repository adjacent
 // to vel-modules. Uses the original TypeScript writers without a transpiler.
 import { writeFileSync } from 'node:fs'
 import { writeHeaderDv } from '../../../../modules/lib/gfx/packages/gfx/src/core/framePacketHeader.ts'
