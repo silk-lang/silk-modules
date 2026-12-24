@@ -8,14 +8,16 @@ import contacts { update, widen }
 import collide { Solid }
 import cast { castAt }
 import core {
-  Core, BodyRow, ColliderRow, Contact, ALIVE, ENABLED, BULLET, CAN_SLEEP, TARGET, DRIVEN, LISTED, CARRIED, JUMPED, PAD, pairKey,
-  TOUCHING, SENSOR, GONE, STARTED, STOPPED, CROWDED, QUIET, Settings,
+  Core, BodyRow, ColliderRow, Contact, ALIVE, ENABLED, BULLET, CAN_SLEEP, TARGET, DRIVEN, LISTED, WENT, STALE, FAST, JUMPED, PAD, pairKey,
+  TOUCHING, SENSOR, GONE, STARTED, STOPPED, CROWDED, QUIET, Settings, Stats,
 }
 import solver {
-  Solver, Timing, prepareBlocks, prepareRolls, warmBlocks, solveBlocks, bounceBlocks, storeBlocks, solveRolls, storeRolls, integrateVelocities,
-  integratePositions, prepareJoints, warmJoints, solveJoints, storeJoints, COLORS,
+  Solver, Timing, loadStates, prepareBlocks, prepareRolls, warmBlocks, solveBlocks, bounceBlocks, storeBlocks, solveRolls, storeRolls, integrateVelocities,
+  integratePositions, prepareJoints, solveGroup, storeJoints, root, COLORS,
 }
 import std.collections.vec { Vec }
+import std.mem { AllocRef, makeSystemAllocator }
+import std.time { Instant }
 import std.mem.layout { AllocError }
 
 fn list(core: &mut Core, i: u32) -> Result<bool, AllocError> {
@@ -160,36 +162,121 @@ fn settleContacts(core: &mut Core, changed: &mut Vec<u32>, ids: &mut Vec<u32>) -
   return .Ok(true)
 }
 
-fn solve(core: &mut Core, solver: &mut Solver, dt: f32) -> Result<bool, AllocError> {
-  var settings = core.settings
-  var t = Timing.of(&settings, dt)
-  try solver.load(core)
-  try solver.color(core)
-  try prepareJoints(core, solver, &t)
-  var steps: u32 = settings.substeps > 0 ? settings.substeps : 1
-  var n = core.awake.len()
-  var total: usize = solver.starts[COLORS]
+/// What the parallel stages of a step share.
+struct Crew {
+  core: *Core, solver: *Solver,
+  /// Scratch lists, two per lane.
+  lists: *Vec<u32>,
+  t: Timing,
+  dt: f32,
+  /// First block of the color at work.
+  base: usize,
+  warm: bool, biased: bool,
+  failed: bool,
+}
+
+fn crew(arg: *void) -> *Crew { return unsafe { @cast<*Crew>(arg) } }
+
+fn updateStage(arg: *void, from: usize, to: usize, lane: u32) {
   unsafe {
-    prepareBlocks(core, solver, &t, 0, total)
-    prepareRolls(core, solver)
-    var states = core.states.asMutSlice().ptr
-    var blocks = solver.blocks.asMutSlice().ptr
-    for (var s: u32 = 0; s < steps; s++) {
-      integrateVelocities(core, solver, t.h, 1, n)
-      warmJoints(core, solver, t.h)
-      warmBlocks(states, blocks, 0, total)
-      solveRolls(core, solver, true)
-      solveJoints(core, solver, t.h, t.joint.rate, true)
-      solveRolls(core, solver, false)
-      solveBlocks(states, blocks, 0, total, &t, true)
-      integratePositions(core, t.h, 1, n)
-      solveJoints(core, solver, t.h, t.joint.rate, false)
-      solveBlocks(states, blocks, 0, total, &t, false)
+    var c = crew(arg)
+    var active = (*(*c).core).active.asSlice().ptr
+    for (var k = from; k < to; k++) {
+      match update((*c).core, active[k], &mut *((*c).lists + lane * 2)) { .Ok(_) => {}, .Err(_) => { (*c).failed = true }, }
     }
-    bounceBlocks(states, blocks, 0, total, settings.bounceThreshold)
-    storeBlocks(core, blocks, 0, total)
+  }
+}
+fn loadStage(arg: *void, from: usize, to: usize, _lane: u32) { unsafe { loadStates((*crew(arg)).core, (*crew(arg)).solver, from + 1, to + 1) } }
+fn prepareStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe { prepareBlocks((*crew(arg)).core, (*crew(arg)).solver, &(*crew(arg)).t, from, to) }
+}
+fn velocityStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe { integrateVelocities((*crew(arg)).core, (*crew(arg)).solver, (*crew(arg)).t.h, from + 1, to + 1) }
+}
+fn positionStage(arg: *void, from: usize, to: usize, _lane: u32) { unsafe { integratePositions((*crew(arg)).core, (*crew(arg)).t.h, from + 1, to + 1) } }
+fn warmStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    warmBlocks((*(*c).core).states.asMutSlice().ptr, (*(*c).solver).blocks.asMutSlice().ptr, (*c).base + from, (*c).base + to)
+  }
+}
+fn solveStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    solveBlocks((*(*c).core).states.asMutSlice().ptr, (*(*c).solver).blocks.asMutSlice().ptr, (*c).base + from, (*c).base + to, &(*c).t, (*c).biased)
+  }
+}
+fn jointStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    for (var g = from; g < to; g++) solveGroup((*c).core, (*c).solver, g, &(*c).t, (*c).warm, (*c).biased)
+  }
+}
+fn bounceStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    var core = (*c).core
+    bounceBlocks((*core).states.asMutSlice().ptr, (*(*c).solver).blocks.asMutSlice().ptr, (*c).base + from, (*c).base + to, (*core).settings.bounceThreshold)
+  }
+}
+fn storeStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe { storeBlocks((*crew(arg)).core, (*(*crew(arg)).solver).blocks.asMutSlice().ptr, from, to) }
+}
+
+/// Run a stage color after color. Blocks of one color share no moving body.
+unsafe fn colors(c: *Crew, stage: *fn(*void, usize, usize, u32)) {
+  var jobs = (*(*c).core).jobs
+  for (var k: usize = 0; k < COLORS; k++) {
+    var from: usize = (*(*c).solver).starts[k]
+    var n = (*(*c).solver).starts[k + 1] - from
+    if (n == 0) continue
+    (*c).base = from
+    // Leftovers may share bodies, so they go one after the other.
+    if (k == COLORS - 1) stage(@cast<*void>(c), 0, n, 0)
+    else jobs.each(stage, @cast<*void>(c), n, 12)
+  }
+}
+
+fn solve(c: &mut Crew, dt: f32) -> Result<bool, AllocError> {
+  unsafe {
+    var core = c.core
+    var solver = c.solver
+    var settings = (*core).settings
+    var jobs = (*core).jobs
+    var arg = @cast<*void>(c)
+    c.t = Timing.of(&settings, dt)
+    try (*solver).load(&mut *core)
+    var n = (*core).awake.len() - 1
+    jobs.each(loadStage, arg, n, 128)
+    try (*solver).color(&*core)
+    try prepareJoints(&mut *core, &mut *solver, &c.t)
+    var steps: u32 = settings.substeps > 0 ? settings.substeps : 1
+    var total: usize = (*solver).starts[COLORS]
+    var trees = (*solver).linkage.trees.len()
+    // About eight joints are worth handing out.
+    var grain = trees > 0 ? 1 + 8 * trees / (*solver).works.len() : 1
+    jobs.each(prepareStage, arg, total, 16)
+    prepareRolls(core, solver)
+    for (var s: u32 = 0; s < steps; s++) {
+      jobs.each(velocityStage, arg, n, 256)
+      c.warm = true
+      jobs.each(jointStage, arg, trees, grain)
+      c.warm = false
+      colors(c, warmStage)
+      solveRolls(core, solver, true)
+      c.biased = true
+      jobs.each(jointStage, arg, trees, grain)
+      solveRolls(core, solver, false)
+      colors(c, solveStage)
+      jobs.each(positionStage, arg, n, 256)
+      c.biased = false
+      jobs.each(jointStage, arg, trees, grain)
+      colors(c, solveStage)
+    }
+    if ((*solver).bouncy) colors(c, bounceStage)
+    jobs.each(storeStage, arg, total, 32)
     storeRolls(core, solver)
-    storeJoints(core, solver, t.invH)
+    storeJoints(core, solver, c.t.invH)
   }
   return .Ok(true)
 }
@@ -235,45 +322,77 @@ fn stopAt(core: &Core, i: u32, start: Pose, motion: Vec3, bullet: bool, ids: &mu
   return .Ok(best)
 }
 
-/// Write solved motion back into the bodies.
-fn finalize(core: &mut Core, dt: f32, ids: &mut Vec<u32>, spare: &mut Vec<u32>, fast: &mut Vec<u32>) -> Result<bool, AllocError> {
-  var settings = core.settings
-  fast.clear()
-  for (var s: usize = 1; s < core.awake.len(); s++) {
-    var i = core.awake.asSlice()[s]
-    var st = core.states.asSlice()[s]
-    var b = core.body(i)
+/// Write solved motion back into a range of bodies. Each touches only itself.
+unsafe fn land(c: *Crew, from: usize, to: usize, lane: u32) -> Result<bool, AllocError> {
+  var core = (*c).core
+  var settings = (*core).settings
+  var bodies = (*core).bodies.asMutSlice().ptr
+  for (var s = from; s < to; s++) {
+    var i = (*core).awake.asSlice().ptr[s]
+    var st = *((*core).states.asSlice().ptr + s)
+    var b = bodies + i
     var move = st.move
-    b.v = st.v
-    b.w = st.w
-    if (b.motion == .Dynamic && len2(move) > 0.25f * b.inner * b.inner && b.inner > 0.0f) {
+    (*b).v = st.v
+    (*b).w = st.w
+    var flags = (*b).flags & ~(WENT | STALE | FAST)
+    if ((*b).motion == .Dynamic && len2(move) > 0.25f * (*b).inner * (*b).inner && (*b).inner > 0.0f) {
       if (settings.continuous) {
-        var t = try stopAt(core, i, core.bodies.asSlice()[i].before, move, false, ids, spare)
+        var t = try stopAt(&*core, i, (*b).before, move, false, &mut *((*c).lists + lane * 2), &mut *((*c).lists + lane * 2 + 1))
         move = move.scale(t)
       }
-      if ((core.bodies.asSlice()[i].flags & BULLET) != 0) try fast.push(i)
+      if ((flags & BULLET) != 0) flags |= FAST
     }
-    b = core.body(i)
-    b.center = b.center.add(move)
-    b.q = st.q
-    b.origin = b.center.sub(rotate(b.q, b.localCenter))
-    var speed = max(len(b.v), len(b.w) * b.reach)
-    if (speed > settings.sleepSpeed || (b.flags & CAN_SLEEP) == 0) b.still = 0.0f
-    else b.still += dt
+    (*b).center = (*b).center.add(move)
+    (*b).q = st.q
+    (*b).origin = (*b).center.sub(rotate(st.q, (*b).localCenter))
+    var speed = max(len(st.v), len(st.w) * (*b).reach)
+    if (speed > settings.sleepSpeed || (flags & CAN_SLEEP) == 0) (*b).still = 0.0f
+    else (*b).still += (*c).dt
     // Resting bodies on the way to sleep have nothing new to show.
-    if (len2(move) > 0.0f || len2(st.turn) > 0.0f || (b.flags & JUMPED) != 0) try list(core, i)
-    core.body(i).flags &= ~JUMPED
+    if (len2(move) > 0.0f || len2(st.turn) > 0.0f || (flags & JUMPED) != 0) flags |= WENT
+    var pose = (*b).pose()
+    var ahead = move.scale(4.0f)
+    var far = len(ahead)
+    if (far > 1.0f) ahead = ahead.scale(1.0f / far)
+    for (var k = (*b).colliders; k != NIL; k = (*((*core).colliders.asSlice().ptr + k)).next) {
+      if (Core.sense(core, k, pose, ahead)) flags |= STALE
+    }
+    (*b).flags = flags & ~JUMPED
   }
+  return .Ok(true)
+}
+fn landStage(arg: *void, from: usize, to: usize, lane: u32) {
+  unsafe { match land(crew(arg), from + 1, to + 1, lane) { .Ok(_) => {}, .Err(_) => { (*crew(arg)).failed = true }, } }
+}
+
+/// Put the new boxes of a body into the tree.
+fn restore(core: &mut Core, i: u32) -> Result<bool, AllocError> {
+  for (var c = core.bodies.asSlice()[i].colliders; c != NIL; c = core.colliders.asSlice()[c].next) {
+    var row = &mut core.colliders.asMutSlice()[c]
+    if (!row.stale) continue
+    row.stale = false
+    var box = row.fresh
+    try core.settle(c, box)
+  }
+  return .Ok(true)
+}
+
+fn finalize(core: &mut Core, lists: *Vec<u32>) -> Result<bool, AllocError> {
+  var bullets = false
   for (var s: usize = 1; s < core.awake.len(); s++) {
     var i = core.awake.asSlice()[s]
-    var pose = core.bodies.asSlice()[i].pose()
-    for (var c = core.bodies.asSlice()[i].colliders; c != NIL; c = core.colliders.asSlice()[c].next) try core.refresh(c, pose, false)
+    var flags = core.bodies.asSlice()[i].flags
+    if ((flags & WENT) != 0) try list(core, i)
+    if ((flags & STALE) != 0) try restore(core, i)
+    if ((flags & FAST) != 0) bullets = true
   }
-  for (var k: usize = 0; k < fast.len(); k++) {
-    var i = fast.asSlice()[k]
+  if (!bullets) return .Ok(true)
+  for (var s: usize = 1; s < core.awake.len(); s++) {
+    var i = core.awake.asSlice()[s]
     var b = core.bodies.asSlice()[i]
+    if ((b.flags & FAST) == 0) continue
     var move = b.center.sub(b.before.apply(b.localCenter))
-    var t = try stopAt(core, i, b.before, move, true, ids, spare)
+    var t = unsafe { try stopAt(core, i, b.before, move, true, &mut *lists, &mut *(lists + 1)) }
     if (t >= 1.0f) continue
     var row = core.body(i)
     row.center = row.center.sub(move.scale(1.0f - t))
@@ -336,16 +455,6 @@ fn breakJoints(core: &mut Core) -> Result<bool, AllocError> {
     try core.removeJoint(i)
   }
   return .Ok(true)
-}
-
-fn root(parent: &mut Vec<u32>, i: u32) -> u32 {
-  var p = parent.asMutSlice()
-  var x = i
-  while (p[x] != x) {
-    p[x] = p[p[x]]
-    x = p[x]
-  }
-  return x
 }
 
 fn join(solver: &mut Solver, a: u32, b: u32) {
@@ -442,22 +551,56 @@ fn sleep(core: &mut Core, solver: &mut Solver, members: &mut Vec<u32>) -> Result
   return .Ok(true)
 }
 
+/// Milliseconds since `from`, which moves to now.
+fn lap(from: &mut Instant) -> f32 {
+  var now = Instant.now()
+  var ms = @cast<f32>(now.since(*from).asNs()) * 1e-6f
+  *from = now
+  return ms
+}
+
 pub fn step(core: &mut Core, solver: &mut Solver, dt: f32) -> Result<bool, AllocError> {
-  var ids = Vec<u32>.new(core.alloc)
-  var spare = Vec<u32>.new(core.alloc)
-  var changed = Vec<u32>.new(core.alloc)
+  var stats: Stats = {}
+  var clock = Instant.now()
+  var from = clock
+  var jobs = core.jobs
+  // Workers fill these, so they can't come from the world's own allocator.
+  var memory = makeSystemAllocator()
+  var lists = Vec<Vec<u32>>.new(AllocRef.from(&mut memory))
+  for (var k: u32 = 0; k < jobs.lanes * 2 + 1; k++) try lists.push(Vec<u32>.new(AllocRef.from(&mut memory)))
+  var scratch = lists.asMutSlice().ptr
+  var c: Crew = {}
+  c.core = core
+  c.solver = solver
+  c.lists = scratch
+  c.dt = dt
   try begin(core, dt)
   try findPairs(core)
-  for (var k: usize = 0; k < core.active.len(); k++) {
-    var id = core.active.asSlice()[k]
-    unsafe { try update(core, id, &mut ids) }
+  stats.pairs = lap(&mut clock)
+  unsafe {
+    var arg = @cast<*void>(&mut c)
+    var changed = scratch + jobs.lanes * 2
+    jobs.each(updateStage, arg, core.active.len(), 32)
+    if (c.failed) return .Err(.OutOfMemory)
+    try settleContacts(core, &mut *changed, &mut *scratch)
+    stats.contacts = lap(&mut clock)
+    stats.awake = @cast<u32>(core.awake.len() - 1)
+    try solve(&mut c, dt)
+    stats.touching = @cast<u32>(core.active.len())
+    stats.joints = @cast<u32>(core.activeJoints.len())
+    stats.solve = lap(&mut clock)
+    jobs.each(landStage, arg, core.awake.len() - 1, 64)
+    if (c.failed) return .Err(.OutOfMemory)
+    try finalize(core, scratch)
+    try reportHits(core)
+    try breakJoints(core)
+    stats.motion = lap(&mut clock)
+    try sleep(core, solver, &mut *changed)
   }
-  try settleContacts(core, &mut changed, &mut ids)
-  try solve(core, solver, dt)
-  try finalize(core, dt, &mut ids, &mut spare, &mut changed)
-  try reportHits(core)
-  try breakJoints(core)
-  return sleep(core, solver, &mut changed)
+  stats.sleep = lap(&mut clock)
+  stats.total = lap(&mut from)
+  core.stats = stats
+  return .Ok(true)
 }
 
 pub fn clearForces(core: &mut Core) {
