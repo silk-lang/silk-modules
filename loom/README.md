@@ -40,8 +40,8 @@ fn view(h: &mut Html, name: str) {
 }
 
 fn main() -> i32 {
-  system := SystemAllocator.new()
-  h := Html.make(AllocRef.from(&mut system))
+  var system = SystemAllocator.new()
+  var h = Html.make(AllocRef.from(&mut system))
   h.useTheme()
   h.beginPage("First page", "A static Loom page", "")
   view(&mut h, "Vel & Loom")
@@ -256,12 +256,12 @@ Use `Services<Row>` for cloneable singleton handles such as clocks, pools and sh
 ```vel
 owned struct Handles { pub clock: Option<HostClock> }
 
-row: Handles = { Option<HostClock>.None }
-root := Services<Handles>.make(row)
+var row: Handles = { Option<HostClock>.None }
+var root = Services<Handles>.make(row)
 root.provideService(HostClock.system())
-layers: [1]&Services<Handles> = { &root }
-scope := ServiceScope<Handles>.over(layers)
-clock := scope.get<HostClock>()
+var layers: [1]&Services<Handles> = { &root }
+var scope = ServiceScope<Handles>.over(layers)
+var clock = scope.get<HostClock>()
 ```
 
 Pass borrowed provider tables nearest first. An empty field falls back to the next ancestor. Use `tryGet<T>()` for an optional capability. A missing required `get<T>()` traps with the type name. `provideService` returns false if the row has no matching field. Vel resolves field selection at compile time. Hosts can resolve the required handles before mounting a child.
@@ -513,7 +513,7 @@ node loom/dom_template_tests.cjs build/loom/templates
 
 [loom.navigation](navigation.vel) models a screen by its path. `Stack.of(allocator, "/")` returns a result. Use `push`, `pop`, `popTo(key)`, `popToRoot`, `replace` and `reset` to update the stack. Paths are copied. `topKey()` identifies an entry, and `pop()` returns false at the root. An empty path represents a screen that leaves the previous URL active. `currentPath()` and `backPath()` return borrowed strings. `header(h, title, back)` renders a heading and an optional back link.
 
-Given `patterns: [3]str = { "/", "/guide/:slug", "/assets/*path" };`, `resolve(patterns, url)` returns the first matching index. A colon captures one segment and a final star captures a nonempty remainder. `param(pattern, url, "slug")` and `query(url, "lang")` return optional slices, preserving percent escapes and plus signs. Match against site paths starting at `/`. Do not use captured strings as filesystem paths without separate validation.
+Given `var patterns: [3]str = { "/", "/guide/:slug", "/assets/*path" }`, `resolve(patterns, url)` returns the first matching index. A colon captures one segment and a final star captures a nonempty remainder. `param(pattern, url, "slug")` and `query(url, "lang")` return optional slices, preserving percent escapes and plus signs. Match against site paths starting at `/`. Do not use captured strings as filesystem paths without separate validation.
 
 `stack.locate(url, patterns)` keeps the current screen on an exact URL match, pops to the most recent matching entry, opens a recognized new route, or ignores an unknown one. `isCurrent` ignores query, fragment and one trailing slash for page links, and compares fragments for anchor links. The `nav` component uses it to set `aria-current`.
 
@@ -563,9 +563,9 @@ Use [`Registry<Parent>`](registry.vel) for a single sibling order containing dif
 Bind each component once and retain its registration in the parent. For example, a parent with two counters and a label can build a batch like this. The mappers return the same parent message type.
 
 ```vel
-items := Registry<Action>.make(a)
-counters := try items.bind(counterComponent)
-labels := try items.bind(labelComponent)
+var items = Registry<Action>.make(a)
+var counters = try items.bind(counterComponent)
+var labels = try items.bind(labelComponent)
 try items.child(counters, .Some(1), firstProps, onCount)
 try items.child(labels, .None, labelProps, onLabel)
 try items.child(counters, .Some(2), secondProps, onCount)

@@ -29,7 +29,7 @@ Like `silk-direct` under `SILK_UI_BENCH`, it always runs windowless:
 
 ## Build and run
 
-You need Vel release 748-fe1f2dd1db28 or newer, and an upstream modules checkout. The commands below assume the checkout is at `../modules` beside `vel-modules`.
+You need Vel release 859-f5d57a0678e0 or newer, and an upstream modules checkout. The commands below assume the checkout is at `../modules` beside `vel-modules`.
 
 ```sh
 cd silkui/xbench

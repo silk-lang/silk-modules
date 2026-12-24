@@ -31,11 +31,11 @@ def exercise(tag, body):
         sample = f"{tag}.readAt(bytes,7{args})"
     else:
         sample = f"{call}(bytes{args})"
-    yield f"item := match {sample} {{ .Ok(m)=>m, _=>{{return 13}} }}"
+    yield f"var item = match {sample} {{ .Ok(m)=>m, _=>{{return 13}} }}"
     yield f"if (item.offsetData().len!=bytes.len || item.minByteRange().start!={7 if at else 0}) return 14"
     if not minimum and not at:
         return
-    yield "end := item.minByteRange().start"
+    yield "var end = item.minByteRange().start"
     for field in re.findall(r"pub fn (\w+)ByteRange\(",body):
         if field == "min":
             continue
@@ -61,7 +61,7 @@ def exercise(tag, body):
 
 def driver(modules):
     imports = ["import fonts.table_tests"]
-    main = ["fn main() -> i32 {", "  bytes: [8320]u8 = {}"]
+    main = ["fn main() -> i32 {", "  var bytes: [8320]u8 = {}"]
     cases = []
     count = 0
     for i, (path, code) in enumerate(modules.items()):

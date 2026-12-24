@@ -64,7 +64,7 @@ def silk_node(nid, spec):
 
 def vel_node(nid, spec):
     o = []
-    o.append(f'  n{nid} := Node.make(a, Role.{spec["role"]})')
+    o.append(f'  var n{nid} = Node.make(a, Role.{spec["role"]})')
     for k, m in (('label', 'setLabel'), ('value', 'setValue'), ('description', 'setDescription'), ('placeholder', 'setPlaceholder')):
         if k in spec: o.append(f'  try n{nid}.{m}({vel_str(spec[k])})')
     for k, m in (('level', 'setLevel'), ('pos', 'setPositionInSet'), ('size', 'setSizeOfSet'), ('rows', 'setRowCount'), ('cols', 'setColumnCount')):
@@ -84,22 +84,22 @@ def vel_node(nid, spec):
         o.append(f'  n{nid}.addChildAction(Action.{act})')
     if 'labelledBy' in spec:
         ids = spec['labelledBy']
-        o.append(f'  by{nid}: [{len(ids)}]u64 = {{ {", ".join(str(i) for i in ids)} }}')
+        o.append(f'  var by{nid}: [{len(ids)}]u64 = {{ {", ".join(str(i) for i in ids)} }}')
         o.append(f'  try n{nid}.setLabelledBy(by{nid}[..])')
     if 'active' in spec: o.append(f'  try n{nid}.setActiveDescendant({spec["active"]})')
     if 'lengths' in spec:
         l = spec['lengths']
-        o.append(f'  lengths{nid}: [{len(l)}]u8 = {{ {", ".join(str(x) for x in l)} }}')
+        o.append(f'  var lengths{nid}: [{len(l)}]u8 = {{ {", ".join(str(x) for x in l)} }}')
         o.append(f'  try n{nid}.setCharacterLengths(lengths{nid}[..])')
     if 'words' in spec:
         l = spec['words']
-        o.append(f'  words{nid}: [{len(l)}]u8 = {{ {", ".join(str(x) for x in l)} }}')
+        o.append(f'  var words{nid}: [{len(l)}]u8 = {{ {", ".join(str(x) for x in l)} }}')
         o.append(f'  try n{nid}.setWordStarts(words{nid}[..])')
     b = bounds(spec)
     if b: o.append(f'  try n{nid}.setBounds(Rect.make({b[0]}, {b[1]}, {b[2]}, {b[3]}))')
     kids = spec.get('kids', [])
     if kids:
-        o.append(f'  kids{nid}: [{len(kids)}]u64 = {{ {", ".join(str(c) for c in kids)} }}')
+        o.append(f'  var kids{nid}: [{len(kids)}]u64 = {{ {", ".join(str(c) for c in kids)} }}')
         o.append(f'  try n{nid}.setChildren(kids{nid}[..])')
     o.append(f'  try update.push({nid}, n{nid})')
     return o
@@ -278,10 +278,10 @@ import std.text { eq }
 import std.io
 
 fn record(a: AllocRef, r: &mut Reader, out: &mut ByteBuf) -> Result<bool, AllocError> {
-  said := Vec<Utterance>.new(a)
+  var said = Vec<Utterance>.new(a)
   try r.takeSpeech(&mut said)
-  for (i: usize = 0; i < said.len(); i++) {
-    u := &said.asSlice()[i]
+  for (var i: usize = 0; i < said.len(); i++) {
+    var u = &said.asSlice()[i]
     if (i > 0) try out.pushStr(" | ")
     if (u.text.len() == 0) try out.pushStr("<stop>")
     else {
@@ -290,10 +290,10 @@ fn record(a: AllocRef, r: &mut Reader, out: &mut ByteBuf) -> Result<bool, AllocE
     }
   }
   try out.pushStr(" # ")
-  requests := Vec<ActionRequest>.new(a)
+  var requests = Vec<ActionRequest>.new(a)
   try r.takeRequests(&mut requests)
-  for (i: usize = 0; i < requests.len(); i++) {
-    q := requests.asSlice()[i]
+  for (var i: usize = 0; i < requests.len(); i++) {
+    var q = requests.asSlice()[i]
     if (i > 0) try out.pushStr(", ")
     try out.pushStr(match q.action { .Focus => "Focus", .Click => "Click", .ScrollIntoView => "Scroll", _ => "Other" })
     try out.push(32)
@@ -306,9 +306,9 @@ fn verify(name: str, step: usize, got: &ByteBuf, expected: str) -> bool {
   if (eq(got.asStr(), expected)) return true
   io.eprint(name)
   io.eprint(" step ")
-  b: [20]u8 = {}
-  n := step
-  k: usize = 20
+  var b: [20]u8 = {}
+  var n = step
+  var k: usize = 20
   while (true) { k--
     b[k] = @cast<u8>(48 + n % 10)
     n /= 10
@@ -326,27 +326,27 @@ fn verify(name: str, step: usize, got: &ByteBuf, expected: str) -> bool {
         steps = expand(sc)
         names.append(name)
         o.append(f'fn {name}(a: AllocRef) -> Result<usize, AllocError> {{')
-        o.append(f'  r := Reader.make(a, Flavor.{sc["flavor"]})')
-        o.append(f'  failed: usize = 0')
-        o.append(f'  out := ByteBuf.new(a)')
+        o.append(f'  var r = Reader.make(a, Flavor.{sc["flavor"]})')
+        o.append(f'  var failed: usize = 0')
+        o.append(f'  var out = ByteBuf.new(a)')
         for si, st in enumerate(steps):
             o.append(f'  {{')
             o.append(f'  out.clear()')
             kind = st[0]
             if kind == 'update':
                 _, focus, nodes, full = st
-                o.append(f'  update := TreeUpdate.make(a, {focus})')
+                o.append(f'  var update = TreeUpdate.make(a, {focus})')
                 if full: o.append(f'  update.tree = .Some({{ .root = 1 }})')
                 for nid, spec in nodes:
                     o += vel_node(nid, spec)
-                o.append(f'  _ := try r.update(update)')
+                o.append(f'  _ = try r.update(update)')
             elif kind in ('key', 'down', 'up'):
                 code = st[1]; mods = mods_value(st[2] if len(st) > 2 else ''); text = st[3] if (kind == 'key' and len(st) > 3) else ''
                 if kind == 'key':
-                    o.append(f'  taken := try r.key({vel_str(text)}, {vel_str(code)}, {mods}, true)')
-                    o.append(f'  _ := try r.key({vel_str(text)}, {vel_str(code)}, {mods}, false)')
+                    o.append(f'  var taken = try r.key({vel_str(text)}, {vel_str(code)}, {mods}, true)')
+                    o.append(f'  _ = try r.key({vel_str(text)}, {vel_str(code)}, {mods}, false)')
                 else:
-                    o.append(f'  taken := try r.key("", {vel_str(code)}, {mods}, {"true" if kind == "down" else "false"})')
+                    o.append(f'  var taken = try r.key("", {vel_str(code)}, {mods}, {"true" if kind == "down" else "false"})')
                 o.append(f'  try out.pushStr(taken ? "T " : "F ")')
             elif kind == 'perform':
                 cmd = st[1].replace('Command.', '.')
@@ -367,7 +367,7 @@ fn verify(name: str, step: usize, got: &ByteBuf, expected: str) -> bool {
         o.append('}\n')
     o.append('/// The number of scenario steps where the reader differs from Silk.')
     o.append('pub fn checkScenarios(a: AllocRef) -> Result<usize, AllocError> {')
-    o.append('  failed: usize = 0')
+    o.append('  var failed: usize = 0')
     for n in names:
         o.append(f'  failed += try {n}(a)')
     o.append('  return .Ok(failed)')

@@ -1491,6 +1491,7 @@ def pass_let_bindings(tokens: List[Token], stats: TransformStats) -> List[Token]
 
             if tokens[after_name].kind == "OP" and tokens[after_name].text == ":":
                 stats.let_bindings += 1
+                out.extend([Token("IDENT", "var", tok.line), Token("WS", " ", tok.line)])
                 out.append(tokens[name_idx])
                 i = name_idx + 1
                 continue
@@ -2489,10 +2490,12 @@ def pass_profile_items(src: str, stats: TransformStats) -> str:
                     k += 1
                     body_lines.append(lines[k])
                     depth += lines[k].count("{") - lines[k].count("}")
-                default = " ".join(b.strip() for b in body_lines).rstrip("}").strip()
+                default = "\n".join(b.strip() for b in body_lines).rstrip("}").strip()
+                default = detokenize(pass_vel_statements(tokenize(default)))
                 indent = re.match(r"^\s*", ln).group(0)
                 new_lines.append(f"{dm.group(1)};")
-                new_lines.append(f"{indent}// Silk default, which every impl now writes out: {{ {default} }}")
+                new_lines.append(f"{indent}// Silk default, which every impl now writes out:")
+                new_lines.extend(f"{indent}//   {b}" for b in (default or "{}").split("\n"))
                 stats.interface_defaults += 1
                 k += 1
                 continue
@@ -2860,7 +2863,7 @@ def pass_profile_text_post(src: str, stats: TransformStats) -> str:
     array_fields = dict(re.findall(r"\b(\w+): (\[\w+\][\w<>]+)[,;\n ]", src))
     def _typed_copy(m: "re.Match[str]") -> str:
         kind = array_fields.get(m.group(3))
-        return f"{m.group(1)}{m.group(2)}: {kind} = " if kind else m.group(0)
+        return f"{m.group(1)}var {m.group(2)}: {kind} = " if kind else m.group(0)
     src = re.sub(r"(?m)^(\s*)(\w+) := (?=[\w.]+\.(\w+);)", _typed_copy, src)
     # Silk `Slice.view(values, offset, length)` -> `sliceView(..)` from support.vel; an array
     # argument `&array` is lent as `array[..]`.
@@ -2906,7 +2909,7 @@ def pass_profile_text_post(src: str, stats: TransformStats) -> str:
     # Scoped per top-level item, so a list of the same name in another function stays `&mut name`.
     chunks = re.split(r"(?m)^(?=\S)", src)
     for ci, chunk in enumerate(chunks):
-        for name in set(re.findall(r"(?m)^\s*(\w+): \[\w+\][\w<>]+ = ", chunk)):
+        for name in set(re.findall(r"(?m)^\s*(?:var )?(\w+): \[\w+\][\w<>]+ = ", chunk)):
             chunk = re.sub(rf"&(?:mut )?{name}\b(?![.\[(\w])", f"{name}[..]", chunk)
         chunks[ci] = chunk
     src = "".join(chunks)
@@ -3048,6 +3051,28 @@ def collect_manual_checklist(tokens: Sequence[Token], stats: TransformStats) -> 
                     _profiled or stats.add_manual("silk_struct_literal", tok.line)
 
 
+def pass_vel_statements(tokens: List[Token]) -> List[Token]:
+    """Spell the passes' `x := e;` and `_ := e;` as the Vel statements `var x = e` and `_ = e`."""
+    out: List[Token] = []
+    for i, tok in enumerate(tokens):
+        if tok.kind == "OP" and tok.text == ":=":
+            name = len(out) - 1
+            while out[name].kind == "WS":
+                name -= 1
+            if out[name].text != "_":
+                out[name:name] = [Token("IDENT", "var", tok.line), Token("WS", " ", tok.line)]
+            out.append(Token("OP", "=", tok.line))
+            continue
+        if tok.kind == "OP" and tok.text == ";":
+            after = i + 1
+            while after < len(tokens) and tokens[after].kind in ("WS", "LINE_COMMENT"):
+                after += 1
+            if after == len(tokens) or tokens[after].kind == "NEWLINE" or tokens[after].text == "}":
+                continue
+        out.append(tok)
+    return out
+
+
 def translate_silk_to_vel(src: str, snake_imports: bool = True) -> Tuple[str, TransformStats]:
     """Run all deterministic Silk -> Vel passes on `src` and return `(vel_src, stats)`."""
     stats = TransformStats()
@@ -3142,6 +3167,7 @@ def translate_silk_to_vel(src: str, snake_imports: bool = True) -> Tuple[str, Tr
         imp_toks = tokenize(f"import std.num {{ {syms} }}\n")
         tokens = tokens[:ins_at] + imp_toks + tokens[ins_at:]
 
+    tokens = pass_vel_statements(tokens)
     collect_manual_checklist(tokens, stats)
     return detokenize(tokens), stats
 
@@ -3255,7 +3281,7 @@ fn retUnit(p: &mut u32) -> () {
     check('//! Doc comment mentioning let mut x = b"keep" and Option<u32>.some(1) and usize.ZERO' in vel, '\'//! Doc comment mentioning let mut x = b"keep" and Option<u32>.some(1) and usize.ZERO\' in vel')
     check('/* Block comment: union Foo, service Bar, impl Copy for Baz {} */' in vel, "'/* Block comment: union Foo, service Bar, impl Copy for Baz {} */' in vel")
     check('// comment: let y = b"untouched"' in vel, '\'// comment: let y = b"untouched"\' in vel')
-    check('msg := "literal containing let mut z = b\\"raw\\" and usize.ONE";' in vel, '\'const msg := "literal containing let mut z = b\\\\"raw\\\\" and usize.ONE";\' in vel')
+    check('var msg = "literal containing let mut z = b\\"raw\\" and usize.ONE"\n' in vel, "string in a declaration")
 
     # Verify core rewrites
     check("import silk.core.option" not in vel, '"import silk.core.option" not in vel')
@@ -3268,18 +3294,18 @@ fn retUnit(p: &mut u32) -> () {
     check("pub interface Logger {" in vel, '"pub interface Logger {" in vel')
     check("impl Copy for Pair" not in vel, '"impl Copy for Pair" not in vel')
     check("pub b: [32]u8," in vel, '"pub b: [32]u8," in vel')
-    check("return Pair { .a = a, .b = {" + ", ".join(["0"] * 32) + "} };" in vel, "array repeat")
-    check('tag := "hello";' in vel, '\'const tag := "hello";\' in vel')
-    check("i := (usize)0;" in vel, '"i := (usize)0;" in vel')
-    check("n: usize = bytes.len;" in vel, '"const n: usize = bytes.len;" in vel')
+    check("return Pair { .a = a, .b = {" + ", ".join(["0"] * 32) + "} }\n" in vel, "array repeat")
+    check('var tag = "hello"\n' in vel, "byte string declaration")
+    check("var i = (usize)0\n" in vel, "zero constant declaration")
+    check("var n: usize = bytes.len\n" in vel, "typed declaration")
     check("while (i < n) {" in vel, '"while (i < n) {" in vel')
     check("if (i == USIZE_MAX) {" in vel, '"if (i == ~(usize)0) {" in vel')
-    check("return .None;" in vel, '"return .None;" in vel')
-    check("return .Some(i);" in vel, '"return .Some(i);" in vel')
+    check("return .None\n" in vel, '"return .None" in vel')
+    check("return .Some(i)\n" in vel, '"return .Some(i)" in vel')
     check("((@cast<u64>(x) << 8) | rotl64(1, 13))" in vel, '"(((u64)x << 8) | rotl64(1, 13))" in vel')
     check("fn retUnit(p: &mut u32) {" in vel, '"fn retUnit(p: &mut u32) {" in vel')
-    check("if (*p == 0) { return; }" in vel, '"if (*p == 0) { return; }" in vel')
-    check("};" in vel, '"};" in vel')
+    check("if (*p == 0) { return }" in vel, '"if (*p == 0) { return }" in vel')
+    check(";" not in vel, "statements end at line breaks")
     check(stats.total_rewrites() > 30, 'stats.total_rewrites() > 30')
     if failures:
         for what in failures:

@@ -21,7 +21,7 @@ Add local dependencies on `silkjs` and `silkjs_sqlite` in your application's man
 
 1. Parse your entry module in `LexicalContext.moduleSource()` and register it first in a `Bytecode.bundle(alloc)`.
 2. Call `silkjs_sqlite.addModule(alloc, &mut bundle)` to register the JS wrapper under `node:sqlite`. Check the returned boolean and propagate allocation failures.
-3. Create `vm := VM.new(alloc, bundle)` and `host := SqliteDatabase.make(alloc)`. Call `host.run(&mut vm)`. The provider closes its statements, sessions and databases before returning, including when a script throws. A later run starts with fresh state. Do not retain VM values across runs.
+3. Create `var vm = VM.new(alloc, bundle)` and `var host = SqliteDatabase.make(alloc)`. Call `host.run(&mut vm)`. The provider closes its statements, sessions and databases before returning, including when a script throws. A later run starts with fresh state. Do not retain VM values across runs.
 
 ```js
 import { DatabaseSync } from 'node:sqlite'

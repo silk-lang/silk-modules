@@ -30,8 +30,8 @@ with tempfile.TemporaryDirectory() as work:
     (root / "tasks.vel").write_text("""import std.build
 import workspace { ciPlan, formatWorkspace }
 fn configure(b: &mut build.Build) -> i32 {
-  _ := b.task("ci-plan","ci",ciPlan)
-  _ := b.task("format","format",formatWorkspace)
+  _ = b.task("ci-plan","ci",ciPlan)
+  _ = b.task("format","format",formatWorkspace)
   return 0
 }
 fn main(argc: i32, argv: **u8) -> i32 { return build.runMain(argc, argv, configure) }

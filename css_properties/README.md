@@ -8,7 +8,7 @@ and syntax dependencies included with this checkout.
 import css_properties { lookup, longhand }
 
 fn main() -> i32 {
-  p := match lookup("margin") { .Some(v) => v, .None => { return 1 }, }
+  var p = match lookup("margin") { .Some(v) => v, .None => { return 1 }, }
   if (p.longhandAt(3) != "margin-left") return 2
   if (longhand(p.name, "1px 2px 3px", p.longhandAt(3)) != "2px") return 3
   return 0

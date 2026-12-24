@@ -1,8 +1,8 @@
-# `.Ok(try f())` and `x := try f()` copy the payload twice
+# `.Ok(try f())` and `var x = try f()` copy the payload twice
 
 `main.vel` passes a 228-byte payload in a `Result` up three noinline call levels in three
 forms: `return .Ok(try f(..));` (how the Silk-to-Vel translation writes Silk's
-`return run f(..)`), `return f(..);`, and `x := try f(..); return .Ok(x);`.
+`return run f(..)`), `return f(..);`, and `var x = try f(..); return .Ok(x);`.
 
     source /home/user/env.sh
     vel --backend=llvm -O2 --root . -o /tmp/trc main.vel && /tmp/trc
@@ -13,7 +13,7 @@ Measured (ms, 5 million calls of the outer level, release 687):
 | --- | --- | --- | --- |
 | `return .Ok(try f(..))` | 137 | 165 | 464 |
 | `return f(..)` | 35 | 28 | 348 |
-| `x := try f(..); return .Ok(x)` | 151 | 135 | 427 |
+| `var x = try f(..); return .Ok(x)` | 151 | 135 | 427 |
 
 In the LLVM IR of `viaTry1` the callee writes a stack temporary, then the success path
 `memmove`s the payload into a second temporary (the `Ok` being built) and that whole
@@ -27,4 +27,4 @@ of the recursive layout (`layoutBox`, `contentAlgorithm`, `layoutNode`, ...). In
 build of the harness, `memcpy`/`memmove`/`memset` move about twice the bytes Silk's build
 does inside `compute` (about 110 MB against 55 MB over 5 layouts of the 823 fixtures,
 `/home/user/port/perf_tools/memcpy_trace`). css_layout now writes `return f(..);` for
-Silk's `return run f(..)` (PORTING.md section 15); the `x := try` form remains.
+Silk's `return run f(..)` (PORTING.md section 15); the `var x = try` form remains.

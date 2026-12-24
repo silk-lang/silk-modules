@@ -12,17 +12,17 @@ The [standalone math package](../gfx_math/) includes these CPU types and the own
 import gfx as g { Vec3, Vec4, Ray, Aabb }
 
 fn main() -> i32 {
-  eye := Vec3.new(0.0, 0.0, 5.0)
-  view := g.lookAtRh(eye, Vec3.zero(), Vec3.new(0.0, 1.0, 0.0))
-  vp := g.mat4Mul(g.perspectiveRhZo(0.8, 1.0, 0.5, 50.0), view)
-  clip := g.mat4MulVec4(vp, Vec4.new(0.0, 0.0, 0.0, 1.0))
+  var eye = Vec3.new(0.0, 0.0, 5.0)
+  var view = g.lookAtRh(eye, Vec3.zero(), Vec3.new(0.0, 1.0, 0.0))
+  var vp = g.mat4Mul(g.perspectiveRhZo(0.8, 1.0, 0.5, 50.0), view)
+  var clip = g.mat4MulVec4(vp, Vec4.new(0.0, 0.0, 0.0, 1.0))
   if (clip.z < 0.0 || clip.z > clip.w) return 1
 
-  inv := match g.mat4Inverse(vp) { .Some(v) => v, .None => { return 2 } }
-  ray := match Ray.fromScreenNdc(0.0, 0.0, inv, false) {
+  var inv = match g.mat4Inverse(vp) { .Some(v) => v, .None => { return 2 } }
+  var ray = match Ray.fromScreenNdc(0.0, 0.0, inv, false) {
     .Some(v) => v, .None => { return 3 }
   }
-  box := Aabb.new(Vec3.splat(-1.0), Vec3.one())
+  var box = Aabb.new(Vec3.splat(-1.0), Vec3.one())
   return match ray.intersectAabb(box) { .Some(_) => 0, .None => 4 }
 }
 ```

@@ -54,7 +54,7 @@ def layout(work):
         code.append(f'static assert(Type.{op}<types.{name}>() == {value})')
     code += ['fn main() -> i32 {','  unsafe {']
     for cls in sorted(set(name for _, name, _ in fields)):
-        code.append(f'    x{cls}: types.{cls} = {{}}')
+        code.append(f'    var x{cls}: types.{cls} = {{}}')
     for i, (offset, name, field) in enumerate(fields):
         code.append(f'    if (@cast<usize>(@cast<*const u8>(&x{name}.{field})) - @cast<usize>(@cast<*const u8>(&x{name})) != {offset}) return {i+1}')
     code += ['  }','  return 0', '}']

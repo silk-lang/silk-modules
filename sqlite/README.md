@@ -9,12 +9,12 @@ import sqlite { Connection, SqliteError }
 import std.mem.allocator { AllocRef }
 
 fn demo(a: AllocRef) -> Result<i64, SqliteError> {
-  db := try Connection.openMemory(a)
+  var db = try Connection.openMemory(a)
   try db.execute("CREATE TABLE notes(body TEXT)")
-  tx := try db.begin(.Immediate)
-  insert := try db.prepare("INSERT INTO notes VALUES (?)")
+  var tx = try db.begin(.Immediate)
+  var insert = try db.prepare("INSERT INTO notes VALUES (?)")
   try insert.bindText(1, "hello")
-  changed := try insert.execute()
+  var changed = try insert.execute()
   try tx.commit()
   return .Ok(changed)
 }

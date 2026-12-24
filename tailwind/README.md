@@ -24,8 +24,8 @@ import std.fs
 import std.mem.allocator { AllocRef }
 
 fn writeSheet(a: AllocRef) -> bool {
-  out := ByteBuf.new(a)
-  classes: str = "flex flex-col gap-3 md:flex-row px-4 text-slate-900 dark:text-white"
+  var out = ByteBuf.new(a)
+  var classes: str = "flex flex-col gap-3 md:flex-row px-4 text-slate-900 dark:text-white"
   match writeCSS(&mut out, classes) {
     .Ok(_) => {},
     .Err(_) => { return false },
@@ -50,7 +50,7 @@ Use `import tailwind { Tailwind }` in a Vel task. Install `tailwindcss` and `@ta
 ```
 
 ```vel
-processor := Tailwind.make("input.css", "app.css").within("web")
+var processor = Tailwind.make("input.css", "app.css").within("web")
 match processor.build(ctx.alloc) {
   .Ok(_) => {},
   .Err(_) => { return 1 },

@@ -6,8 +6,8 @@ Port of `lib/gfx/modules/math/src/timeline.silk` and `lib/gfx/modules/motion/src
 import motion { Timeline, Keyframe }
 
 fn main() -> i32 {
-  keys: [2]Keyframe = {}
-  timeline := Timeline.make(keys[..])
+  var keys: [2]Keyframe = {}
+  var timeline = Timeline.make(keys[..])
   if (!timeline.put(1, 0, 0, .EaseInOut)) return 1
   if (!timeline.put(1, 2, 100, .Linear)) return 2
   return match timeline.sample(1, 1) { .Some(v) => v == 50 ? 0 : 3, .None => 4 }

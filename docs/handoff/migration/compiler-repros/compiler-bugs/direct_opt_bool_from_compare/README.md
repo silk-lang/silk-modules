@@ -4,9 +4,9 @@ The direct backend at `-O1` and above miscompiles a `bool` local that is assigne
 of a comparison inside a nested `if` and tested after it:
 
 ```vel
-opened := false
+var opened = false
 if (count > 0) {
-  before := &arena.values[count - 1]
+  var before = &arena.values[count - 1]
   if (before.box == id && before.source == source) {
     target = count - 1
     opened = target == group

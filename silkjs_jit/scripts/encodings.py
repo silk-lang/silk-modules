@@ -365,11 +365,11 @@ def render_vel(groups: dict[str, list[tuple[str, bytes, str]]],
         "",
         "/// Whether the bytes emitted since offset `at` are exactly `expected`; moves `at` past them.",
         "fn emitted(a: &Assembler, at: &mut usize, expected: &[u8]) -> bool {",
-        "  bytes := a.bytes()",
-        "  start := *at",
+        "  var bytes = a.bytes()",
+        "  var start = *at",
         "  *at = bytes.len",
         "  if (bytes.len - start != expected.len) return false",
-        "  index: usize = 0",
+        "  var index: usize = 0",
         "  while (index < expected.len) {",
         "    if (bytes[start + index] != expected[index]) return false",
         "    index = index + 1",
@@ -379,7 +379,7 @@ def render_vel(groups: dict[str, list[tuple[str, bytes, str]]],
         "",
         "fn sameBytes(actual: &[u8], expected: &[u8]) -> bool {",
         "  if (actual.len != expected.len) return false",
-        "  index: usize = 0",
+        "  var index: usize = 0",
         "  while (index < expected.len) {",
         "    if (actual[index] != expected[index]) return false",
         "    index = index + 1",
@@ -390,31 +390,31 @@ def render_vel(groups: dict[str, list[tuple[str, bytes, str]]],
     number = 0
     for name, group in groups.items():
         out += ["", f"fn {name}Cases(a: &mut Assembler) -> Result<i32, AllocError> {{",
-                "  at: usize = 0"]
+                "  var at: usize = 0"]
         for call, data, text in group:
             number += 1
             out.append(f"  try {vel_call(call)}")
             out.append(f'  if (!emitted(a, &mut at, "{hex_bytes(data)}")) return .Ok({number}) // {text}')
         out += ["  return .Ok(0)", "}", "",
                 f"fn {name}MatchLlvm(alloc: AllocRef) -> Result<i32, AllocError> {{",
-                "  a := Assembler.make(alloc)",
+                "  var a = Assembler.make(alloc)",
                 f"  return {name}Cases(&mut a)",
                 "}"]
     out += ["", "fn nops(a: &mut Assembler, count: usize) -> Result<bool, AllocError> {",
-            "  index: usize = 0",
+            "  var index: usize = 0",
             "  while (index < count) { try a.nop()\n    index = index + 1 }",
             "  return .Ok(true)",
             "}"]
     for name, (count, lines, data) in programs.items():
         number += 1
         out += ["", f"fn {name}Program(alloc: AllocRef) -> Result<Code, AsmError> {{",
-                "  a := Assembler.make(alloc)",
-                "  labels := Vec<Label>.new(alloc)",
-                f"  while (labels.len() < {count}) {{ label := try allocated(a.label())\n    try allocated(labels.push(label)) }}"]
+                "  var a = Assembler.make(alloc)",
+                "  var labels = Vec<Label>.new(alloc)",
+                f"  while (labels.len() < {count}) {{ var label = try allocated(a.label())\n    try allocated(labels.push(label)) }}"]
         out += [f"  {vel_statement(line)}" for line in lines]
         out += ["  return a.finish()", "}", "",
                 f"fn {name}MatchesLlvm(alloc: AllocRef) -> Result<i32, AsmError> {{",
-                f"  code := try {name}Program(alloc)",
+                f"  var code = try {name}Program(alloc)",
                 f'  if (!sameBytes(code.bytes.asSlice(), "{hex_bytes(data)}")) return .Ok({number}) // {name}: the bytes llvm-mc assembles',
                 "  return .Ok(0)",
                 "}"]
@@ -428,7 +428,7 @@ def render_vel(groups: dict[str, list[tuple[str, bytes, str]]],
             "",
             "/// 0 when every case and program matches llvm-mc, else the first failure's number.",
             "pub fn check(alloc: AllocRef) -> i32 {",
-            "  code: i32 = 0"]
+            "  var code: i32 = 0"]
     for name in groups:
         out.append(f"  if (code == 0) code = fromAlloc({name}MatchLlvm(alloc))")
     for name in programs:

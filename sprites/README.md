@@ -15,9 +15,9 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
 
 fn main() -> i32 {
-  sys := SystemAllocator.new()
-  a := AllocRef.from(&mut sys)
-  h := Html.make(a)
+  var sys = SystemAllocator.new()
+  var a = AllocRef.from(&mut sys)
+  var h = Html.make(a)
   h.beginPage("Icons", "", "")
   h.row()
   h.gap(12)

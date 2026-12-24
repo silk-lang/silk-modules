@@ -35,8 +35,8 @@ def generate(source):
             data = re.search(r'b"((?:\\x[0-9a-f]{2})+)"', table)[1]
             if 'index: usize' in decl:
                 width = int(re.search(r'index \* (\d+)', table)[1])
-                yield f'  data: str = "{data}"'
-                yield f'  i := index * {width}'
+                yield f'  var data: str = "{data}"'
+                yield f'  var i = index * {width}'
                 terms = ['@cast<u32>(data[i])'] + [f'(@cast<u32>(data[i+{j}]) << {8*j})' for j in range(1, width)]
                 yield '  return ' + ' | '.join(terms)
             else:

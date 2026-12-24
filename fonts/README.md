@@ -75,16 +75,16 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { makeSystemAllocator }
 
 fn main() -> i32 {
-  sys := makeSystemAllocator()
-  a := AllocRef.from(&mut sys)
-  bytes := match fs.readFile(a, "fonts/fixtures/NotoSerif-Regular.subset.ttf") {
+  var sys = makeSystemAllocator()
+  var a = AllocRef.from(&mut sys)
+  var bytes = match fs.readFile(a, "fonts/fixtures/NotoSerif-Regular.subset.ttf") {
     .Ok(b) => b, .Err(_) => { return 1 },
   }
-  face := match fonts.parse(bytes.asStr(), 0) {
+  var face = match fonts.parse(bytes.asStr(), 0) {
     .Some(f) => f, .None => { return 2 },
   }
-  glyphs: [32]fonts.Glyph = {}
-  shaped := match fonts.shape(&face, "office AVATAR", glyphs[..]) {
+  var glyphs: [32]fonts.Glyph = {}
+  var shaped = match fonts.shape(&face, "office AVATAR", glyphs[..]) {
     .Ok(r) => r, .Err(_) => { return 3 },
   }
   if (shaped.len != 11 || shaped.advance != 6645) return 4
@@ -101,7 +101,7 @@ Decomposition and substitution can produce more glyphs than the input has bytes.
 
 ## Run settings and reuse
 
-- Start with `opts := fonts.defaults()`. Use `fonts.shapeWith(&face, &opts, text, glyphs[..])` for a single call. Set `opts.direction`, `opts.script` and `opts.language` to override inference or select a language system. Itemize mixed-script text and resolve paragraph bidi order before shaping.
+- Start with `var opts = fonts.defaults()`. Use `fonts.shapeWith(&face, &opts, text, glyphs[..])` for a single call. Set `opts.direction`, `opts.script` and `opts.language` to override inference or select a language system. Itemize mixed-script text and resolve paragraph bidi order before shaping.
 - `fonts.addFeature(&mut opts, "-liga[0:3]")` disables ligatures over a cluster range. `fonts.setVariation(&mut opts, "wght", 700.0)` sets an axis. Both return a success flag. Set `scaled`, `xScale` and `yScale` together for signed output scaling. See [flags](flags.vel) for cluster levels and buffer and glyph masks.
 - `fonts.makePlanFor(&face, &opts, text)` infers the script from the run. `fonts.makePlan(&face, &opts)` defaults to Latin when no script is specified. Reuse the resulting plan with `fonts.shapeWithPlan(&face, &plan, text, glyphs[..])`. The plan owns the settings and feature ranges. `fonts.planMatches(&face, &plan, &opts, text)` checks for safe reuse and returns false for custom callbacks.
 - [Font functions](funcs.vel) override glyph mapping, advances, vertical origins or extents. A trace callback receives a message and a borrowed buffer view. Returning false on a supported start event suppresses that operation. Keep callback state alive during shaping. A growable buffer can retry and repeat trace events.

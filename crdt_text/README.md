@@ -13,22 +13,22 @@ import std.mem.layout { AllocError }
 import std.mem.system { SystemAllocator }
 
 fn edit(a: AllocRef) -> Result<bool, AllocError> {
-  x := Text.make(a, 7)
-  y := Text.make(a, 7)
-  packet := match try x.insert(DeltaId.make(1, 42), 0, "hello") {
+  var x = Text.make(a, 7)
+  var y = Text.make(a, 7)
+  var packet = match try x.insert(DeltaId.make(1, 42), 0, "hello") {
     .Some(b) => b, .None => { return .Ok(false) },
   }
   if ((try y.apply(packet.asStr())) != Apply.Added) return .Ok(false)
-  cut := match try y.delete(1, 3) {
+  var cut = match try y.delete(1, 3) {
     .Some(b) => b, .None => { return .Ok(false) },
   }
   try x.apply(cut.asStr())
-  visible := try x.read()
+  var visible = try x.read()
   return .Ok(visible.eqStr("ho"))
 }
 
 fn main() -> i32 {
-  sys := SystemAllocator.new()
+  var sys = SystemAllocator.new()
   return match edit(AllocRef.from(&mut sys)) { .Ok(b) => b ? 0 : 1, .Err(_) => 2 }
 }
 ```
@@ -48,11 +48,11 @@ Packets match the individual [Silk document operation bodies](https://github.com
 
 ## History and editing cost
 
-Save a historical view with `saved := x.version()`. This retains a tree root and the insertion and byte counts in constant time. Later edits copy only shared paths. Even an unpublished extension of the last insertion leaves the saved bytes unchanged.
+Save a historical view with `var saved = x.version()`. This retains a tree root and the insertion and byte counts in constant time. Later edits copy only shared paths. Even an unpublished extension of the last insertion leaves the saved bytes unchanged.
 
 - `try x.readVersionBytes(saved, &mut out)` appends the visible UTF-8 bytes.
 - `try x.encodeAt(saved, &mut out)` appends a Silk snapshot, including tombstones.
-- `branch := try x.restore(saved)` creates an independently editable replica with its own buffers and indexes. Use a fresh actor for new edits.
+- `var branch = try x.restore(saved)` creates an independently editable replica with its own buffers and indexes. Use a fresh actor for new edits.
 - Call `x.release(saved)` once after the last use. Copied handles refer to the same retained root. Keep handles with the originating text and discard every copy after release.
 
 Insertion IDs use a hash index. Tree summaries track visible bytes, total bytes and maximum order labels. Each insertion keeps its first label inline and gains a sorted list of split positions only when fragmented. Caret and origin lookups use binary search and tree seeks. Inserting in a crowded gap redistributes labels in a nearby range.

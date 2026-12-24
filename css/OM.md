@@ -10,11 +10,11 @@ import css.cssom { StyleDeclaration }
 import css.typed_om { StylePropertyMap, UnitValue }
 
 fn main() -> i32 {
-  entries: [8]Declaration = {}
-  bytes: [32]u8 = {}
-  style := StyleDeclaration.make(&mut entries)
-  map := StylePropertyMap.make(&mut style)
-  value := match UnitValue.parse("1.5cm") {
+  var entries: [8]Declaration = {}
+  var bytes: [32]u8 = {}
+  var style = StyleDeclaration.make(&mut entries)
+  var map = StylePropertyMap.make(&mut style)
+  var value = match UnitValue.parse("1.5cm") {
     .Some(v) => v, .None => { return 1 },
   }
   return match map.set("width", value, &mut bytes) {

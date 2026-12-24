@@ -22,7 +22,7 @@ import sqlite { Connection, SqliteError }
 import sqlite_store { SqliteStore }
 
 fn save(db: &Connection, doc: u64, id: DeltaId, bytes: &[u8]) -> Result<bool, SqliteError> {
-  store := try SqliteStore.prepare(db)
+  var store = try SqliteStore.prepare(db)
   return store.putDelta(doc, id, bytes)
 }
 ```
