@@ -27,7 +27,7 @@ silk run --target model -- fox.glb fox.png Run 0.3
 silk run --target viewer -- fox.glb    # opens a window: drag to turn, scroll to come closer
 ```
 
-Pictures and films need no window or screen. On a machine without a GPU, point `VK_DRIVER_FILES` at a software Vulkan driver such as lavapipe or SwiftShader.
+Pictures and films need no window or screen. On a machine without a GPU, point `VK_DRIVER_FILES` at a software Vulkan driver such as lavapipe or SwiftShader. macOS draws with Metal and needs nothing.
 
 ## Rules that never change
 
@@ -193,7 +193,7 @@ while (w.next()) {
 
 `Orbit` and `Fly` know nothing about windows. Call their `turn`, `slide`, `zoom` and `apply` with your own numbers for touch screens or recorded paths. What is under the mouse: `scene.pick(w.mouse.x / width, w.mouse.y / height, width / height)`.
 
-Windows open on Linux, with X11 or with Wayland through XWayland. macOS is next.
+Windows open on macOS (Apple silicon) and on Linux, with X11 or with Wayland through XWayland. Programs need no extra build steps or link flags for them. On a Retina screen `Window.open` and `resize` count in points, while `w.width`, `w.height` and the mouse count in pixels. `w.scale` is the number of pixels per point.
 
 ## Menus and scores
 

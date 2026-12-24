@@ -1,6 +1,6 @@
 # Windows
 
-The package exposes a deterministic headless platform and an optional [Linux X11 host](X11.md). Import `window` in either case. Only the native connection opens Xlib. The optional [native bridge](bridge/README.md) also supports Wayland, Win32 and AppKit.
+The package exposes a deterministic headless platform an optional [Linux X11 host](X11.md) and an optional [macOS host](COCOA.md). Import `window` in each case. Only the native connections open the libraries of the system. The optional [native bridge](bridge/README.md) also supports Wayland, Win32 and AppKit.
 
 ## Headless windows
 
