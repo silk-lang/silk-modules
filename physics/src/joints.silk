@@ -1,0 +1,488 @@
+// Joint rows and their solver. A joint becomes up to a dozen scalar rows per
+// substep, plus one three-axis block for the parts that are fully locked.
+import gfx_math { Vec3, Quat }
+import std.math.single as sf
+import math { vec, abs, min, max, clamp, madd, mul3, neg, len, len2, component, rotate, unrotate, conj, normQ, rotationVector, fromAxes, perpendicular, unitOr, Mat3, Pose, PI }
+import wide { State }
+import tree { NIL }
+import body { BodyId }
+import joint { Joint, Hold, Turn, Drive }
+import std.collections.vec { Vec }
+
+/// What the solver needs to know about a body.
+pub struct Inert { pub i: Mat3, pub m: Vec3, }
+
+pub struct Soft { pub rate: f32, pub mass: f32, pub impulse: f32, }
+
+pub fn soften(hertz: f32, damping: f32, h: f32) -> Soft {
+  if (hertz <= 0.0f) return Soft { 0.0f, 1.0f, 0.0f }
+  var omega = 2.0f * PI * hertz
+  var x = 2.0f * damping + h * omega
+  var y = h * omega * x
+  var z = 1.0f / (1.0f + y)
+  return Soft { omega / x, y * z, z }
+}
+
+pub struct JointRow {
+  pub info: Joint,
+  pub a: u32, pub b: u32,
+  /// The joint's frame in each body, from the body's own origin.
+  pub frameA: Pose, pub frameB: Pose,
+  /// Pose of B's frame in A's frame that `info.pose` pulls towards.
+  pub aim: Quat,
+  pub alive: bool, pub enabled: bool,
+  /// Solved by the tree solver.
+  pub direct: bool,
+  pub generation: u32,
+  pub nextFree: u32,
+  pub nextA: u32, pub nextB: u32,
+  /// Accumulated impulses by slot, so they survive between steps.
+  pub impulse: [24]f32,
+  pub linear: Vec3, pub angular: Vec3,
+  /// Force and torque of the last step.
+  pub force: f32, pub torque: f32,
+}
+
+pub enum RowKind : u8 { Lock, Lower, Spring, Motor, }
+
+pub struct Row {
+  pub u: Vec3, pub la: Vec3, pub lb: Vec3,
+  ia: Vec3, ib: Vec3,
+  mass: f32,
+  /// How far off for locks and springs, room left for limits.
+  pub c: f32,
+  /// Sign of the impulse for limits.
+  most: f32,
+  speed: f32,
+  pub soft: Soft,
+  /// Give of a spring that the tree solver takes, as speed per impulse.
+  pub give: f32, pub tied: bool,
+  pub slot: u32,
+  pub kind: RowKind,
+}
+
+const MAX_ROWS: usize = 20
+
+pub struct Work {
+  pub sa: u32, pub sb: u32, pub row: u32,
+  /// Rigid enough for the tree solver, and taken by it.
+  pub exact: bool, pub direct: bool,
+  /// Anchors from the centres of mass and frames, in the solver's body frame.
+  pa: Vec3, pb: Vec3, qa: Quat, qb: Quat,
+  /// Centre of B minus centre of A at the start of the step.
+  gap: Vec3,
+  pub count: usize,
+  pub rows: [20]Row,
+  pub locked: bool, pub turned: bool,
+  /// Moment of inertia that the springs of this joint move, 0 when unknown.
+  pub weight: f32,
+  /// Impulse of the last substep, for bracing light links.
+  pub pull: f32,
+  /// A muscle is at its limit, so the tree solver can't have it.
+  strained: bool,
+  /// Springs around this joint that the tree solver can still take.
+  budget: u32,
+  pub ra: Vec3, pub rb: Vec3, pub off: Vec3, linearMass: Mat3,
+  pub tilt: Vec3, angularMass: Mat3,
+  pub soft: Soft,
+}
+
+impl Work {
+  /// The joint's anchor from the centre of one of its bodies.
+  pub fn anchorFrom(self: &Self, q: Quat, second: bool) -> Vec3 { return rotate(q, second ? self.pb : self.pa) }
+  /// A spring as strong as everything that hangs on the joint needs.
+  fn load(self: &Self, s: Soft, mass: f32) -> Soft {
+    if (self.weight <= mass || mass <= 0.0f || s.impulse <= 0.0f) return s
+    var a = (1.0f / s.impulse - 1.0f) * self.weight / mass
+    return Soft { s.rate, a / (1.0f + a), 1.0f / (1.0f + a) }
+  }
+  /// Has rows that the tree solver doesn't handle.
+  pub fn loose(self: &Self) -> bool {
+    for (var i: usize = 0; i < self.count; i++) if (self.rows[i].kind != .Lock && !self.rows[i].tied) return true
+    return false
+  }
+}
+
+fn push(w: &mut Work, r: Row, ia: &Inert, ib: &Inert) {
+  if (w.count == MAX_ROWS) return
+  var row = r
+  row.ia = ia.i.mul(r.la)
+  row.ib = ib.i.mul(r.lb)
+  var k = r.la.dot(row.ia) + r.lb.dot(row.ib) + mul3(r.u, r.u).dot(ia.m.add(ib.m))
+  row.mass = k > 1e-12f ? 1.0f / k : 0.0f
+  if (r.kind == .Spring && len2(r.u) == 0.0f) {
+    row.soft = w.load(r.soft, row.mass)
+    if (w.direct && !w.strained && w.budget > 0 && row.soft.impulse < 1.0f) {
+      row.tied = true
+      row.give = row.soft.impulse / ((1.0f - row.soft.impulse) * max(row.mass, 1e-12f))
+      w.budget--
+    }
+  }
+  w.rows[w.count] = row
+  w.count++
+}
+
+fn blank(u: Vec3, la: Vec3, lb: Vec3, slot: u32) -> Row {
+  var r: Row = {}
+  r.u = u
+  r.la = la
+  r.lb = lb
+  r.slot = slot
+  r.kind = .Lock
+  return r
+}
+
+/// The spring and motor of one axis, with `value` its position.
+fn drive(w: &mut Work, d: &Drive, base: Row, value: f32, h: f32, slot: u32, ia: &Inert, ib: &Inert) {
+  if (d.hertz > 0.0f) {
+    var r = base
+    r.kind = .Spring
+    r.slot = slot
+    r.c = value - d.target
+    r.soft = soften(d.hertz, d.damping, h)
+    r.most = d.strength > 0.0f ? d.strength * h : 3e38f
+    push(w, r, ia, ib)
+  }
+  if (d.force > 0.0f) {
+    var r = base
+    r.kind = .Motor
+    r.slot = slot + 1
+    r.speed = d.speed
+    r.most = d.force * h
+    push(w, r, ia, ib)
+  }
+}
+
+fn limit(w: &mut Work, base: Row, value: f32, lo: f32, hi: f32, slot: u32, ia: &Inert, ib: &Inert) {
+  var r = base
+  if (lo == hi) {
+    r.slot = slot
+    r.c = value - lo
+    push(w, r, ia, ib)
+    return
+  }
+  r.kind = .Lower
+  if (value - lo < 0.5f * (hi - lo)) {
+    r.slot = slot
+    r.c = value - lo
+  } else {
+    r.slot = slot + 1
+    r.u = neg(base.u)
+    r.la = neg(base.la)
+    r.lb = neg(base.lb)
+    r.c = hi - value
+  }
+  push(w, r, ia, ib)
+}
+
+/// skew(r) * I * skew(r)^T, the share of an anchor's lever in its mass.
+fn lever(i: &Mat3, r: Vec3) -> Mat3 {
+  var x = vec(0.0f, r.z, -r.y)
+  var y = vec(-r.z, 0.0f, r.x)
+  var z = vec(r.y, -r.x, 0.0f)
+  // Rows of skew(r) turned around: a force along e gives the torque r x e.
+  return Mat3 { i.mul(x).cross(r), i.mul(y).cross(r), i.mul(z).cross(r) }
+}
+
+const X_AXIS: Vec3 = { 1.0, 0.0, 0.0 }
+
+/// Rows for the current pose of the two bodies.
+unsafe fn build(w: &mut Work, j: &JointRow, states: *const State, inerts: *const Inert, h: f32) {
+  var a = states + w.sa
+  var b = states + w.sb
+  var ia = &*(inerts + w.sa)
+  var ib = &*(inerts + w.sb)
+  var info = &j.info
+  w.count = 0
+  var ra = rotate((*a).q, w.pa)
+  var rb = rotate((*b).q, w.pb)
+  var d = w.gap.add((*b).move).sub((*a).move).add(rb).sub(ra)
+  var qa = (*a).q.mul(w.qa)
+  var qb = (*b).q.mul(w.qb)
+  var o = vec(0.0f, 0.0f, 0.0f)
+  // A joint has six rows in the tree solver and holds some itself.
+  w.budget = info.hold != .Point || info.turnLo == info.turnHi ? 0 : info.turn == .Hinge ? 1 : info.turn == .Locked ? 0 : 3
+
+  if (info.turn != .Free || info.drag > 0.0f || info.pose.hertz > 0.0f) {
+    var rel = conj(qa).mul(qb)
+    if (rel.w < 0.0f) rel = Quat { -rel.x, -rel.y, -rel.z, -rel.w }
+    if (info.pose.hertz > 0.0f && info.turn != .Locked) {
+      var soft = soften(info.pose.hertz, info.pose.damping, h)
+      var most = info.pose.strength > 0.0f ? info.pose.strength * h : 3e38f
+      if (info.turn == .Hinge) {
+        var axis = rotate(qa, X_AXIS)
+        var r = blank(o, axis, axis, 16)
+        r.kind = .Spring
+        r.c = 2.0f * (sf.atan2(rel.x, rel.w) - sf.atan2(j.aim.x, j.aim.w))
+        r.c -= 2.0f * PI * sf.floor(r.c / (2.0f * PI) + 0.5f)
+        r.soft = soft
+        r.most = most
+        push(w, r, ia, ib)
+      } else {
+        var turn = rel.mul(conj(j.aim))
+        if (turn.w < 0.0f) turn = Quat { -turn.x, -turn.y, -turn.z, -turn.w }
+        var err = rotate(qa, rotationVector(turn))
+        for (var i: u32 = 0; i < 3; i++) {
+          var e = vec(i == 0 ? 1.0f : 0.0f, i == 1 ? 1.0f : 0.0f, i == 2 ? 1.0f : 0.0f)
+          var r = blank(o, e, e, 16 + i)
+          r.kind = .Spring
+          r.c = component(err, i)
+          r.soft = soft
+          r.most = most
+          push(w, r, ia, ib)
+        }
+      }
+    }
+    if (info.drag > 0.0f) {
+      for (var i: u32 = 0; i < 3; i++) {
+        var e = vec(i == 0 ? 1.0f : 0.0f, i == 1 ? 1.0f : 0.0f, i == 2 ? 1.0f : 0.0f)
+        var r = blank(o, e, e, 19 + i)
+        r.kind = .Motor
+        r.most = info.drag * h
+        push(w, r, ia, ib)
+      }
+    }
+    if (info.turn == .Hinge || info.turn == .Cone) {
+      var xa = rotate(qa, X_AXIS)
+      var xb = rotate(qb, X_AXIS)
+      var angle = 2.0f * sf.atan2(rel.x, rel.w)
+      if (info.turn == .Hinge) {
+        drive(w, &info.spin, blank(o, xa, xa, 0), angle, h, 8, ia, ib)
+        if (info.turnLo <= info.turnHi) limit(w, blank(o, xa, xa, 0), angle, info.turnLo, info.turnHi, 10, ia, ib)
+        var tilt = xa.cross(xb)
+        var p = rotate(qa, vec(0.0f, 1.0f, 0.0f))
+        var q = rotate(qa, vec(0.0f, 0.0f, 1.0f))
+        var r = blank(o, p, p, 13)
+        r.c = tilt.dot(p)
+        push(w, r, ia, ib)
+        r = blank(o, q, q, 14)
+        r.c = tilt.dot(q)
+        push(w, r, ia, ib)
+      } else {
+        var mid = unitOr(xa.add(xb), xa)
+        if (info.turnLo <= info.turnHi) limit(w, blank(o, mid, mid, 0), angle, info.turnLo, info.turnHi, 10, ia, ib)
+        if (info.cone < PI) {
+          var n = xa.cross(xb)
+          var s = len(n)
+          n = s > 1e-6f ? n.scale(-1.0f / s) : rotate(qa, vec(0.0f, 0.0f, 1.0f))
+          var r = blank(o, n, n, 12)
+          r.kind = .Lower
+          r.c = info.cone - sf.atan2(s, xa.dot(xb))
+          push(w, r, ia, ib)
+        }
+      }
+    }
+    if (info.turn == .Locked) {
+      w.tilt = rotate(qa, rotationVector(rel))
+      w.angularMass = ia.i.add(ib.i)
+    }
+  }
+
+  var arm = ra.add(d)
+  if (info.hold == .Point) {
+    w.ra = ra
+    w.rb = rb
+    w.off = d
+    var k = Mat3.diagonal(ia.m.x + ib.m.x, ia.m.y + ib.m.y, ia.m.z + ib.m.z)
+    w.linearMass = k.add(lever(&ia.i, ra)).add(lever(&ib.i, rb))
+  } else if (info.hold == .Distance) {
+    var l = len(d)
+    var u = l > 1e-6f ? d.scale(1.0f / l) : vec(0.0f, 1.0f, 0.0f)
+    var base = blank(u, ra.cross(u), rb.cross(u), 0)
+    drive(w, &info.push, base, l, h, 6, ia, ib)
+    if (info.lo.x >= 0.0f && info.hi.x >= info.lo.x) limit(w, base, l, info.lo.x, info.hi.x, 0, ia, ib)
+    else if (info.hi.x >= 0.0f) {
+      base.u = neg(base.u)
+      base.la = neg(base.la)
+      base.lb = neg(base.lb)
+      base.slot = 1
+      base.kind = .Lower
+      base.c = info.hi.x - l
+      push(w, base, ia, ib)
+    }
+  } else if (info.hold == .Axes) {
+    for (var i: u32 = 0; i < 3; i++) {
+      var u = rotate(qa, vec(i == 0 ? 1.0f : 0.0f, i == 1 ? 1.0f : 0.0f, i == 2 ? 1.0f : 0.0f))
+      var value = d.dot(u)
+      var base = blank(u, arm.cross(u), rb.cross(u), 0)
+      if (i == info.along) drive(w, &info.push, base, value, h, 6, ia, ib)
+      var lo = component(info.lo, i)
+      var hi = component(info.hi, i)
+      if (lo <= hi) limit(w, base, value, lo, hi, i * 2, ia, ib)
+    }
+  }
+}
+
+/// Start a step: where the bodies are and which slots they have.
+pub fn begin(
+  w: &mut Work, j: &JointRow, row: u32, sa: u32, sb: u32, poseA: Pose, poseB: Pose, centerA: Vec3, centerB: Vec3, localA: Vec3, localB: Vec3,
+  joints: Soft, h: f32,
+) {
+  w.sa = sa
+  w.sb = sb
+  w.row = row
+  w.pa = j.frameA.p.sub(localA)
+  w.pb = j.frameB.p.sub(localB)
+  w.qa = j.frameA.q
+  w.qb = j.frameB.q
+  // Slot 0 has no rotation of its own.
+  if (sa == 0) {
+    w.pa = rotate(poseA.q, w.pa)
+    w.qa = poseA.q.mul(w.qa)
+  }
+  if (sb == 0) {
+    w.pb = rotate(poseB.q, w.pb)
+    w.qb = poseB.q.mul(w.qb)
+  }
+  w.gap = centerB.sub(centerA)
+  w.soft = j.info.softness > 0.0f ? soften(j.info.softness, j.info.softDamping, h) : joints
+  w.locked = j.info.hold == .Point
+  w.turned = j.info.turn == .Locked
+  w.exact = j.info.softness == 0.0f && j.info.grip == 0.0f
+  w.direct = j.direct
+  w.weight = 0.0f
+}
+
+pub unsafe fn warmJoint(w: &mut Work, j: &mut JointRow, states: *State, inerts: *const Inert, h: f32) {
+  var info = &j.info
+  var pose = max(abs(j.impulse[16]), max(abs(j.impulse[17]), abs(j.impulse[18])))
+  w.strained = (info.pose.strength > 0.0f && pose >= info.pose.strength * h) || (info.spin.strength > 0.0f && abs(j.impulse[8]) >= info.spin.strength * h)
+  build(w, j, states, inerts, h)
+  if (w.direct) {
+    // The tree solver finds these from nothing every time.
+    w.pull = len(j.linear)
+    j.linear = vec(0.0f, 0.0f, 0.0f)
+    j.angular = j.linear
+  }
+  var a = states + w.sa
+  var b = states + w.sb
+  var ia = &*(inerts + w.sa)
+  var ib = &*(inerts + w.sb)
+  for (var i: usize = 0; i < w.count; i++) {
+    var r = &w.rows[i]
+    if (w.direct && (r.kind == .Lock || r.tied)) j.impulse[r.slot] = 0.0f
+    var p = j.impulse[r.slot]
+    (*a).v = madd((*a).v, mul3(ia.m, r.u), -p)
+    (*b).v = madd((*b).v, mul3(ib.m, r.u), p)
+    (*a).w = madd((*a).w, r.ia, -p)
+    (*b).w = madd((*b).w, r.ib, p)
+  }
+  var pull = w.locked ? j.linear : vec(0.0f, 0.0f, 0.0f)
+  var twist = w.turned ? j.angular : vec(0.0f, 0.0f, 0.0f)
+  (*a).v = (*a).v.sub(mul3(ia.m, pull))
+  (*b).v = (*b).v.add(mul3(ib.m, pull))
+  (*a).w = (*a).w.sub(ia.i.mul(twist.add(w.ra.cross(pull))))
+  (*b).w = (*b).w.add(ib.i.mul(twist.add(w.rb.cross(pull))))
+}
+
+pub unsafe fn solveJoint(w: &mut Work, j: &mut JointRow, states: *State, inerts: *const Inert, h: f32, biased: bool) {
+  // The relaxing pass sees the bodies where they moved to.
+  if (!biased) build(w, j, states, inerts, h)
+  var a = states + w.sa
+  var b = states + w.sb
+  var ia = &*(inerts + w.sa)
+  var ib = &*(inerts + w.sb)
+  var soft = biased || j.info.softness > 0.0f ? w.soft : Soft { 0.0f, 1.0f, 0.0f }
+  for (var i: usize = 0; i < w.count; i++) {
+    var r = &w.rows[i]
+    if (w.direct && (r.kind == .Lock || r.tied)) continue
+    var v = r.u.dot((*b).v.sub((*a).v)) + r.lb.dot((*b).w) - r.la.dot((*a).w)
+    var old = j.impulse[r.slot]
+    var next: f32 = 0.0f
+    match r.kind {
+      .Lock => { next = old - r.mass * soft.mass * (v + soft.rate * r.c) - soft.impulse * old },
+      .Lower => {
+        if (r.c > 0.0f) next = old - r.mass * (v + r.c / h)
+        else next = old - r.mass * soft.mass * (v + max(soft.rate * r.c, -4.0f)) - soft.impulse * old
+        next = max(next, 0.0f)
+      },
+      .Spring => { next = clamp(old - r.mass * r.soft.mass * (v + r.soft.rate * r.c) - r.soft.impulse * old, -r.most, r.most) },
+      .Motor => { next = clamp(old - r.mass * (v - r.speed), -r.most, r.most) },
+    }
+    var p = next - old
+    j.impulse[r.slot] = next
+    (*a).v = madd((*a).v, mul3(ia.m, r.u), -p)
+    (*b).v = madd((*b).v, mul3(ib.m, r.u), p)
+    (*a).w = madd((*a).w, r.ia, -p)
+    (*b).w = madd((*b).w, r.ib, p)
+  }
+  if (w.direct) return
+  if (w.turned) {
+    var v = madd((*b).w.sub((*a).w), w.tilt, soft.rate)
+    var p = w.angularMass.solve(v).scale(-soft.mass).sub(j.angular.scale(soft.impulse))
+    j.angular = j.angular.add(p)
+    (*a).w = (*a).w.sub(ia.i.mul(p))
+    (*b).w = (*b).w.add(ib.i.mul(p))
+  }
+  if (w.locked) {
+    var v = (*b).v.add((*b).w.cross(w.rb)).sub((*a).v).sub((*a).w.cross(w.ra))
+    var p = w.linearMass.solve(madd(v, w.off, soft.rate)).scale(-soft.mass).sub(j.linear.scale(soft.impulse))
+    var next = j.linear.add(p)
+    if (j.info.grip > 0.0f) {
+      var l = len(next)
+      if (l > j.info.grip * h) next = next.scale(j.info.grip * h / l)
+      p = next.sub(j.linear)
+    }
+    j.linear = next
+    (*a).v = (*a).v.sub(mul3(ia.m, p))
+    (*b).v = (*b).v.add(mul3(ib.m, p))
+    (*a).w = (*a).w.sub(ia.i.mul(w.ra.cross(p)))
+    (*b).w = (*b).w.add(ib.i.mul(w.rb.cross(p)))
+  }
+}
+
+/// Force and torque the joint used, and forget the rows that were idle.
+pub fn endJoint(w: &Work, j: &mut JointRow, invH: f32) {
+  var force = w.locked ? j.linear : vec(0.0f, 0.0f, 0.0f)
+  var torque = w.turned ? j.angular : vec(0.0f, 0.0f, 0.0f)
+  var used: u32 = 0
+  for (var i: usize = 0; i < w.count; i++) {
+    var r = &w.rows[i]
+    used |= 1u32 << r.slot
+    force = madd(force, r.u, j.impulse[r.slot])
+    if (len2(r.u) == 0.0f) torque = madd(torque, r.lb, j.impulse[r.slot])
+  }
+  for (var i: u32 = 0; i < 24; i++) if ((used & (1u32 << i)) == 0) j.impulse[i] = 0.0f
+  j.force = len(force) * invH
+  j.torque = len(torque) * invH
+}
+
+/// Turn a description into a row for bodies at these poses.
+pub fn place(info: &Joint, a: Pose, b: Pose) -> JointRow {
+  var j: JointRow = {}
+  j.info = *info
+  var x = info.inside ? rotate(a.q, info.axis) : info.axis
+  x = unitOr(x, vec(1.0f, 0.0f, 0.0f))
+  var up = info.inside ? rotate(a.q, info.up) : info.up
+  up = up.sub(x.scale(up.dot(x)))
+  var y = len2(up) > 1e-8f ? unitOr(up, x) : perpendicular(x)
+  // Plain axes stay plain, so limits per axis mean what they say.
+  if (len2(up) <= 1e-8f && info.axis.x == 1.0f) y = info.inside ? rotate(a.q, vec(0.0f, 1.0f, 0.0f)) : vec(0.0f, 1.0f, 0.0f)
+  var frame = fromAxes(x, y, x.cross(y))
+  var pa = info.inside ? a.apply(info.anchor) : info.anchor
+  if (info.centered) pa = b.p
+  var pb = pa
+  if (info.two) pb = info.inside ? b.apply(info.anchorB) : info.anchorB
+  j.frameA = a.relative(Pose { pa, frame })
+  j.frameB = b.relative(Pose { pb, frame })
+  j.aim = Pose.identity().q
+  if (info.measured) {
+    var d = len(pb.sub(pa))
+    if (info.lo.x == 0.0f) j.info.lo.x = d
+    if (info.hi.x == 0.0f) j.info.hi.x = d
+    if (info.push.target < 0.0f) j.info.push.target = d
+  }
+  j.alive = true
+  j.enabled = true
+  j.nextFree = NIL
+  j.nextA = NIL
+  j.nextB = NIL
+  return j
+}
+
+/// Angle of a hinge or twist, from -pi to pi.
+pub fn angleOf(j: &JointRow, a: Quat, b: Quat) -> f32 {
+  var rel = conj(a.mul(j.frameA.q)).mul(b.mul(j.frameB.q))
+  if (rel.w < 0.0f) return 2.0f * sf.atan2(-rel.x, -rel.w)
+  return 2.0f * sf.atan2(rel.x, rel.w)
+}
