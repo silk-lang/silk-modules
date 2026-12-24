@@ -1,0 +1,470 @@
+// One step of the world: pairs, contact points, solver, motion, sleep.
+import gfx_math { Vec3, Quat, Aabb }
+import math { vec, abs, min, max, madd, neg, len, len2, rotate, conj, rotationVector, Pose, HUGE }
+import tree { NIL }
+import body { Motion, BodyId, JointId }
+import event { Event, EventKind }
+import contacts { update, widen }
+import collide { Solid }
+import cast { castAt }
+import core {
+  Core, BodyRow, ColliderRow, Contact, ALIVE, ENABLED, BULLET, CAN_SLEEP, TARGET, DRIVEN, LISTED, CARRIED, JUMPED, PAD, pairKey,
+  TOUCHING, SENSOR, GONE, STARTED, STOPPED, CROWDED, QUIET, Settings,
+}
+import solver {
+  Solver, Timing, prepareBlocks, prepareRolls, warmBlocks, solveBlocks, bounceBlocks, storeBlocks, solveRolls, storeRolls, integrateVelocities,
+  integratePositions, prepareJoints, warmJoints, solveJoints, storeJoints, COLORS,
+}
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+
+fn list(core: &mut Core, i: u32) -> Result<bool, AllocError> {
+  var b = core.body(i)
+  if ((b.flags & LISTED) != 0) return .Ok(true)
+  b.flags |= LISTED
+  var id = core.bodyId(i)
+  return core.movedBodies.push(id)
+}
+
+/// Forget which bodies moved, before the first step of a frame.
+pub fn clearMoved(core: &mut Core) {
+  for (var k: usize = 0; k < core.movedBodies.len(); k++) {
+    var i = core.movedBodies.asSlice()[k].index
+    core.body(i).flags &= ~LISTED
+  }
+  core.movedBodies.clear()
+}
+
+/// Wake whatever touches or hangs from a body.
+fn wakeAround(core: &mut Core, i: u32) -> Result<bool, AllocError> {
+  var at = core.bodies.asSlice()[i].contacts
+  while (at != NIL) {
+    var c = core.contacts.asSlice()[at >> 1]
+    var other = (at & 1) == 0 ? c.bodyB : c.bodyA
+    at = (at & 1) == 0 ? c.nextA : c.nextB
+    if ((c.flags & (TOUCHING | SENSOR)) == TOUCHING) try core.wake(other)
+  }
+  at = core.bodies.asSlice()[i].joints
+  while (at != NIL) {
+    var j = &core.joints.asSlice()[at >> 1]
+    var other = (at & 1) == 0 ? j.b : j.a
+    at = (at & 1) == 0 ? j.nextA : j.nextB
+    try core.wake(other)
+  }
+  return .Ok(true)
+}
+
+fn begin(core: &mut Core, dt: f32) -> Result<bool, AllocError> {
+  // Drawing blends from here. What fell asleep has arrived by now.
+  for (var k: usize = 0; k < core.settling.len(); k++) {
+    var i = core.settling.asSlice()[k]
+    if ((core.bodies.asSlice()[i].flags & ALIVE) == 0) continue
+    try list(core, i)
+    var b = core.body(i)
+    b.before = b.pose()
+  }
+  core.settling.clear()
+  for (var s: usize = 1; s < core.awake.len(); s++) {
+    var i = core.awake.asSlice()[s]
+    var b = core.body(i)
+    b.before = b.pose()
+    if (b.motion != .Kinematic) continue
+    if ((b.flags & TARGET) != 0) {
+      var to = b.target
+      b.flags = (b.flags & ~TARGET) | DRIVEN
+      b.v = to.p.add(rotate(to.q, b.localCenter)).sub(b.center).scale(1.0f / dt)
+      b.w = rotationVector(to.q.mul(conj(b.q))).scale(1.0f / dt)
+    } else if ((b.flags & DRIVEN) != 0) {
+      b.flags &= ~DRIVEN
+      b.v = vec(0.0f, 0.0f, 0.0f)
+      b.w = b.v
+    }
+    if (len2(b.v) + len2(b.w) > 0.0f) {
+      b.still = 0.0f
+      try wakeAround(core, i)
+    }
+  }
+  return .Ok(true)
+}
+
+fn findPairs(core: &mut Core) -> Result<bool, AllocError> {
+  for (var k: usize = 0; k < core.moved.len(); k++) {
+    var i = core.moved.asSlice()[k]
+    var c = core.colliders.asSlice()[i]
+    if (!c.alive || c.leaf == NIL || !c.queued) continue
+    var mask = c.info.group > 0 ? 0xffffffffu32 : c.info.mask
+    var own = core.bodies.asSlice()[c.body].motion
+    core.scratch.clear()
+    try core.movers.query(c.fat, mask, &mut core.scratch)
+    if (own != .Fixed) try core.fixed.query(c.fat, mask, &mut core.scratch)
+    for (var n: usize = 0; n < core.scratch.len(); n++) {
+      var j = core.scratch.asSlice()[n]
+      var o = &core.colliders.asSlice()[j]
+      if (o.body == c.body) continue
+      // Both moved: the pair turns up twice, so take it once.
+      if (o.queued && j < i) continue
+      var other = core.bodies.asSlice()[o.body].motion
+      var senses = c.info.sensor || o.info.sensor
+      if (own != .Dynamic && other != .Dynamic && !senses) continue
+      if (c.info.sensor && o.info.sensor) continue
+      if (!Core.mayTouch(&c, o)) continue
+      if (core.pairs.contains(&pairKey(i, j))) continue
+      if (!senses && core.joined(c.body, core.colliders.asSlice()[j].body)) continue
+      try core.addContact(i, j)
+    }
+  }
+  for (var k: usize = 0; k < core.moved.len(); k++) {
+    var i = core.moved.asSlice()[k]
+    core.colliders.asMutSlice()[i].queued = false
+  }
+  core.moved.clear()
+  return .Ok(true)
+}
+
+/// Act on what the narrow phase found. Runs in a fixed order.
+fn settleContacts(core: &mut Core, changed: &mut Vec<u32>, ids: &mut Vec<u32>) -> Result<bool, AllocError> {
+  changed.clear()
+  const NEWS: u32 = GONE | CROWDED | STARTED | STOPPED
+  for (var k: usize = 0; k < core.active.len(); k++) {
+    var id = core.active.asSlice()[k]
+    var c = &core.contacts.asSlice()[id]
+    var lone = (c.flags & SENSOR) != 0 && !core.isAwake(c.bodyA) && !core.isAwake(c.bodyB)
+    if ((c.flags & NEWS) != 0 || lone) try changed.push(id)
+  }
+  for (var k: usize = 0; k < changed.len(); k++) {
+    var id = changed.asSlice()[k]
+    if ((core.contacts.asSlice()[id].flags & CROWDED) != 0) {
+      try widen(core, id)
+      unsafe { try update(core, id, ids) }
+    }
+    var c = core.contacts.asSlice()[id]
+    if ((c.flags & GONE) != 0) {
+      core.removeContact(id)
+      continue
+    }
+    var sensor = (c.flags & SENSOR) != 0
+    if ((c.flags & STARTED) != 0) {
+      core.contacts.asMutSlice()[id].flags |= TOUCHING
+      try core.report(id, sensor ? .Entered : .Began, 0.0f, 0.0f, 0)
+      if (!sensor) {
+        try core.wake(c.bodyA)
+        try core.wake(c.bodyB)
+      }
+    } else if ((c.flags & STOPPED) != 0) {
+      core.contacts.asMutSlice()[id].flags &= ~TOUCHING
+      try core.report(id, sensor ? .Left : .Ended, 0.0f, 0.0f, 0)
+    }
+    core.contacts.asMutSlice()[id].flags &= ~(STARTED | STOPPED)
+    if (sensor && !core.isAwake(c.bodyA) && !core.isAwake(c.bodyB)) core.unlistContact(id)
+  }
+  return .Ok(true)
+}
+
+fn solve(core: &mut Core, solver: &mut Solver, dt: f32) -> Result<bool, AllocError> {
+  var settings = core.settings
+  var t = Timing.of(&settings, dt)
+  try solver.load(core)
+  try solver.color(core)
+  try prepareJoints(core, solver, &t)
+  var steps: u32 = settings.substeps > 0 ? settings.substeps : 1
+  var n = core.awake.len()
+  var total: usize = solver.starts[COLORS]
+  unsafe {
+    prepareBlocks(core, solver, &t, 0, total)
+    prepareRolls(core, solver)
+    var states = core.states.asMutSlice().ptr
+    var blocks = solver.blocks.asMutSlice().ptr
+    for (var s: u32 = 0; s < steps; s++) {
+      integrateVelocities(core, solver, t.h, 1, n)
+      warmJoints(core, solver, t.h)
+      warmBlocks(states, blocks, 0, total)
+      solveRolls(core, solver, true)
+      solveJoints(core, solver, t.h, true)
+      solveRolls(core, solver, false)
+      solveBlocks(states, blocks, 0, total, &t, true)
+      integratePositions(core, t.h, 1, n)
+      solveJoints(core, solver, t.h, false)
+      solveBlocks(states, blocks, 0, total, &t, false)
+    }
+    bounceBlocks(states, blocks, 0, total, settings.bounceThreshold)
+    storeBlocks(core, blocks, 0, total)
+    storeRolls(core, solver)
+    storeJoints(core, solver, t.invH)
+  }
+  return .Ok(true)
+}
+
+/// Shorten a motion so that the body doesn't pass through something. Returns
+/// the fraction it may travel.
+fn stopAt(core: &Core, i: u32, start: Pose, motion: Vec3, bullet: bool, ids: &mut Vec<u32>, spare: &mut Vec<u32>) -> Result<f32, AllocError> {
+  var b = &core.bodies.asSlice()[i]
+  var best: f32 = 1.0f
+  for (var c = b.colliders; c != NIL; c = core.colliders.asSlice()[c].next) {
+    var row = &core.colliders.asSlice()[c]
+    if (row.info.sensor || !row.info.shape.isConvex()) continue
+    var solid = core.solid(row.info.shape)
+    var from = start.mul(row.local)
+    var box = core.boundsOf(row.info.shape, from)
+    var half = box.max.sub(box.min).scale(0.5f)
+    var mask = row.info.group > 0 ? 0xffffffffu32 : row.info.mask
+    ids.clear()
+    if (bullet) {
+      half = half.add(vec(PAD, PAD, PAD))
+      core.movers.cast(box.min.add(half), motion, 1.0f, half, mask, |id: u32, far: f32| {
+        _ = ids.push(id)
+        return far
+      })
+    } else {
+      core.fixed.cast(box.min.add(half), motion, 1.0f, half, mask, |id: u32, far: f32| {
+        _ = ids.push(id)
+        return far
+      })
+    }
+    for (var k: usize = 0; k < ids.len(); k++) {
+      var id = ids.asSlice()[k]
+      var o = &core.colliders.asSlice()[id]
+      if (o.body == i || o.info.sensor || !Core.mayTouch(row, o) || core.joined(i, o.body)) continue
+      var other = &core.bodies.asSlice()[o.body]
+      // Seen from the other body, which already finished its own motion.
+      var drift = other.center.sub(other.before.apply(other.localCenter))
+      var at = Pose { from.p.add(drift), from.q }
+      var s = try castAt(core, id, &solid, at, motion.sub(drift), 0.5f * b.inner, spare)
+      if (s.hit) best = min(best, s.t)
+    }
+  }
+  return .Ok(best)
+}
+
+/// Write solved motion back into the bodies.
+fn finalize(core: &mut Core, dt: f32, ids: &mut Vec<u32>, spare: &mut Vec<u32>, fast: &mut Vec<u32>) -> Result<bool, AllocError> {
+  var settings = core.settings
+  fast.clear()
+  for (var s: usize = 1; s < core.awake.len(); s++) {
+    var i = core.awake.asSlice()[s]
+    var st = core.states.asSlice()[s]
+    var b = core.body(i)
+    var move = st.move
+    b.v = st.v
+    b.w = st.w
+    if (b.motion == .Dynamic && len2(move) > 0.25f * b.inner * b.inner && b.inner > 0.0f) {
+      if (settings.continuous) {
+        var t = try stopAt(core, i, core.bodies.asSlice()[i].before, move, false, ids, spare)
+        move = move.scale(t)
+      }
+      if ((core.bodies.asSlice()[i].flags & BULLET) != 0) try fast.push(i)
+    }
+    b = core.body(i)
+    b.center = b.center.add(move)
+    b.q = st.q
+    b.origin = b.center.sub(rotate(b.q, b.localCenter))
+    var speed = max(len(b.v), len(b.w) * b.reach)
+    if (speed > settings.sleepSpeed || (b.flags & CAN_SLEEP) == 0) b.still = 0.0f
+    else b.still += dt
+    // Resting bodies on the way to sleep have nothing new to show.
+    if (len2(move) > 0.0f || len2(st.turn) > 0.0f || (b.flags & JUMPED) != 0) try list(core, i)
+    core.body(i).flags &= ~JUMPED
+  }
+  for (var s: usize = 1; s < core.awake.len(); s++) {
+    var i = core.awake.asSlice()[s]
+    var pose = core.bodies.asSlice()[i].pose()
+    for (var c = core.bodies.asSlice()[i].colliders; c != NIL; c = core.colliders.asSlice()[c].next) try core.refresh(c, pose, false)
+  }
+  for (var k: usize = 0; k < fast.len(); k++) {
+    var i = fast.asSlice()[k]
+    var b = core.bodies.asSlice()[i]
+    var move = b.center.sub(b.before.apply(b.localCenter))
+    var t = try stopAt(core, i, b.before, move, true, ids, spare)
+    if (t >= 1.0f) continue
+    var row = core.body(i)
+    row.center = row.center.sub(move.scale(1.0f - t))
+    row.origin = row.center.sub(rotate(row.q, row.localCenter))
+    var pose = row.pose()
+    for (var c = b.colliders; c != NIL; c = core.colliders.asSlice()[c].next) try core.refresh(c, pose, false)
+  }
+  return .Ok(true)
+}
+
+fn reportHits(core: &mut Core) -> Result<bool, AllocError> {
+  var threshold = core.settings.hitThreshold
+  for (var k: usize = 0; k < core.active.len(); k++) {
+    var id = core.active.asSlice()[k]
+    var c = &core.contacts.asSlice()[id]
+    if ((c.flags & (TOUCHING | SENSOR | QUIET)) != TOUCHING) continue
+    var m = c.first
+    var speed = threshold
+    var impulse: f32 = 0.0f
+    var at: usize = 0
+    var hit = false
+    for (var p: u32 = 0; p < c.patches; p++) {
+      var row = &core.manifolds.asSlice()[m]
+      for (var j: usize = 0; j < row.count; j++) {
+        if (row.points[j].peak <= 0.0f || -row.points[j].approach <= threshold) continue
+        impulse += row.points[j].peak
+        hit = true
+        if (-row.points[j].approach > speed) {
+          speed = -row.points[j].approach
+          if (p == 0) at = j
+        }
+      }
+      m = row.next
+    }
+    if (hit) try core.report(id, .Hit, speed, impulse, at)
+  }
+  return .Ok(true)
+}
+
+fn breakJoints(core: &mut Core) -> Result<bool, AllocError> {
+  for (var k: usize = 0; k < core.activeJoints.len(); k++) {
+    var i = core.activeJoints.asSlice()[k]
+    var j = &core.joints.asSlice()[i]
+    if (!j.alive) continue
+    var broke = (j.info.breakForce > 0.0f && j.force > j.info.breakForce) || (j.info.breakTorque > 0.0f && j.torque > j.info.breakTorque)
+    if (!broke) continue
+    var a = j.a
+    var b = j.b
+    var e: Event = {}
+    e.kind = .Broke
+    e.a = core.bodyId(a)
+    e.b = core.bodyId(b)
+    e.tagA = core.bodies.asSlice()[a].tag
+    e.tagB = core.bodies.asSlice()[b].tag
+    e.joint = JointId { i, j.generation }
+    e.point = core.bodies.asSlice()[a].pose().apply(j.frameA.p)
+    e.speed = 0.0f
+    e.impulse = j.force
+    try core.events.push(e)
+    try core.removeJoint(i)
+  }
+  return .Ok(true)
+}
+
+fn root(parent: &mut Vec<u32>, i: u32) -> u32 {
+  var p = parent.asMutSlice()
+  var x = i
+  while (p[x] != x) {
+    p[x] = p[p[x]]
+    x = p[x]
+  }
+  return x
+}
+
+fn join(solver: &mut Solver, a: u32, b: u32) {
+  var x = root(&mut solver.parent, a)
+  var y = root(&mut solver.parent, b)
+  if (x == y) return
+  // The lower slot wins, which keeps the order of members stable.
+  var low = x < y ? x : y
+  var high = x < y ? y : x
+  solver.parent.asMutSlice()[high] = low
+  var rest = solver.rest.asMutSlice()
+  if (rest[high] < rest[low]) rest[low] = rest[high]
+}
+
+/// Moving platforms keep their riders awake but don't tie them together.
+fn link(solver: &mut Solver, a: &BodyRow, b: &BodyRow) {
+  if (a.motion == .Dynamic && b.motion == .Dynamic) {
+    join(solver, a.awake, b.awake)
+    return
+  }
+  var mover = a.motion == .Kinematic ? a : b
+  var rider = a.motion == .Kinematic ? b : a
+  if (len2(mover.v) + len2(mover.w) == 0.0f) return
+  var r = root(&mut solver.parent, rider.awake)
+  solver.rest.asMutSlice()[r] = 0.0f
+}
+
+/// Bodies that touch or hang together sleep together, once all are still.
+fn sleep(core: &mut Core, solver: &mut Solver, members: &mut Vec<u32>) -> Result<bool, AllocError> {
+  if (!core.settings.sleeping) return .Ok(true)
+  var delay = core.settings.sleepDelay
+  var n = core.awake.len()
+  var ready = false
+  solver.parent.clear()
+  solver.rest.clear()
+  try solver.parent.push(0)
+  try solver.rest.push(0.0f)
+  for (var s: u32 = 1; s < n; s++) {
+    var still = core.bodies.asSlice()[core.awake.asSlice()[s]].still
+    if (still >= delay) ready = true
+    try solver.parent.push(s)
+    try solver.rest.push(still)
+  }
+  if (!ready) return .Ok(true)
+  for (var k: usize = 0; k < core.active.len(); k++) {
+    var c = &core.contacts.asSlice()[core.active.asSlice()[k]]
+    if ((c.flags & (TOUCHING | SENSOR)) != TOUCHING) continue
+    var a = &core.bodies.asSlice()[c.bodyA]
+    var b = &core.bodies.asSlice()[c.bodyB]
+    if (a.awake == NIL || b.awake == NIL) continue
+    link(solver, a, b)
+  }
+  for (var k: usize = 0; k < core.activeJoints.len(); k++) {
+    var j = &core.joints.asSlice()[core.activeJoints.asSlice()[k]]
+    if (!j.alive) continue
+    var a = &core.bodies.asSlice()[j.a]
+    var b = &core.bodies.asSlice()[j.b]
+    if (a.awake == NIL || b.awake == NIL) continue
+    link(solver, a, b)
+  }
+  // Collect whole groups. Slots move while bodies leave, so use ids.
+  members.clear()
+  for (var s: u32 = 1; s < n; s++) {
+    var r = root(&mut solver.parent, s)
+    if (solver.rest.asSlice()[r] >= delay) {
+      try members.push(r)
+      try members.push(core.awake.asSlice()[s])
+    }
+  }
+  if (members.len() == 0) return .Ok(true)
+  // Count sort by root would do, but groups are few and mostly contiguous.
+  var group = Vec<u32>.new(core.alloc)
+  var pairs = members.len() / 2
+  // Chain members of each root through `parent`, then walk the chains.
+  var next = &mut solver.parent
+  next.clear()
+  try next.pushRepeated(NIL, n + pairs)
+  for (var k = pairs; k > 0; k--) {
+    var r = members.asSlice()[k * 2 - 2]
+    var after = next.asSlice()[r]
+    next.asMutSlice()[n + k - 1] = after
+    next.asMutSlice()[r] = @cast<u32>(k - 1)
+  }
+  for (var r: usize = 1; r < n; r++) {
+    var at = next.asSlice()[r]
+    if (at == NIL) continue
+    group.clear()
+    while (at != NIL) {
+      try group.push(members.asSlice()[at * 2 + 1])
+      at = next.asSlice()[n + at]
+    }
+    try core.sleep(group.asSlice())
+  }
+  return .Ok(true)
+}
+
+pub fn step(core: &mut Core, solver: &mut Solver, dt: f32) -> Result<bool, AllocError> {
+  var ids = Vec<u32>.new(core.alloc)
+  var spare = Vec<u32>.new(core.alloc)
+  var changed = Vec<u32>.new(core.alloc)
+  try begin(core, dt)
+  try findPairs(core)
+  for (var k: usize = 0; k < core.active.len(); k++) {
+    var id = core.active.asSlice()[k]
+    unsafe { try update(core, id, &mut ids) }
+  }
+  try settleContacts(core, &mut changed, &mut ids)
+  try solve(core, solver, dt)
+  try finalize(core, dt, &mut ids, &mut spare, &mut changed)
+  try reportHits(core)
+  try breakJoints(core)
+  return sleep(core, solver, &mut changed)
+}
+
+pub fn clearForces(core: &mut Core) {
+  for (var s: usize = 1; s < core.awake.len(); s++) {
+    var i = core.awake.asSlice()[s]
+    var b = core.body(i)
+    b.force = vec(0.0f, 0.0f, 0.0f)
+    b.torque = b.force
+  }
+}
