@@ -1,0 +1,570 @@
+// The CPU side of a frame: what is visible in which view, in which order,
+// and the bytes that shaders read. No GPU calls here.
+import gfx_math { Vec2, Vec3, Vec4, Mat4, Aabb, Frustum, mat4Mul, mat4Inverse, mat4Identity, mat4MulVec4, perspectiveReverseZRhZo, orthographicRhZo, lookAtRh }
+import std.collections.vec { Vec }
+import std.collections.slice as slices
+import std.mem.ops { Ordering }
+import std.mem.allocator { AllocRef }
+import std.math.single as math
+import camera { Camera }
+import geometry { ok, PI }
+import light { Light, LightKind }
+import look { SkyKind }
+import material { GLASS, SIDES }
+import scene { Scene, NodeData, NodeKind, CASTS, RECEIVES, pointBy, directionBy, joinBounds }
+
+pub struct GpuObject {
+  now: [12]f32,
+  old: [12]f32,
+  tint: u32, material: u32, flags: u32, joints: u32,
+  oldJoints: u32, morphs: u32, weights: u32, sway: f32,
+}
+pub const OBJECT_BYTES: usize = 128
+
+pub struct GpuLight {
+  position: Vec3, reach: f32,
+  color: Vec3, kind: f32,
+  direction: Vec3, cosOuter: f32,
+  right: Vec3, cosScale: f32,
+  size: f32, layer: f32, width: f32, height: f32,
+}
+pub const LIGHT_BYTES: usize = 80
+
+// Pipeline variants, the low bits of `Item.look`.
+pub const CUTOUT: u32 = 1
+pub const TWO_SIDED: u32 = 2
+pub const MIRRORED: u32 = 4
+pub const SKINNED: u32 = 8
+pub const CLEAR: u32 = 16
+pub const LOOK_SHIFT: u32 = 5
+
+// Neighbours in object order that share everything a draw call needs.
+pub struct Item {
+  pub key: u64,
+  pub mesh: u32,
+  pub material: u32,
+  // Variant bits, then the custom shader.
+  pub look: u32,
+  pub first: u32,
+  pub count: u32,
+  pub flags: u32,
+  pub layers: u32,
+  pub center: Vec3,
+  pub extent: Vec3,
+  // Node to write as an object, or 0 for copies that are already there.
+  node: u32,
+  distance: f32,
+}
+
+pub struct Batch { pub mesh: u32, pub material: u32, pub look: u32, pub first: u32, pub count: u32 }
+
+pub struct Range { pub first: usize, pub count: usize }
+
+// A stretch of an instance group with its bounds, so far parts are skipped.
+struct Clump { first: u32, count: u32, center: Vec3, extent: Vec3 }
+struct GroupState { node: u32, item: u32, version: u32, mesh: u32, material: u32, tint: u32, world: Mat4, clumps: Range, wind: f32, flags: u32 }
+
+pub const VIEWS: usize = 69
+pub const LAMP_LAYERS: usize = 64
+
+pub owned struct Frame {
+  pub uniform: Vec<f32>,
+  pub views: [VIEWS]Mat4,
+  pub viewCount: usize,
+  pub cascades: usize,
+  pub copies: Vec<GpuObject>,
+  // Whether `copies` must be uploaded again.
+  pub copiesChanged: bool,
+  pub objects: Vec<GpuObject>,
+  pub ids: Vec<u32>,
+  pub batches: Vec<Batch>,
+  // Batches of each view: solid for all views, clear for the main one.
+  pub solid: [VIEWS]Range,
+  pub clear: Range,
+  pub hasGlass: bool,
+  pub lights: Vec<GpuLight>,
+  pub lampViews: Vec<Mat4>,
+  pub clusters: Vec<u32>,
+  pub bounds: Aabb,
+  pub failed: bool,
+  items: Vec<Item>,
+  clumps: Vec<Clump>,
+  groups: Vec<GroupState>,
+  pairs: Vec<u64>,
+  alloc: AllocRef,
+}
+
+pub struct FrameInput {
+  pub width: u32,
+  pub height: u32,
+  pub number: u32,
+  pub jitter: Vec2,
+  pub hasPast: bool,
+  pub past: Mat4,
+  pub shadowSize: u32,
+  pub lampSize: u32,
+  pub cascades: u32,
+  pub reflections: bool,
+}
+
+fn rows(m: &Mat4) -> [12]f32 {
+  return { m.v[0], m.v[4], m.v[8], m.v[12], m.v[1], m.v[5], m.v[9], m.v[13], m.v[2], m.v[6], m.v[10], m.v[14] }
+}
+
+fn byKey(a: &Item, b: &Item) -> Ordering {
+  if (a.key != b.key) return a.key < b.key ? .Less : .Greater
+  return a.node < b.node ? .Less : a.node > b.node ? .Greater : .Equal
+}
+fn byDistance(a: &Item, b: &Item) -> Ordering { return a.distance > b.distance ? .Less : a.distance < b.distance ? .Greater : .Equal }
+
+fn extentBy(m: &Mat4, e: Vec3) -> Vec3 {
+  return { math.abs(m.v[0]) * e.x + math.abs(m.v[4]) * e.y + math.abs(m.v[8]) * e.z,
+    math.abs(m.v[1]) * e.x + math.abs(m.v[5]) * e.y + math.abs(m.v[9]) * e.z,
+    math.abs(m.v[2]) * e.x + math.abs(m.v[6]) * e.y + math.abs(m.v[10]) * e.z }
+}
+fn turns(m: &Mat4) -> bool {
+  var x = Vec3.new(m.v[0], m.v[1], m.v[2])
+  var y = Vec3.new(m.v[4], m.v[5], m.v[6])
+  return x.cross(y).dot(Vec3.new(m.v[8], m.v[9], m.v[10])) < 0.0
+}
+fn sameMatrix(a: &Mat4, b: &Mat4) -> bool {
+  for (var i: usize = 0; i < 16; i++) if (a.v[i] != b.v[i]) return false
+  return true
+}
+fn log2(x: f32) -> f32 { return math.log(x) * 1.44269504f }
+
+impl Frame {
+  pub fn new(a: AllocRef) -> Self {
+    return { .uniform = Vec<f32>.new(a), .copies = Vec<GpuObject>.new(a), .objects = Vec<GpuObject>.new(a), .ids = Vec<u32>.new(a),
+      .batches = Vec<Batch>.new(a), .lights = Vec<GpuLight>.new(a), .lampViews = Vec<Mat4>.new(a), .clusters = Vec<u32>.new(a),
+      .items = Vec<Item>.new(a), .clumps = Vec<Clump>.new(a), .groups = Vec<GroupState>.new(a), .pairs = Vec<u64>.new(a),
+      .bounds = Aabb.empty(), .alloc = a }
+  }
+
+  fn keep(self: &mut Self, fine: bool) { if (!fine) self.failed = true }
+
+  fn put4(self: &mut Self, x: f32, y: f32, z: f32, w: f32) {
+    var v: [4]f32 = { x, y, z, w }
+    var fine = ok(self.uniform.pushSlice(v))
+    self.keep(fine)
+  }
+  fn putMatrix(self: &mut Self, m: &Mat4) {
+    var fine = ok(self.uniform.pushSlice(m.v))
+    self.keep(fine)
+  }
+
+  // Copies of instance groups live in front of the other objects and are only
+  // written again when one of the groups changes.
+  fn gatherGroups(self: &mut Self, s: &Scene) {
+    var changed = false
+    var n: usize = 0
+    for (var i: usize = 1; i < s.nodes.len(); i++) {
+      var d = s.nodes.at(i)
+      if (d.kind != .Instances || !d.shown) continue
+      var g = s.groups.at(d.item)
+      if (n >= self.groups.len()) changed = true
+      else {
+        var o = self.groups.at(n)
+        changed = changed || o.node != i || o.version != g.version || o.mesh != g.mesh || o.material != d.material ||
+          o.tint != d.tint || o.wind != g.wind || o.flags != d.flags & RECEIVES || !sameMatrix(&o.world, &d.world)
+      }
+      n++
+    }
+    if (!changed && n == self.groups.len()) return
+    self.copiesChanged = true
+    self.groups.clear()
+    self.copies.clear()
+    self.clumps.clear()
+    for (var i: usize = 1; i < s.nodes.len(); i++) {
+      var d = s.nodes.at(i)
+      if (d.kind != .Instances || !d.shown) continue
+      var g = s.groups.at(d.item)
+      var box = s.meshes.at(g.mesh).bounds
+      var from = self.clumps.len()
+      var fine = true
+      for (var k: usize = 0; fine && k < g.copies.len(); k += 128) {
+        var c: Clump = { @cast<u32>(self.copies.len()), 0, Vec3.zero(), Vec3.zero() }
+        var bounds = Aabb.empty()
+        for (var j = k; fine && j < g.copies.len() && j < k + 128; j++) {
+          var one = g.copies.at(j)
+          var m = mat4Mul(d.world, one.transform.toMat4())
+          var r = rows(&m)
+          fine = ok(self.copies.push({ .now = r, .old = r, .tint = one.tint, .material = d.material, .flags = d.flags & RECEIVES,
+            .weights = 0, .sway = g.wind }))
+          var center = pointBy(&m, box.center())
+          var extent = extentBy(&m, box.extents()).add(Vec3.splat(g.wind * box.max.y * box.max.y))
+          bounds = bounds.expandPoint(center.sub(extent)).expandPoint(center.add(extent))
+          c.count++
+        }
+        c.center = bounds.center()
+        c.extent = bounds.extents()
+        fine = fine && ok(self.clumps.push(c))
+      }
+      var count = self.clumps.len() - from
+      fine = fine && ok(self.groups.push({ @cast<u32>(i), d.item, g.version, g.mesh, d.material, d.tint, d.world, { from, count }, g.wind,
+        d.flags & RECEIVES }))
+      self.keep(fine)
+    }
+  }
+
+  fn lookOf(self: &Self, s: &Scene, material: u32, flipped: bool, skinned: bool) -> u32 {
+    var w = &s.materials.at(material).words
+    var look = w[42] << LOOK_SHIFT
+    if (w[40] == 1) look |= CUTOUT
+    if ((w[41] & SIDES) != 0) look |= TWO_SIDED
+    if (w[40] >= 2 || (w[41] & GLASS) != 0) look |= CLEAR
+    if (flipped) look |= MIRRORED
+    if (skinned) look |= SKINNED
+    return look
+  }
+  fn keyOf(self: &Self, s: &Scene, look: u32, material: u32, mesh: u32) -> u64 {
+    var w = &s.materials.at(material).words
+    // Equal textures end up next to each other. Different ones may collide, which only costs a draw.
+    var t = (w[44] * 31 + w[46]) * 31 + w[48] * 7 + w[50]
+    return (@cast<u64>(look) << 44) | (@cast<u64>(t & 0xfffff) << 24) | @cast<u64>(mesh & 0xffffff)
+  }
+
+  fn gather(self: &mut Self, s: &Scene) {
+    self.items.clear()
+    self.objects.clear()
+    var base = @cast<u32>(self.copies.len())
+    var eye = s.camera.position
+    for (var i: usize = 1; i < s.nodes.len(); i++) {
+      var d = s.nodes.at(i)
+      if (!d.shown || d.kind != .Mesh) continue
+      var e = s.meshes.at(d.item)
+      if (e.geometry.indices.len() == 0) continue
+      var look = self.lookOf(s, d.material, turns(&d.world), d.skin != 0)
+      var center = pointBy(&d.world, e.bounds.center())
+      var item: Item = { .key = self.keyOf(s, look, d.material, d.item), .mesh = d.item, .material = d.material, .look = look, .count = 1,
+        .flags = d.flags, .layers = d.layers, .center = center, .extent = extentBy(&d.world, e.bounds.extents()), .node = @cast<u32>(i),
+        .distance = center.distance(eye) }
+      var fine = ok(self.items.push(item))
+      self.keep(fine)
+    }
+    slices.sortBy(self.items.asMutSlice(), byKey)
+    for (var i: usize = 0; i < self.items.len(); i++) {
+      var d = s.nodes.at(self.items.at(i).node)
+      var o: GpuObject = { .now = rows(&d.world), .old = rows(&d.before), .tint = d.tint, .material = d.material, .flags = d.flags & RECEIVES }
+      self.items.asMutSlice()[i].first = base + @cast<u32>(i)
+      var fine = ok(self.objects.push(o))
+      self.keep(fine)
+    }
+    for (var i: usize = 0; i < self.groups.len(); i++) {
+      var g = *self.groups.at(i)
+      var d = s.nodes.at(g.node)
+      var look = self.lookOf(s, g.material, false, false)
+      for (var k: usize = 0; k < g.clumps.count; k++) {
+        var c = self.clumps.at(g.clumps.first + k)
+        var item: Item = { .key = self.keyOf(s, look, g.material, g.mesh), .mesh = g.mesh, .material = g.material, .look = look,
+          .first = c.first, .count = c.count, .flags = d.flags, .layers = d.layers, .center = c.center, .extent = c.extent,
+          .distance = c.center.distance(eye) }
+        var fine = ok(self.items.push(item))
+        self.keep(fine)
+      }
+    }
+    var lo = Vec3.splat(3.0e38)
+    var hi = Vec3.splat(-3.0e38)
+    for (var i: usize = 0; i < self.items.len(); i++) {
+      var it = self.items.at(i)
+      lo = lo.min(it.center.sub(it.extent))
+      hi = hi.max(it.center.add(it.extent))
+    }
+    self.bounds = self.items.len() == 0 ? Aabb.empty() : Aabb.new(lo, hi)
+  }
+
+  // Adds what one view sees, joining neighbours into instanced draws.
+  fn collect(self: &mut Self, view: &Mat4, need: u32, mask: u32, clear: bool) -> Range {
+    var f = Frustum.fromViewProjRhZo(*view)
+    var from = self.batches.len()
+    for (var i: usize = 0; i < self.items.len(); i++) {
+      var it = self.items.at(i)
+      if ((it.flags & need) != need || (it.layers & mask) == 0 || ((it.look & CLEAR) != 0) != clear) continue
+      if (!f.intersectsAabb(Aabb.new(it.center.sub(it.extent), it.center.add(it.extent)))) continue
+      var start = @cast<u32>(self.ids.len())
+      var fine = true
+      for (var k: u32 = 0; fine && k < it.count; k++) fine = ok(self.ids.push(it.first + k))
+      var last = self.batches.len()
+      var joined = false
+      if (last > from) {
+        var b = &mut self.batches.asMutSlice()[last - 1]
+        if (b.mesh == it.mesh && b.look == it.look && b.material == it.material) {
+          b.count += it.count
+          joined = true
+        }
+      }
+      if (fine && !joined) fine = ok(self.batches.push({ it.mesh, it.material, it.look, start, it.count }))
+      if (!fine) self.failed = true
+    }
+    return { from, self.batches.len() - from }
+  }
+
+  fn addLights(self: &mut Self, s: &Scene, input: &FrameInput) {
+    self.lights.clear()
+    self.lampViews.clear()
+    for (var i: usize = 1; i < s.nodes.len(); i++) {
+      var d = s.nodes.at(i)
+      if (d.kind != .Light || !d.shown) continue
+      var l = s.lights.at(d.item)
+      if (l.kind == .Sun || l.strength <= 0.0) continue
+      var at = Vec3.new(d.world.v[12], d.world.v[13], d.world.v[14])
+      var forward = directionBy(&d.world, Vec3.forward()).normalized()
+      var right = directionBy(&d.world, Vec3.right()).normalized()
+      var reach = l.reachOf()
+      var c = l.tint.scale(l.strength)
+      var g: GpuLight = { .position = at, .reach = reach, .color = c.toVec3(), .direction = forward, .right = right, .size = l.size,
+        .layer = -1.0, .width = l.width, .height = l.height }
+      g.kind = match l.kind { .Sun => 0.0, .Point => 1.0, .Spot => 2.0, .Area => 3.0 }
+      g.cosOuter = math.cos(l.outer)
+      g.cosScale = 1.0f / math.max(math.cos(l.inner) - g.cosOuter, 0.0001f)
+      var need: usize = l.kind == .Point ? 6 : 1
+      if (l.shadow && l.kind != .Area && self.lampViews.len() + need <= LAMP_LAYERS) {
+        g.layer = @cast<f32>(self.lampViews.len())
+        var near = math.max(reach * 0.002f, 0.02f)
+        for (var k: usize = 0; k < need; k++) {
+          var way = forward
+          var up = math.abs(forward.y) > 0.99f ? Vec3.unitX() : Vec3.up()
+          var angle = math.min(l.outer * 2.0f + 0.05f, 3.0f)
+          if (l.kind == .Point) {
+            var sign = k % 2 == 0 ? 1.0f : -1.0f
+            way = k < 2 ? Vec3.new(sign, 0.0, 0.0) : k < 4 ? Vec3.new(0.0, sign, 0.0) : Vec3.new(0.0, 0.0, sign)
+            up = k == 2 || k == 3 ? Vec3.unitZ() : Vec3.up()
+            // A little more than a quarter turn, so soft edges find their neighbours.
+            angle = PI * 0.5f + 0.03f
+          }
+          var m = mat4Mul(perspectiveReverseZRhZo(angle, 1.0, near, reach), lookAtRh(at, at.add(way), up))
+          var fine = ok(self.lampViews.push(m))
+          self.keep(fine)
+        }
+      }
+      var fine = ok(self.lights.push(g))
+      self.keep(fine)
+    }
+  }
+
+  // Sorts the lights into 16 by 9 by 24 boxes in front of the camera.
+  fn cluster(self: &mut Self, view: &Mat4, proj: &Mat4, ortho: bool, scale: f32, bias: f32) {
+    self.pairs.clear()
+    self.clusters.clear()
+    var cells: usize = 3456
+    var fine = ok(self.clusters.pushRepeated(0, cells * 2))
+    for (var i: usize = 0; fine && i < self.lights.len(); i++) {
+      var l = self.lights.at(i)
+      var p = pointBy(view, l.position)
+      var r = l.reach
+      if (-p.z + r <= 0.0) continue
+      var near = math.max(-p.z - r, 0.0001f)
+      var far = -p.z + r
+      var z0 = @cast<i32>(math.min(math.max(log2(near) * scale + bias, 0.0f), 23.0f))
+      var z1 = @cast<i32>(math.min(math.max(log2(far) * scale + bias, 0.0f), 23.0f))
+      for (var z = z0; fine && z <= z1; z++) {
+        var front = math.max(math.exp2((@cast<f32>(z) - bias) / scale), near)
+        var back = math.min(math.exp2((@cast<f32>(z) + 1.0f - bias) / scale), far)
+        if (z == 0) front = near
+        var x0 = -1.0f
+        var x1 = 1.0f
+        var y0 = -1.0f
+        var y1 = 1.0f
+        // The sphere's square seen at both ends of the slice.
+        var a = ortho ? 1.0f : 1.0f / math.max(front, 0.0001f)
+        var b = ortho ? 1.0f : 1.0f / math.max(back, 0.0001f)
+        x0 = math.min((p.x - r) * a, (p.x - r) * b) * proj.v[0]
+        x1 = math.max((p.x + r) * a, (p.x + r) * b) * proj.v[0]
+        y0 = math.min((p.y - r) * a, (p.y - r) * b) * proj.v[5]
+        y1 = math.max((p.y + r) * a, (p.y + r) * b) * proj.v[5]
+        if (x1 < -1.0 || x0 > 1.0 || y1 < -1.0 || y0 > 1.0) continue
+        var c0 = @cast<i32>(math.min(math.max((x0 * 0.5f + 0.5f) * 16.0f, 0.0f), 15.0f))
+        var c1 = @cast<i32>(math.min(math.max((x1 * 0.5f + 0.5f) * 16.0f, 0.0f), 15.0f))
+        var r0 = @cast<i32>(math.min(math.max((0.5f - y1 * 0.5f) * 9.0f, 0.0f), 8.0f))
+        var r1 = @cast<i32>(math.min(math.max((0.5f - y0 * 0.5f) * 9.0f, 0.0f), 8.0f))
+        for (var y = r0; y <= r1; y++) {
+          for (var x = c0; fine && x <= c1; x++) {
+            var cell = @cast<u32>(x + y * 16 + z * 144)
+            fine = ok(self.pairs.push((@cast<u64>(cell) << 32) | @cast<u64>(i)))
+            self.clusters.asMutSlice()[cell * 2 + 1]++
+          }
+        }
+      }
+    }
+    fine = fine && ok(self.clusters.pushRepeated(0, self.pairs.len()))
+    if (fine) {
+      var list = self.clusters.asMutSlice()
+      var at = @cast<u32>(cells * 2)
+      for (var i: usize = 0; i < cells; i++) {
+        list[i * 2] = at
+        at += list[i * 2 + 1]
+        list[i * 2 + 1] = 0
+      }
+      for (var i: usize = 0; i < self.pairs.len(); i++) {
+        var pair = *self.pairs.at(i)
+        var cell = @cast<usize>(pair >> 32)
+        list[list[cell * 2] + list[cell * 2 + 1]] = @cast<u32>(pair & 0xffffffff)
+        list[cell * 2 + 1]++
+      }
+    }
+    self.keep(fine)
+  }
+
+  // Works out everything that the passes of this frame need.
+  pub fn build(self: &mut Self, s: &mut Scene, input: &FrameInput) {
+    s.update()
+    self.failed = false
+    self.copiesChanged = false
+    self.uniform.clear()
+    self.ids.clear()
+    self.batches.clear()
+    var cam = s.camera
+    var w = @cast<f32>(input.width)
+    var h = @cast<f32>(input.height)
+    var aspect = w / h
+    self.gatherGroups(s)
+    self.gather(s)
+
+    // Nothing beyond the scene needs precision or shadows.
+    var reach: f32 = 1.0
+    if (!self.bounds.isEmpty()) {
+      reach = self.bounds.center().distance(cam.position) + self.bounds.extents().length()
+    }
+    var view = cam.view()
+    var steady = cam.projection(aspect)
+    var proj = steady
+    var ortho = cam.orthoHeight > 0.0
+    if (ortho) {
+      proj.v[12] += input.jitter.x
+      proj.v[13] += input.jitter.y
+    } else {
+      proj.v[8] -= input.jitter.x
+      proj.v[9] -= input.jitter.y
+    }
+    var viewProj = mat4Mul(proj, view)
+    var steadyViewProj = mat4Mul(steady, view)
+    var inverse = match mat4Inverse(viewProj) { .Some(m) => m, .None => mat4Identity() }
+    self.views[0] = viewProj
+
+    // The sun: the one in the sky, or else the first sun light.
+    var sunDir = s.sky.sun.direction.normalized()
+    var sunColor = s.sky.sunlight().toVec3()
+    var sunShadow = s.sky.sun.shadows
+    var sunSize = s.sky.sun.size
+    if (sunColor.length() <= 0.0) {
+      for (var i: usize = 1; i < s.nodes.len(); i++) {
+        var d = s.nodes.at(i)
+        if (d.kind != .Light || !d.shown) continue
+        var l = s.lights.at(d.item)
+        if (l.kind != .Sun) continue
+        sunDir = directionBy(&d.world, Vec3.forward()).normalized().neg()
+        sunColor = l.tint.scale(l.strength).toVec3()
+        sunShadow = l.shadow
+        sunSize = math.max(l.size * 0.2f, 0.004f)
+        break
+      }
+    }
+    sunShadow = sunShadow && sunColor.length() > 0.0 && !self.bounds.isEmpty()
+
+    var far = math.min(math.min(cam.far, reach), 400.0f)
+    var near = math.min(math.max(cam.near, far * 0.004f), far * 0.5f)
+    var splits: [4]f32 = {}
+    var texels: [4]f32 = {}
+    var cascades: [4]Mat4 = { mat4Identity(), mat4Identity(), mat4Identity(), mat4Identity() }
+    var count = sunShadow ? @cast<usize>(input.cascades) : 0
+    var tan = ortho ? 0.0f : math.tan(cam.fov * 0.5f)
+    var before = ortho ? -far : 0.0f
+    for (var c: usize = 0; c < 4; c++) {
+      if (c >= count) {
+        splits[c] = count == 0 ? 0.0f : far
+        texels[c] = count == 0 ? 1.0f : texels[count - 1]
+        if (count != 0) cascades[c] = cascades[count - 1]
+        continue
+      }
+      var f = @cast<f32>(c + 1) / @cast<f32>(count)
+      var end = 0.75f * near * math.pow(far / near, f) + 0.25f * (near + (far - near) * f)
+      splits[c] = end
+      // A sphere around the slice keeps the size steady while the camera turns.
+      var middle = (before + end) * 0.5f
+      var side = ortho ? cam.orthoHeight * 0.5f : tan * end
+      var radius = Vec3.new(side * aspect, side, end - middle).length()
+      var center = cam.position.addScaled(cam.forward(), middle)
+      before = end * 0.9f
+      var whole = self.bounds.extents().length()
+      if (whole < radius) {
+        radius = whole
+        center = self.bounds.center()
+      }
+      radius = math.max(math.ceil(radius * 16.0f) / 16.0f, 0.01f)
+      var texel = radius * 2.0f / @cast<f32>(input.shadowSize)
+      var up = math.abs(sunDir.y) > 0.99f ? Vec3.unitX() : Vec3.up()
+      var look = lookAtRh(Vec3.zero(), sunDir.neg(), up)
+      var p = pointBy(&look, center)
+      // Whole texel steps, so shadow edges do not crawl.
+      p.x = math.floor(p.x / texel) * texel
+      p.y = math.floor(p.y / texel) * texel
+      var box = self.bounds.extents()
+      var top = pointBy(&look, self.bounds.center()).z + extentBy(&look, box).z
+      var low = math.max(p.z - radius, pointBy(&look, self.bounds.center()).z - extentBy(&look, box).z) - radius * 0.05f - 0.05f
+      top = math.max(top, low + 0.1f) + 0.05f
+      // Depth is 1 next to the sun.
+      cascades[c] = mat4Mul(orthographicRhZo(p.x - radius, p.x + radius, p.y - radius, p.y + radius, -low, -top), look)
+      texels[c] = texel
+      self.views[1 + c] = cascades[c]
+    }
+    self.cascades = count
+
+    self.addLights(s, input)
+    for (var i: usize = 0; i < self.lampViews.len(); i++) self.views[1 + count + i] = *self.lampViews.at(i)
+    self.viewCount = 1 + count + self.lampViews.len()
+
+    var sliceNear = math.max(cam.near, 0.1f)
+    var sliceScale = 23.0f / log2(math.max(math.min(cam.far, math.max(reach, 1.0f)), sliceNear * 2.0f) / sliceNear)
+    var sliceBias = 1.0f - log2(sliceNear) * sliceScale
+    self.cluster(&view, &steady, ortho, sliceScale, sliceBias)
+
+    self.solid[0] = self.collect(&viewProj, 0, cam.layers, false)
+    for (var i: usize = 1; i < self.viewCount; i++) {
+      var m = self.views[i]
+      self.solid[i] = self.collect(&m, CASTS, 0xffffffff, false)
+    }
+    // Far to near, so blending comes out right.
+    slices.sortBy(self.items.asMutSlice(), byDistance)
+    self.clear = self.collect(&viewProj, 0, cam.layers, true)
+    self.hasGlass = false
+    for (var i: usize = 0; i < self.clear.count; i++) {
+      if ((s.materials.at(self.batches.at(self.clear.first + i).material).words[41] & GLASS) != 0) self.hasGlass = true
+    }
+
+    self.putMatrix(&view)
+    self.putMatrix(&proj)
+    self.putMatrix(&viewProj)
+    self.putMatrix(&inverse)
+    if (input.hasPast) self.putMatrix(&input.past)
+    else self.putMatrix(&steadyViewProj)
+    self.putMatrix(&steadyViewProj)
+    for (var c: usize = 0; c < 4; c++) self.putMatrix(&cascades[c])
+    self.put4(texels[0], texels[1], texels[2], texels[3])
+    self.put4(splits[0], splits[1], splits[2], splits[3])
+    self.put4(cam.position.x, cam.position.y, cam.position.z, @cast<f32>(s.time))
+    self.put4(w, h, 1.0f / w, 1.0f / h)
+    self.put4(input.jitter.x, input.jitter.y, @cast<f32>(input.number), cam.near)
+    self.put4(sunDir.x, sunDir.y, sunDir.z, sunSize)
+    self.put4(sunColor.x, sunColor.y, sunColor.z, sunShadow ? 1.0 : 0.0)
+    var k = s.sky
+    var space = k.sun.color.scale(k.sun.intensity)
+    self.put4(space.r, space.g, space.b, k.haze)
+    self.put4(k.top.r, k.top.g, k.top.b, k.clouds)
+    self.put4(k.horizon.r, k.horizon.g, k.horizon.b, k.stars)
+    self.put4(k.ground.r, k.ground.g, k.ground.b, k.intensity)
+    var kind: f32 = match k.kind { .Atmosphere => 0.0, .Gradient => 1.0, .Studio => 2.0, .Picture => 3.0 }
+    self.put4(k.key.r, k.key.g, k.key.b, kind)
+    self.put4(k.rim.r, k.rim.g, k.rim.b, k.turn)
+    self.put4(s.fog.color.r, s.fog.color.g, s.fog.color.b, s.fog.density)
+    self.put4(s.fog.falloff, s.fog.shafts, math.min(s.fog.forward, 0.95f), cam.far)
+    self.put4(sliceScale, sliceBias, @cast<f32>(self.lights.len()), ortho ? 1.0 : 0.0)
+    self.put4(s.wind.x, s.wind.y, s.wind.z, s.fog.start)
+    var e = s.effects
+    self.put4(math.min(e.occlusion, 1.0f), input.reflections && input.hasPast ? e.reflections : 0.0, input.hasPast ? e.bounce : 0.0, input.hasPast ? 1.0 : 0.0)
+  }
+  pub fn steadyView(self: &Self) -> Mat4 {
+    var m: Mat4 = {}
+    for (var i: usize = 0; i < 16; i++) m.v[i] = *self.uniform.at(80 + i)
+    return m
+  }
+}

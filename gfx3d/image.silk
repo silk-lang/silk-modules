@@ -1,0 +1,147 @@
+// Pictures on the CPU, ready to become textures.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.math.single as math
+import png_codec
+import jpeg
+import color { Color }
+import geometry { ok, packColor }
+import errors { Error }
+
+pub owned struct Image {
+  pub width: u32,
+  pub height: u32,
+  // 0xAABBGGRR, straight alpha, rows from the top.
+  pub pixels: Vec<u32>,
+  // Linear RGBA for pictures brighter than white. `pixels` is empty then.
+  pub hdr: Vec<f32>,
+}
+
+fn swap(p: u32) -> u32 { return (p >> 24) | ((p >> 8) & 0xff00) | ((p << 8) & 0xff0000) | (p << 24) }
+
+// One text line of a Radiance header. Returns the start of the next line.
+fn line(data: &[u8], from: usize) -> usize {
+  var i = from
+  while (i < data.len && data[i] != '\n') i++
+  return i + 1
+}
+
+fn number(data: &[u8], at: &mut usize) -> u32 {
+  while (*at < data.len && (data[*at] < '0' || data[*at] > '9')) *at += 1
+  var n: u32 = 0
+  while (*at < data.len && data[*at] >= '0' && data[*at] <= '9' && n < 100000) {
+    n = n * 10 + @cast<u32>(data[*at] - '0')
+    *at += 1
+  }
+  return n
+}
+
+impl Image {
+  // A picture of one colour, to paint on.
+  pub fn new(a: AllocRef, width: u32, height: u32) -> Self {
+    var img: Image = { width, height, Vec<u32>.new(a), Vec<f32>.new(a) }
+    if (!ok(img.pixels.pushRepeated(0xffffffffu32, @cast<usize>(width) * height))) {
+      img.width = 0
+      img.height = 0
+    }
+    return img
+  }
+
+  // Fills the picture from a function of u and v, both from 0 to 1, v down.
+  pub fn paint(a: AllocRef, width: u32, height: u32, f: fn(f32, f32) -> Color) -> Self {
+    var img = Image.new(a, width, height)
+    var px = img.pixels.asMutSlice()
+    for (var y: u32 = 0; y < img.height; y++) {
+      for (var x: u32 = 0; x < img.width; x++) {
+        var c = f((@cast<f32>(x) + 0.5f) / @cast<f32>(width), (@cast<f32>(y) + 0.5f) / @cast<f32>(height))
+        px[@cast<usize>(y) * width + x] = swap(c.toRgba8())
+      }
+    }
+    return img
+  }
+
+  // PNG, JPEG or Radiance HDR.
+  pub fn decode(a: AllocRef, data: &[u8]) -> Result<Image, Error> {
+    if (data.len > 10 && data[0] == '#' && data[1] == '?') return Image.decodeHdr(a, data)
+    if (png_codec.sniff(data) == png_codec.Format.Jpeg) {
+      var head = match jpeg.inspect(data) { .Some(v) => v, .None => { return .Err(.Image("the JPEG header is damaged")) } }
+      var words = match jpeg.scratchWords(data) { .Some(v) => v, .None => { return .Err(.Image("this kind of JPEG is not supported")) } }
+      var out = Image.new(a, @cast<u32>(head.width), @cast<u32>(head.height))
+      var scratch = match Vec<i32>.zeroed(a, words) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) } }
+      if (out.width == 0) return .Err(.OutOfMemory)
+      if (!jpeg.decode(data, out.pixels.asMutSlice(), scratch.asMutSlice())) return .Err(.Image("the JPEG data is damaged"))
+      var px = out.pixels.asMutSlice()
+      for (var i: usize = 0; i < px.len; i++) px[i] = swap(px[i])
+      return .Ok(out)
+    }
+    var info = match png_codec.inspect(data) { .Some(v) => v, .None => { return .Err(.Image("not a PNG, JPEG or HDR picture")) } }
+    var out = Image.new(a, @cast<u32>(info.width), @cast<u32>(info.height))
+    var scratch = match Vec<u8>.zeroed(a, info.scratchSize) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) } }
+    if (out.width == 0) return .Err(.OutOfMemory)
+    var words = out.pixels.asMutSlice()
+    unsafe {
+      var bytes: &mut [u8] = { .ptr = @cast<*u8>(words.ptr), .len = words.len * 4 }
+      if (!png_codec.decodeStraight(data, bytes, scratch.asMutSlice())) return .Err(.Image("the PNG data is damaged"))
+    }
+    return .Ok(out)
+  }
+
+  fn decodeHdr(a: AllocRef, data: &[u8]) -> Result<Image, Error> {
+    var at: usize = 0
+    // The header ends at an empty line. The size line follows.
+    while (at < data.len && data[at] != '\n') at = line(data, at)
+    at++
+    var height = number(data, &mut at)
+    var width = number(data, &mut at)
+    at = line(data, at)
+    if (width < 8 || height == 0 || width > 32767 || height > 32767) return .Err(.Image("the HDR size is not usable"))
+    var img: Image = { width, height, Vec<u32>.new(a), Vec<f32>.new(a) }
+    var w = @cast<usize>(width)
+    if (!ok(img.hdr.reserveExact(w * height * 4))) return .Err(.OutOfMemory)
+    var row = match Vec<u8>.zeroed(a, w * 4) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) } }
+    var bytes = row.asMutSlice()
+    for (var y: u32 = 0; y < height; y++) {
+      if (at + 4 > data.len || data[at] != 2 || data[at + 1] != 2) return .Err(.Image("only run-length encoded HDR files are supported"))
+      at += 4
+      for (var c: usize = 0; c < 4; c++) {
+        var x: usize = 0
+        while (x < w) {
+          if (at + 1 >= data.len) return .Err(.Image("the HDR data ends early"))
+          var n = @cast<usize>(data[at])
+          at++
+          var run = n > 128
+          if (run) n -= 128
+          if (n == 0 || x + n > w || (!run && at + n > data.len)) return .Err(.Image("the HDR data is damaged"))
+          for (var k: usize = 0; k < n; k++) bytes[c * w + x + k] = data[run ? at : at + k]
+          at += run ? 1 : n
+          x += n
+        }
+      }
+      for (var x: usize = 0; x < w; x++) {
+        var e = bytes[3 * w + x]
+        var f = e == 0 ? 0.0f : math.exp2(@cast<f32>(e) - 136.0f)
+        _ = img.hdr.push(@cast<f32>(bytes[x]) * f)
+        _ = img.hdr.push(@cast<f32>(bytes[w + x]) * f)
+        _ = img.hdr.push(@cast<f32>(bytes[2 * w + x]) * f)
+        _ = img.hdr.push(1.0)
+      }
+    }
+    return .Ok(img)
+  }
+
+  pub fn isHdr(self: &Self) -> bool { return self.hdr.len() != 0 }
+
+  pub fn set(self: &mut Self, x: u32, y: u32, c: Color) {
+    if (x < self.width && y < self.height && self.pixels.len() != 0)
+      self.pixels.asMutSlice()[@cast<usize>(y) * self.width + x] = swap(c.toRgba8())
+  }
+
+  pub fn encodePng(self: &Self, a: AllocRef) -> Result<Vec<u8>, Error> {
+    var px = self.pixels.asSlice()
+    if (px.len == 0) return .Err(.Image("an HDR picture cannot be saved as PNG"))
+    unsafe {
+      var bytes: &[u8] = { .ptr = @cast<*const u8>(px.ptr), .len = px.len * 4 }
+      return match png_codec.encodeRgba(a, self.width, self.height, bytes) { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) }
+    }
+  }
+}

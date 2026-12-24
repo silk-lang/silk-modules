@@ -1,0 +1,1038 @@
+// Draws a Scene with WebGPU. See README.md for the order of the passes.
+import gfx_math { Vec2, Vec3, Mat4 }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.math.single as math
+import std.env as env
+import webgpu { Device, GpuError, Handle, ColorTarget, ColorAttachment, RenderPassOptions, RenderPipelineOptions, VertexBufferLayout,
+  BindingRange, TextureRegion, BufferImage }
+import webgpu_sys as sys
+import errors { Error }
+import frame { Frame, FrameInput, Batch, Range, VIEWS, OBJECT_BYTES, LIGHT_BYTES, CUTOUT, TWO_SIDED, MIRRORED, SKINNED, CLEAR, LOOK_SHIFT }
+import geometry { ok }
+import image { Image }
+import look { Quality, Tone, SkyKind }
+import material { WORDS }
+import scene { Scene }
+import timeline { Timeline }
+import gpu
+import gpu { Pool, Target, Mixing, HDR, RGBA8, MOTION, DEPTH, FLAT, ARRAY, CUBE, BOTH, FRAGMENT, whole }
+import shaders { ENVIRONMENT, MESH, LIGHT, SCREEN, LINES }
+
+struct GpuMesh { vertices: Handle, indices: Handle, influences: Handle, version: u32, count: u32 }
+struct GpuTexture { texture: Handle, plain: Handle, color: Handle, version: u32 }
+struct Pipe { key: u64, handle: Handle }
+struct Group { key: [6]u64, handle: Handle }
+
+const SKY_SIZE: u32 = 128
+const SKY_MIPS: u32 = 8
+const GLOSSY_MIPS: u32 = 7
+const GLOW_MIPS: usize = 7
+const SLOTS: usize = 256
+
+// The passes that cover the picture.
+const P_SKY: usize = 0
+const P_OPEN: usize = 1
+const P_CALM: usize = 2
+const P_MIRROR: usize = 3
+const P_SETTLE: usize = 4
+const P_COPY: usize = 5
+const P_SHRINK: usize = 6
+const P_DOWN: usize = 7
+const P_UP: usize = 8
+const P_LENS: usize = 9
+const P_STREAK: usize = 10
+const P_MEASURE: usize = 11
+const P_FINISH: usize = 12
+const P_COPY8: usize = 13
+const P_COUNT: usize = 14
+
+pub struct RendererOptions<'a> {
+  // Path of libsilk_dawn.so. Empty looks at SILK_DAWN and the usual places.
+  pub library: str<'a>,
+}
+
+pub struct Stats { pub draws: u32, pub instances: u32, pub triangles: u64, pub lights: u32, pub views: u32 }
+
+pub owned struct Renderer {
+  pub device: Device,
+  pub width: u32,
+  pub height: u32,
+  pub stats: Stats,
+  frame: Frame,
+  geoLayout: Handle, texLayout: Handle, lightLayout: Handle, screenLayout: Handle, skyLayout: Handle, lineLayout: Handle,
+  meshPipes: Handle, depthPipes: Handle, screenPipes: Handle, skyPipes: Handle, linePipes: Handle,
+  frameBuffer: Handle, viewBuffer: Handle, knobBuffer: Handle,
+  objects: Pool, ids: Pool, materials: Pool, joints: Pool, morphs: Pool, lights: Pool, clusters: Pool, lampViews: Pool, lines: Pool,
+  geoGroup: Handle, lightGroup: Handle, lineGroup: Handle,
+  smooth_: Handle, tiled: Handle, compare: Handle,
+  white: Target, flat: Target, dark: Target, darkDepth: Target,
+  sunMap: Handle, sunAll: Handle, sunLayers: [4]Handle, sunSize: u32,
+  lampMap: Handle, lampAll: Handle, lampLayers: Vec<Handle>, lampSize: u32,
+  skyCube: Handle, skyAll: Handle, glossyCube: Handle, glossyAll: Handle, diffuseCube: Handle, diffuseAll: Handle,
+  skyMips: [8]Handle,
+  skyShaders: [4]Handle,
+  skyMark: u64,
+  screenShaders: [14]Handle,
+  linePipe: Handle, fogPipe: Handle,
+  modules: Vec<Pipe>,
+  pipes: Vec<Pipe>,
+  screenGroups: Vec<Group>,
+  texGroups: Vec<Group>,
+  meshes: Vec<GpuMesh>,
+  textures: Vec<GpuTexture>,
+  depth: Target, normal: Target, motion: Target, open: Target, calm: Target, mirror: Target, hdr: Target, spare: Target, spare2: Target,
+  behind: Handle, behindAll: Handle, behindMips: Vec<Handle>,
+  past: [2]Target,
+  glow: Handle, glowMips: Vec<Handle>,
+  exposure: [2]Target,
+  output: Target,
+  knobs: Vec<f32>,
+  number: u32,
+  // Frames since the camera or the scene last changed in a way that spoils history.
+  settled: u32,
+  pastView: Mat4,
+  materialVersion: u32,
+  hadMaterials: bool,
+  alloc: AllocRef,
+}
+
+fn emptyTarget() -> Target { return { Handle.none(), Handle.none() } }
+
+fn halton(index: u32, base: u32) -> f32 {
+  var i = index
+  var f = 1.0f
+  var r = 0.0f
+  while (i > 0) {
+    f = f / @cast<f32>(base)
+    r += f * @cast<f32>(i % base)
+    i = i / base
+  }
+  return r
+}
+
+// Switches on the parts of the mesh shader behind a mark such as `//SKIN `.
+fn addSource(out: &mut Vec<u8>, text: str, skin: bool, custom: bool) -> bool {
+  var start: usize = 0
+  for (var i: usize = 0; i < text.len; i++) {
+    if (text[i] != '/' || i + 9 >= text.len || text[i + 1] != '/') continue
+    var skip: usize = 0
+    if (skin && text[i + 2] == 'S' && text[i + 3] == 'K' && text[i + 4] == 'I' && text[i + 5] == 'N') skip = 7
+    if (custom && text[i + 2] == 'C' && text[i + 3] == 'U' && text[i + 4] == 'S' && text[i + 5] == 'T') skip = 9
+    if (skip == 0) continue
+    if (!ok(out.pushSlice(@cast<&[u8]>(text[start..i])))) return false
+    start = i + skip
+  }
+  return ok(out.pushSlice(@cast<&[u8]>(text[start..])))
+}
+
+fn tryDevice(a: AllocRef, path: str) -> Result<Device, Error> {
+  return match Device.open(a, path, sys.WGPUBackendType_Undefined) {
+    .Ok(v) => .Ok(v),
+    .Err(e) => match e { .MissingLibrary => .Err(.NoGpu), _ => .Err(.Gpu(e)) },
+  }
+}
+fn openDevice(a: AllocRef, path: str) -> Result<Device, Error> {
+  if (path.len != 0) return tryDevice(a, path)
+  if let .Ok(found) = env.get(a, "SILK_DAWN") {
+    if let .Some(value) = found { return tryDevice(a, value.asStr()) }
+  }
+  // Programs usually run inside of the repository, some folders deep.
+  var places: [5]str = { "build/gpu/libsilk_dawn.so", "../build/gpu/libsilk_dawn.so", "../../build/gpu/libsilk_dawn.so",
+    "../../../build/gpu/libsilk_dawn.so", "libsilk_dawn.so" }
+  for (var i: usize = 0; i < 5; i++) {
+    match tryDevice(a, places[i]) {
+      .Ok(v) => { return .Ok(v) },
+      .Err(e) => { if (!e.isMissing()) return .Err(e) },
+    }
+  }
+  return .Err(.NoGpu)
+}
+
+impl Renderer {
+  pub fn open(a: AllocRef, width: u32, height: u32, options: RendererOptions) -> Result<Self, Error> {
+    var device = try openDevice(a, options.library)
+    return match Renderer.with(a, device, width, height) { .Ok(v) => .Ok(v), .Err(e) => .Err(.Gpu(e)) }
+  }
+
+  // Draws with a device that you opened.
+  pub fn with(a: AllocRef, device: Device, width: u32, height: u32) -> Result<Self, GpuError> {
+    var g = device
+    var geo: [8]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, BOTH, false), gpu.uniformAt(1, BOTH, true), gpu.storageAt(2, BOTH),
+      gpu.storageAt(3, BOTH), gpu.storageAt(4, BOTH), gpu.storageAt(5, sys.WGPUShaderStage_Vertex), gpu.storageAt(6, sys.WGPUShaderStage_Vertex),
+      gpu.samplerAt(7, false) }
+    var tex: [4]sys.WGPUBindGroupLayoutEntry = { gpu.textureAt(0, FLAT), gpu.textureAt(1, FLAT), gpu.textureAt(2, FLAT), gpu.textureAt(3, FLAT) }
+    var lit: [13]sys.WGPUBindGroupLayoutEntry = { gpu.depthAt(0, ARRAY), gpu.depthAt(1, ARRAY), gpu.samplerAt(2, true), gpu.samplerAt(3, false),
+      gpu.textureAt(4, CUBE), gpu.textureAt(5, CUBE), gpu.storageAt(6, FRAGMENT), gpu.storageAt(7, FRAGMENT), gpu.storageAt(8, FRAGMENT),
+      gpu.depthAt(9, FLAT), gpu.textureAt(10, FLAT), gpu.textureAt(11, FLAT), gpu.textureAt(12, FLAT) }
+    var flat: [8]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, BOTH, false), gpu.uniformAt(1, FRAGMENT, true), gpu.samplerAt(2, false),
+      gpu.textureAt(3, FLAT), gpu.textureAt(4, FLAT), gpu.textureAt(5, FLAT), gpu.textureAt(6, FLAT), gpu.depthAt(7, FLAT) }
+    var cubes: [5]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, FRAGMENT, false), gpu.uniformAt(1, FRAGMENT, true), gpu.samplerAt(2, false),
+      gpu.textureAt(3, CUBE), gpu.textureAt(4, FLAT) }
+    var ends: [2]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, BOTH, false), gpu.storageAt(1, sys.WGPUShaderStage_Vertex) }
+    var geoLayout = try g.bindGroupLayout(geo, "geometry")
+    var texLayout = try g.bindGroupLayout(tex, "textures")
+    var lightLayout = try g.bindGroupLayout(lit, "light")
+    var screenLayout = try g.bindGroupLayout(flat, "screen")
+    var skyLayout = try g.bindGroupLayout(cubes, "sky")
+    var lineLayout = try g.bindGroupLayout(ends, "lines")
+    var three: [3]Handle = { geoLayout, texLayout, lightLayout }
+    var one: [1]Handle = { screenLayout }
+    var meshPipes = try g.pipelineLayout(three, 0, "mesh")
+    var depthPipes = try g.pipelineLayout(three[..2], 0, "depth")
+    var screenPipes = try g.pipelineLayout(one, 0, "screen")
+    one[0] = skyLayout
+    var skyPipes = try g.pipelineLayout(one, 0, "sky")
+    one[0] = lineLayout
+    var linePipes = try g.pipelineLayout(one, 0, "lines")
+
+    var uniform = sys.WGPUBufferUsage_Uniform | sys.WGPUBufferUsage_CopyDst
+    var frameBuffer = try g.buffer(1024, uniform)
+    var viewBuffer = try g.buffer(@cast<u64>(VIEWS * 256), uniform)
+    var knobBuffer = try g.buffer(@cast<u64>(SLOTS * 256), uniform)
+    var white = try gpu.target(&mut g, 1, 1, RGBA8)
+    var flatNormal = try gpu.target(&mut g, 1, 1, RGBA8)
+    var dark = try gpu.target(&mut g, 1, 1, RGBA8)
+    var darkDepth = try gpu.target(&mut g, 1, 1, DEPTH)
+    var px: [4]u8 = { 255, 255, 255, 255 }
+    try g.writeTexture(white.texture, px)
+    px = { 128, 128, 255, 255 }
+    try g.writeTexture(flatNormal.texture, px)
+    px = { 0, 0, 0, 0 }
+    try g.writeTexture(dark.texture, px)
+    var smooth_ = try gpu.sampler(&mut g, false, 1)
+    var tiled = try gpu.sampler(&mut g, true, 8)
+    var compare = try gpu.shadowSampler(&mut g)
+
+    var skyCube = try gpu.texture(&mut g, SKY_SIZE, SKY_SIZE, 6, SKY_MIPS, HDR)
+    var skyAll = try gpu.view(&mut g, skyCube, CUBE, HDR, 0, SKY_MIPS, 0, 6)
+    var glossyCube = try gpu.texture(&mut g, SKY_SIZE, SKY_SIZE, 6, GLOSSY_MIPS, HDR)
+    var glossyAll = try gpu.view(&mut g, glossyCube, CUBE, HDR, 0, GLOSSY_MIPS, 0, 6)
+    var diffuseCube = try gpu.texture(&mut g, 16, 16, 6, 1, HDR)
+    var diffuseAll = try gpu.view(&mut g, diffuseCube, CUBE, HDR, 0, 1, 0, 6)
+    var skyMips: [8]Handle = {}
+    for (var i: u32 = 0; i < SKY_MIPS; i++) skyMips[i] = try gpu.view(&mut g, skyCube, CUBE, HDR, i, 1, 0, 6)
+
+    var skyCode = try g.createShader("sky", ENVIRONMENT)
+    var names: [4]str = { "skyFace", "halve", "glossy", "diffuse" }
+    var skyShaders: [4]Handle = {}
+    for (var i: usize = 0; i < 4; i++) skyShaders[i] = try gpu.screenPipeline(&mut g, skyPipes, skyCode, names[i], HDR, .Replace)
+
+    var code = try g.createShader("screen", SCREEN)
+    var screens: [14]Handle = {}
+    var targets: [1]ColorTarget = { gpu.colorTarget(HDR, .Replace) }
+    var sky: RenderPipelineOptions = { .label = "sky", .layout = screenPipes, .vertex = { .shader = code, .entry = "farScreen" },
+      .fragment = { .shader = code, .entry = "skyMain" }, .targets = &targets,
+      .depthStencil = gpu.depthState(sys.WGPUCompareFunction_Equal, false) }
+    screens[P_SKY] = try g.createRenderPipeline(&sky)
+    screens[P_OPEN] = try gpu.screenPipeline(&mut g, screenPipes, code, "openness", HDR, .Replace)
+    screens[P_CALM] = try gpu.screenPipeline(&mut g, screenPipes, code, "calm", HDR, .Replace)
+    screens[P_MIRROR] = try gpu.screenPipeline(&mut g, screenPipes, code, "mirrors", HDR, .Replace)
+    screens[P_SETTLE] = try gpu.screenPipeline(&mut g, screenPipes, code, "settle", HDR, .Replace)
+    screens[P_COPY] = try gpu.screenPipeline(&mut g, screenPipes, code, "copyMain", HDR, .Replace)
+    screens[P_SHRINK] = try gpu.screenPipeline(&mut g, screenPipes, code, "shrink", HDR, .Replace)
+    screens[P_DOWN] = try gpu.screenPipeline(&mut g, screenPipes, code, "glowDown", HDR, .Replace)
+    screens[P_UP] = try gpu.screenPipeline(&mut g, screenPipes, code, "glowUp", HDR, .Blend)
+    screens[P_LENS] = try gpu.screenPipeline(&mut g, screenPipes, code, "lens", HDR, .Replace)
+    screens[P_STREAK] = try gpu.screenPipeline(&mut g, screenPipes, code, "streak", HDR, .Replace)
+    screens[P_MEASURE] = try gpu.screenPipeline(&mut g, screenPipes, code, "measure", HDR, .Replace)
+    screens[P_FINISH] = try gpu.screenPipeline(&mut g, screenPipes, code, "finish", RGBA8, .Replace)
+    screens[P_COPY8] = try gpu.screenPipeline(&mut g, screenPipes, code, "copyMain", RGBA8, .Replace)
+
+    var lineCode = try g.createShader("lines", LINES)
+    targets[0] = gpu.colorTarget(HDR, .Over)
+    var stroke: RenderPipelineOptions = { .label = "lines", .layout = linePipes, .vertex = { .shader = lineCode, .entry = "lineVertex" },
+      .fragment = { .shader = lineCode, .entry = "lineFragment" }, .targets = &targets,
+      .depthStencil = gpu.depthState(sys.WGPUCompareFunction_GreaterEqual, false) }
+    stroke.primitive.topology = sys.WGPUPrimitiveTopology_TriangleStrip
+    var linePipe = try g.createRenderPipeline(&stroke)
+
+    var exposure: [2]Target = { try gpu.target(&mut g, 1, 1, HDR), try gpu.target(&mut g, 1, 1, HDR) }
+    var none = Handle.none()
+    var r: Renderer = {
+      .device = g, .width = 0, .height = 0, .frame = Frame.new(a),
+      .geoLayout = geoLayout, .texLayout = texLayout, .lightLayout = lightLayout, .screenLayout = screenLayout, .skyLayout = skyLayout,
+      .lineLayout = lineLayout, .meshPipes = meshPipes, .depthPipes = depthPipes, .screenPipes = screenPipes, .skyPipes = skyPipes, .linePipes = linePipes,
+      .frameBuffer = frameBuffer, .viewBuffer = viewBuffer, .knobBuffer = knobBuffer,
+      .objects = Pool.storage(), .ids = Pool.storage(), .materials = Pool.storage(), .joints = Pool.storage(), .morphs = Pool.storage(),
+      .lights = Pool.storage(), .clusters = Pool.storage(), .lampViews = Pool.storage(), .lines = Pool.storage(),
+      .geoGroup = none, .lightGroup = none, .lineGroup = none, .smooth_ = smooth_, .tiled = tiled, .compare = compare,
+      .white = white, .flat = flatNormal, .dark = dark, .darkDepth = darkDepth,
+      .lampLayers = Vec<Handle>.new(a), .skyCube = skyCube, .skyAll = skyAll, .glossyCube = glossyCube, .glossyAll = glossyAll,
+      .diffuseCube = diffuseCube, .diffuseAll = diffuseAll, .skyMips = skyMips, .skyShaders = skyShaders, .screenShaders = screens,
+      .linePipe = linePipe, .modules = Vec<Pipe>.new(a), .pipes = Vec<Pipe>.new(a), .screenGroups = Vec<Group>.new(a),
+      .texGroups = Vec<Group>.new(a), .meshes = Vec<GpuMesh>.new(a), .textures = Vec<GpuTexture>.new(a),
+      .behindMips = Vec<Handle>.new(a), .glowMips = Vec<Handle>.new(a), .exposure = exposure, .knobs = Vec<f32>.new(a), .alloc = a,
+    }
+    try r.resize(width, height)
+    return .Ok(r)
+  }
+
+  fn dropScreenGroups(self: &mut Self) {
+    for (var i: usize = 0; i < self.screenGroups.len(); i++) self.device.release(self.screenGroups.at(i).handle)
+    self.screenGroups.clear()
+    self.device.release(self.lightGroup)
+    self.lightGroup = Handle.none()
+  }
+
+  // Changes the size of the picture. Does nothing when it is the same.
+  pub fn resize(self: &mut Self, width: u32, height: u32) -> Result<bool, GpuError> {
+    if (width == 0 || height == 0) return .Err(.InvalidRange)
+    if (width == self.width && height == self.height) return .Ok(false)
+    self.dropScreenGroups()
+    var g = &mut self.device
+    var old: [12]Target = { self.depth, self.normal, self.motion, self.open, self.calm, self.mirror, self.hdr, self.spare, self.spare2,
+      self.past[0], self.past[1], self.output }
+    for (var i: usize = 0; i < 12; i++) gpu.dropTarget(g, old[i])
+    for (var i: usize = 0; i < self.behindMips.len(); i++) g.release(*self.behindMips.at(i))
+    for (var i: usize = 0; i < self.glowMips.len(); i++) g.release(*self.glowMips.at(i))
+    self.behindMips.clear()
+    self.glowMips.clear()
+    g.release(self.behindAll)
+    g.release(self.behind)
+    g.release(self.glow)
+    self.depth = try gpu.target(g, width, height, DEPTH)
+    self.normal = try gpu.target(g, width, height, HDR)
+    self.motion = try gpu.target(g, width, height, MOTION)
+    self.open = try gpu.target(g, width, height, HDR)
+    self.calm = try gpu.target(g, width, height, HDR)
+    self.mirror = try gpu.target(g, width, height, HDR)
+    self.hdr = try gpu.target(g, width, height, HDR)
+    self.spare = try gpu.target(g, width, height, HDR)
+    self.spare2 = try gpu.target(g, width, height, HDR)
+    self.past[0] = try gpu.target(g, width, height, HDR)
+    self.past[1] = try gpu.target(g, width, height, HDR)
+    self.output = try gpu.target(g, width, height, RGBA8)
+    var mips: u32 = 1
+    while (mips < 9 && ((width | height) >> mips) != 0) mips++
+    self.behind = try gpu.texture(g, width, height, 1, mips, HDR)
+    self.behindAll = try gpu.view(g, self.behind, FLAT, HDR, 0, mips, 0, 1)
+    for (var i: u32 = 0; i < mips; i++) {
+      if let .Err(_) = self.behindMips.push(try gpu.view(g, self.behind, FLAT, HDR, i, 1, 0, 1)) { return .Err(.Allocation) }
+    }
+    var w = math.max(@cast<f32>(width) * 0.5f, 1.0f)
+    var h = math.max(@cast<f32>(height) * 0.5f, 1.0f)
+    var small = @cast<u32>(math.min(w, h))
+    mips = 1
+    while (mips < @cast<u32>(GLOW_MIPS) && (small >> (mips + 1)) > 1) mips++
+    self.glow = try gpu.texture(g, @cast<u32>(w), @cast<u32>(h), 1, mips, HDR)
+    for (var i: u32 = 0; i < mips; i++) {
+      if let .Err(_) = self.glowMips.push(try gpu.view(g, self.glow, FLAT, HDR, i, 1, 0, 1)) { return .Err(.Allocation) }
+    }
+    self.width = width
+    self.height = height
+    self.settled = 0
+    return .Ok(true)
+  }
+
+  // Forgets earlier frames, for a cut to another view.
+  pub fn cut(self: &mut Self) { self.settled = 0 }
+
+  // Stores numbers for one pass and returns where they are.
+  fn knob(self: &mut Self, values: &[f32]) -> u32 {
+    var slot = self.knobs.len() / 64
+    if (slot >= SLOTS) return 0
+    var fine = ok(self.knobs.pushSlice(values)) && ok(self.knobs.pushRepeated(0.0, 64 - values.len))
+    return fine ? @cast<u32>(slot * 256) : 0
+  }
+
+  fn screenGroup(self: &mut Self, a: Handle, b: Handle, c: Handle, d: Handle, depth: Handle) -> Result<Handle, GpuError> {
+    var key: [6]u64 = { a.id(), b.id(), c.id(), d.id(), depth.id(), 0 }
+    for (var i: usize = 0; i < self.screenGroups.len(); i++) {
+      var e = self.screenGroups.at(i)
+      var same = true
+      for (var k: usize = 0; k < 5; k++) if (e.key[k] != key[k]) same = false
+      if (same) return .Ok(e.handle)
+    }
+    var none = self.dark.view
+    var list: [8]BindingRange = { whole(0, self.frameBuffer), { 1, self.knobBuffer, 0, 128 }, whole(2, self.smooth_),
+      whole(3, a.present() ? a : none), whole(4, b.present() ? b : none), whole(5, c.present() ? c : none), whole(6, d.present() ? d : none),
+      whole(7, depth.present() ? depth : self.darkDepth.view) }
+    var h = try self.device.bindGroupRanges(self.screenLayout, list)
+    if (!ok(self.screenGroups.push({ key, h }))) return .Err(.Allocation)
+    return .Ok(h)
+  }
+
+  // One full-screen pass from up to three pictures into another.
+  fn pass(self: &mut Self, which: usize, a: Handle, b: Handle, c: Handle, depth: Handle, to: Handle, keep: bool, knobs: &[f32])
+      -> Result<bool, GpuError> {
+    var at = self.knob(knobs)
+    var group = try self.screenGroup(a, b, c, Handle.none(), depth)
+    var colors: [1]ColorAttachment = { { .view = to, .loadOp = keep ? sys.WGPULoadOp_Load : sys.WGPULoadOp_Clear } }
+    var o: RenderPassOptions = { .colors = &colors }
+    var offset: [1]u32 = { at }
+    var p = try self.device.beginRenderPassWith(&o)
+    try p.setPipeline(self.screenShaders[which])
+    try p.setBindGroup(0, group, offset)
+    p.draw(3, 1, 0, 0)
+    return .Ok(true)
+  }
+
+  fn module(self: &mut Self, s: &Scene, look: u32) -> Result<Handle, GpuError> {
+    var skin = (look & SKINNED) != 0
+    var custom = look >> LOOK_SHIFT
+    var key = @cast<u64>(custom) * 2 + (skin ? 1 : 0)
+    for (var i: usize = 0; i < self.modules.len(); i++) if (self.modules.at(i).key == key) return .Ok(self.modules.at(i).handle)
+    var text = Vec<u8>.new(self.alloc)
+    var known = custom != 0 && @cast<usize>(custom) <= s.shaders.len()
+    var fine = addSource(&mut text, MESH, skin, known) && addSource(&mut text, LIGHT, skin, known)
+    if (known) fine = fine && ok(text.pushSlice(s.shaders.at(custom - 1).asSlice()))
+    if (!fine) return .Err(.Allocation)
+    var code = unsafe { @cast<str>(text.asSlice()) }
+    var h = try self.device.createShader("mesh", code)
+    if (!ok(self.modules.push({ key, h }))) return .Err(.Allocation)
+    return .Ok(h)
+  }
+
+  // Which: 0 depth and normals, 1 solid colour, 2 shadow, 3 see-through.
+  fn pipe(self: &mut Self, s: &Scene, which: u32, look: u32) -> Result<Handle, GpuError> {
+    // Shadows only care about the outline.
+    var plain = which == 2 ? look & (CUTOUT | TWO_SIDED | MIRRORED | SKINNED) : look
+    var key = (@cast<u64>(which) << 32) | @cast<u64>(plain)
+    for (var i: usize = 0; i < self.pipes.len(); i++) if (self.pipes.at(i).key == key) return .Ok(self.pipes.at(i).handle)
+    var code = try self.module(s, plain)
+    var attributes: [5]sys.WGPUVertexAttribute = {}
+    var kinds: [5]u32 = { sys.WGPUVertexFormat_Float32x3, sys.WGPUVertexFormat_Float32x3, sys.WGPUVertexFormat_Float32x2, sys.WGPUVertexFormat_Float32x4,
+      sys.WGPUVertexFormat_Unorm8x4 }
+    var offsets: [5]u64 = { 0, 12, 24, 32, 48 }
+    for (var i: usize = 0; i < 5; i++) {
+      attributes[i].format = kinds[i]
+      attributes[i].offset = offsets[i]
+      attributes[i].shaderLocation = @cast<u32>(i)
+    }
+    var joint: [2]sys.WGPUVertexAttribute = {}
+    joint[0].format = sys.WGPUVertexFormat_Uint16x4
+    joint[0].shaderLocation = 5
+    joint[1].format = sys.WGPUVertexFormat_Float32x4
+    joint[1].offset = 8
+    joint[1].shaderLocation = 6
+    var buffers: [2]VertexBufferLayout = { { 52, sys.WGPUVertexStepMode_Vertex, attributes }, { 24, sys.WGPUVertexStepMode_Vertex, joint } }
+    var o: RenderPipelineOptions = { .label = "mesh", .layout = which == 0 || which == 2 ? self.depthPipes : self.meshPipes, .vertex = { .shader = code, .entry = "vertexMain" } }
+    o.buffers = (plain & SKINNED) != 0 ? buffers[..] : buffers[..1]
+    o.primitive.topology = sys.WGPUPrimitiveTopology_TriangleList
+    o.primitive.frontFace = (plain & MIRRORED) != 0 ? sys.WGPUFrontFace_CW : sys.WGPUFrontFace_CCW
+    o.primitive.cullMode = (plain & TWO_SIDED) != 0 ? sys.WGPUCullMode_None : sys.WGPUCullMode_Back
+    var two: [2]ColorTarget = { gpu.colorTarget(HDR, .Replace), gpu.colorTarget(MOTION, .Replace) }
+    if (which == 0) {
+      o.fragment = { .shader = code, .entry = "depthMain" }
+      o.targets = &two
+      o.depthStencil = gpu.depthState(sys.WGPUCompareFunction_Greater, true)
+    } else if (which == 1) {
+      o.fragment = { .shader = code, .entry = "solidMain" }
+      o.targets = two[..1]
+      o.depthStencil = gpu.depthState(sys.WGPUCompareFunction_Equal, false)
+    } else if (which == 2) {
+      if ((plain & CUTOUT) != 0) o.fragment = { .shader = code, .entry = "shadowCutout" }
+      o.depthStencil = gpu.depthState(sys.WGPUCompareFunction_Greater, true)
+      o.depthStencil.depthBiasSlopeScale = -1.5
+    } else {
+      two[0] = gpu.colorTarget(HDR, .Over)
+      o.fragment = { .shader = code, .entry = "clearMain" }
+      o.targets = two[..1]
+      o.depthStencil = gpu.depthState(sys.WGPUCompareFunction_GreaterEqual, false)
+    }
+    var h = try self.device.createRenderPipeline(&o)
+    if (!ok(self.pipes.push({ key, h }))) return .Err(.Allocation)
+    return .Ok(h)
+  }
+
+  fn uploadMeshes(self: &mut Self, s: &Scene) -> Result<bool, GpuError> {
+    var g = &mut self.device
+    for (var i: usize = 0; i < s.meshes.len(); i++) {
+      var e = s.meshes.at(i)
+      if (i == self.meshes.len()) {
+        if (!ok(self.meshes.push({ Handle.none(), Handle.none(), Handle.none(), 0, 0 }))) return .Err(.Allocation)
+      }
+      var m = &mut self.meshes.asMutSlice()[i]
+      if (m.version == e.version) continue
+      g.release(m.vertices)
+      g.release(m.indices)
+      g.release(m.influences)
+      m.influences = Handle.none()
+      m.version = e.version
+      m.count = @cast<u32>(e.geometry.indices.len())
+      if (m.count == 0) continue
+      var v = gpu.bytesOf(e.geometry.vertices.asSlice(), 52)
+      var x = gpu.bytesOf(e.geometry.indices.asSlice(), 4)
+      m.vertices = try g.buffer(@cast<u64>(v.len), sys.WGPUBufferUsage_Vertex | sys.WGPUBufferUsage_CopyDst)
+      m.indices = try g.buffer(@cast<u64>(x.len), sys.WGPUBufferUsage_Index | sys.WGPUBufferUsage_CopyDst)
+      try g.writeBuffer(m.vertices, 0, v)
+      try g.writeBuffer(m.indices, 0, x)
+      if (e.geometry.influences.len() == e.geometry.vertices.len()) {
+        var w = gpu.bytesOf(e.geometry.influences.asSlice(), 24)
+        m.influences = try g.buffer(@cast<u64>(w.len), sys.WGPUBufferUsage_Vertex | sys.WGPUBufferUsage_CopyDst)
+        try g.writeBuffer(m.influences, 0, w)
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn uploadTexture(self: &mut Self, img: &Image) -> Result<GpuTexture, GpuError> {
+    var hdr = img.isHdr()
+    var format = hdr ? HDR : RGBA8
+    var mips: u32 = 1
+    while (mips < 14 && ((img.width | img.height) >> mips) != 0) mips++
+    var t = try gpu.texture(&mut self.device, img.width, img.height, 1, mips, format)
+    var to: TextureRegion = { .texture = t }
+    var size: sys.WGPUExtent3D = { img.width, img.height, 1 }
+    if (hdr) {
+      var halves = Vec<u32>.new(self.alloc)
+      var src = img.hdr.asSlice()
+      if (!ok(halves.reserveExact(src.len / 2))) return .Err(.Allocation)
+      for (var i: usize = 0; i + 1 < src.len; i += 2) _ = halves.push(gpu.half(src[i]) | (gpu.half(src[i + 1]) << 16))
+      try self.device.writeTextureRegion(to, gpu.bytesOf(halves.asSlice(), 4), { 0, img.width * 8, img.height }, size)
+    } else try self.device.writeTextureRegion(to, gpu.bytesOf(img.pixels.asSlice(), 4), { 0, img.width * 4, img.height }, size)
+    var none = Handle.none()
+    for (var i: u32 = 1; i < mips; i++) {
+      var a = try gpu.view(&mut self.device, t, FLAT, format, i - 1, 1, 0, 1)
+      var b = try gpu.view(&mut self.device, t, FLAT, format, i, 1, 0, 1)
+      var list: [8]BindingRange = { whole(0, self.frameBuffer), { 1, self.knobBuffer, 0, 128 }, whole(2, self.smooth_), whole(3, a),
+        whole(4, self.dark.view), whole(5, self.dark.view), whole(6, self.dark.view), whole(7, self.darkDepth.view) }
+      var group = try self.device.bindGroupRanges(self.screenLayout, list)
+      {
+        var colors: [1]ColorAttachment = { { .view = b } }
+        var o: RenderPassOptions = { .colors = &colors }
+        var offset: [1]u32 = { 0 }
+        var p = try self.device.beginRenderPassWith(&o)
+        try p.setPipeline(self.screenShaders[hdr ? P_COPY : P_COPY8])
+        try p.setBindGroup(0, group, offset)
+        p.draw(3, 1, 0, 0)
+      }
+      self.device.release(group)
+      self.device.release(a)
+      self.device.release(b)
+    }
+    var plain = try gpu.view(&mut self.device, t, FLAT, format, 0, mips, 0, 1)
+    var color = plain
+    if (!hdr) color = try gpu.view(&mut self.device, t, FLAT, sys.WGPUTextureFormat_RGBA8UnormSrgb, 0, mips, 0, 1)
+    return .Ok({ t, plain, color, 0 })
+  }
+  // Runs inside of an open command encoder, because it makes smaller copies.
+  fn uploadTextures(self: &mut Self, s: &Scene) -> Result<bool, GpuError> {
+    for (var i: usize = 0; i < s.textures.len(); i++) {
+      var e = s.textures.at(i)
+      if (i < self.textures.len() && self.textures.at(i).version == e.version) continue
+      var t = try self.uploadTexture(&e.image)
+      t.version = e.version
+      if (i < self.textures.len()) {
+        var old = *self.textures.at(i)
+        if (!old.color.same(old.plain)) self.device.release(old.color)
+        self.device.release(old.plain)
+        self.device.release(old.texture)
+        self.textures.asMutSlice()[i] = t
+        for (var k: usize = 0; k < self.texGroups.len(); k++) self.device.release(self.texGroups.at(k).handle)
+        self.texGroups.clear()
+        self.skyMark = 0
+      } else if (!ok(self.textures.push(t))) return .Err(.Allocation)
+    }
+    return .Ok(true)
+  }
+
+  fn textureView(self: &Self, index: u32, exists: bool, color: bool, fallback: Handle) -> Handle {
+    if (!exists || @cast<usize>(index) >= self.textures.len()) return fallback
+    var t = self.textures.at(index)
+    return color ? t.color : t.plain
+  }
+  fn texGroup(self: &mut Self, s: &Scene, material: u32) -> Result<Handle, GpuError> {
+    var w = &s.materials.at(material).words
+    var key: [6]u64 = {}
+    for (var i: usize = 0; i < 4; i++) key[i] = w[45 + i * 2] == 0 ? 0 : @cast<u64>(w[44 + i * 2]) + 1
+    for (var i: usize = 0; i < self.texGroups.len(); i++) {
+      var e = self.texGroups.at(i)
+      if (e.key[0] == key[0] && e.key[1] == key[1] && e.key[2] == key[2] && e.key[3] == key[3]) return .Ok(e.handle)
+    }
+    var list: [4]BindingRange = { whole(0, self.textureView(w[44], w[45] != 0, true, self.white.view)),
+      whole(1, self.textureView(w[46], w[47] != 0, false, self.flat.view)), whole(2, self.textureView(w[48], w[49] != 0, false, self.white.view)),
+      whole(3, self.textureView(w[50], w[51] != 0, true, self.white.view)) }
+    var h = try self.device.bindGroupRanges(self.texLayout, list)
+    if (!ok(self.texGroups.push({ key, h }))) return .Err(.Allocation)
+    return .Ok(h)
+  }
+
+  fn ensureShadows(self: &mut Self, size: u32, lampSize: u32, layers: usize) -> Result<bool, GpuError> {
+    var g = &mut self.device
+    var fresh = false
+    if (self.sunSize != size) {
+      for (var i: usize = 0; i < 4; i++) g.release(self.sunLayers[i])
+      g.release(self.sunAll)
+      g.release(self.sunMap)
+      self.sunMap = try gpu.texture(g, size, size, 4, 1, DEPTH)
+      self.sunAll = try gpu.view(g, self.sunMap, ARRAY, DEPTH, 0, 1, 0, 4)
+      for (var i: u32 = 0; i < 4; i++) self.sunLayers[i] = try gpu.view(g, self.sunMap, FLAT, DEPTH, 0, 1, i, 1)
+      self.sunSize = size
+      fresh = true
+    }
+    if (self.lampSize != lampSize || self.lampLayers.len() < layers || self.lampLayers.len() == 0) {
+      var count: usize = 1
+      while (count < layers) count *= 2
+      for (var i: usize = 0; i < self.lampLayers.len(); i++) g.release(*self.lampLayers.at(i))
+      self.lampLayers.clear()
+      g.release(self.lampAll)
+      g.release(self.lampMap)
+      self.lampMap = try gpu.texture(g, lampSize, lampSize, @cast<u32>(count), 1, DEPTH)
+      self.lampAll = try gpu.view(g, self.lampMap, ARRAY, DEPTH, 0, 1, 0, @cast<u32>(count))
+      for (var i: usize = 0; i < count; i++) {
+        var v = try gpu.view(g, self.lampMap, FLAT, DEPTH, 0, 1, @cast<u32>(i), 1)
+        if (!ok(self.lampLayers.push(v))) return .Err(.Allocation)
+      }
+      self.lampSize = lampSize
+      fresh = true
+    }
+    return .Ok(fresh)
+  }
+
+  // Draws one list of batches inside of a pass with the given targets.
+  fn drawBatches(self: &mut Self, s: &Scene, which: u32, range: Range, view: usize, options: &RenderPassOptions, sky: Handle, lines: u32)
+      -> Result<bool, GpuError> {
+    // Pipelines and groups first: nothing can be made while a pass is open.
+    var pipes = Vec<Handle>.new(self.alloc)
+    var groups = Vec<Handle>.new(self.alloc)
+    for (var i: usize = 0; i < range.count; i++) {
+      var b = *self.frame.batches.at(range.first + i)
+      if (!ok(pipes.push(try self.pipe(s, which, b.look))) || !ok(groups.push(try self.texGroup(s, b.material)))) return .Err(.Allocation)
+    }
+    var skyKnob: [1]u32 = { 0 }
+    var offset: [1]u32 = { @cast<u32>(view * 256) }
+    var none: [1]u32 = {}
+    var geoGroup = self.geoGroup
+    var lightGroup = self.lightGroup
+    var lineGroup = self.lineGroup
+    var skyPipe = self.screenShaders[P_SKY]
+    var linePipe = self.linePipe
+    var whiteGroup = groups.len() > 0 ? *groups.at(0) : Handle.none()
+    var p = try self.device.beginRenderPassWith(options)
+    if (range.count > 0) {
+      try p.setBindGroup(0, geoGroup, offset)
+      if (which == 1 || which == 3) try p.setBindGroup(2, lightGroup, none[..0])
+      var lastPipe = Handle.none()
+      var lastGroup = Handle.none()
+      var lastMesh: u32 = 0xffffffff
+      for (var i: usize = 0; i < range.count; i++) {
+        var b = *self.frame.batches.at(range.first + i)
+        var m = *self.meshes.at(b.mesh)
+        if (!lastPipe.same(*pipes.at(i))) {
+          lastPipe = *pipes.at(i)
+          try p.setPipeline(lastPipe)
+        }
+        if (!lastGroup.same(*groups.at(i))) {
+          lastGroup = *groups.at(i)
+          try p.setBindGroup(1, lastGroup, none[..0])
+        }
+        if (b.mesh != lastMesh) {
+          lastMesh = b.mesh
+          try p.setVertexBuffer(0, m.vertices, 0, sys.WGPU_WHOLE_SIZE)
+          if (m.influences.present()) try p.setVertexBuffer(1, m.influences, 0, sys.WGPU_WHOLE_SIZE)
+          try p.setIndexBuffer(m.indices, false, 0, sys.WGPU_WHOLE_SIZE)
+        }
+        p.drawIndexed(m.count, b.count, 0, 0, b.first)
+        self.stats.draws++
+        self.stats.instances += b.count
+        self.stats.triangles += @cast<u64>(m.count / 3) * b.count
+      }
+    }
+    if (sky.present()) {
+      try p.setPipeline(skyPipe)
+      try p.setBindGroup(0, sky, skyKnob)
+      p.draw(3, 1, 0, 0)
+    }
+    if (lines != 0) {
+      try p.setPipeline(linePipe)
+      try p.setBindGroup(0, lineGroup, none[..0])
+      p.draw(4, lines, 0, 0)
+    }
+    return .Ok(true)
+  }
+
+  fn skyPass(self: &mut Self, which: usize, cube: Handle, picture: Handle, to: Handle, face: u32, level: f32, rough: f32, size: f32)
+      -> Result<bool, GpuError> {
+    var axes: [18]f32 = { 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0 }
+    var r = Vec3.new(axes[face * 3], axes[face * 3 + 1], axes[face * 3 + 2])
+    var f = match face { 0 => Vec3.unitX(), 1 => Vec3.unitX().neg(), 2 => Vec3.unitY(), 3 => Vec3.unitY().neg(), 4 => Vec3.unitZ(), _ => Vec3.unitZ().neg() }
+    var u = match face { 2 => Vec3.unitZ().neg(), 3 => Vec3.unitZ(), _ => Vec3.unitY() }
+    var values: [12]f32 = { r.x, r.y, r.z, level, u.x, u.y, u.z, rough, f.x, f.y, f.z, size }
+    var offset: [1]u32 = { self.knob(values) }
+    var list: [5]BindingRange = { whole(0, self.frameBuffer), { 1, self.knobBuffer, 0, 128 }, whole(2, self.smooth_), whole(3, cube),
+      whole(4, picture) }
+    var group = try self.device.bindGroupRanges(self.skyLayout, list)
+    {
+      var colors: [1]ColorAttachment = { { .view = to } }
+      var o: RenderPassOptions = { .colors = &colors }
+      var p = try self.device.beginRenderPassWith(&o)
+      try p.setPipeline(self.skyShaders[which])
+      try p.setBindGroup(0, group, offset)
+      p.draw(3, 1, 0, 0)
+    }
+    self.device.release(group)
+    return .Ok(true)
+  }
+
+  // Draws the sky into a cube and blurs it, when it changed.
+  fn updateSky(self: &mut Self, s: &Scene) -> Result<bool, GpuError> {
+    var mark: u64 = 0xcbf29ce484222325u64
+    var u = self.frame.uniform.asSlice()
+    for (var i: usize = 180; i < 212; i++) mark = ((mark ^ @cast<u64>(@bitcast<u32>(u[i]))) * 0x100000001b3u64) ^ (mark >> 31)
+    mark = (mark ^ @cast<u64>(s.sky.picture.index * 2 + s.sky.picture.generation)) | 1
+    if (mark == self.skyMark) return .Ok(false)
+    self.skyMark = mark
+    var skyAll = self.skyAll
+    var diffuseAll = self.diffuseAll
+    var skyMips = self.skyMips
+    var picture = self.textureView(s.sky.picture.index, s.sky.picture.exists(), true, self.dark.view)
+    for (var mip: u32 = 0; mip < SKY_MIPS; mip++) {
+      for (var face: u32 = 0; face < 6; face++) {
+        var to = try gpu.view(&mut self.device, self.skyCube, FLAT, HDR, mip, 1, face, 1)
+        // The first level reads no cube, so it gets the filtered one.
+        if (mip == 0) try self.skyPass(0, diffuseAll, picture, to, face, 0.0, 0.0, 0.0)
+        else try self.skyPass(1, skyMips[mip - 1], picture, to, face, 0.0, 0.0, 0.0)
+        self.device.release(to)
+      }
+    }
+    for (var mip: u32 = 0; mip < GLOSSY_MIPS; mip++) {
+      for (var face: u32 = 0; face < 6; face++) {
+        var to = try gpu.view(&mut self.device, self.glossyCube, FLAT, HDR, mip, 1, face, 1)
+        try self.skyPass(2, skyAll, picture, to, face, 0.0, math.max(@cast<f32>(mip) / 6.0f, 0.02f), @cast<f32>(SKY_SIZE))
+        self.device.release(to)
+      }
+    }
+    for (var face: u32 = 0; face < 6; face++) {
+      var to = try gpu.view(&mut self.device, self.diffuseCube, FLAT, HDR, 0, 1, face, 1)
+      try self.skyPass(3, skyAll, picture, to, face, 3.0, 0.0, 0.0)
+      self.device.release(to)
+    }
+    return .Ok(true)
+  }
+
+  fn upload(self: &mut Self, s: &mut Scene) -> Result<bool, GpuError> {
+    var f = &mut self.frame
+    var g = &mut self.device
+    var frameBuffer = self.frameBuffer
+    var viewBuffer = self.viewBuffer
+    if (f.failed) return .Err(.Allocation)
+    try g.writeBuffer(frameBuffer, 0, gpu.bytesOf(f.uniform.asSlice(), 4))
+    var eye = s.camera.position
+    for (var i: usize = 0; i < f.viewCount; i++) {
+      var data: [20]f32 = {}
+      for (var k: usize = 0; k < 16; k++) data[k] = f.views[i].v[k]
+      data[16] = eye.x
+      data[17] = eye.y
+      data[18] = eye.z
+      try g.writeBuffer(viewBuffer, i * 256, gpu.bytesOf(data[..], 4))
+    }
+    var count = f.copies.len() + f.objects.len()
+    var fresh = try self.objects.ensure(g, count * OBJECT_BYTES)
+    if (f.copies.len() != 0 && (fresh || f.copiesChanged)) try g.writeBuffer(self.objects.buffer, 0, gpu.bytesOf(f.copies.asSlice(), OBJECT_BYTES))
+    if (f.objects.len() != 0) try g.writeBuffer(self.objects.buffer, f.copies.len() * OBJECT_BYTES, gpu.bytesOf(f.objects.asSlice(), OBJECT_BYTES))
+    if (try self.ids.ensure(g, f.ids.len() * 4)) fresh = true
+    if (f.ids.len() != 0) try g.writeBuffer(self.ids.buffer, 0, gpu.bytesOf(f.ids.asSlice(), 4))
+    var grown = try self.materials.ensure(g, s.materials.len() * WORDS * 4)
+    if (grown || !self.hadMaterials || self.materialVersion != s.materialVersion) {
+      fresh = fresh || grown
+      self.hadMaterials = true
+      self.materialVersion = s.materialVersion
+      var words = Vec<u32>.new(self.alloc)
+      if (!ok(words.reserveExact(s.materials.len() * WORDS))) return .Err(.Allocation)
+      for (var i: usize = 0; i < s.materials.len(); i++) _ = words.pushSlice(s.materials.at(i).words)
+      if (words.len() != 0) try g.writeBuffer(self.materials.buffer, 0, gpu.bytesOf(words.asSlice(), 4))
+    }
+    if (try self.joints.ensure(g, 64)) fresh = true
+    if (try self.morphs.ensure(g, 64)) fresh = true
+    if (fresh || !self.geoGroup.present()) {
+      g.release(self.geoGroup)
+      var list: [8]BindingRange = { whole(0, frameBuffer), { 1, viewBuffer, 0, 80 }, whole(2, self.objects.buffer), whole(3, self.ids.buffer),
+        whole(4, self.materials.buffer), whole(5, self.joints.buffer), whole(6, self.morphs.buffer), whole(7, self.tiled) }
+      self.geoGroup = try g.bindGroupRanges(self.geoLayout, list)
+    }
+
+    fresh = try self.lights.ensure(g, f.lights.len() * LIGHT_BYTES)
+    if (try self.clusters.ensure(g, f.clusters.len() * 4)) fresh = true
+    if (try self.lampViews.ensure(g, f.lampViews.len() * 64)) fresh = true
+    if (f.lights.len() != 0) try g.writeBuffer(self.lights.buffer, 0, gpu.bytesOf(f.lights.asSlice(), LIGHT_BYTES))
+    if (f.clusters.len() != 0) try g.writeBuffer(self.clusters.buffer, 0, gpu.bytesOf(f.clusters.asSlice(), 4))
+    if (f.lampViews.len() != 0) try g.writeBuffer(self.lampViews.buffer, 0, gpu.bytesOf(f.lampViews.asSlice(), 64))
+    if (fresh) {
+      g.release(self.lightGroup)
+      self.lightGroup = Handle.none()
+    }
+    var lines = s.segments.asSlice()
+    if (lines.len != 0) {
+      var ends = Vec<f32>.new(self.alloc)
+      for (var i: usize = 0; i < lines.len; i++) {
+        var l = &lines[i]
+        var c = ((l.rgba >> 24) & 0xff) | ((l.rgba >> 8) & 0xff00) | ((l.rgba << 8) & 0xff0000) | (l.rgba << 24)
+        var one: [8]f32 = { l.from.x, l.from.y, l.from.z, @bitcast<f32>(c), l.to.x, l.to.y, l.to.z, 1.5 }
+        if (!ok(ends.pushSlice(one))) return .Err(.Allocation)
+      }
+      if (try self.lines.ensure(g, ends.len() * 4)) {
+        g.release(self.lineGroup)
+        var list: [2]BindingRange = { whole(0, frameBuffer), whole(1, self.lines.buffer) }
+        self.lineGroup = try g.bindGroupRanges(self.lineLayout, list)
+      }
+      try g.writeBuffer(self.lines.buffer, 0, gpu.bytesOf(ends.asSlice(), 4))
+    }
+    return .Ok(true)
+  }
+
+  fn makeLightGroup(self: &mut Self) -> Result<bool, GpuError> {
+    if (self.lightGroup.present()) return .Ok(false)
+    var list: [13]BindingRange = { whole(0, self.sunAll), whole(1, self.lampAll), whole(2, self.compare), whole(3, self.smooth_),
+      whole(4, self.glossyAll), whole(5, self.diffuseAll), whole(6, self.lights.buffer), whole(7, self.clusters.buffer),
+      whole(8, self.lampViews.buffer), whole(9, self.depth.view), whole(10, self.calm.view), whole(11, self.mirror.view), whole(12, self.behindAll) }
+    self.lightGroup = try self.device.bindGroupRanges(self.lightLayout, list)
+    return .Ok(true)
+  }
+
+  fn fogPass(self: &mut Self, s: &Scene) -> Result<bool, GpuError> {
+    if (!self.fogPipe.present()) {
+      var code = try self.module(s, 0)
+      self.fogPipe = try gpu.screenPipeline(&mut self.device, self.meshPipes, code, "fogMain", HDR, .Through)
+    }
+    var list: [4]BindingRange = { whole(0, self.white.view), whole(1, self.white.view), whole(2, self.white.view), whole(3, self.white.view) }
+    var plain = try self.device.bindGroupRanges(self.texLayout, list)
+    {
+      var colors: [1]ColorAttachment = { { .view = self.hdr.view, .loadOp = sys.WGPULoadOp_Load } }
+      var o: RenderPassOptions = { .colors = &colors }
+      var zero: [1]u32 = { 0 }
+      var geoGroup = self.geoGroup
+      var lightGroup = self.lightGroup
+      var pipe = self.fogPipe
+      var p = try self.device.beginRenderPassWith(&o)
+      try p.setPipeline(pipe)
+      try p.setBindGroup(0, geoGroup, zero)
+      try p.setBindGroup(1, plain, zero[..0])
+      try p.setBindGroup(2, lightGroup, zero[..0])
+      p.draw(3, 1, 0, 0)
+    }
+    self.device.release(plain)
+    return .Ok(true)
+  }
+
+  // Draws one frame into the renderer's own picture. `still` averages all
+  // frames since the last cut(), for pictures of things that do not move.
+  pub fn render(self: &mut Self, s: &mut Scene, still: bool) -> Result<bool, Error> {
+    var done = self.draw(s, still)
+    self.device.discard()
+    match done { .Ok(_) => {}, .Err(e) => { return .Err(.Gpu(e)) } }
+    s.finishFrame()
+    return match self.device.checkErrors() { .Ok(_) => .Ok(true), .Err(e) => .Err(.Gpu(e)) }
+  }
+  // What the GPU said about the last error.
+  pub fn message(self: &Self) -> str { return self.device.message() }
+
+  fn draw(self: &mut Self, s: &mut Scene, still: bool) -> Result<bool, GpuError> {
+    var e = s.effects
+    var level: u32 = match e.quality { .Low => 0, .Medium => 1, .High => 2, .Ultra => 3 }
+    var smoothing = e.antialias || still
+    var jitter = Vec2.zero()
+    if (smoothing) {
+      var k = self.number % (still ? 1024 : 16) + 1
+      jitter = { (halton(k, 2) * 2.0f - 1.0f) / @cast<f32>(self.width), (halton(k, 3) * 2.0f - 1.0f) / @cast<f32>(self.height) }
+    }
+    var input: FrameInput = { .width = self.width, .height = self.height, .number = self.number, .jitter = jitter, .hasPast = self.settled > 0,
+      .past = self.pastView, .shadowSize = level == 0 ? 1024 : level == 3 ? 4096 : 2048, .lampSize = level < 2 ? 512 : 1024,
+      .cascades = level == 0 ? 2 : level == 1 ? 3 : 4, .reflections = level > 0 && e.reflections > 0.0 }
+    self.stats = {}
+    self.knobs.clear()
+    // Slot 0 is all zeros.
+    var zeros: [4]f32 = {}
+    _ = self.knob(zeros)
+    self.frame.build(s, &input)
+    if (try self.ensureShadows(input.shadowSize, input.lampSize, self.frame.lampViews.len())) {
+      self.device.release(self.lightGroup)
+      self.lightGroup = Handle.none()
+    }
+    try self.uploadMeshes(s)
+    try self.upload(s)
+    try self.makeLightGroup()
+    self.stats.lights = @cast<u32>(self.frame.lights.len())
+    self.stats.views = @cast<u32>(self.frame.viewCount)
+
+    var normalView = self.normal.view
+    var motionView = self.motion.view
+    var depthView = self.depth.view
+    var openView = self.open.view
+    var calmView = self.calm.view
+    var mirrorView = self.mirror.view
+    var hdrView = self.hdr.view
+    var spareView = self.spare.view
+    var spare2View = self.spare2.view
+    var outputView = self.output.view
+    var behindMips: [9]Handle = {}
+    for (var i: usize = 0; i < self.behindMips.len(); i++) behindMips[i] = *self.behindMips.at(i)
+    var glowMips: [GLOW_MIPS]Handle = {}
+    for (var i: usize = 0; i < self.glowMips.len(); i++) glowMips[i] = *self.glowMips.at(i)
+
+    try self.device.begin()
+    try self.uploadTextures(s)
+    try self.updateSky(s)
+
+    var none = Handle.none()
+    var solid = self.frame.solid[0]
+    var clear = self.frame.clear
+    var clearDepth: sys.WGPURenderPassDepthStencilAttachment = {}
+    clearDepth.depthLoadOp = sys.WGPULoadOp_Clear
+    clearDepth.depthStoreOp = sys.WGPUStoreOp_Store
+    var keepDepth: sys.WGPURenderPassDepthStencilAttachment = {}
+    keepDepth.depthReadOnly = 1
+
+    // Shadows.
+    for (var i: usize = 1; i < self.frame.viewCount; i++) {
+      var to = i <= self.frame.cascades ? self.sunLayers[i - 1] : *self.lampLayers.at(i - 1 - self.frame.cascades)
+      var list = self.frame.solid[i]
+      var o: RenderPassOptions = { .depth = to, .depthStencil = clearDepth }
+      try self.drawBatches(s, 2, list, i, &o, none, 0)
+    }
+
+    // Depth, normals and motion.
+    {
+      var colors: [2]ColorAttachment = { { .view = normalView }, { .view = motionView } }
+      var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = clearDepth }
+      try self.drawBatches(s, 0, solid, 0, &o, none, 0)
+    }
+    var now = @cast<usize>(self.number & 1)
+    var before = self.past[1 - now].view
+    var nowView = self.past[now].view
+    var lightBefore = self.exposure[1 - now].view
+    var lightNow = self.exposure[now].view
+    var past = self.settled > 0
+    if (e.occlusion > 0.0 || e.bounce > 0.0) {
+      var knobs: [4]f32 = { level < 2 ? 1.0 : level == 2 ? 2.0 : 4.0, past && e.bounce > 0.0 ? 1.0 : 0.0, 0.0, 0.0 }
+      try self.pass(P_OPEN, normalView, before, motionView, depthView, openView, false, knobs)
+      var wide: [4]f32 = { 1.0, 0.0, 0.0, 0.0 }
+      try self.pass(P_CALM, openView, normalView, none, depthView, calmView, false, wide)
+    } else {
+      var colors: [1]ColorAttachment = { { .view = calmView, .clear = { 0.0, 0.0, 0.0, 1.0 } } }
+      var o: RenderPassOptions = { .colors = &colors }
+      _ = try self.device.beginRenderPassWith(&o)
+    }
+    if (input.reflections && past) {
+      var knobs: [4]f32 = { level == 1 ? 20.0 : level == 2 ? 32.0 : 56.0, 0.0, 0.0, 0.0 }
+      try self.pass(P_MIRROR, normalView, before, motionView, depthView, mirrorView, false, knobs)
+    }
+
+    // Solid things and the sky.
+    {
+      var picture = self.textureView(s.sky.picture.index, s.sky.picture.exists(), true, self.dark.view)
+      var sky = try self.screenGroup(picture, none, none, none, none)
+      var colors: [1]ColorAttachment = { { .view = hdrView } }
+      var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = keepDepth }
+      try self.drawBatches(s, 1, solid, 0, &o, sky, 0)
+    }
+    if (s.fog.density > 0.0) try self.fogPass(s)
+
+    // See-through things.
+    var lines = @cast<u32>(s.segments.len())
+    if (self.frame.clear.count != 0 || lines != 0) {
+      if (self.frame.hasGlass) {
+        try self.pass(P_COPY, hdrView, none, none, none, behindMips[0], false, zeros)
+        for (var i: usize = 1; i < self.behindMips.len(); i++) try self.pass(P_SHRINK, behindMips[i - 1], none, none, none, behindMips[i], false, zeros)
+      }
+      var colors: [1]ColorAttachment = { { .view = hdrView, .loadOp = sys.WGPULoadOp_Load } }
+      var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = keepDepth }
+      try self.drawBatches(s, 3, clear, 0, &o, none, lines)
+    }
+
+    // Mix with earlier frames.
+    var weight = 1.0f
+    if (smoothing && past) weight = still ? 1.0f / @cast<f32>(self.settled + 1) : 1.0f / math.min(@cast<f32>(self.settled + 1), 16.0f)
+    var settle: [4]f32 = { weight, still ? 1.0 : 0.0, 0.0, 0.0 }
+    try self.pass(P_SETTLE, hdrView, before, motionView, depthView, nowView, false, settle)
+    var picture = nowView
+
+    if (s.camera.aperture > 0.0 && s.camera.orthoHeight <= 0.0) {
+      // The blur of a 24 mm high sensor behind a lens with this field of view.
+      var length = 0.012f / math.tan(s.camera.fov * 0.5f)
+      var focus = s.camera.focus
+      if (focus <= 0.0) focus = s.camera.position.distance(self.frame.bounds.isEmpty() ? Vec3.zero() : self.frame.bounds.center())
+      var knobs: [4]f32 = { length * length / s.camera.aperture / 0.024f * 0.5f * focus, focus, 0.0, 0.0 }
+      try self.pass(P_LENS, picture, none, none, depthView, spareView, false, knobs)
+      picture = spareView
+    }
+    if (e.motionBlur > 0.0 && past && !still) {
+      var knobs: [4]f32 = { e.motionBlur, 0.0, 0.0, 0.0 }
+      try self.pass(P_STREAK, picture, none, motionView, none, spare2View, false, knobs)
+      picture = spare2View
+    }
+    var levels = self.glowMips.len()
+    if (e.bloom > 0.0 || e.autoExposure) {
+      for (var i: usize = 0; i < levels; i++) {
+        var knobs: [4]f32 = { i == 0 ? 1.0 : 0.0, 0.0, 0.0, 0.0 }
+        try self.pass(P_DOWN, i == 0 ? picture : glowMips[i - 1], none, none, none, glowMips[i], false, knobs)
+      }
+      if (e.autoExposure) {
+        var knobs: [4]f32 = { past ? 0.06 : 1.0, 0.0, 0.0, 0.0 }
+        try self.pass(P_MEASURE, glowMips[levels > 4 ? 4 : levels - 1], lightBefore, none, none, lightNow, false, knobs)
+      }
+      for (var i = levels - 1; i > 0; i--) {
+        var knobs: [4]f32 = { 0.72, 0.0, 0.0, 0.0 }
+        try self.pass(P_UP, glowMips[i], none, none, none, glowMips[i - 1], true, knobs)
+      }
+    }
+    var tone: f32 = match e.tone { .AgX => 0.0, .Aces => 1.0, .Neutral => 2.0, .None => 3.0 }
+    var last: [20]f32 = {
+      math.exp2(e.exposure), e.bloom, tone, e.autoExposure ? 1.0 : 0.0,
+      e.contrast, e.saturation, e.warmth, e.vignette,
+      e.grain, e.aberration, e.sharpen, 0.0,
+      e.shadowTint.r, e.shadowTint.g, e.shadowTint.b, 0.0,
+      e.highlightTint.r, e.highlightTint.g, e.highlightTint.b, 0.0,
+    }
+    try self.pass(P_FINISH, picture, glowMips[0], lightNow, none, outputView, false, last)
+
+    try self.device.writeBuffer(self.knobBuffer, 0, gpu.bytesOf(self.knobs.asSlice(), 4))
+    try self.device.submit()
+    self.number++
+    self.settled++
+    self.pastView = self.frame.steadyView()
+    return .Ok(true)
+  }
+
+  // The best picture of a scene that holds still: many slightly shifted frames, averaged.
+  pub fn still(self: &mut Self, s: &mut Scene, frames: u32) -> Result<bool, Error> {
+    self.cut()
+    // Reflections and bounced light need earlier frames to settle first.
+    for (var i: u32 = 0; i < 4 && frames > 1; i++) try self.render(s, false)
+    self.settled = 1
+    for (var i: u32 = 0; i < frames; i++) try self.render(s, true)
+    return .Ok(true)
+  }
+
+  // One frame of a film. Averages moments while the shutter is open, which
+  // gives real motion blur, soft shadows and smooth edges.
+  pub fn exposeFrame(self: &mut Self, s: &mut Scene, film: &mut Timeline, time: f32, open: f32, samples: u32) -> Result<bool, Error> {
+    var n = samples == 0 ? 1 : samples
+    self.cut()
+    film.seek(s, time)
+    if (n > 1) try self.render(s, false)
+    for (var i: u32 = 0; i < n; i++) {
+      film.seek(s, time + open * @cast<f32>(i) / @cast<f32>(n))
+      try self.render(s, true)
+    }
+    return .Ok(true)
+  }
+
+  // The last frame as an image. Waits for the GPU.
+  pub fn read(self: &mut Self) -> Result<Image, Error> {
+    return match self.readBack() { .Ok(v) => .Ok(v), .Err(e) => .Err(.Gpu(e)) }
+  }
+  fn readBack(self: &mut Self) -> Result<Image, GpuError> {
+    var pitch = (self.width * 4 + 255) & 0xffffff00u32
+    var size = @cast<usize>(pitch) * self.height
+    var b = try self.device.buffer(@cast<u64>(size), sys.WGPUBufferUsage_CopyDst | sys.WGPUBufferUsage_MapRead)
+    try self.device.begin()
+    try self.device.copyTexture(self.output.texture, b, 0)
+    try self.device.submit()
+    var bytes = match Vec<u8>.zeroed(self.alloc, size) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation) } }
+    try self.device.readBuffer(b, 0, bytes.asMutSlice())
+    self.device.release(b)
+    var img = Image.new(self.alloc, self.width, self.height)
+    if (img.width == 0) return .Err(.Allocation)
+    var src = bytes.asSlice()
+    var px = img.pixels.asMutSlice()
+    for (var y: usize = 0; y < self.height; y++) {
+      for (var x: usize = 0; x < self.width; x++) {
+        var i = y * pitch + x * 4
+        px[y * self.width + x] = @cast<u32>(src[i]) | (@cast<u32>(src[i + 1]) << 8) | (@cast<u32>(src[i + 2]) << 16) | 0xff000000
+      }
+    }
+    return .Ok(img)
+  }
+}

@@ -105,6 +105,7 @@ are separate from the offline suite.
 | [compression](compression/) | DEFLATE, zlib, gzip, Brotli, Zstandard, CRC-32 and Adler-32 |
 | [native_compression](native_compression/) | Streaming zlib, gzip, raw DEFLATE, Brotli and Zstandard, dictionaries and background jobs |
 | [gpu](gpu/) | Dawn WebGPU, X11 surfaces, readback, compute, indexed rendering and streaming passes |
+| [gfx3d](gfx3d/) | Scenes in 3D for pictures, films, tools and games: materials, lights, sky, fog, reflections, timelines and PNG export |
 | [gfx](gfx/) | Math, transforms, projections, retained scenes and sprites, bounds, culling, BVH picking, glTF loading, animation, CPU skinning, [SK3D engine](gfx/engine/) and [canvas bridge](gfx/ui_bridge/) |
 | [gfx_gpu](gfx_gpu/) | Generation-checked handles, staging memory and padded RGBA readback |
 | [motion_export](motion_export/) | Frame timing, linear-light shutter blending, PNG export and pixel comparisons |
@@ -112,6 +113,7 @@ are separate from the offline suite.
 | [markdown](markdown/) | Block iterator, highlighted code, excerpts and rendering through Loom |
 | [ecs](ecs/) | Entities made of components: queries, a tree, states, messages, waiting changes and saving as JSON |
 | [audio](audio/) | Mixer with 3D sound and rooms, sounds made from a description, tunes written as text, WAV files and sound cards |
+| [nav](nav/) | Ways over ground with storeys, stairs and obstacles, flows to a shared goal, and crowds |
 | [crdt](crdt/) | Lamport clocks, causal graphs, encoding and replicated add-wins maps |
 | [crdt_btree](crdt_btree/) | Persistent B+ tree with shared roots, summaries and seeks |
 | [crdt_text](crdt_text/) | YATA text, tombstones, stable carets, rich formatting and snapshots |

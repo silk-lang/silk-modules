@@ -1,0 +1,127 @@
+# gfx3d
+
+Scenes in 3D for pictures, films, tools, data and games. A few lines give a lit, shadowed picture that looks finished, and everything can be changed from there.
+
+![A street lit by neon signs](pictures/neon-street.jpg)
+
+```silk
+import gfx3d as g
+
+var scene = g.Scene.new(a)
+scene.look(.GoldenHour)
+scene.add(g.plane(200.0, 200.0), g.material("#7a8a5a").roughness(0.9))
+scene.add(g.sphere(1.0), g.gold()).at(0.0, 1.0, 0.0)
+scene.camera = g.Camera.at({ 4.0, 2.0, 6.0 }).lookAt({ 0.0, 1.0, 0.0 })
+try g.savePng(a, &mut scene, "hello.png", 1280, 720)
+```
+
+Run it from [examples](examples/):
+
+```sh
+sh gpu/prepare.sh                      # once, at the repository root: gets the WebGPU library
+cd gfx3d/examples
+silk run --target hello                # writes hello.png
+silk run --target film -- preview      # writes film00000.png and so on, small and quick
+silk run --target gallery -- street neon street.png 1280 720 24
+```
+
+No window or screen is needed. On a machine without a GPU, point `VK_DRIVER_FILES` at a software Vulkan driver such as lavapipe or SwiftShader.
+
+## Rules that never change
+
+- Metres, seconds and radians. `g.deg(45.0)` converts.
+- Right-handed, Y up. A camera or light looks along -Z.
+- Colours are written the way designers write them, `"#ffb84d"`, and light is added up linearly.
+- A light of intensity 1 makes a white surface that faces it exactly white, one metre away for lamps. A lamp 4 metres away needs 16.
+- Building a scene never fails with an error to handle. A call that cannot work does nothing, and `scene.problem()` says what went wrong first. Only files and the GPU return a `Result`.
+- `Node`, `Shape`, `Material`, `Light` and `Camera` are plain values. Copy them freely.
+
+## For agents: from a prompt to a good picture
+
+1. Choose a **look** first. It sets sky, sun, fog, exposure and grading together: `Studio GoldenHour Noon Overcast Sunset BlueHour Night Neon Snow Desert`. Products and portraits want `Studio`. Outdoor scenes want `GoldenHour`.
+2. Put a **ground** under things. A floor with roughness 0.1 to 0.35 gives reflections, and contact shadows make objects sit.
+3. Use **real sizes**. A door is 2 metres, a person 1.8. Light, fog and focus all depend on it.
+4. Give surfaces **materials with a reason**: `gold() chrome() glass() carPaint("#c81030") velvet("#5a1238") skin("#e0a58a")`, or `g.pattern(&mut scene, .Planks, dark, light)` for wood, brick, marble, tiles, fabric, rock and more, without any files.
+5. Replace `box` with `roundedBox` for anything made by people. Edges that catch light look real.
+6. Choose a **lens**: `.lens(28.0)` for places, `50.0` for things, `85.0` for portraits. Add `.depthOfField(2.0, distance)` for close-ups.
+7. **Look at the result.** `savePng` with 480 by 270 pixels is quick. Read the picture, fix what is wrong, and save the large one last.
+
+## The scene
+
+| Call | What it does |
+| --- | --- |
+| `scene.add(shape, material)` | Puts a thing into the scene. Goes on with `.at(x, y, z) .turn(x, y, z) .scale(s) .stretch(x, y, z) .lookAt(point) .parent(node) .name("door") .tag(7) .tint("#ff0000") .visible(false) .castShadow(false)`. End with `.node` to keep the handle |
+| `scene.group()` | An empty node that others follow with `.parent(group)` |
+| `scene.light(g.point().color("#ffd9a0").intensity(20.0))` | A lamp. Also `sun() spot() area(w, h)`, with `.kelvin(3200.0) .range(m) .cone(inner, outer) .radius(m) .shadows(false)` |
+| `scene.instances(shape, material, transforms)` | Thousands of copies in one draw, with `.colors(list)` and `.sway(metres)` for wind |
+| `scene.edit(node)` | Changes a node later, with the same words as `add` |
+| `scene.setPose(node, position, rotation)`, `scene.setPoses(nodes, transforms)` | Moves bodies, for example from physics |
+| `scene.teleport(node)` | The next move is a jump, without motion blur |
+| `scene.pick(x, y, aspect)`, `scene.raycast(ray)` | What is under a point of the picture, 0 to 1, or along a ray: node, tag, point, normal, distance |
+| `scene.find("door")`, `scene.world(node)`, `scene.bounds(node)`, `scene.remove(node)` | Finds, measures and removes |
+| `scene.line(from, to, "#ff0000")`, `scene.lines(segments)` | Lines for one frame, for helpers and debugging |
+| `scene.advance(dt)` | Lets time pass. The only call that does |
+
+**Shapes** stand on their centre, and a plane faces up: `box cube roundedBox sphere icosphere plane panel circle ring cylinder taperedCylinder cone prism pyramid capsule torus torusKnot tetrahedron octahedron dodecahedron icosahedron`. The same shape added a thousand times is one mesh and one draw.
+
+**Your own meshes** are a `Geometry`: `Geometry.from(a, positions, indices)`, `tube(a, points, radius, closed)`, `lathe(a, profile, segments)`, `heightfield(a, width, depth, cells, height)`, or any shape with `shape.geometry(a)`. Change them with `.translate .rotate .scale .center .subdivide .displace .flat .with(other)`, and hand them over with `scene.mesh(geometry)`, which gives a `Shape`. `scene.updateMesh(shape, geometry)` replaces it later.
+
+![Fifteen materials in a studio](pictures/studio-materials.jpg)
+
+**Materials**: `.roughness .metalness .emissive(color, strength) .opacity .cutout .doubleSided .clearcoat .sheen .transmission .thickness .absorption .ior .iridescence .anisotropy .subsurface`, and textures from `scene.texture(image)` with `.map .normalMap .ormMap .emissiveMap .repeat(u, v) .triplanar(metres)`. `g.unlit(color)` ignores light, for data and UI.
+
+**Your own shading**: `scene.shader(wgsl)` takes a WGSL function `custom` that changes the surface before it is lit. It can read the seconds in `frame.eye.w` and four numbers from `material.shader(id, a, b, c, d)`.
+
+```wgsl
+fn custom(s: ptr<function, Surface>, params: vec4f) {
+  let wave = sin((*s).world.y * params.x + frame.eye.w);
+  (*s).glow += vec3f(0.1, 0.6, 1.0) * smoothstep(0.9, 1.0, wave) * params.y;
+}
+```
+
+**Sky, air and lens**: `scene.sky = g.Sky.timeOfDay(17.5)`, or `.gradient(top, horizon, ground) .studio(color) .picture(hdrTexture)`. `scene.fog = g.Fog.height(0.02, 0.3).volumetric(1.0)` gives light shafts. `scene.effects` is a plain struct: `exposure autoExposure tone bloom occlusion reflections bounce motionBlur contrast saturation warmth vignette grain aberration sharpen quality`. `Effects.plain()` keeps colours exactly as given.
+
+## Films
+
+A `Timeline` moves anything over time. `film.seek(&mut scene, seconds)` puts the scene at any moment, forwards or backwards, always with the same result.
+
+```silk
+var film = g.Timeline.new(a)
+film.scale(logo).values(0.0, 1.0).lasts(0.9).ease(.OutBack)
+film.turn(logo).to(0.0, g.TAU, 0.0).lasts(4.0).ease(.InOut)
+film.move(ball).start(0.0, 5.0, 0.0).to(0.0, 0.35, 0.0).at(0.4).lasts(1.1).ease(.OutBounce)
+film.camera().through(points, false).follow(logo).lasts(4.0)
+try g.saveFrames(a, &mut scene, &mut film, "out/film", { .width = 1920, .height = 1080, .fps = 30 })
+```
+
+`move turn scale tint material light show camera target fov focus exposure hour call` all work this way, with `.at(seconds) .lasts(seconds) .ease(kind) .times(n) .forever() .andBack()`. A movement without `start` goes on from where the one before it ended. `saveFrames` averages several moments per frame while the shutter is open, which gives real motion blur.
+
+## In a loop
+
+`g.savePng` opens a renderer for each picture. For many pictures or a live view keep one:
+
+```silk
+var renderer = try g.Renderer.open(a, 1280, 720, {})
+scene.advance(dt)
+try renderer.render(&mut scene, false)  // false for live frames, true to average a still picture
+var picture = try renderer.read()        // RGBA pixels, when you need them
+```
+
+`renderer.cut()` forgets the frames before, after a jump of the camera. `renderer.stats` counts draws, copies, triangles and lights.
+
+## What the renderer does
+
+Clustered lights without a fixed limit, sun shadows in four cascades, soft shadows for lamps, image based light from the sky, screen-space reflections with a fallback to the sky, ambient occlusion with one bounce of light, volumetric fog, refraction through rough and tinted glass, temporal antialiasing, depth of field, motion blur, bloom, automatic exposure and film-like tone mapping (AgX, ACES or neutral).
+
+![A temple at golden hour](pictures/golden-temple.jpg)
+
+## Not there yet
+
+glTF models, skeletons, particles, decals, text and SVG shapes, and a window with camera controls are being added. Until then use [gfx](../gfx/) for those. The pictures above were drawn by a software GPU, and frame times on real graphics cards have not been measured.
+
+## Checks
+
+```sh
+silk task graphics gfx3d               # from the repository root, needs the WebGPU library
+python3 gfx3d/embed.py                 # after a change to shaders/*.wgsl
+```
