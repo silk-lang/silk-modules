@@ -137,30 +137,35 @@ fn threadsAt(p: vec2f) -> vec2f {
 // Creases and threads of cloth, from UVs in metres. `wide` is the size of a pixel.
 fn weaveAt(s: ptr<function, Surface>, m: Material, uv: vec2f, wide: f32, turn: f32, front: bool) {
   let n = (*s).normal;
+  let share = select(1.0 - m.cloth.y, m.cloth.y, front);
+  (*s).weave = vec4f(0.0, 0.0, 0.0, share);
+  // A mesh without UVs has no places for threads.
+  if (wide < 1e-7) { return; }
   let weft = normalize((*s).tangent - n * dot((*s).tangent, n));
   let warp = cross(n, weft) * turn;
   // Cloth is never quite flat. Shallow dents, longer along the warp.
   var slope = vec2f(0.0);
   var size = 0.045;
+  var strength = 0.11;
   for (var i = 0; i < 4; i++) {
     let seen = saturate1(size / (wide * 3.0) - 0.5);
     if (seen > 0.0) {
       let stretch = vec2f(1.0 / size, 0.45 / size);
-      slope += (slopeNoise(uv * stretch + f32(i) * 7.3).yz * vec2f(1.0, 0.45)) * (seen * (0.11 - 0.018 * f32(i)));
+      slope += (slopeNoise(uv * stretch + f32(i) * 7.3).yz * vec2f(1.0, 0.45)) * (seen * strength);
     }
     size *= 0.4;
+    strength *= 0.55;
   }
   slope *= m.cloth.z;
-  let share = select(1.0 - m.cloth.y, m.cloth.y, front);
   (*s).normal = normalize(n - weft * slope.x - warp * slope.y);
   // Threads differ a little. Seen from far, only the difference between groups of them is left.
   let p = uv * m.cloth.x;
-  let level = log2(max(wide * m.cloth.x * 1.4, 1.0));
+  let level = log2(max(wide * m.cloth.x * 2.0, 1.0));
   let coarse = exp2(floor(level));
   let step_ = fract(level);
   let a = threadsAt(p / coarse);
   let b = threadsAt(p / (coarse * 2.0));
-  let grain = mix(a, b, step_) * exp2(-0.45 * level) * m.yarn.z;
+  let grain = mix(a, b, step_) * exp2(-0.7 * level) * m.yarn.z;
   var w = vec4f(mix(grain.y, grain.x, share), grain * (m.yarn.y * 0.4), share);
   // Close up: which thread is on top, how it bows on the way to the next crossing, and the gap next to it.
   let near = saturate1(1.5 - wide * m.cloth.x * 2.5);
@@ -231,7 +236,7 @@ fn surfaceAt(in: Point, front: bool) -> Surface {
   s.transmit = m.transmit;
   if (m.cloth.x > 0.0) {
     let wide = max(length(uvX * m.uv.xy), length(uvY * m.uv.xy)) * frame.size.x * frame.whole.z;
-    weaveAt(&s, m, in.uv * m.uv.xy + m.uv.zw, max(wide, 1e-6), in.tangent.w, front);
+    weaveAt(&s, m, in.uv * m.uv.xy + m.uv.zw, wide, in.tangent.w, front);
   }
   //CUSTOM custom(&s, m.custom);
   // Normals that change within a pixel would sparkle. Roughness hides it.
