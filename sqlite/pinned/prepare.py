@@ -77,7 +77,7 @@ def vel_objects(work, target):
     # different configuration would otherwise define duplicate symbols.
     obj = work / 'platform.o'
     cmd = [os.environ.get('VEL', 'vel'), '--root', ROOT, '--target', target,
-           '--backend=llvm', '-O2', '-c', '-o', obj, HERE / 'platform.vel']
+           '--backend=llvm', '--no-cache', '-O2', '-c', '-o', obj, HERE / 'platform.vel']
     if os.environ.get('VEL_STDLIB'):
         cmd.extend(['--stdlib', os.environ['VEL_STDLIB']])
     sp.run(cmd, check=True, cwd=ROOT)

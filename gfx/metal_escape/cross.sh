@@ -15,7 +15,7 @@ done
 cp "$HERE/main.vel" "$HERE/lib.vel" "$WORK/"
 cd "$WORK"
 for arch in aarch64 x86_64; do
-  "$VEL" --backend=llvm --target "$arch-apple-darwin" -O2 -c -o "gate24-$arch.o" main.vel
+  "$VEL" --backend=llvm --no-cache --target "$arch-apple-darwin" -O2 -c -o "gate24-$arch.o" main.vel
   grep -q m4_muladd "gate24-$arch.o.units"/*.o
 done
 echo "gate 24 darwin branch compiled for arm64 and x86_64 macOS"

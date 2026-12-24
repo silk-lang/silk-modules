@@ -63,7 +63,7 @@ def layout(work):
     for backend in ('direct','llvm'):
         run(VEL,'--backend='+backend,'-O2','-o','layout','layout.vel',cwd=work)
         run('./layout',cwd=work)
-        flags = ('--backend='+backend,'-O2','-c')
+        flags = ('--backend='+backend,'--no-cache','-O2','-c')
         run(VEL,*flags,'-o','probe-'+backend+'.o','probe.vel',cwd=work)
         if backend == 'direct':
             run(VEL,*flags,'-o','probe-types.o','types.vel',cwd=work)
@@ -109,7 +109,7 @@ def main():
                 run(VEL,'--backend=llvm','--target',arch+'-apple-darwin','-O2','-c','-o',
                     name+'-'+arch+'.o',name+'.vel',cwd=work)
             if args.hardware and name != 'metal':
-                run(VEL,'--backend=llvm','-O2','-c','-o',name+'-host.o',name+'.vel',cwd=work)
+                run(VEL,'--backend=llvm','--no-cache','-O2','-c','-o',name+'-host.o',name+'.vel',cwd=work)
                 units = sorted((work / (name+'-host.o.units')).glob('*.o'))
                 run('xcrun','clang','-o',name,*units,'libgpu_metal.a','-framework','Foundation',
                     '-framework','Metal','-framework','MetalPerformanceShaders','-framework','QuartzCore',cwd=work)
