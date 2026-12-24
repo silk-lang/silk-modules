@@ -1,0 +1,723 @@
+// Reads glTF 2.0 and GLB files.
+import gfx_math { Vec2, Vec3, Vec4, Quat, Transform, Mat4 }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.json { JsonDoc, JsonId }
+import std.encoding.endian { readU32Le, readU16Le }
+import std.encoding.base64 { Encoding, decode, decodedLength }
+import std.text { eq, startsWith, findStr }
+import std.fs as fs
+import std.math.single as math
+import errors { Error }
+import color { Color }
+import geometry { Geometry, Vertex, Influence, MorphDelta, packColor, ok }
+import image { Image }
+import light { Light, point, spot, sun }
+import material { Material, Texture, materialOf }
+import model { ModelFile, ModelNode, Body, Part, Bones, Clip, Track, Channel, Between, Cue, NOTHING }
+
+const BIG: usize = 0xffffffffu32
+const FLOAT: usize = 5126
+
+fn mem<T>(r: Result<T, AllocError>) -> Result<T, Error> { return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) } }
+
+fn field(d: &JsonDoc, id: JsonId, key: str) -> JsonId { return match d.get(id, key) { .Some(v) => v, .None => JsonId.none() } }
+fn item(d: &JsonDoc, id: JsonId, i: usize) -> JsonId { return match d.arrayGet(id, i) { .Some(v) => v, .None => JsonId.none() } }
+fn text<'a>(d: &'a JsonDoc, id: JsonId, key: str) -> str<'a> { return match d.getStr(id, key) { .Some(v) => v, .None => "" } }
+fn whole(d: &JsonDoc, id: JsonId, fallback: usize) -> usize {
+  if (id.isNone()) return fallback
+  var n = match d.asU64(id) { .Some(v) => v, .None => { return BIG } }
+  return n < BIG ? @cast<usize>(n) : BIG
+}
+fn index(d: &JsonDoc, id: JsonId, key: str) -> usize { return whole(d, field(d, id, key), BIG) }
+fn number(d: &JsonDoc, id: JsonId, key: str, fallback: f32) -> f32 {
+  return match d.getF64(id, key) { .Some(v) => @cast<f32>(v), .None => fallback }
+}
+fn at(d: &JsonDoc, list: JsonId, i: usize, fallback: f32) -> f32 {
+  return match d.asF64(item(d, list, i)) { .Some(v) => @cast<f32>(v), .None => fallback }
+}
+fn colorOf(d: &JsonDoc, id: JsonId, key: str, fallback: f32) -> Color {
+  var list = field(d, id, key)
+  return Color.linear(at(d, list, 0, fallback), at(d, list, 1, fallback), at(d, list, 2, fallback))
+}
+fn extension(d: &JsonDoc, id: JsonId, name: str) -> JsonId { return field(d, field(d, id, "extensions"), name) }
+fn copyText(a: AllocRef, s: str) -> Result<Vec<u8>, Error> { return mem(Vec<u8>.fromSlice(a, @cast<&[u8]>(s))) }
+
+// JSON arrays are linked lists. Tables that others refer to by index get one list.
+fn rowsOf(a: AllocRef, d: &JsonDoc, id: JsonId) -> Result<Vec<JsonId>, Error> {
+  var ids = Vec<JsonId>.new(a)
+  try mem(ids.reserveExact(d.arrayLen(id)))
+  var it = d.entries(id)
+  while (true) {
+    match it.next() {
+      .Some(entry) => { _ = try mem(ids.push(entry.val)) },
+      .None => { break }
+    }
+  }
+  return .Ok(ids)
+}
+
+struct View { buffer: usize, offset: usize, size: usize, stride: usize }
+struct Access { buffer: usize, offset: usize, stride: usize, rows: usize, cols: usize, kind: usize, unit: bool }
+
+fn widthOf(kind: usize) -> usize { return kind <= 5121 ? 1 : kind <= 5123 ? 2 : 4 }
+
+impl Access {
+  fn integer(self: &Self, bytes: &[u8], i: usize, c: usize) -> u32 {
+    var o = self.offset + i * self.stride
+    if (self.kind <= 5121) return bytes[o + c]
+    if (self.kind <= 5123) return readU16Le(bytes, o + c * 2)
+    return readU32Le(bytes, o + c * 4)
+  }
+  fn value(self: &Self, bytes: &[u8], i: usize, c: usize) -> f32 {
+    var v = self.integer(bytes, i, c)
+    if (self.kind == FLOAT) return @bitcast<f32>(v)
+    if (self.kind == 5120 || self.kind == 5122) {
+      var s = self.kind == 5120 ? @cast<f32>(@cast<i8>(v)) : @cast<f32>(@cast<i16>(v))
+      return self.unit ? math.max(s / (self.kind == 5120 ? 127.0f : 32767.0f), -1.0f) : s
+    }
+    if (!self.unit) return @cast<f32>(v)
+    return @cast<f32>(v) / (self.kind == 5121 ? 255.0f : 65535.0f)
+  }
+  fn xyz(self: &Self, bytes: &[u8], i: usize) -> Vec3 {
+    return { self.value(bytes, i, 0), self.value(bytes, i, 1), self.value(bytes, i, 2) }
+  }
+}
+
+fn hexOf(c: u8) -> u32 {
+  if (c >= '0' && c <= '9') return @cast<u32>(c - '0')
+  if (c >= 'a' && c <= 'f') return @cast<u32>(c - 'a') + 10
+  if (c >= 'A' && c <= 'F') return @cast<u32>(c - 'A') + 10
+  return 16
+}
+
+owned struct Reader {
+  a: AllocRef,
+  dir: Vec<u8>,
+  buffers: Vec<Vec<u8>>,
+  views: Vec<View>,
+  accessors: Vec<Access>,
+}
+
+impl Reader {
+  // The bytes behind a data: address or a file next to the model.
+  fn fetch(self: &Self, uri: str) -> Result<Vec<u8>, Error> {
+    if (startsWith(uri, "data:")) {
+      var i = match findStr(uri, ";base64,", 0) { .Some(v) => v, .None => { return .Err(.Model("the model has data in an unknown encoding")) } }
+      var data: &[u8] = uri[i + 8..]
+      var n = match decodedLength(data, Encoding.Standard) { .Ok(v) => v, .Err(_) => { return .Err(.Model("the model has damaged base64 data")) } }
+      var out = try mem(Vec<u8>.zeroed(self.a, n))
+      match decode(data, out.asMutSlice(), Encoding.Standard) {
+        .Ok(_) => {},
+        .Err(_) => { return .Err(.Model("the model has damaged base64 data")) },
+      }
+      return .Ok(out)
+    }
+    if (self.dir.len() == 0) return .Err(.Model("the model needs files next to it: load it by its path"))
+    var path = try mem(Vec<u8>.fromSlice(self.a, self.dir.asSlice()))
+    for (var i: usize = 0; i < uri.len; i++) {
+      var c: u8 = uri[i]
+      if (c == '%' && i + 2 < uri.len && hexOf(uri[i + 1]) < 16 && hexOf(uri[i + 2]) < 16) {
+        c = @cast<u8>(hexOf(uri[i + 1]) * 16 + hexOf(uri[i + 2]))
+        i += 2
+      }
+      _ = try mem(path.push(c))
+    }
+    var name = unsafe { @cast<str>(path.asSlice()) }
+    var file = match fs.readFile(self.a, name) { .Ok(v) => v, .Err(_) => { return .Err(.File("a file that the model needs could not be read")) } }
+    return mem(Vec<u8>.fromSlice(self.a, file.asBytes()))
+  }
+
+  fn bytes(self: &Self, acc: &Access) -> &[u8] { return self.buffers.asSlice()[acc.buffer].asSlice() }
+  fn access(self: &Self, i: usize, cols: usize, rows: usize) -> Result<Access, Error> {
+    if (i >= self.accessors.len()) return .Err(.Model("the model points at missing data"))
+    var acc = *self.accessors.at(i)
+    if ((cols != 0 && acc.cols != cols) || (rows != 0 && acc.rows != rows)) return .Err(.Model("the model has data of the wrong shape"))
+    return .Ok(acc)
+  }
+  fn floats(self: &Self, i: usize, cols: usize) -> Result<Vec<f32>, Error> {
+    var acc = try self.access(i, cols, 0)
+    var from = self.bytes(&acc)
+    var out = Vec<f32>.new(self.a)
+    try mem(out.reserveExact(acc.rows * acc.cols))
+    for (var r: usize = 0; r < acc.rows; r++) for (var c: usize = 0; c < acc.cols; c++) _ = try mem(out.push(acc.value(from, r, c)))
+    return .Ok(out)
+  }
+
+  fn readBuffers(self: &mut Self, d: &JsonDoc, chunk: &[u8]) -> Result<bool, Error> {
+    var buffers = try rowsOf(self.a, d, field(d, d.root(), "buffers"))
+    for (var i: usize = 0; i < buffers.len(); i++) {
+      var id = *buffers.at(i)
+      var uri = text(d, id, "uri")
+      var size = index(d, id, "byteLength")
+      if (uri.len == 0) {
+        if (i != 0 || size > chunk.len) return .Err(.Model("the model ends early"))
+        var copy = try mem(Vec<u8>.fromSlice(self.a, chunk[..size]))
+        _ = try mem(self.buffers.push(copy))
+      } else {
+        var data = try self.fetch(uri)
+        if (size > data.len()) return .Err(.Model("the model ends early"))
+        _ = try mem(self.buffers.push(data))
+      }
+    }
+    var views = try rowsOf(self.a, d, field(d, d.root(), "bufferViews"))
+    for (var i: usize = 0; i < views.len(); i++) {
+      var id = *views.at(i)
+      if (extension(d, id, "EXT_meshopt_compression").isSome()) return .Err(.Model("meshopt compression is not supported: export the model without it"))
+      var v: View = { index(d, id, "buffer"), whole(d, field(d, id, "byteOffset"), 0), index(d, id, "byteLength"), whole(d, field(d, id, "byteStride"), 0) }
+      if (v.buffer >= self.buffers.len() || v.stride > 252) return .Err(.Model("the model points at missing data"))
+      var size = self.buffers.at(v.buffer).len()
+      if (v.offset > size || v.size > size - v.offset) return .Err(.Model("the model points at missing data"))
+      _ = try mem(self.views.push(v))
+    }
+    return .Ok(true)
+  }
+
+  fn readAccessors(self: &mut Self, d: &JsonDoc) -> Result<bool, Error> {
+    var list = try rowsOf(self.a, d, field(d, d.root(), "accessors"))
+    for (var i: usize = 0; i < list.len(); i++) {
+      var id = *list.at(i)
+      var view = index(d, id, "bufferView")
+      var kind = index(d, id, "componentType")
+      if (kind < 5120 || kind > FLOAT || kind == 5124) return .Err(.Model("the model has numbers of an unknown kind"))
+      var shape = text(d, id, "type")
+      var cols: usize = eq(shape, "SCALAR") ? 1 : eq(shape, "VEC2") ? 2 : eq(shape, "VEC3") ? 3 : eq(shape, "VEC4") ? 4 : eq(shape, "MAT4") ? 16 : 0
+      var rows = index(d, id, "count")
+      var width = cols * widthOf(kind)
+      if (cols == 0 || rows == 0 || rows >= BIG / 64) return .Err(.Model("the model has data of the wrong shape"))
+      var unit = match d.getBool(id, "normalized") { .Some(v) => v, .None => false }
+      var acc: Access = { BIG, 0, width, rows, cols, kind, unit }
+      var skip = whole(d, field(d, id, "byteOffset"), 0)
+      if (view != BIG) {
+        if (view >= self.views.len()) return .Err(.Model("the model points at missing data"))
+        var v = *self.views.at(view)
+        if (v.stride != 0) acc.stride = v.stride
+        if (skip > v.size || width > v.size - skip || acc.stride < width || (rows - 1) > (v.size - skip - width) / acc.stride) {
+          return .Err(.Model("the model points at missing data"))
+        }
+        acc.buffer = v.buffer
+        acc.offset = v.offset + skip
+      }
+      var sparse = field(d, id, "sparse")
+      if (sparse.isSome() || acc.buffer == BIG) {
+        var dense = try self.fill(d, sparse, &acc, width)
+        acc.buffer = self.buffers.len()
+        acc.offset = 0
+        acc.stride = width
+        _ = try mem(self.buffers.push(dense))
+      }
+      _ = try mem(self.accessors.push(acc))
+    }
+    return .Ok(true)
+  }
+  // Accessors with a few replaced rows, or with none, become plain ones.
+  fn fill(self: &Self, d: &JsonDoc, sparse: JsonId, base: &Access, width: usize) -> Result<Vec<u8>, Error> {
+    var out = try mem(Vec<u8>.zeroed(self.a, base.rows * width))
+    var to = out.asMutSlice()
+    if (base.buffer != BIG) {
+      var from = self.bytes(base)
+      for (var r: usize = 0; r < base.rows; r++) for (var k: usize = 0; k < width; k++) to[r * width + k] = from[base.offset + r * base.stride + k]
+    }
+    if (sparse.isNone()) return .Ok(out)
+    var n = index(d, sparse, "count")
+    var places = field(d, sparse, "indices")
+    var values = field(d, sparse, "values")
+    var kind = index(d, places, "componentType")
+    var pv = index(d, places, "bufferView")
+    var vv = index(d, values, "bufferView")
+    if (n > base.rows || (kind != 5121 && kind != 5123 && kind != 5125) || pv >= self.views.len() || vv >= self.views.len()) {
+      return .Err(.Model("the model has damaged sparse data"))
+    }
+    var p = *self.views.at(pv)
+    var v = *self.views.at(vv)
+    var ps = whole(d, field(d, places, "byteOffset"), 0)
+    var vs = whole(d, field(d, values, "byteOffset"), 0)
+    if (ps > p.size || n * widthOf(kind) > p.size - ps || vs > v.size || n * width > v.size - vs) return .Err(.Model("the model has damaged sparse data"))
+    var ids: Access = { p.buffer, p.offset + ps, widthOf(kind), n, 1, kind, false }
+    var from = self.buffers.at(v.buffer).asSlice()
+    for (var i: usize = 0; i < n; i++) {
+      var row = @cast<usize>(ids.integer(self.bytes(&ids), i, 0))
+      if (row >= base.rows) return .Err(.Model("the model has damaged sparse data"))
+      for (var k: usize = 0; k < width; k++) to[row * width + k] = from[v.offset + vs + i * width + k]
+    }
+    return .Ok(out)
+  }
+
+  fn primitive(self: &Self, d: &JsonDoc, id: JsonId, bumps: bool) -> Result<Option<Geometry>, Error> {
+    var mode = whole(d, field(d, id, "mode"), 4)
+    // Points and lines have no surface.
+    if (mode < 4) return .Ok(.None)
+    if (mode > 6) return .Err(.Model("the model has a mesh of an unknown kind"))
+    if (extension(d, id, "KHR_draco_mesh_compression").isSome()) return .Err(.Model("Draco compression is not supported: export the model without it"))
+    var attributes = field(d, id, "attributes")
+    var pos = try self.access(index(d, attributes, "POSITION"), 3, 0)
+    var n = pos.rows
+    var g = Geometry.new(self.a)
+    try mem(g.vertices.reserveExact(n))
+    var bytes = self.bytes(&pos)
+    var blank: Vertex = { .color = 0xffffffff }
+    for (var i: usize = 0; i < n; i++) {
+      blank.position = pos.xyz(bytes, i)
+      _ = try mem(g.vertices.push(blank))
+    }
+    var vs = g.vertices.asMutSlice()
+    var smooth = field(d, attributes, "NORMAL").isSome()
+    if (smooth) {
+      var acc = try self.access(index(d, attributes, "NORMAL"), 3, n)
+      var from = self.bytes(&acc)
+      for (var i: usize = 0; i < n; i++) vs[i].normal = acc.xyz(from, i).normalized()
+    }
+    var tangents = field(d, attributes, "TANGENT").isSome()
+    if (tangents) {
+      var acc = try self.access(index(d, attributes, "TANGENT"), 4, n)
+      var from = self.bytes(&acc)
+      for (var i: usize = 0; i < n; i++) vs[i].tangent = { acc.value(from, i, 0), acc.value(from, i, 1), acc.value(from, i, 2), acc.value(from, i, 3) }
+    }
+    var mapped = field(d, attributes, "TEXCOORD_0").isSome()
+    if (mapped) {
+      var acc = try self.access(index(d, attributes, "TEXCOORD_0"), 2, n)
+      var from = self.bytes(&acc)
+      for (var i: usize = 0; i < n; i++) vs[i].uv = { acc.value(from, i, 0), acc.value(from, i, 1) }
+    }
+    if (field(d, attributes, "COLOR_0").isSome()) {
+      var acc = try self.access(index(d, attributes, "COLOR_0"), 0, n)
+      var from = self.bytes(&acc)
+      if (acc.cols != 3 && acc.cols != 4) return .Err(.Model("the model has data of the wrong shape"))
+      for (var i: usize = 0; i < n; i++) {
+        vs[i].color = packColor(acc.value(from, i, 0), acc.value(from, i, 1), acc.value(from, i, 2), acc.cols == 4 ? acc.value(from, i, 3) : 1.0f)
+      }
+    }
+    if (field(d, attributes, "JOINTS_0").isSome() && field(d, attributes, "WEIGHTS_0").isSome()) {
+      var joints = try self.access(index(d, attributes, "JOINTS_0"), 4, n)
+      var weights = try self.access(index(d, attributes, "WEIGHTS_0"), 4, n)
+      var jb = self.bytes(&joints)
+      var wb = self.bytes(&weights)
+      try mem(g.influences.reserveExact(n))
+      for (var i: usize = 0; i < n; i++) {
+        var one: Influence = {}
+        var sum = 0.0f
+        for (var c: usize = 0; c < 4; c++) {
+          var w = math.max(weights.value(wb, i, c), 0.0f)
+          one.joints[c] = @cast<u16>(joints.integer(jb, i, c) & 0xffff)
+          one.weights[c] = w
+          sum += w
+        }
+        if (sum <= 0.0) {
+          one.weights[0] = 1.0
+          sum = 1.0
+        }
+        for (var c: usize = 0; c < 4; c++) one.weights[c] = one.weights[c] / sum
+        _ = try mem(g.influences.push(one))
+      }
+    }
+    var targets = field(d, id, "targets")
+    var many = d.arrayLen(targets)
+    for (var t: usize = 0; t < many; t++) {
+      var target = item(d, targets, t)
+      var start = g.morphs.len()
+      for (var i: usize = 0; i < n; i++) {
+        var none: MorphDelta = {}
+        _ = try mem(g.morphs.push(none))
+      }
+      var out = g.morphs.asMutSlice()
+      if (field(d, target, "POSITION").isSome()) {
+        var acc = try self.access(index(d, target, "POSITION"), 3, n)
+        var from = self.bytes(&acc)
+        for (var i: usize = 0; i < n; i++) out[start + i].position = acc.xyz(from, i)
+      }
+      if (field(d, target, "NORMAL").isSome()) {
+        var acc = try self.access(index(d, target, "NORMAL"), 3, n)
+        var from = self.bytes(&acc)
+        for (var i: usize = 0; i < n; i++) out[start + i].normal = acc.xyz(from, i)
+      }
+    }
+    g.morphCount = many
+
+    var order = Vec<u32>.new(self.a)
+    if (field(d, id, "indices").isSome()) {
+      var acc = try self.access(index(d, id, "indices"), 1, 0)
+      var from = self.bytes(&acc)
+      try mem(order.reserveExact(acc.rows))
+      for (var i: usize = 0; i < acc.rows; i++) {
+        var v = acc.integer(from, i, 0)
+        if (@cast<usize>(v) >= n) return .Err(.Model("the model points at missing data"))
+        _ = try mem(order.push(v))
+      }
+    } else {
+      for (var i: usize = 0; i < n; i++) _ = try mem(order.push(@cast<u32>(i)))
+    }
+    if (mode == 4) {
+      while (order.len() % 3 != 0) _ = order.pop()
+      g.indices = order
+    } else {
+      var list = order.asSlice()
+      for (var i: usize = 2; i < list.len; i++) {
+        var odd = mode == 5 && i % 2 == 1
+        g.triangle(mode == 6 ? list[0] : list[odd ? i - 1 : i - 2], list[odd ? i - 2 : i - 1], list[i])
+      }
+    }
+    if (!smooth) {
+      if (g.influences.len() != 0 || many != 0) g.computeNormals()
+      else g = g.flat()
+    }
+    if (!tangents && bumps && mapped) g.computeTangents()
+    if (g.failed) return .Err(.OutOfMemory)
+    return .Ok(.Some(g))
+  }
+}
+
+struct Blend { rough: usize, shade: usize, image: usize }
+
+// Occlusion, roughness and metal live in one picture. Files may bring two.
+fn joined(a: AllocRef, images: &mut Vec<Image>, made: &mut Vec<Blend>, rough: usize, shade: usize) -> Result<usize, Error> {
+  if (rough == shade) return .Ok(rough)
+  for (var i: usize = 0; i < made.len(); i++) if (made.at(i).rough == rough && made.at(i).shade == shade) return .Ok(made.at(i).image)
+  var main = images.at(rough != BIG ? rough : shade)
+  if (main.pixels.len() == 0) return .Ok(rough != BIG ? rough : shade)
+  var out = Image.new(a, main.width, main.height)
+  if (out.pixels.len() == 0) return .Err(.OutOfMemory)
+  var px = out.pixels.asMutSlice()
+  for (var y: usize = 0; y < out.height; y++) {
+    for (var x: usize = 0; x < out.width; x++) {
+      var i = y * out.width + x
+      var v: u32 = 0xffffffff
+      if (rough != BIG) v = (images.at(rough).pixels.asSlice()[i] & 0x00ffff00) | 0xff0000ff
+      if (shade != BIG) {
+        var s = images.at(shade)
+        if (s.pixels.len() != 0) {
+          var o = s.pixels.asSlice()[(y * s.height / out.height) * s.width + x * s.width / out.width] & 0xff
+          v = (v & 0xffffff00) | o
+        }
+      }
+      px[i] = v
+    }
+  }
+  _ = try mem(images.push(out))
+  _ = try mem(made.push({ rough, shade, images.len() - 1 }))
+  return .Ok(images.len() - 1)
+}
+
+owned struct Paints { sources: Vec<usize>, images: usize, made: Vec<Blend> }
+
+impl Paints {
+  // The image behind a texture slot, or BIG.
+  fn image(self: &Self, d: &JsonDoc, slot: JsonId) -> usize {
+    if (slot.isNone()) return BIG
+    var t = index(d, slot, "index")
+    if (t >= self.sources.len()) return BIG
+    var i = *self.sources.at(t)
+    return i < self.images ? i : BIG
+  }
+}
+fn slotOf(image: usize) -> Texture { return image == BIG ? Texture.none() : { @cast<u32>(image), 1 } }
+
+fn paint(a: AllocRef, d: &JsonDoc, id: JsonId, p: &mut Paints, images: &mut Vec<Image>) -> Result<Material, Error> {
+  var base = field(d, id, "pbrMetallicRoughness")
+  var factor = field(d, base, "baseColorFactor")
+  var m = materialOf(Color.linear(at(d, factor, 0, 1.0), at(d, factor, 1, 1.0), at(d, factor, 2, 1.0)))
+  m.alpha = at(d, factor, 3, 1.0)
+  m.metal = number(d, base, "metallicFactor", 1.0)
+  m.rough = number(d, base, "roughnessFactor", 1.0)
+  var skin = field(d, base, "baseColorTexture")
+  m.colorTex = slotOf(p.image(d, skin))
+  var move = extension(d, skin, "KHR_texture_transform")
+  if (move.isSome()) {
+    var s = field(d, move, "scale")
+    var o = field(d, move, "offset")
+    m.scaleU = at(d, s, 0, 1.0)
+    m.scaleV = at(d, s, 1, 1.0)
+    m.offsetU = at(d, o, 0, 0.0)
+    m.offsetV = at(d, o, 1, 0.0)
+  }
+  var bumps = field(d, id, "normalTexture")
+  m.normalTex = slotOf(p.image(d, bumps))
+  m.normals = number(d, bumps, "scale", 1.0)
+  var dark = field(d, id, "occlusionTexture")
+  // A second set of UVs is not kept, and shade in the wrong place looks worse than none.
+  var shade = whole(d, field(d, dark, "texCoord"), 0) == 0 ? p.image(d, dark) : BIG
+  var rough = p.image(d, field(d, base, "metallicRoughnessTexture"))
+  if (rough != BIG || shade != BIG) {
+    var image = try joined(a, images, &mut p.made, rough, shade)
+    m.ormTex = slotOf(image)
+  }
+  m.glow = colorOf(d, id, "emissiveFactor", 0.0).scale(number(d, extension(d, id, "KHR_materials_emissive_strength"), "emissiveStrength", 1.0))
+  m.glowTex = slotOf(p.image(d, field(d, id, "emissiveTexture")))
+  m.sides = match d.getBool(id, "doubleSided") { .Some(v) => v, .None => false }
+  var mode = text(d, id, "alphaMode")
+  if (eq(mode, "MASK")) {
+    m.mode = .Cutout
+    m.cutoff = number(d, id, "alphaCutoff", 0.5)
+  }
+  if (eq(mode, "BLEND")) m.mode = .Alpha
+  m.flat = extension(d, id, "KHR_materials_unlit").isSome()
+  m.refraction = number(d, extension(d, id, "KHR_materials_ior"), "ior", 1.5)
+  var coat = extension(d, id, "KHR_materials_clearcoat")
+  if (coat.isSome()) {
+    m.coat = number(d, coat, "clearcoatFactor", 0.0)
+    m.coatRough = number(d, coat, "clearcoatRoughnessFactor", 0.0)
+  }
+  var glass = extension(d, id, "KHR_materials_transmission")
+  if (glass.isSome()) m.transmit = number(d, glass, "transmissionFactor", 0.0)
+  var volume = extension(d, id, "KHR_materials_volume")
+  if (volume.isSome()) {
+    m.thick = number(d, volume, "thicknessFactor", 0.0)
+    m.absorb = colorOf(d, volume, "attenuationColor", 1.0)
+    m.absorbDistance = number(d, volume, "attenuationDistance", 0.0)
+  }
+  var cloth = extension(d, id, "KHR_materials_sheen")
+  if (cloth.isSome()) {
+    m.sheenColor = colorOf(d, cloth, "sheenColorFactor", 0.0)
+    m.sheenRough = number(d, cloth, "sheenRoughnessFactor", 0.0)
+  }
+  var film = extension(d, id, "KHR_materials_iridescence")
+  if (film.isSome()) {
+    m.film = number(d, film, "iridescenceFactor", 0.0)
+    m.filmThickness = number(d, film, "iridescenceThicknessMaximum", 400.0)
+  }
+  var brush = extension(d, id, "KHR_materials_anisotropy")
+  if (brush.isSome()) {
+    m.brushed = number(d, brush, "anisotropyStrength", 0.0)
+    m.brushedTurn = number(d, brush, "anisotropyRotation", 0.0)
+  }
+  return .Ok(m)
+}
+
+fn matrixPose(d: &JsonDoc, m: JsonId) -> Transform {
+  var x: Vec3 = { at(d, m, 0, 1.0), at(d, m, 1, 0.0), at(d, m, 2, 0.0) }
+  var y: Vec3 = { at(d, m, 4, 0.0), at(d, m, 5, 1.0), at(d, m, 6, 0.0) }
+  var z: Vec3 = { at(d, m, 8, 0.0), at(d, m, 9, 0.0), at(d, m, 10, 1.0) }
+  var s: Vec3 = { x.length(), y.length(), z.length() }
+  if (x.cross(y).dot(z) < 0.0) s.x = -s.x
+  var safe = math.abs(s.x) > 1.0e-9f && s.y > 1.0e-9f && s.z > 1.0e-9f
+  var q = safe ? Quat.fromBasis(x.scale(1.0f / s.x), y.scale(1.0f / s.y), z.scale(1.0f / s.z)) : Quat.identity()
+  return { { at(d, m, 12, 0.0), at(d, m, 13, 0.0), at(d, m, 14, 0.0) }, q, s }
+}
+fn poseOf(d: &JsonDoc, id: JsonId) -> Transform {
+  var m = field(d, id, "matrix")
+  if (m.isSome()) return matrixPose(d, m)
+  var t = field(d, id, "translation")
+  var r = field(d, id, "rotation")
+  var s = field(d, id, "scale")
+  return { { at(d, t, 0, 0.0), at(d, t, 1, 0.0), at(d, t, 2, 0.0) },
+    Quat.new(at(d, r, 0, 0.0), at(d, r, 1, 0.0), at(d, r, 2, 0.0), at(d, r, 3, 1.0)).normalized(),
+    { at(d, s, 0, 1.0), at(d, s, 1, 1.0), at(d, s, 2, 1.0) } }
+}
+
+fn lampOf(d: &JsonDoc, id: JsonId) -> Light {
+  var kind = text(d, id, "type")
+  // Files give candela, watched through a camera set for daylight. A lamp here
+  // makes white paper white at 1 metre with strength 1, about 683/54 candela apart.
+  var power = number(d, id, "intensity", 1.0)
+  var l = eq(kind, "directional") ? sun() : eq(kind, "spot") ? spot() : point()
+  l.tint = colorOf(d, id, "color", 1.0)
+  l.strength = eq(kind, "directional") ? power : power / 54.35f
+  if (field(d, id, "range").isSome()) l = l.range(number(d, id, "range", 10.0))
+  var cone = field(d, id, "spot")
+  if (cone.isSome()) l = l.cone(number(d, cone, "innerConeAngle", 0.0), number(d, cone, "outerConeAngle", 0.7853982))
+  return l
+}
+
+fn parseJson(a: AllocRef, json: str, chunk: &[u8], dir: str) -> Result<ModelFile, Error> {
+  var doc = match JsonDoc.parse(a, json) { .Ok(v) => v, .Err(_) => { return .Err(.Model("the file is not a glTF model")) } }
+  var d = &doc
+  var root = d.root()
+  if (!startsWith(text(d, field(d, root, "asset"), "version"), "2.")) return .Err(.Model("only version 2 of glTF is supported"))
+  var folder = try copyText(a, dir)
+  var r: Reader = { a, folder, Vec<Vec<u8>>.new(a), Vec<View>.new(a), Vec<Access>.new(a) }
+  _ = try r.readBuffers(d, chunk)
+  _ = try r.readAccessors(d)
+  var out = ModelFile.new(a)
+
+  var images = try rowsOf(a, d, field(d, root, "images"))
+  for (var i: usize = 0; i < images.len(); i++) {
+    var id = *images.at(i)
+    var uri = text(d, id, "uri")
+    var view = index(d, id, "bufferView")
+    if (uri.len > 0) {
+      var data = try r.fetch(uri)
+      var img = try Image.decode(a, data.asSlice())
+      _ = try mem(out.images.push(img))
+    } else if (view < r.views.len()) {
+      var v = *r.views.at(view)
+      var img = try Image.decode(a, r.buffers.at(v.buffer).asSlice()[v.offset..v.offset + v.size])
+      _ = try mem(out.images.push(img))
+    } else return .Err(.Model("the model points at a missing picture"))
+  }
+  var paints: Paints = { Vec<usize>.new(a), images.len(), Vec<Blend>.new(a) }
+  var textures = try rowsOf(a, d, field(d, root, "textures"))
+  for (var i: usize = 0; i < textures.len(); i++) _ = try mem(paints.sources.push(index(d, *textures.at(i), "source")))
+  var materials = try rowsOf(a, d, field(d, root, "materials"))
+  for (var i: usize = 0; i < materials.len(); i++) {
+    var m = try paint(a, d, *materials.at(i), &mut paints, &mut out.images)
+    _ = try mem(out.materials.push(m))
+  }
+  // Meshes without a material use the last one: white, as the format asks.
+  _ = try mem(out.materials.push(materialOf(Color.linear(1.0, 1.0, 1.0)).roughness(1.0)))
+
+  var meshes = try rowsOf(a, d, field(d, root, "meshes"))
+  for (var i: usize = 0; i < meshes.len(); i++) {
+    var id = *meshes.at(i)
+    var body: Body = { @cast<u32>(out.parts.len()), 0, Vec<f32>.new(a), Vec<Vec<u8>>.new(a) }
+    var list = field(d, id, "primitives")
+    var targets: usize = 0
+    for (var k: usize = 0; k < d.arrayLen(list); k++) {
+      var one = item(d, list, k)
+      var m = whole(d, field(d, one, "material"), materials.len())
+      if (m > materials.len()) return .Err(.Model("the model points at a missing material"))
+      var made = try r.primitive(d, one, out.materials.at(m).normalTex.exists())
+      match made {
+        .Some(g) => {
+          targets = g.morphCount
+          _ = try mem(out.parts.push({ g, @cast<u32>(m) }))
+          body.count++
+        },
+        .None => {},
+      }
+    }
+    var weights = field(d, id, "weights")
+    var names = field(d, field(d, id, "extras"), "targetNames")
+    for (var k: usize = 0; k < targets; k++) {
+      _ = try mem(body.weights.push(at(d, weights, k, 0.0)))
+      var label = try copyText(a, match d.asStr(item(d, names, k)) { .Some(v) => v, .None => "" })
+      _ = try mem(body.targets.push(label))
+    }
+    _ = try mem(out.bodies.push(body))
+  }
+
+  var lamps = try rowsOf(a, d, field(d, extension(d, root, "KHR_lights_punctual"), "lights"))
+  for (var i: usize = 0; i < lamps.len(); i++) _ = try mem(out.lights.push(lampOf(d, *lamps.at(i))))
+
+  // Parents first. `place` maps an index in the file to one in the model.
+  var nodes = try rowsOf(a, d, field(d, root, "nodes"))
+  var place = try mem(Vec<u32>.zeroed(a, nodes.len()))
+  for (var i: usize = 0; i < nodes.len(); i++) place.asMutSlice()[i] = NOTHING
+  var queue = Vec<u32>.new(a)
+  var ups = Vec<u32>.new(a)
+  var scenes = field(d, root, "scenes")
+  var tops = field(d, item(d, scenes, whole(d, field(d, root, "scene"), 0)), "nodes")
+  if (scenes.isSome()) {
+    for (var i: usize = 0; i < d.arrayLen(tops); i++) {
+      _ = try mem(queue.push(@cast<u32>(whole(d, item(d, tops, i), BIG))))
+      _ = try mem(ups.push(NOTHING))
+    }
+  } else {
+    // Without a scene, everything that is nobody's child is at the top.
+    var child = try mem(Vec<bool>.zeroed(a, nodes.len()))
+    for (var i: usize = 0; i < nodes.len(); i++) {
+      var list = field(d, *nodes.at(i), "children")
+      for (var k: usize = 0; k < d.arrayLen(list); k++) {
+        var c = whole(d, item(d, list, k), BIG)
+        if (c < nodes.len()) child.asMutSlice()[c] = true
+      }
+    }
+    for (var i: usize = 0; i < nodes.len(); i++) {
+      if (*child.at(i)) continue
+      _ = try mem(queue.push(@cast<u32>(i)))
+      _ = try mem(ups.push(NOTHING))
+    }
+  }
+  for (var i: usize = 0; i < queue.len(); i++) {
+    var n = @cast<usize>(*queue.at(i))
+    if (n >= nodes.len() || *place.at(n) != NOTHING) return .Err(.Model("the model has a damaged tree of nodes"))
+    place.asMutSlice()[n] = @cast<u32>(i)
+    var id = *nodes.at(n)
+    var label = try copyText(a, text(d, id, "name"))
+    var node: ModelNode = { label, *ups.at(i), poseOf(d, id), @cast<u32>(index(d, id, "mesh")), @cast<u32>(index(d, id, "skin")),
+      @cast<u32>(index(d, extension(d, id, "KHR_lights_punctual"), "light")) }
+    if ((node.body != NOTHING && node.body >= meshes.len()) || (node.light != NOTHING && node.light >= lamps.len())) {
+      return .Err(.Model("the model points at a missing mesh"))
+    }
+    _ = try mem(out.nodes.push(node))
+    var list = field(d, id, "children")
+    for (var k: usize = 0; k < d.arrayLen(list); k++) {
+      _ = try mem(queue.push(@cast<u32>(whole(d, item(d, list, k), BIG))))
+      _ = try mem(ups.push(@cast<u32>(i)))
+    }
+  }
+
+  var skins = try rowsOf(a, d, field(d, root, "skins"))
+  for (var i: usize = 0; i < skins.len(); i++) {
+    var id = *skins.at(i)
+    var bones: Bones = { Vec<u32>.new(a), Vec<Mat4>.new(a) }
+    var list = field(d, id, "joints")
+    var many = d.arrayLen(list)
+    var inverse = field(d, id, "inverseBindMatrices")
+    var numbers = inverse.isSome() ? try r.floats(whole(d, inverse, BIG), 16) : Vec<f32>.new(a)
+    if (inverse.isSome() && numbers.len() < many * 16) return .Err(.Model("the model has a damaged skeleton"))
+    for (var k: usize = 0; k < many; k++) {
+      var j = whole(d, item(d, list, k), BIG)
+      if (j >= nodes.len() || *place.at(j) == NOTHING) return .Err(.Model("the model has a damaged skeleton"))
+      _ = try mem(bones.nodes.push(*place.at(j)))
+      var m = Transform.identity().toMat4()
+      if (inverse.isSome()) for (var c: usize = 0; c < 16; c++) m.v[c] = numbers.asSlice()[k * 16 + c]
+      _ = try mem(bones.inverse.push(m))
+    }
+    _ = try mem(out.bones.push(bones))
+  }
+  for (var i: usize = 0; i < out.nodes.len(); i++) {
+    var b = out.nodes.at(i).bones
+    if (b != NOTHING && b >= out.bones.len()) return .Err(.Model("the model has a damaged skeleton"))
+  }
+  // A joint number past the end of the skeleton would read foreign memory.
+  for (var i: usize = 0; i < out.nodes.len(); i++) {
+    var n = out.nodes.at(i)
+    if (n.bones == NOTHING || n.body == NOTHING) continue
+    var limit = out.bones.at(n.bones).nodes.len()
+    var body = out.bodies.at(n.body)
+    for (var k = body.first; k < body.first + body.count; k++) {
+      var list = out.parts.at(k).geometry.influences.asSlice()
+      for (var v: usize = 0; v < list.len; v++) {
+        for (var c: usize = 0; c < 4; c++) if (list[v].weights[c] > 0.0 && @cast<usize>(list[v].joints[c]) >= limit) return .Err(.Model("the model has a damaged skeleton"))
+      }
+    }
+  }
+
+  var clips = try rowsOf(a, d, field(d, root, "animations"))
+  for (var i: usize = 0; i < clips.len(); i++) {
+    var id = *clips.at(i)
+    var label = try copyText(a, text(d, id, "name"))
+    var clip: Clip = { label, 0.0, Vec<Track>.new(a), Vec<Cue>.new(a) }
+    var samplers = try rowsOf(a, d, field(d, id, "samplers"))
+    var channels = try rowsOf(a, d, field(d, id, "channels"))
+    for (var k: usize = 0; k < channels.len(); k++) {
+      var target = field(d, *channels.at(k), "target")
+      var n = index(d, target, "node")
+      if (n >= nodes.len() || *place.at(n) == NOTHING) continue
+      var path = text(d, target, "path")
+      var kind: Channel = eq(path, "translation") ? .Move : eq(path, "rotation") ? .Turn : eq(path, "scale") ? .Scale : .Weights
+      if (kind == .Weights && !eq(path, "weights")) continue
+      var s = index(d, *channels.at(k), "sampler")
+      if (s >= samplers.len()) return .Err(.Model("the model has a damaged animation"))
+      var from = *samplers.at(s)
+      var how = text(d, from, "interpolation")
+      var between: Between = eq(how, "STEP") ? .Step : eq(how, "CUBICSPLINE") ? .Cubic : .Linear
+      var times = try r.floats(index(d, from, "input"), 1)
+      var values = try r.floats(index(d, from, "output"), 0)
+      var keys = times.len() * (between == .Cubic ? 3 : 1)
+      var width: usize = kind == .Turn ? 4 : kind == .Weights ? values.len() / keys : 3
+      if (width == 0 || values.len() != keys * width) return .Err(.Model("the model has a damaged animation"))
+      clip.duration = math.max(clip.duration, times.asSlice()[times.len() - 1])
+      _ = try mem(clip.tracks.push({ *place.at(n), kind, between, width, times, values }))
+    }
+    _ = try mem(out.clips.push(clip))
+  }
+  return .Ok(out)
+}
+
+// `dir` is where files next to the model are, ending in a slash. Empty when the model came from memory.
+pub fn parse(a: AllocRef, data: &[u8], dir: str) -> Result<ModelFile, Error> {
+  if (data.len < 20 || readU32Le(data, 0) != 0x46546c67) return parseJson(a, unsafe { @cast<str>(data) }, data[..0], dir)
+  if (readU32Le(data, 4) != 2) return .Err(.Model("only version 2 of glTF is supported"))
+  var size = @cast<usize>(readU32Le(data, 12))
+  if (readU32Le(data, 16) != 0x4e4f534a || size > data.len - 20) return .Err(.Model("the model ends early"))
+  var chunk = data[..0]
+  var next = 20 + size
+  if (data.len - next >= 8 && readU32Le(data, next + 4) == 0x004e4942) {
+    var length = @cast<usize>(readU32Le(data, next))
+    if (length > data.len - next - 8) return .Err(.Model("the model ends early"))
+    chunk = data[next + 8..next + 8 + length]
+  }
+  return parseJson(a, unsafe { @cast<str>(data[20..20 + size]) }, chunk, dir)
+}
