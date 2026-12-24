@@ -1,0 +1,897 @@
+// A tree of nodes with shapes, materials and lights. A Scene holds no GPU
+// objects, so it works in tests and on servers. Building never fails: a call
+// that cannot work does nothing and `problem()` says what went wrong first.
+import gfx_math { Vec2, Vec3, Vec4, Quat, Transform, Mat4, Aabb, Ray, mat4Mul, mat4Identity, mat4Inverse }
+import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
+import std.mem.allocator { AllocRef }
+import std.math.single as math
+import camera { Camera }
+import color { Color }
+import geometry { Geometry, ok, packColor }
+import image { Image }
+import light { Light }
+import look { Look, Sky, Fog, Effects, mood }
+import material { Material, Texture, ShaderId, WORDS }
+import shape { Shape }
+
+pub struct Node { pub index: u32, pub generation: u32 }
+
+impl Node {
+  pub fn none() -> Self { return { 0, 0 } }
+  pub fn exists(self: Self) -> bool { return self.generation != 0 }
+  pub fn same(self: Self, other: Node) -> bool { return self.index == other.index && self.generation == other.generation }
+}
+
+pub enum NodeKind : u8 { Group, Mesh, Light, Instances }
+
+pub const VISIBLE: u32 = 1
+pub const CASTS: u32 = 2
+pub const RECEIVES: u32 = 4
+const DIRTY: u32 = 8
+// The next frame shows no motion from the last position.
+const JUMP: u32 = 16
+const MOVED: u32 = 32
+
+pub struct NodeData {
+  pub kind: NodeKind,
+  pub flags: u32,
+  // Whether it and all of its parents are visible.
+  pub shown: bool,
+  pub generation: u32,
+  pub layers: u32,
+  // Index into the meshes, lights or instance groups.
+  pub item: u32,
+  pub material: u32,
+  pub tint: u32,
+  // 0, or an index into the skeletons plus 1.
+  pub skin: u32,
+  pub parent: u32,
+  pub first: u32,
+  pub next: u32,
+  pub prev: u32,
+  pub name: u32,
+  pub tag: u64,
+  pub local: Transform,
+  pub world: Mat4,
+  pub before: Mat4,
+}
+
+pub owned struct MeshEntry {
+  pub shape: Shape,
+  pub geometry: Geometry,
+  pub bounds: Aabb,
+  pub generation: u32,
+  // Counts changes, so the renderer knows when to upload.
+  pub version: u32,
+}
+
+pub struct MaterialEntry { pub words: [WORDS]u32, pub hash: u64, pub refs: u32, pub source: Material }
+
+pub owned struct TextureEntry { pub image: Image, pub generation: u32, pub version: u32 }
+
+pub struct Copy { pub transform: Transform, pub tint: u32 }
+
+pub owned struct InstanceGroup {
+  pub mesh: u32,
+  pub copies: Vec<Copy>,
+  pub version: u32,
+  // How far the wind moves the top, in metres.
+  pub wind: f32,
+}
+
+pub struct Segment { pub from: Vec3, pub to: Vec3, pub rgba: u32 }
+
+pub struct Hit {
+  pub node: Node,
+  pub tag: u64,
+  pub point: Vec3,
+  pub normal: Vec3,
+  pub uv: Vec2,
+  pub distance: f32,
+  // Which copy, for a node made with instances().
+  pub instance: u32,
+}
+
+pub owned struct Scene {
+  pub camera: Camera,
+  pub sky: Sky,
+  pub fog: Fog,
+  pub effects: Effects,
+  // Direction and speed of the wind in metres per second.
+  pub wind: Vec3,
+  // Seconds since the start, moved by advance().
+  pub time: f64,
+  pub nodes: Vec<NodeData>,
+  pub meshes: Vec<MeshEntry>,
+  pub materials: Vec<MaterialEntry>,
+  // Counts changes to `materials`.
+  pub materialVersion: u32,
+  pub textures: Vec<TextureEntry>,
+  pub lights: Vec<Light>,
+  pub groups: Vec<InstanceGroup>,
+  pub segments: Vec<Segment>,
+  pub shaders: Vec<Vec<u8>>,
+  names: Vec<Vec<u8>>,
+  freeNodes: Vec<u32>,
+  freeMaterials: Vec<u32>,
+  freeLights: Vec<u32>,
+  freeGroups: Vec<u32>,
+  shapeIndex: HashMap<u64, u32>,
+  materialIndex: HashMap<u64, u32>,
+  trouble: str<'static>,
+  alloc: AllocRef,
+}
+
+// A chain of settings on one node. End with `.node` to keep the handle.
+pub struct Edit<'a> { scene: &'a mut Scene, pub node: Node }
+
+fn mix(h: u64, v: u32) -> u64 { return ((h ^ @cast<u64>(v)) * 0x100000001b3u64) ^ (h >> 29) }
+
+fn shapeHash(s: Shape) -> u64 {
+  var k: u32 = 0
+  var a: f32 = 0.0
+  var b: f32 = 0.0
+  var c: f32 = 0.0
+  var d: f32 = 0.0
+  match s {
+    .None => {},
+    .Mesh(x, y) => {
+      k = x * 32 + 1
+    },
+    .Box(x, y, z) => {
+      k = 2
+      a = x
+      b = y
+      c = z
+    },
+    .RoundedBox(x, y, z, w) => {
+      k = 3
+      a = x
+      b = y
+      c = z
+      d = w
+    },
+    .Sphere(x) => {
+      k = 4
+      a = x
+    },
+    .Icosphere(x, n) => {
+      k = 5 + n * 32
+      a = x
+    },
+    .Plane(x, y) => {
+      k = 6
+      a = x
+      b = y
+    },
+    .Circle(x) => {
+      k = 7
+      a = x
+    },
+    .Ring(x, y) => {
+      k = 8
+      a = x
+      b = y
+    },
+    .Cylinder(x, y, z, n) => {
+      k = 9 + n * 32
+      a = x
+      b = y
+      c = z
+    },
+    .Capsule(x, y) => {
+      k = 10
+      a = x
+      b = y
+    },
+    .Torus(x, y) => {
+      k = 11
+      a = x
+      b = y
+    },
+    .Knot(x, y, p, q) => {
+      k = 12 + p * 32 + q * 4096
+      a = x
+      b = y
+    },
+    .Tetrahedron(x) => {
+      k = 13
+      a = x
+    },
+    .Octahedron(x) => {
+      k = 14
+      a = x
+    },
+    .Dodecahedron(x) => {
+      k = 15
+      a = x
+    },
+    .Icosahedron(x) => {
+      k = 16
+      a = x
+    },
+    .Panel(x, y) => {
+      k = 17
+      a = x
+      b = y
+    },
+  }
+  var h = mix(0xcbf29ce484222325u64, k)
+  h = mix(h, @bitcast<u32>(a))
+  h = mix(h, @bitcast<u32>(b))
+  h = mix(h, @bitcast<u32>(c))
+  return mix(h, @bitcast<u32>(d))
+}
+
+fn sameWords(a: &[u32], b: &[u32]) -> bool {
+  for (var i: usize = 0; i < WORDS; i++) if (a[i] != b[i]) return false
+  return true
+}
+
+fn sameText(a: &[u8], b: str) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) if (a[i] != b[i]) return false
+  return true
+}
+
+fn blank(kind: NodeKind) -> NodeData {
+  return { .kind = kind, .flags = VISIBLE | CASTS | RECEIVES | DIRTY | JUMP, .generation = 1, .layers = 1, .tint = 0xffffffff,
+    .local = Transform.identity(), .world = mat4Identity(), .before = mat4Identity() }
+}
+
+pub fn pointBy(m: &Mat4, p: Vec3) -> Vec3 {
+  return { m.v[0] * p.x + m.v[4] * p.y + m.v[8] * p.z + m.v[12], m.v[1] * p.x + m.v[5] * p.y + m.v[9] * p.z + m.v[13],
+    m.v[2] * p.x + m.v[6] * p.y + m.v[10] * p.z + m.v[14] }
+}
+pub fn directionBy(m: &Mat4, p: Vec3) -> Vec3 {
+  return { m.v[0] * p.x + m.v[4] * p.y + m.v[8] * p.z, m.v[1] * p.x + m.v[5] * p.y + m.v[9] * p.z,
+    m.v[2] * p.x + m.v[6] * p.y + m.v[10] * p.z }
+}
+
+pub fn joinBounds(a: Aabb, b: Aabb) -> Aabb {
+  if (b.isEmpty()) return a
+  return a.expandPoint(b.min).expandPoint(b.max)
+}
+
+impl Scene {
+  // An empty scene in a photo studio. See look() for other moods.
+  pub fn new(a: AllocRef) -> Self {
+    var m = mood(.Studio)
+    var s: Scene = {
+      .camera = Camera.at({ 4.0, 2.5, 6.0 }).lookAt(Vec3.zero()), .sky = m.sky, .fog = m.fog, .effects = m.effects,
+      .wind = Vec3.new(1.5, 0.0, 0.6),
+      .nodes = Vec<NodeData>.new(a), .meshes = Vec<MeshEntry>.new(a), .materials = Vec<MaterialEntry>.new(a),
+      .textures = Vec<TextureEntry>.new(a), .lights = Vec<Light>.new(a), .groups = Vec<InstanceGroup>.new(a),
+      .segments = Vec<Segment>.new(a), .shaders = Vec<Vec<u8>>.new(a), .names = Vec<Vec<u8>>.new(a),
+      .freeNodes = Vec<u32>.new(a), .freeMaterials = Vec<u32>.new(a), .freeLights = Vec<u32>.new(a),
+      .freeGroups = Vec<u32>.new(a), .shapeIndex = HashMap<u64, u32>.new(a), .materialIndex = HashMap<u64, u32>.new(a),
+      .alloc = a,
+    }
+    // Node 0 is the root and never handed out.
+    if (!ok(s.nodes.push(blank(.Group)))) s.trouble = "out of memory"
+    return s
+  }
+
+  // The first thing that went wrong while building, or an empty text.
+  pub fn problem(self: &Self) -> str<'static> { return self.trouble }
+  pub fn report(self: &mut Self, why: str<'static>) { if (self.trouble.len == 0) self.trouble = why }
+
+  // Sky, sun, fog and picture settings at once. Quality stays as it is.
+  pub fn look(self: &mut Self, look: Look) {
+    var m = mood(look)
+    m.effects.quality = self.effects.quality
+    self.sky = m.sky
+    self.fog = m.fog
+    self.effects = m.effects
+  }
+
+  pub fn isAlive(self: &Self, n: Node) -> bool {
+    return n.generation != 0 && @cast<usize>(n.index) < self.nodes.len() && self.nodes.at(n.index).generation == n.generation
+  }
+
+  fn link(self: &mut Self, child: u32, parent: u32) {
+    var list = self.nodes.asMutSlice()
+    var after = list[parent].first
+    list[child].parent = parent
+    list[child].prev = 0
+    list[child].next = after
+    if (after != 0) list[after].prev = child
+    list[parent].first = child
+  }
+  fn unlink(self: &mut Self, child: u32) {
+    var list = self.nodes.asMutSlice()
+    var before = list[child].prev
+    var after = list[child].next
+    if (before != 0) list[before].next = after
+    else list[list[child].parent].first = after
+    if (after != 0) list[after].prev = before
+  }
+
+  fn insert(self: &mut Self, data: NodeData) -> Node {
+    var d = data
+    var index: u32 = 0
+    if let .Some(i) = self.freeNodes.pop() {
+      index = i
+      // The generation already moved on when the node was removed.
+      d.generation = self.nodes.at(i).generation & 0x7fffffff
+      self.nodes.asMutSlice()[i] = d
+    } else {
+      if (self.nodes.len() == 0 || !ok(self.nodes.push(d))) {
+        self.report("out of memory")
+        return Node.none()
+      }
+      index = @cast<u32>(self.nodes.len() - 1)
+    }
+    self.link(index, 0)
+    return { index, d.generation }
+  }
+
+  fn meshOf(self: &mut Self, shape: Shape) -> Option<u32> {
+    if let .Mesh(i, g) = shape {
+      if (@cast<usize>(i) < self.meshes.len() && self.meshes.at(i).generation == g) return .Some(i)
+      self.report("a shape refers to a mesh that was removed")
+      return .None
+    }
+    if (shape.same(.None)) return .None
+    var hash = shapeHash(shape)
+    if let .Some(i) = self.shapeIndex.get(&hash) {
+      if (self.meshes.at(*i).shape.same(shape)) return .Some(*i)
+    }
+    var g = shape.geometry(self.alloc)
+    var stored = self.mesh(g)
+    if let .Mesh(i, _) = stored {
+      self.meshes.asMutSlice()[i].shape = shape
+      if (!ok(self.shapeIndex.insert(hash, i))) self.report("out of memory")
+      return .Some(i)
+    }
+    return .None
+  }
+
+  // Keeps a copy-free handle to triangles of your own.
+  pub fn mesh(self: &mut Self, g: Geometry) -> Shape {
+    if (g.failed || !g.isValid()) {
+      self.report(g.failed ? "out of memory" : "a mesh has an index outside of its vertices")
+      return .None
+    }
+    var bounds = g.bounds()
+    var i = @cast<u32>(self.meshes.len())
+    if (!ok(self.meshes.push({ .None, g, bounds, 1, 1 }))) {
+      self.report("out of memory")
+      return .None
+    }
+    return .Mesh(i, 1)
+  }
+
+  // Replaces the triangles of a mesh. Every node that uses it changes.
+  pub fn updateMesh(self: &mut Self, shape: Shape, g: Geometry) {
+    var i = match self.meshOf(shape) { .Some(v) => v, .None => { return } }
+    if (g.failed || !g.isValid()) {
+      self.report("updateMesh got broken triangles")
+      return
+    }
+    var e = &mut self.meshes.asMutSlice()[i]
+    e.bounds = g.bounds()
+    e.geometry = g
+    e.version++
+  }
+
+  pub fn texture(self: &mut Self, image: Image) -> Texture {
+    if (image.width == 0 || image.height == 0) {
+      self.report("a texture has no pixels")
+      return Texture.none()
+    }
+    var i = @cast<u32>(self.textures.len())
+    if (!ok(self.textures.push({ image, 1, 1 }))) {
+      self.report("out of memory")
+      return Texture.none()
+    }
+    return { i, 1 }
+  }
+  pub fn updateTexture(self: &mut Self, t: Texture, image: Image) {
+    if (!t.exists() || @cast<usize>(t.index) >= self.textures.len()) {
+      self.report("updateTexture got no texture")
+      return
+    }
+    var e = &mut self.textures.asMutSlice()[t.index]
+    e.image = image
+    e.version++
+  }
+
+  // WGSL that changes a surface before it is lit:
+  //   fn custom(s: ptr<function, Surface>, params: vec4f) { (*s).color *= fract(world.y); }
+  // Use it with Material.shader().
+  pub fn shader(self: &mut Self, wgsl: str) -> ShaderId {
+    if let .Ok(text) = Vec<u8>.fromSlice(self.alloc, @cast<&[u8]>(wgsl)) {
+      if (ok(self.shaders.push(text))) return { @cast<u32>(self.shaders.len()) }
+    }
+    self.report("out of memory")
+    return { 0 }
+  }
+
+  fn holdMaterial(self: &mut Self, m: Material) -> u32 {
+    var words = m.words()
+    var hash: u64 = 0xcbf29ce484222325u64
+    for (var i: usize = 0; i < WORDS; i++) hash = mix(hash, words[i])
+    if let .Some(i) = self.materialIndex.get(&hash) {
+      var at = *i
+      var e = &mut self.materials.asMutSlice()[at]
+      if (sameWords(&e.words, &words)) {
+        e.refs++
+        return at
+      }
+    }
+    self.materialVersion++
+    var entry: MaterialEntry = { words, hash, 1, m }
+    var at: u32 = 0
+    if let .Some(i) = self.freeMaterials.pop() {
+      at = i
+      self.materials.asMutSlice()[i] = entry
+    } else {
+      at = @cast<u32>(self.materials.len())
+      if (!ok(self.materials.push(entry))) {
+        self.report("out of memory")
+        return 0
+      }
+    }
+    if (!ok(self.materialIndex.insert(hash, at))) self.report("out of memory")
+    return at
+  }
+  fn dropMaterial(self: &mut Self, i: u32) {
+    if (@cast<usize>(i) >= self.materials.len()) return
+    var e = &mut self.materials.asMutSlice()[i]
+    if (e.refs == 0) return
+    e.refs--
+    if (e.refs != 0) return
+    var hash = e.hash
+    if let .Some(at) = self.materialIndex.get(&hash) { if (*at == i) _ = self.materialIndex.remove(&hash) }
+    if (!ok(self.freeMaterials.push(i))) self.report("out of memory")
+  }
+
+  // Puts a shape into the scene.
+  pub fn add<'a>(self: &'a mut Self, shape: Shape, material: Material) -> Edit<'a> {
+    var node = Node.none()
+    if let .Some(mesh) = self.meshOf(shape) {
+      var d = blank(.Mesh)
+      d.item = mesh
+      d.material = self.holdMaterial(material)
+      node = self.insert(d)
+    }
+    return { self, node }
+  }
+  // An empty node that moves its children.
+  pub fn group<'a>(self: &'a mut Self) -> Edit<'a> {
+    var node = self.insert(blank(.Group))
+    return { self, node }
+  }
+  pub fn light<'a>(self: &'a mut Self, light: Light) -> Edit<'a> {
+    var d = blank(.Light)
+    var node = Node.none()
+    if let .Some(i) = self.freeLights.pop() {
+      self.lights.asMutSlice()[i] = light
+      d.item = i
+      node = self.insert(d)
+    } else if (ok(self.lights.push(light))) {
+      d.item = @cast<u32>(self.lights.len() - 1)
+      node = self.insert(d)
+    } else self.report("out of memory")
+    return { self, node }
+  }
+  // Many copies of a shape as one node: grass, crowds of rocks, confetti.
+  pub fn instances<'a>(self: &'a mut Self, shape: Shape, material: Material, copies: &[Transform]) -> Edit<'a> {
+    var node = Node.none()
+    if let .Some(mesh) = self.meshOf(shape) {
+      var g: InstanceGroup = { mesh, Vec<Copy>.new(self.alloc), 1, 0.0 }
+      var fine = ok(g.copies.reserveExact(copies.len))
+      for (var i: usize = 0; fine && i < copies.len; i++) fine = ok(g.copies.push({ copies[i], 0xffffffff }))
+      var d = blank(.Instances)
+      d.item = @cast<u32>(self.groups.len())
+      if (fine) {
+        if let .Some(i) = self.freeGroups.pop() {
+          g.version = self.groups.at(i).version + 1
+          d.item = i
+          self.groups.asMutSlice()[i] = g
+        } else fine = ok(self.groups.push(g))
+      }
+      if (fine) {
+        d.material = self.holdMaterial(material)
+        node = self.insert(d)
+      } else self.report("out of memory")
+    }
+    return { self, node }
+  }
+
+  // Changes a node later.
+  pub fn edit<'a>(self: &'a mut Self, node: Node) -> Edit<'a> {
+    if (!self.isAlive(node)) self.report("edit() got a node that is not in the scene")
+    return { self, node }
+  }
+
+  fn free(self: &mut Self, i: u32) {
+    var d = *self.nodes.at(i)
+    var fine = true
+    if (d.kind == .Mesh || d.kind == .Instances) self.dropMaterial(d.material)
+    if (d.kind == .Light) fine = ok(self.freeLights.push(d.item))
+    if (d.kind == .Instances) {
+      var g = &mut self.groups.asMutSlice()[d.item]
+      g.copies.clear()
+      g.version++
+      fine = ok(self.freeGroups.push(d.item))
+    }
+    var n = &mut self.nodes.asMutSlice()[i]
+    // The high bit marks a free slot, so no handle can match it.
+    n.generation = (d.generation + 1) | 0x80000000
+    n.kind = .Group
+    n.first = 0
+    n.shown = false
+    if (!fine || !ok(self.freeNodes.push(i))) self.report("out of memory")
+  }
+
+  // Takes a node and everything below it out of the scene.
+  pub fn remove(self: &mut Self, node: Node) {
+    if (!self.isAlive(node)) return
+    self.unlink(node.index)
+    var at = node.index
+    while (true) {
+      while (self.nodes.at(at).first != 0) at = self.nodes.at(at).first
+      var next = self.nodes.at(at).next
+      var up = self.nodes.at(at).parent
+      var last = at == node.index
+      self.free(at)
+      if (last) return
+      self.nodes.asMutSlice()[up].first = next
+      at = next != 0 ? next : up
+    }
+  }
+  pub fn clear(self: &mut Self) {
+    while (self.nodes.len() > 0 && self.nodes.at(0).first != 0) {
+      var i = self.nodes.at(0).first
+      var node: Node = { i, self.nodes.at(i).generation }
+      self.remove(node)
+    }
+  }
+
+  // The first node with this name, or none.
+  pub fn find(self: &Self, name: str) -> Node {
+    for (var i: usize = 1; i < self.nodes.len(); i++) {
+      var n = self.nodes.at(i)
+      if (n.name != 0 && n.generation < 0x80000000 && sameText(self.names.at(n.name - 1).asSlice(), name))
+        return { @cast<u32>(i), n.generation }
+    }
+    return Node.none()
+  }
+
+  fn touch(self: &mut Self, node: Node) -> Option<&mut NodeData> {
+    if (!self.isAlive(node)) return .None
+    var d = &mut self.nodes.asMutSlice()[node.index]
+    d.flags |= DIRTY
+    return .Some(d)
+  }
+
+  // For physics: writes a body's position and turn, and keeps its scale.
+  pub fn setPose(self: &mut Self, node: Node, position: Vec3, rotation: Quat) {
+    if let .Some(d) = self.touch(node) {
+      d.local.translation = position
+      d.local.rotation = rotation
+    }
+  }
+  pub fn setPoses(self: &mut Self, nodes: &[Node], poses: &[Transform]) {
+    if (nodes.len != poses.len) self.report("setPoses needs one pose per node")
+    for (var i: usize = 0; i < nodes.len && i < poses.len; i++) self.setPose(nodes[i], poses[i].translation, poses[i].rotation)
+  }
+  // The jump from the last position leaves no motion blur.
+  pub fn teleport(self: &mut Self, node: Node) { if let .Some(d) = self.touch(node) { d.flags |= JUMP } }
+
+  pub fn local(self: &Self, node: Node) -> Transform {
+    return self.isAlive(node) ? self.nodes.at(node.index).local : Transform.identity()
+  }
+  // Where a node is in the world, following its parents.
+  pub fn world(self: &Self, node: Node) -> Transform {
+    var t = self.local(node)
+    if (!self.isAlive(node)) return t
+    var at = self.nodes.at(node.index).parent
+    while (at != 0) {
+      t = self.nodes.at(at).local.mul(t)
+      at = self.nodes.at(at).parent
+    }
+    return t
+  }
+  pub fn materialOf(self: &Self, node: Node) -> Option<Material> {
+    if (!self.isAlive(node)) return .None
+    var d = self.nodes.at(node.index)
+    if (d.kind != .Mesh && d.kind != .Instances) return .None
+    return .Some(self.materials.at(d.material).source)
+  }
+
+  // Bounds in the world of a node and everything below it.
+  pub fn bounds(self: &mut Self, node: Node) -> Aabb {
+    self.update()
+    var box = Aabb.empty()
+    if (!self.isAlive(node)) return box
+    for (var i: usize = 1; i < self.nodes.len(); i++) {
+      var d = self.nodes.at(i)
+      if (d.generation >= 0x80000000 || (d.kind != .Mesh && d.kind != .Instances)) continue
+      var at = @cast<u32>(i)
+      while (at != 0 && at != node.index) at = self.nodes.at(at).parent
+      if (at == node.index) box = joinBounds(box, self.itemBounds(d))
+    }
+    return box
+  }
+  // Bounds in the world of everything visible.
+  pub fn allBounds(self: &mut Self) -> Aabb {
+    self.update()
+    var box = Aabb.empty()
+    for (var i: usize = 1; i < self.nodes.len(); i++) {
+      var d = self.nodes.at(i)
+      if (d.shown) box = joinBounds(box, self.itemBounds(d))
+    }
+    return box
+  }
+  pub fn itemBounds(self: &Self, d: &NodeData) -> Aabb {
+    if (d.kind == .Mesh) return self.meshes.at(d.item).bounds.transformByMat4(d.world)
+    var box = Aabb.empty()
+    if (d.kind != .Instances) return box
+    var g = self.groups.at(d.item)
+    var shape = self.meshes.at(g.mesh).bounds
+    for (var i: usize = 0; i < g.copies.len(); i++) box = joinBounds(box, shape.transformByMat4(g.copies.at(i).transform.toMat4()))
+    return box.isEmpty() ? box : box.transformByMat4(d.world)
+  }
+
+  // A line that is drawn in the next frame only.
+  pub fn line(self: &mut Self, from: Vec3, to: Vec3, color: str) {
+    var c = Color.of(color).toRgba8()
+    if (!ok(self.segments.push({ from, to, c }))) self.report("out of memory")
+  }
+  pub fn lines(self: &mut Self, list: &[Segment]) { if (!ok(self.segments.pushSlice(list))) self.report("out of memory") }
+
+  // Moves animations, particles and wind. The only call that knows about time.
+  pub fn advance(self: &mut Self, dt: f32) { self.time += @cast<f64>(dt) }
+
+  // Brings world matrices up to date. The renderer calls it.
+  pub fn update(self: &mut Self) {
+    var list = self.nodes.asMutSlice()
+    if (list.len == 0) return
+    list[0].shown = true
+    var at = list[0].first
+    while (at != 0) {
+      var up = &list[list[at].parent]
+      var upWorld = up.world
+      var moved = (up.flags & MOVED) != 0
+      var shown = up.shown
+      var top = list[at].parent == 0
+      var d = &mut list[at]
+      d.shown = shown && (d.flags & VISIBLE) != 0
+      if (moved || (d.flags & DIRTY) != 0) {
+        var m = d.local.toMat4()
+        d.world = top ? m : mat4Mul(upWorld, m)
+        if ((d.flags & JUMP) != 0) d.before = d.world
+        d.flags = (d.flags & ~(DIRTY | JUMP)) | MOVED
+      } else d.flags &= ~MOVED
+      if (d.first != 0) {
+        at = d.first
+        continue
+      }
+      while (at != 0 && list[at].next == 0) at = list[at].parent
+      if (at != 0) at = list[at].next
+    }
+  }
+  // Remembers where things are, for the motion of the next frame. The renderer calls it.
+  pub fn finishFrame(self: &mut Self) {
+    var list = self.nodes.asMutSlice()
+    for (var i: usize = 1; i < list.len; i++) list[i].before = list[i].world
+    self.segments.clear()
+  }
+
+  // The nearest thing along a ray.
+  pub fn raycast(self: &mut Self, ray: Ray) -> Option<Hit> {
+    self.update()
+    var best: Hit = { .distance = 3.0e38 }
+    for (var i: usize = 1; i < self.nodes.len(); i++) {
+      var d = self.nodes.at(i)
+      if (!d.shown) continue
+      if (d.kind == .Mesh) self.hitMesh(&ray, @cast<u32>(i), d.item, &d.world, 0, &mut best)
+      else if (d.kind == .Instances) {
+        var g = self.groups.at(d.item)
+        for (var k: usize = 0; k < g.copies.len(); k++) {
+          var m = mat4Mul(d.world, g.copies.at(k).transform.toMat4())
+          self.hitMesh(&ray, @cast<u32>(i), g.mesh, &m, @cast<u32>(k), &mut best)
+        }
+      }
+    }
+    return best.node.exists() ? .Some(best) : .None
+  }
+  // What is under a point of the picture. x and y run from 0 to 1, y down.
+  pub fn pick(self: &mut Self, x: f32, y: f32, aspect: f32) -> Option<Hit> {
+    var ray = self.camera.ray(x, y, aspect)
+    return self.raycast(ray)
+  }
+
+  fn hitMesh(self: &Self, ray: &Ray, node: u32, mesh: u32, world: &Mat4, instance: u32, best: &mut Hit) {
+    var e = self.meshes.at(mesh)
+    var inv = match mat4Inverse(*world) { .Some(v) => v, .None => { return } }
+    // Not normalized: distances along it stay world distances.
+    var o = pointBy(&inv, ray.origin)
+    var dir = directionBy(&inv, ray.dir)
+    var local: Ray = { o, dir }
+    var near = match local.intersectAabb(e.bounds) { .Some(t) => t, .None => { return } }
+    if (near > best.distance) return
+    var vs = e.geometry.vertices.asSlice()
+    var ix = e.geometry.indices.asSlice()
+    for (var i: usize = 0; i + 2 < ix.len; i += 3) {
+      var a = &vs[ix[i]]
+      var b = &vs[ix[i + 1]]
+      var c = &vs[ix[i + 2]]
+      var ab = b.position.sub(a.position)
+      var ac = c.position.sub(a.position)
+      var p = dir.cross(ac)
+      var det = ab.dot(p)
+      if (math.abs(det) < 1.0e-12f) continue
+      var s = o.sub(a.position)
+      var u = s.dot(p) / det
+      if (u < 0.0 || u > 1.0) continue
+      var q = s.cross(ab)
+      var v = dir.dot(q) / det
+      if (v < 0.0 || u + v > 1.0) continue
+      var t = ac.dot(q) / det
+      if (t <= 0.0 || t >= best.distance) continue
+      var w = 1.0f - u - v
+      var n = a.normal.scale(w).addScaled(b.normal, u).addScaled(c.normal, v)
+      // Normals turn with the inverse transpose.
+      var turned = Vec3.new(inv.v[0] * n.x + inv.v[1] * n.y + inv.v[2] * n.z, inv.v[4] * n.x + inv.v[5] * n.y + inv.v[6] * n.z,
+        inv.v[8] * n.x + inv.v[9] * n.y + inv.v[10] * n.z).normalized()
+      if (turned.dot(ray.dir) > 0.0) turned = turned.neg()
+      var d = self.nodes.at(node)
+      *best = { { node, d.generation }, d.tag, ray.at(t), turned, a.uv.scale(w).add(b.uv.scale(u)).add(c.uv.scale(v)), t, instance }
+    }
+  }
+}
+
+impl<'a> Edit<'a> {
+  pub fn at(self: Self, x: f32, y: f32, z: f32) -> Self { return self.position({ x, y, z }) }
+  pub fn position(self: Self, p: Vec3) -> Self {
+    if let .Some(d) = self.scene.touch(self.node) { d.local.translation = p }
+    return self
+  }
+  pub fn rotation(self: Self, q: Quat) -> Self {
+    if let .Some(d) = self.scene.touch(self.node) { d.local.rotation = q }
+    return self
+  }
+  // Angles around X, Y and Z in radians.
+  pub fn turn(self: Self, x: f32, y: f32, z: f32) -> Self { return self.rotation(Quat.fromEuler(x, y, z)) }
+  pub fn scale(self: Self, s: f32) -> Self { return self.stretch(s, s, s) }
+  pub fn stretch(self: Self, x: f32, y: f32, z: f32) -> Self {
+    if let .Some(d) = self.scene.touch(self.node) { d.local.scale = { x, y, z } }
+    return self
+  }
+  pub fn transform(self: Self, t: Transform) -> Self {
+    if let .Some(d) = self.scene.touch(self.node) { d.local = t }
+    return self
+  }
+  pub fn pose(self: Self, position: Vec3, rotation: Quat) -> Self {
+    self.scene.setPose(self.node, position, rotation)
+    return self
+  }
+  // Turns -Z towards a point in the parent's space. Set the position first.
+  pub fn lookAt(self: Self, target: Vec3) -> Self {
+    if let .Some(d) = self.scene.touch(self.node) { d.local.rotation = Quat.lookRotation(target.sub(d.local.translation), Vec3.up()) }
+    return self
+  }
+  // Moves along with another node from now on.
+  pub fn parent(self: Self, parent: Node) -> Self {
+    if (!self.scene.isAlive(self.node) || !self.scene.isAlive(parent)) {
+      self.scene.report("parent() got a node that is not in the scene")
+      return self
+    }
+    var at = parent.index
+    while (at != 0) {
+      if (at == self.node.index) {
+        self.scene.report("a node cannot be inside itself")
+        return self
+      }
+      at = self.scene.nodes.at(at).parent
+    }
+    self.scene.unlink(self.node.index)
+    self.scene.link(self.node.index, parent.index)
+    if let .Some(_) = self.scene.touch(self.node) {}
+    return self
+  }
+  pub fn name(self: Self, name: str) -> Self {
+    if (!self.scene.isAlive(self.node)) return self
+    var text = match Vec<u8>.fromSlice(self.scene.alloc, @cast<&[u8]>(name)) { .Ok(v) => v, .Err(_) => {
+      self.scene.report("out of memory")
+      return self
+    } }
+    var old = self.scene.nodes.at(self.node.index).name
+    if (old != 0) {
+      self.scene.names.asMutSlice()[old - 1] = text
+      return self
+    }
+    if (!ok(self.scene.names.push(text))) {
+      self.scene.report("out of memory")
+      return self
+    }
+    var id = @cast<u32>(self.scene.names.len())
+    self.scene.nodes.asMutSlice()[self.node.index].name = id
+    return self
+  }
+  // Any number of yours. raycast() gives it back.
+  pub fn tag(self: Self, tag: u64) -> Self {
+    if let .Some(d) = self.scene.touch(self.node) { d.tag = tag }
+    return self
+  }
+  pub fn material(self: Self, m: Material) -> Self {
+    if (!self.scene.isAlive(self.node)) return self
+    var d = *self.scene.nodes.at(self.node.index)
+    if (d.kind != .Mesh && d.kind != .Instances) return self
+    var fresh = self.scene.holdMaterial(m)
+    self.scene.dropMaterial(d.material)
+    self.scene.nodes.asMutSlice()[self.node.index].material = fresh
+    return self
+  }
+  // Multiplies the colour of the material for this node alone.
+  pub fn tint(self: Self, color: str) -> Self {
+    if let .Some(d) = self.scene.touch(self.node) {
+      var c = Color.of(color)
+      d.tint = packColor(c.r, c.g, c.b, 1.0)
+    }
+    return self
+  }
+  pub fn shape(self: Self, shape: Shape) -> Self {
+    if let .Some(mesh) = self.scene.meshOf(shape) {
+      if let .Some(d) = self.scene.touch(self.node) { if (d.kind == .Mesh) d.item = mesh }
+    }
+    return self
+  }
+  fn flag(self: Self, bit: u32, on: bool) -> Self {
+    if let .Some(d) = self.scene.touch(self.node) { d.flags = on ? d.flags | bit : d.flags & ~bit }
+    return self
+  }
+  pub fn visible(self: Self, on: bool) -> Self { return self.flag(VISIBLE, on) }
+  pub fn castShadow(self: Self, on: bool) -> Self { return self.flag(CASTS, on) }
+  pub fn receiveShadow(self: Self, on: bool) -> Self { return self.flag(RECEIVES, on) }
+  pub fn teleport(self: Self) -> Self { return self.flag(JUMP, true) }
+  // Which cameras see it: a camera sees nodes that share a bit with its layers.
+  pub fn layers(self: Self, mask: u32) -> Self {
+    if let .Some(d) = self.scene.touch(self.node) { d.layers = mask }
+    return self
+  }
+  // Replaces the light of a light node.
+  pub fn light(self: Self, light: Light) -> Self {
+    if (!self.scene.isAlive(self.node)) return self
+    var d = *self.scene.nodes.at(self.node.index)
+    if (d.kind == .Light) self.scene.lights.asMutSlice()[d.item] = light
+    return self
+  }
+  // One colour per copy, 0xRRGGBB. For nodes made with instances().
+  pub fn colors(self: Self, colors: &[u32]) -> Self {
+    if (!self.scene.isAlive(self.node)) return self
+    var d = *self.scene.nodes.at(self.node.index)
+    if (d.kind != .Instances) return self
+    var g = &mut self.scene.groups.asMutSlice()[d.item]
+    var list = g.copies.asMutSlice()
+    for (var i: usize = 0; i < list.len && i < colors.len; i++) {
+      var c = Color.hex(colors[i])
+      list[i].tint = packColor(c.r, c.g, c.b, 1.0)
+    }
+    g.version++
+    return self
+  }
+  // Moves the copies of an instances() node.
+  pub fn copies(self: Self, transforms: &[Transform]) -> Self {
+    if (!self.scene.isAlive(self.node)) return self
+    var d = *self.scene.nodes.at(self.node.index)
+    if (d.kind != .Instances) return self
+    var g = &mut self.scene.groups.asMutSlice()[d.item]
+    var list = g.copies.asMutSlice()
+    for (var i: usize = 0; i < list.len && i < transforms.len; i++) list[i].transform = transforms[i]
+    g.version++
+    return self
+  }
+  // Lets the tops of the copies sway, by up to this many metres.
+  pub fn sway(self: Self, metres: f32) -> Self {
+    if (!self.scene.isAlive(self.node)) return self
+    var d = *self.scene.nodes.at(self.node.index)
+    if (d.kind == .Instances) self.scene.groups.asMutSlice()[d.item].wind = metres
+    return self
+  }
+}
