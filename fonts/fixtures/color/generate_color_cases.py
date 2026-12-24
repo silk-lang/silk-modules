@@ -1,5 +1,5 @@
 """Writes ColorCases.ttf and ColorStrikes.ttf, the degenerate color glyph fixtures for
-fonts/color_case_tests.vel, next to this script.
+fonts/color_case_tests.silk, next to this script.
 
 Run with fontTools installed (`pip install fonttools`):
   python3 fonts/fixtures/color/generate_color_cases.py

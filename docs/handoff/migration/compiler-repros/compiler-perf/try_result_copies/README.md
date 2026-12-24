@@ -1,11 +1,11 @@
 # `.Ok(try f())` and `var x = try f()` copy the payload twice
 
-`main.vel` passes a 228-byte payload in a `Result` up three noinline call levels in three
-forms: `return .Ok(try f(..));` (how the Silk-to-Vel translation writes the original Silk's
+`main.silk` passes a 228-byte payload in a `Result` up three noinline call levels in three
+forms: `return .Ok(try f(..));` (how the Silk-to-Silk translation writes the original Silk's
 `return run f(..)`), `return f(..);`, and `var x = try f(..); return .Ok(x);`.
 
     source /home/user/env.sh
-    vel --backend=llvm -O2 --root . -o /tmp/trc main.vel && /tmp/trc
+    silk --backend=llvm -O2 --root . -o /tmp/trc main.silk && /tmp/trc
 
 Measured (ms, 5 million calls of the outer level, release 687):
 

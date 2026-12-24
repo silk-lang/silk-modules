@@ -1,0 +1,232 @@
+// SVG reference manifests and native renderer contracts.
+import svg.corpus { text, relativePath, rendererArgv, decodePng, compareRgba, expectation, outcome, Rgba }
+import svg.bench_runner { runProcess }
+import std.collections { Vec, ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.mem { AllocRef }
+import std.json { JsonDoc, JsonId }
+import std.fs as fs { FsError }
+import std.path { parent, extension, canonicalize }
+import std.text { eq, eqIgnoreAsciiCase }
+
+pub interface Renderer {
+  fn run(self: &mut Self, a: AllocRef, argv: &[str], timeout: f64) -> i32
+}
+pub struct NativeRenderer {}
+impl Renderer for NativeRenderer {
+  fn run(self: &mut Self, a: AllocRef, argv: &[str], timeout: f64) -> i32 {
+    var output = ByteBuf.new(a)
+    return runProcess(a,argv,timeout,1048576,&mut output)
+  }
+}
+
+fn ext(path: str, suffix: str) -> bool { return eqIgnoreAsciiCase(extension(path),suffix) }
+
+// Reject symlink intermediates as well as symlink fixtures.
+fn checked(a: AllocRef, root: str, name: str) -> Result<ByteBuf,FsError> {
+  if (!relativePath(name)) return .Err(.InvalidPath)
+  var path = try fs.joinPath(a,root,name)
+  var start = path.len()-name.len
+  for (var i: usize = 0; i <= name.len; i++) {
+    if (i < name.len && name[i] != '/') continue
+    var info = try fs.lstat(a,path.asStr()[..start+i])
+    if (info.isSymlink || !(i == name.len ? info.isFile : info.isDir)) return .Err(.InvalidPath)
+  }
+  return .Ok(path)
+}
+
+fn inventory(a: AllocRef, root: str, dir: str, files: &HashMap<str,bool>, depth: usize) -> Result<bool,FsError> {
+  if (depth > 128) return .Err(.InvalidPath)
+  var names = try fs.listDir(a,dir)
+  for (var i: usize = 0; i < names.len(); i++) {
+    var path = try fs.joinPath(a,dir,names.asSlice()[i].asStr())
+    var meta = try fs.lstat(a,path.asStr())
+    if (meta.isSymlink) return .Err(.InvalidPath)
+    if (meta.isDir) try inventory(a,root,path.asStr(),files,depth+1)
+    else {
+      var skip = root.len == 1 ? 1 : root.len+1
+      var name = path.asStr()[skip..]
+      if ((ext(name,"png") || ext(name,"svg") || ext(name,"svgz")) && !files.contains(&name)) return .Err(.InvalidPath)
+    }
+  }
+  return .Ok(true)
+}
+
+fn insert(set: &mut HashMap<str,bool>, key: str, unique: bool) -> Result<bool,FsError> {
+  if (unique && set.contains(&key)) return .Err(.InvalidPath)
+  if let .Err(_) = set.insert(key,true) { return .Err(.AllocFailed) }
+  return .Ok(true)
+}
+
+fn code(doc: &JsonDoc, id: JsonId) -> i64 {
+  return match doc.getI64(id,"exit_code") { .Some(v) => v, .None => -1 }
+}
+
+fn validEntry(a: AllocRef, doc: &JsonDoc, id: JsonId, root: str, malformed: bool,
+    files: &mut HashMap<str,bool>) -> Result<bool,FsError> {
+  if let .None = expectation(doc,id) { return .Err(.InvalidPath) }
+  if (!eq(text(doc,id,"status"),"pass")) return .Err(.InvalidPath)
+  var input = text(doc,id,"input")
+  if (!ext(input,"svg") && !ext(input,"svgz")) return .Err(.InvalidPath)
+  try checked(a,root,input)
+  try insert(files,input,false)
+  if let .Some(args) = doc.get(id,"arguments") {
+    if (doc.kind(args) != .Array) return .Err(.InvalidPath)
+    var options = doc.entries(args)
+    while let .Some(opt) = options.next() {
+      if (doc.kind(opt.val) != .Str) return .Err(.InvalidPath)
+    }
+  }
+  var need = true
+  if (malformed) {
+    var expected = code(doc,id)
+    var present = match doc.getBool(id,"output_present") { .Some(v) => v, .None => { return .Err(.InvalidPath) } }
+    if ((expected != 0 && expected != 1) || present != (expected == 0)) return .Err(.InvalidPath)
+    need = present
+  }
+  if let .Some(refs) = doc.get(id,"references") {
+    if (doc.kind(refs) != .Array || (doc.arrayLen(refs) > 0) != need) return .Err(.InvalidPath)
+    var entries = doc.entries(refs)
+    while let .Some(e) = entries.next() {
+      var relation = text(doc,e.val,"relation")
+      var name = text(doc,e.val,"path")
+      if ((!eq(relation,"==") && !eq(relation,"!=")) || (!ext(name,"svg") && !ext(name,"png")) ||
+          eq(input,name)) return .Err(.InvalidPath)
+      try checked(a,root,name)
+      try insert(files,name,false)
+    }
+  } else if (need) return .Err(.InvalidPath)
+  return .Ok(true)
+}
+
+pub fn loadOwnManifest(a: AllocRef, path: str, malformed: bool) -> Result<JsonDoc,FsError> {
+  var data = try fs.readFile(a,path)
+  var doc = match JsonDoc.parse(a,data.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(.InvalidPath) } }
+  var obj = doc.root()
+  var version = match doc.getI64(obj,"version") { .Some(v) => v, .None => { return .Err(.InvalidPath) } }
+  if (version != 1 || !eq(text(&doc,obj,"suite"),"own") ||
+      !eq(text(&doc,obj,"mode"),malformed ? "malformed" : "reference")) return .Err(.InvalidPath)
+  var cases = match doc.get(obj,"cases") { .Some(v) => v, .None => { return .Err(.InvalidPath) } }
+  if (doc.arrayLen(cases) == 0) return .Err(.InvalidPath)
+  var directory = parent(path)
+  var real = try canonicalize(a,directory.len == 0 ? "." : directory)
+  var root = real.asStr()
+  var ids = HashMap<str,bool>.new(a)
+  var inputs = HashMap<str,bool>.new(a)
+  var files = HashMap<str,bool>.new(a)
+  var entries = doc.entries(cases)
+  while let .Some(e) = entries.next() {
+    var id = text(&doc,e.val,"id")
+    if (!relativePath(id)) return .Err(.InvalidPath)
+    try insert(&mut ids,id,true)
+    try insert(&mut inputs,text(&doc,e.val,"input"),true)
+    try validEntry(a,&doc,e.val,root,malformed,&mut files)
+  }
+  try inventory(a,root,root,&files,0)
+  return .Ok(doc)
+}
+
+pub struct ResultCase { pub outcome: str<'static>, pub rendered: bool }
+pub struct Options<'a> {
+  pub root: str<'a>, pub command: &'a JsonDoc, pub timeout: f64, pub malformed: bool, pub validateOnly: bool,
+}
+
+fn render(a: AllocRef, runner: &mut dyn Renderer, options: Options, source: str, dest: str,
+    doc: &JsonDoc, id: JsonId) -> Result<i32,FsError> {
+  var parts = match rendererArgv(a,options.command,source,dest,options.root) {
+    .Ok(v) => v, .Err(_) => { return .Err(.InvalidPath) },
+  }
+  var argv = Vec<str>.new(a)
+  for (var i: usize = 0; i < parts.len(); i++) {
+    if let .Err(_) = argv.push(parts.asSlice()[i].asStr()) { return .Err(.AllocFailed) }
+  }
+  if let .Some(args) = doc.get(id,"arguments") {
+    var items = doc.entries(args)
+    while let .Some(e) = items.next() {
+      var arg = match doc.asStr(e.val) { .Some(v) => v, .None => { return .Err(.InvalidPath) } }
+      if let .Err(_) = argv.push(arg) { return .Err(.AllocFailed) }
+    }
+  }
+  return .Ok(runner.run(a,argv.asSlice(),options.timeout))
+}
+
+fn image(a: AllocRef, file: str) -> Result<Rgba,FsError> {
+  var stat = try fs.lstat(a,file)
+  if (!stat.isFile || stat.isSymlink) return .Err(.InvalidPath)
+  var bytes = try fs.readFile(a,file)
+  return match decodePng(a,bytes.asBytes()) { .Some(v) => .Ok(v), .None => .Err(.IoError) }
+}
+
+fn evaluate(a: AllocRef, runner: &mut dyn Renderer, options: Options, doc: &JsonDoc, id: JsonId,
+    expected: str, folder: str) -> Result<ResultCase,FsError> {
+  if (eq(expected,"skip")) return .Ok({"skip",false})
+  if let .Some(_) = doc.get(id,"skip_reason") { return .Err(.InvalidPath) }
+  var tolerance = match expectation(doc,id) { .Some(v) => v, .None => { return .Err(.InvalidPath) } }
+  var input = try checked(a,options.root,text(doc,id,"input"))
+  var dest = try fs.joinPath(a,folder,"actual.png")
+  var status = try render(a,runner,options,input.asStr(),dest.asStr(),doc,id)
+  if (options.malformed && code(doc,id) == 1) {
+    if (status != 1 || fs.exists(a,dest.asStr())) return .Err(.IoError)
+    return .Ok({"pass",false})
+  }
+  if (status != 0) return .Err(.IoError)
+  var actual = try image(a,dest.asStr())
+  var refs = match doc.get(id,"references") { .Some(v) => v, .None => { return .Err(.InvalidPath) } }
+  if (doc.arrayLen(refs) == 0) return .Err(.InvalidPath)
+  var hasEquality = false
+  var equality = false
+  var inequality = true
+  var refsIter = doc.entries(refs)
+  while let .Some(e) = refsIter.next() {
+    var name = text(doc,e.val,"path")
+    var path = try checked(a,options.root,name)
+    if (ext(name,"svg")) {
+      var target = try fs.joinPath(a,folder,"reference.png")
+      if (fs.exists(a,target.asStr())) try fs.removeFile(a,target.asStr())
+      if ((try render(a,runner,options,path.asStr(),target.asStr(),doc,e.val)) != 0) return .Err(.IoError)
+      path = target
+    }
+    var reference = try image(a,path.asStr())
+    var comparison = match compareRgba(&actual,&reference,tolerance) { .Some(v) => v, .None => { return .Err(.InvalidPath) } }
+    var relation = text(doc,e.val,"relation")
+    if (eq(relation,"==")) { hasEquality = true
+      equality = equality || comparison.matched }
+    else if (eq(relation,"!=")) inequality = inequality && !comparison.matched
+    else return .Err(.InvalidPath)
+  }
+  var label = match outcome(expected,(!hasEquality || equality) && inequality) {
+    .Some(v) => v, .None => { return .Err(.InvalidPath) },
+  }
+  return .Ok({label,true})
+}
+
+pub fn runCase(a: AllocRef, runner: &mut dyn Renderer, options: Options, doc: &JsonDoc, id: JsonId, expected: str) -> ResultCase {
+  var failed: ResultCase = {"error",false}
+  if (options.validateOnly) return failed
+  var dir = match fs.createTempDir(a,"silk-svg-render-") { .Ok(v) => v, .Err(_) => { return failed } }
+  var result = evaluate(a,runner,options,doc,id,expected,dir.asStr())
+  if let .Err(_) = fs.removeDirAll(a,dir.asStr()) { return failed }
+  return match result { .Ok(v) => v, .Err(_) => failed }
+}
+
+pub owned struct Report {
+  pub mode: str<'static>, pub total: usize, pub rendered: usize, pub passed: usize, pub results: Vec<ResultCase>,
+}
+pub fn runOwnSuite(a: AllocRef, runner: &mut dyn Renderer, path: str, command: &JsonDoc,
+    malformed: bool, validateOnly: bool, timeout: f64) -> Result<Report,FsError> {
+  var doc = try loadOwnManifest(a,path,malformed)
+  var cases = match doc.get(doc.root(),"cases") { .Some(v) => v, .None => { return .Err(.InvalidPath) } }
+  var directory = parent(path)
+  var real = try canonicalize(a,directory.len == 0 ? "." : directory)
+  var options: Options = {real.asStr(),command,timeout,malformed,validateOnly}
+  var report: Report = {validateOnly ? "validate-only" : "render",doc.arrayLen(cases),0,0,Vec<ResultCase>.new(a)}
+  if (validateOnly) return .Ok(report)
+  var entries = doc.entries(cases)
+  while let .Some(e) = entries.next() {
+    var result = runCase(a,runner,options,&doc,e.val,text(&doc,e.val,"status"))
+    if (result.rendered) report.rendered++
+    if (eq(result.outcome,"pass")) report.passed++
+    if let .Err(_) = report.results.push(result) { return .Err(.AllocFailed) }
+  }
+  return .Ok(report)
+}

@@ -2,12 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 out=build/gpu/browser
-vel=${VEL:-vel}
+silk=${SILK:-silk}
 mkdir -p "$out"
 node --test gpu/browser/host.test.mjs
 for backend in direct llvm; do
-  "$vel" --backend="$backend" --target wasm32-unknown-unknown --root . \
-    --cfg wasmHostImports -O3 -o "$out/$backend.wasm" gpu/browser/main.vel
+  "$silk" --backend="$backend" --target wasm32-unknown-unknown --root . \
+    --cfg wasmHostImports -O3 -o "$out/$backend.wasm" gpu/browser/main.silk
 done
 set -- "$out/direct.wasm" "$out/llvm.wasm"
 node gpu/browser/lifetime.mjs "$@"

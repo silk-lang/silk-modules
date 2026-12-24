@@ -65,10 +65,10 @@ def cases(ctx):
         return
     programs = {"original": original}
     for backend in ctx.backends:
-        programs[backend] = ctx.vel_file("ui_bench_web/main.vel", backend)
+        programs[backend] = ctx.silk_file("ui_bench_web/main.silk", backend)
     expected = shell_events(original)
     for label, exe in programs.items():
         if shell_events(exe) != expected:
             raise Skip(f"the {label} shell differs from the original Silk's in tags, ids, classes or text")
     yield Case("1,000 rows and 200 selections", {k: Program([v]) for k, v in programs.items()},
-               note="The Vel runtime has specialized keyed row updates; the original Silk runs its general diff.")
+               note="The Silk runtime has specialized keyed row updates; the original Silk runs its general diff.")

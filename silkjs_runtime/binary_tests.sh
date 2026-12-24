@@ -3,7 +3,7 @@
 # Optionally supply SILKJS_RUNTIME_TESTS pointing at the pinned runtime/tests.
 set -euo pipefail
 cd "$(dirname "$0")"
-compiler=${VEL:-vel}
+compiler=${SILK:-silk}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cat > "$work/bytes.mjs" <<'JS'
@@ -56,8 +56,8 @@ console.log(fs.readFileSync(file,{encoding:'base64'}),path.relative(path.dirname
 JS
 compare() {
   node "$1" "$work/data" > "$work/node"
-  .vel-cache/out/silkjs "$1" "$work/data" > "$work/vel"
-  cmp "$work/node" "$work/vel"
+  .silk-cache/out/silkjs "$1" "$work/data" > "$work/silk"
+  cmp "$work/node" "$work/silk"
 }
 for backend in direct llvm; do
   for level in 0 3; do

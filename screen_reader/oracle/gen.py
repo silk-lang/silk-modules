@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates the reader scenarios of scenarios.py as an original Silk oracle and as cases.vel.
+"""Generates the reader scenarios of scenarios.py as an original Silk oracle and as cases.silk.
 
 1. Copy the original Silk screen_reader module somewhere outside the repository, point
    its silk.toml dependencies at the original accesskit packages, and add to
@@ -7,7 +7,7 @@
 2. python3 gen.py original > <copy>/src/oracle.silk
 3. silk test --ignore-warnings > out.txt 2>&1 (lines starting with @@ are the
    the original Silk reader's answers: scenario|step|speech # requests #mode)
-4. python3 gen.py vel out.txt > ../cases.vel
+4. python3 gen.py silk out.txt > ../cases.silk
 """
 import sys, copy
 from scenarios import SCENARIOS
@@ -27,7 +27,7 @@ def bounds(spec):
 def original_str(s):
     return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
-vel_str = original_str
+silk_str = original_str
 
 def original_node(nid, spec):
     o = []
@@ -62,11 +62,11 @@ def original_node(nid, spec):
     o.append(f'  run update.push(NodeId.of({nid}), move n{nid})')
     return o
 
-def vel_node(nid, spec):
+def silk_node(nid, spec):
     o = []
     o.append(f'  var n{nid} = Node.make(a, Role.{spec["role"]})')
     for k, m in (('label', 'setLabel'), ('value', 'setValue'), ('description', 'setDescription'), ('placeholder', 'setPlaceholder')):
-        if k in spec: o.append(f'  try n{nid}.{m}({vel_str(spec[k])})')
+        if k in spec: o.append(f'  try n{nid}.{m}({silk_str(spec[k])})')
     for k, m in (('level', 'setLevel'), ('pos', 'setPositionInSet'), ('size', 'setSizeOfSet'), ('rows', 'setRowCount'), ('cols', 'setColumnCount')):
         if k in spec: o.append(f'  try n{nid}.{m}({spec[k]})')
     if 'toggled' in spec: o.append(f'  try n{nid}.setToggled(Toggled.{spec["toggled"]})')
@@ -260,10 +260,10 @@ effect fn emit(case: string, step: usize, text: string) -> ()
     o.append('}\n')
     return '\n'.join(o)
 
-def vel_escape(s):
-    return vel_str(s)
+def silk_escape(s):
+    return silk_str(s)
 
-def gen_vel(expected):
+def gen_silk(expected):
     o = []
     o.append('''// Scenarios checked against the original Silk reader: each step's speech, action
 // requests and mode, exactly as the original says them. Generated from the
@@ -338,19 +338,19 @@ fn verify(name: str, step: usize, got: &ByteBuf, expected: str) -> bool {
                 o.append(f'  var update = TreeUpdate.make(a, {focus})')
                 if full: o.append(f'  update.tree = .Some({{ .root = 1 }})')
                 for nid, spec in nodes:
-                    o += vel_node(nid, spec)
+                    o += silk_node(nid, spec)
                 o.append(f'  _ = try r.update(update)')
             elif kind in ('key', 'down', 'up'):
                 code = st[1]; mods = mods_value(st[2] if len(st) > 2 else ''); text = st[3] if (kind == 'key' and len(st) > 3) else ''
                 if kind == 'key':
-                    o.append(f'  var taken = try r.key({vel_str(text)}, {vel_str(code)}, {mods}, true)')
-                    o.append(f'  _ = try r.key({vel_str(text)}, {vel_str(code)}, {mods}, false)')
+                    o.append(f'  var taken = try r.key({silk_str(text)}, {silk_str(code)}, {mods}, true)')
+                    o.append(f'  _ = try r.key({silk_str(text)}, {silk_str(code)}, {mods}, false)')
                 else:
-                    o.append(f'  var taken = try r.key("", {vel_str(code)}, {mods}, {"true" if kind == "down" else "false"})')
+                    o.append(f'  var taken = try r.key("", {silk_str(code)}, {mods}, {"true" if kind == "down" else "false"})')
                 o.append(f'  try out.pushStr(taken ? "T " : "F ")')
             elif kind == 'perform':
                 cmd = st[1].replace('Command.', '.')
-                # Original Silk struct variants to Vel tuple variants
+                # Original Silk struct variants to Silk tuple variants
                 cmd = cmd.replace('Jump { kind: Kind.', 'Jump(Kind.').replace(', forward: ', ', ').replace(' }', ')')
                 cmd = cmd.replace('ElementsList { kind: Kind.', 'ElementsList(Kind.')
                 cmd = cmd.replace('TableMove { rows: ', 'TableMove(').replace(', columns: ', ', ')
@@ -361,7 +361,7 @@ fn verify(name: str, step: usize, got: &ByteBuf, expected: str) -> bool {
                 o.append(f'  try r.setFlavor(Flavor.{st[1]})')
             o.append(f'  try record(a, &mut r, &mut out)')
             exp = expected[(name, si)]
-            o.append(f'  if (!verify("{name}", {si}, &out, {vel_str(exp)})) failed++')
+            o.append(f'  if (!verify("{name}", {si}, &out, {silk_str(exp)})) failed++')
             o.append(f'  }}')
         o.append(f'  return .Ok(failed)')
         o.append('}\n')
@@ -384,4 +384,4 @@ if __name__ == '__main__':
             body = line[2:].rstrip('\n')
             case, step, text = body.split('|', 2)
             expected[(case, int(step))] = text
-        sys.stdout.write(gen_vel(expected))
+        sys.stdout.write(gen_silk(expected))

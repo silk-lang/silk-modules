@@ -8,14 +8,14 @@ from harness import ROOT, Case, Program, Skip, optimize_flags, run_checked
 
 TITLE = "SilkJS embedded and WASI"
 ABOUT = (
-    "Silk's `silkjs-wasi-bench` (engine/bench/wasi) against the Vel port "
+    "Silk's `silkjs-wasi-bench` (engine/bench/wasi) against the Silk port "
     "[silkjs_wasi_bench](../../silkjs_wasi_bench/). Each run creates one engine, evaluates the "
     "unmodified `fib.js` or `closures.js` macro and prints its checksum; `compute` is the time the "
-    "program reports for compiling and running the script (Vel's interval also includes VM setup, "
+    "program reports for compiling and running the script (Silk's interval also includes VM setup, "
     "see the port's README). The native rows use release builds. The WebAssembly rows run every "
     "guest under the same Node `node:wasi` host through [silkjs_wasm/run.mjs](../../silkjs_wasm/run.mjs): "
-    "Silk's `wasm32-wasip1` LLVM build, Vel Direct as a freestanding module with the runner's libc "
-    "imports, and Vel LLVM objects linked by Zig with wasi-libc. Process CPU there includes Node "
+    "Silk's `wasm32-wasip1` LLVM build, Silk Direct as a freestanding module with the runner's libc "
+    "imports, and Silk LLVM objects linked by Zig with wasi-libc. Process CPU there includes Node "
     "startup and Wasm compilation.")
 
 PACKAGE = "silkjs/modules/engine"
@@ -47,28 +47,28 @@ def zig_exe(ctx):
     return None
 
 
-def vel_guest(ctx, kind):
-    out = ctx.work / "vel" / f"silkjs-wasi-bench-{kind}"
+def silk_guest(ctx, kind):
+    out = ctx.work / "silk" / f"silkjs-wasi-bench-{kind}"
     if kind in ("direct", "wasi"):
         out = out.with_suffix(".wasm")
     if out.exists():
         return out
     out.parent.mkdir(parents=True, exist_ok=True)
-    source = "silkjs_wasi_bench/main.vel"
-    common = [ctx.vel, "--root", "silkjs"]
+    source = "silkjs_wasi_bench/main.silk"
+    common = [ctx.silk, "--root", "silkjs"]
     if kind == "direct":
         run_checked(common + ["--backend=direct", "--target", "wasm32-unknown-unknown",
                               "--cfg", "wasmHostImports", "-O3", "-o", out, source], cwd=ROOT,
-                    what="vel wasm direct")
+                    what="silk wasm direct")
     elif kind == "wasi":
         zig = zig_exe(ctx)
         if not zig:
-            raise Skip("Zig is needed to link the Vel WASI guest (set ZIG or put zig on PATH)")
-        objects = ctx.work / "vel/wasi-objects"
+            raise Skip("Zig is needed to link the Silk WASI guest (set ZIG or put zig on PATH)")
+        objects = ctx.work / "silk/wasi-objects"
         shutil.rmtree(objects, ignore_errors=True)
         objects.mkdir(parents=True)
         run_checked(common + ["--backend=llvm", "--no-cache", "--target", "wasm32-unknown-unknown", "-O3", "-c",
-                              "-o", objects / "main.o", source], cwd=ROOT, what="vel wasm llvm")
+                              "-o", objects / "main.o", source], cwd=ROOT, what="silk wasm llvm")
         units = sorted((objects / "main.o.units").glob("*.o"))
         run_checked([zig, "cc", "-target", "wasm32-wasi", "-O3", "-Wl,-z,stack-size=8388608",
                      "-Wl,--strip-all", "silkjs_wasm/host.c", *units, "-o", out], cwd=ROOT,
@@ -76,7 +76,7 @@ def vel_guest(ctx, kind):
     else:
         backend = kind.removeprefix("native-")
         run_checked(common + [f"--backend={backend}", *optimize_flags(backend), "-o", out, source], cwd=ROOT,
-                    what=f"vel native {backend}")
+                    what=f"silk native {backend}")
     return out
 
 
@@ -107,7 +107,7 @@ def cases(ctx):
     original = original_guest(ctx, src, wasm=False)
     native = {"original": original}
     for backend in ctx.backends:
-        native[backend] = vel_guest(ctx, "native-" + backend)
+        native[backend] = silk_guest(ctx, "native-" + backend)
     for name in WORKLOADS:
         programs = {label: Program([exe, name]) for label, exe in native.items()}
         yield Case(f"native {name}", programs, parser(name), rows=rows)
@@ -123,14 +123,14 @@ def cases(ctx):
     kinds = {"direct": "direct", "llvm": "wasi"}
     for backend in ctx.backends:
         try:
-            guests[backend] = vel_guest(ctx, kinds[backend])
+            guests[backend] = silk_guest(ctx, kinds[backend])
         except Skip as reason:
             for name in WORKLOADS:
-                yield (f"WebAssembly {name} (Vel {backend})", first_error(reason))
+                yield (f"WebAssembly {name} (Silk {backend})", first_error(reason))
     if len(guests) < 2:
         return
     for name in WORKLOADS:
         programs = {label: Program([node, "--no-warnings", runner, wasm, name])
                     for label, wasm in guests.items()}
         yield Case(f"WebAssembly {name}", programs, parser(name), rows=rows,
-                   note="Vel Direct is a freestanding module, the other two are WASI Preview 1 commands")
+                   note="Silk Direct is a freestanding module, the other two are WASI Preview 1 commands")

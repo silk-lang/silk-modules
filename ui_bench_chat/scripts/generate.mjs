@@ -1,5 +1,5 @@
 // Adapted from silk-ui/modules/bench/chat/scripts/generate.mjs at f87d615.
-// Keep the source PRNG and Chat.tsx host-node order. Vel compiles the CSS.
+// Keep the source PRNG and Chat.tsx host-node order. Silk compiles the CSS.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { strict as assert } from 'node:assert';
 

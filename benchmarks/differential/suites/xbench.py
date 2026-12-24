@@ -1,4 +1,4 @@
-"""The xbench cpu scenes: the original silk-direct and silk-loom against vel-direct and vel-loom."""
+"""The xbench cpu scenes: the original silk-direct and silk-loom against silk-direct and silk-loom."""
 import base64
 from pathlib import Path
 import re
@@ -11,13 +11,13 @@ from suites._ui import original_tree, try_build
 
 TITLE = "Silk UI xbench scenes"
 ABOUT = ("The windowless scenes of the original Silk's `silk-ui/xbench` (feed, wall, stream, churn; SCENES.md "
-         "there), run by the original `silk-direct` and by its port [vel-direct](../../silkui/xbench/). Both "
+         "there), run by the original `silk-direct` and by its port [silk-direct](../../silkui/xbench/). Both "
          "build every node themselves from the same corpus and stylesheet and run frames back to "
-         "back on a fake 1/120 s clock. The `loom` cases run the original `silk-loom` against vel-loom: the same "
+         "back on a fake 1/120 s clock. The `loom` cases run the original `silk-loom` against silk-loom: the same "
          "scenes as a Loom program (model, update, a view with lazy keyed regions) on each side's "
          "engine. A small driver stamps the apps' `XB` lines; the value is "
          "wall milliseconds per frame of each driver. Node counts and frame counts must match. "
-         "vel-direct differs from the original in ways its README lists (it cascades styles in the "
+         "silk-direct differs from the original in ways its README lists (it cascades styles in the "
          "app, rasterizes glyphs at scale 1 and runs on one thread). The original Silk build needs Dawn: "
          "set SILK_ARCHIVE_MIRROR if the original Silk cannot download it.")
 
@@ -88,16 +88,16 @@ def original_app(ctx, name, toml):
     return ctx.original_build(app, name, args=("--release", "--ignore-warnings"))
 
 
-def vel_app(ctx, backend, xbench, name):
-    """vel-direct or vel-loom and its assets in one directory per backend (the app reads ./assets)."""
+def silk_app(ctx, backend, xbench, name):
+    """silk-direct or silk-loom and its assets in one directory per backend (the app reads ./assets)."""
     out = ctx.work / backend / f"{name}-app"
     exe = out / name
     if exe.exists():
         return exe
-    program = ctx.vel_target("silkui/xbench", name, backend)
-    sheet = ctx.vel_target("silkui/xbench", "vel-direct-sheet", backend)
+    program = ctx.silk_target("silkui/xbench", name, backend)
+    sheet = ctx.silk_target("silkui/xbench", "silk-direct-sheet", backend)
     (out / "assets").mkdir(parents=True, exist_ok=True)
-    run_checked([sheet, xbench, out / "assets/app.vcs"], what="vel-direct-sheet")
+    run_checked([sheet, xbench, out / "assets/app.vcs"], what="silk-direct-sheet")
     shutil.copy2(xbench / "content/corpus.txt", out / "assets/corpus.txt")
     for i in range(4):
         shutil.copy2(xbench / f"assets/images/picture-{i}.png", out / f"assets/picture-{i}.png")
@@ -127,18 +127,18 @@ def cases(ctx):
     if shutil.which("node") is None:
         yield ("xbench scenes", "needs node to compile the stylesheet for silk-direct")
         return
-    # the original silk-direct against vel-direct ("xbench <scene>"), the original silk-loom against vel-loom ("xbench loom <scene>").
-    for original_name, vel_name, toml, prefix in (("silk-direct", "vel-direct", TOML, "xbench"),
-                                              ("silk-loom", "vel-loom", LOOM_TOML, "xbench loom")):
+    # the original silk-direct against silk-direct ("xbench <scene>"), the original silk-loom against silk-loom ("xbench loom <scene>").
+    for original_name, silk_name, toml, prefix in (("silk-direct", "silk-direct", TOML, "xbench"),
+                                              ("silk-loom", "silk-loom", LOOM_TOML, "xbench loom")):
         original, gap = try_build(lambda: original_app(ctx, original_name, toml), original_name)
         if gap:
             yield gap
             continue
-        vel = ctx.each_backend(lambda b: vel_app(ctx, b, xbench, vel_name))
+        silk = ctx.each_backend(lambda b: silk_app(ctx, b, xbench, silk_name))
         for scene in (QUICK if ctx.quick else SCENES):
             drivers = SCENES[scene]
             programs = {"original": Program([sys.executable, DRIVE, original, scene])}
-            programs.update({b: Program([sys.executable, DRIVE, exe, scene]) for b, exe in vel.items()})
+            programs.update({b: Program([sys.executable, DRIVE, exe, scene]) for b, exe in silk.items()})
             rows = [("first paint", "first_paint_ms", "ms")] + [(d, f"{d}_ms", "ms/frame") for d in drivers]
             yield Case(f"{prefix} {scene}", programs, parser(drivers), rows=rows, primary=f"{drivers[0]}_ms",
                        timeout=900)

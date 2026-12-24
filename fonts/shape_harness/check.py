@@ -143,8 +143,8 @@ def main():
             tools['Original'] = reference(opts.build_reference, work/'original')
         for backend in ('direct', 'llvm') if opts.backend == 'both' else (opts.backend,):
             tools[backend] = work/backend
-            subprocess.run([os.environ.get('VEL', 'vel'), '--root', '.', '--backend='+backend,
-                            '-O3', '-o', tools[backend], 'fonts/shape.vel'], cwd=ROOT, check=True)
+            subprocess.run([os.environ.get('SILK', 'silk'), '--root', '.', '--backend='+backend,
+                            '-O3', '-o', tools[backend], 'fonts/shape.silk'], cwd=ROOT, check=True)
         fixture(work)
         rows = []
         for label, args in cases():

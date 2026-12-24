@@ -1,14 +1,18 @@
-# Original Silk to Vel modules migration: handoff
+# Original Silk to Silk modules migration: handoff
 
 Status as of 2026-12-18. This folder is self-contained: everything the earlier work kept in private notes is copied here. Start with this file, then read the note for the area you work on in `notes/`.
 
 ## Goal
 
-Port every module in `silk-lang/modules` (pinned at `f87d615`) to Vel in this repository (`silk-lang/vel-modules`) with **full feature parity with the original Silk and similar performance**. "Similar" is measured by the differential benchmarks in `benchmarks/differential/`: the better Vel backend must be at or below **1.10x** the original Silk time on every workload (at or below 0.95x counts as faster).
+Port every module in `silk-lang/modules` (pinned at `f87d615`) to Silk in this repository (`silk-lang/silk-modules`) with **full feature parity with the original Silk and similar performance**. "Similar" is measured by the differential benchmarks in `benchmarks/differential/`: the better Silk backend must be at or below **1.10x** the original Silk time on every workload (at or below 0.95x counts as faster).
+
+## Names
+
+This repository was called `vel-modules`, after Vel, the codename of the compiler that is now Silk. "vel PR N" in these notes means a pull request in the archived `silk-lang/vel` repository. "The original Silk" is the compiler that the new one replaced; `sh tools/install-original-silk.sh` installs it to `~/.silk-original` for comparisons.
 
 ## Standing rules
 
-- Work from the latest `main` of this repository and the latest Vel release (`https://releases.silklang.org/releases.json`, key `latest`). The CI and benchmark workflows pin Vel `867-cb2d44d5b252` for newline-terminated statements. Update their archive checksums together with the release ID.
+- Work from the latest `main` of this repository and the latest Silk release (`https://releases.silklang.org/releases.json`, key `latest`). The CI and benchmark workflows pin Silk `11668-5e403891cd5b` for newline-terminated statements. Update their archive checksums together with the release ID.
 - Merge PRs once **every** CI check run is green (not only the Linux ones; an early merge with red Loom jobs broke main for everyone).
 - Pick technical approaches yourself. The owner wants results (parity plus speed), not approach questions.
 - Faithful ports beat redesigns where the gap is large: `css_layout/`, `silkjs_pm/` and the embedded Node library were all fixed by translating the original file by file and treating it as the spec.
@@ -24,7 +28,7 @@ Port every module in `silk-lang/modules` (pinned at `f87d615`) to Vel in this re
 | GFX 3D | At parity (32 of 33 gate rows; darwin row needs a real Mac) | `notes/gfx3d.md` |
 | CSS and layout | At parity: `css_layout/` byte identical on 1,027 fixtures, 1.04x the original Silk at -O3 (PR 300) | `notes/css-layout-parity.md` |
 | Silk UI inspector and accessibility | At parity (macOS/Windows native a11y unverified) | `notes/accessibility-inspector-parity.md` |
-| Silk UI text service and docs | At parity, Vel 3-4x faster | `notes/silkui-text-docs-parity.md` |
+| Silk UI text service and docs | At parity, Silk 3-4x faster | `notes/silkui-text-docs-parity.md` |
 | Silk UI tree styling | At parity except ui-bench `append_row` (layout bound) | `notes/silkui-tree-styling.md`, `notes/silkui-uibench-styled.md` |
 | Silk UI protocol and hosts | Mostly done; tree paint to Scene + compositor, mask-border, border-image, multiple backgrounds open | `notes/silkui-protocol-hosts.md` |
 | Silk UI benchmarks | Churn first frame 17 vs 13 ms and churn memory still behind | `notes/silkui-benchmarks.md` |
@@ -38,14 +42,14 @@ Port every module in `silk-lang/modules` (pinned at `f87d615`) to Vel in this re
 | SilkJS parser and VM | ~210 language failures, ~94 of them `import defer` (not in the original either) | `notes/silkjs-parser-vm.md` |
 | SilkJS RegExp | 24 failures left, all VM-wide; speed PR open | `notes/silkjs-regexp-parity.md` |
 | SilkJS speed | About 2x slower than the original Silk on React; JIT compiles functions but gives no speedup yet | `notes/silkjs-performance.md`, `notes/silkjs-interpreter-speed.md`, `notes/silkjs-runtime-perf.md`, `migration/silkjs-jit-plan.md` |
-| vel compiler | Direct backend and LLVM speedups and bug fixes released (up to 730) | `notes/vel-compiler-notes.md`, `notes/vel-direct-*.md`, `notes/vel-llvm-perf.md`, `notes/vel-windows.md` |
+| silk compiler | Direct backend and LLVM speedups and bug fixes released (up to 730) | `notes/silk-compiler-notes.md`, `notes/silk-direct-*.md`, `notes/silk-llvm-perf.md`, `notes/silk-windows.md` |
 | macOS and Windows real-machine verification | Not started; needs real hardware | see "Remaining gaps" |
 
 ## Open PRs
 
-- [PR 299](https://github.com/silk-lang/vel-modules/pull/299) (SilkJS faster object/array literals) was merged on Dec 18 (7207275).
-- [PR 129](https://github.com/silk-lang/vel-modules/pull/129): SilkJS spec Array paths for exotic arrays, Array.from/of with custom constructors. Merge latest main, re-measure Test262 built-ins, merge when green.
-- [PR 117](https://github.com/silk-lang/vel-modules/pull/117): SilkJS RegExp regex-side costs on the V8 regexp bench. Same: merge main, re-measure, merge when green.
+- [PR 299](https://github.com/silk-lang/silk-modules/pull/299) (SilkJS faster object/array literals) was merged on Dec 18 (7207275).
+- [PR 129](https://github.com/silk-lang/silk-modules/pull/129): SilkJS spec Array paths for exotic arrays, Array.from/of with custom constructors. Merge latest main, re-measure Test262 built-ins, merge when green.
+- [PR 117](https://github.com/silk-lang/silk-modules/pull/117): SilkJS RegExp regex-side costs on the V8 regexp bench. Same: merge main, re-measure, merge when green.
 
 ## Remaining gaps, in priority order
 
@@ -53,50 +57,50 @@ Port every module in `silk-lang/modules` (pinned at `f87d615`) to Vel in this re
 2. **SilkJS standard objects and parser/VM leftovers** (typed arrays, Array generic receivers, Function caller/arguments; `super()` in eval, with/compound assignment reference timing, module namespace internals, per-realm JS prelude built-ins).
 3. **Silk UI**: churn first frame (17 vs 13 ms) and churn memory; protocol/hosts tree paint to Scene + compositor; ui-bench `append_row` (css_layout flex-column relayout carries nothing between frames).
 4. **Loom**: make native-inbox-tailwind shot strict, DevTools end-of-field editing, switch the real DevTools window to `loom/devtools_ui`.
-5. **Direct backend speed** where only LLVM is at parity (fonts code/cjk/emoji rows, graphics fills/polygon, Loom wall update/pan): needs larger cross-module inlining and better register allocation in vel.
+5. **Direct backend speed** where only LLVM is at parity (fonts code/cjk/emoji rows, graphics fills/polygon, Loom wall update/pan): needs larger cross-module inlining and better register allocation in silk.
 6. **macOS and Windows verification on real machines**: Win32 and AppKit window adapters, accessibility, GPU surface sharing (Metal), SQLite on Windows x64 and macOS, physical GPUs, WebView (`python3 ui_webview/native_test/check.py --hardware`), gfx darwin gate. Nothing here has run on real hardware.
-7. Bump CI `VEL_RELEASE` to the latest release (730) and remove compiler workarounds noted in the area notes (fonts `spill.vel`, `css_layout` commented workarounds, `silkui/live_svg_tests.vel` tables).
+7. Bump CI `SILK_RELEASE` to the latest release (730) and remove compiler workarounds noted in the area notes (fonts `spill.silk`, `css_layout` commented workarounds, `silkui/live_svg_tests.silk` tables).
 
 ## How to build and test
 
-Container prerequisites: network access to `releases.silklang.org`, `github.com` (git and release downloads), `nodejs.org`, `ziglang.org`. Vel is self-hosted; there is no source-only build.
+Container prerequisites: network access to `releases.silklang.org`, `github.com` (git and release downloads), `nodejs.org`, `ziglang.org`. Silk is self-hosted; there is no source-only build.
 
 ```sh
-# Vel compiler (from a silk-lang/vel checkout next to this repo)
-VEL_HOME=$HOME/.vel sh ../vel/install.sh --latest      # or --release <id>
-export PATH=$HOME/.vel/bin:$PATH
+# Silk compiler (from a silk-lang/silk checkout next to this repo)
+sh ../silk/install.sh --latest      # or --release <id>
+export PATH=$HOME/.silk/bin:$PATH
 
 # Whole repo checks, both backends (what CI runs)
-vel task check all both
-vel task optimized all direct    # and llvm
-vel task packages                # covers accesskit, screen_reader, silkjs_jit_front, etc.
+silk task check all both
+silk task optimized all direct    # and llvm
+silk task packages                # covers accesskit, screen_reader, silkjs_jit_front, etc.
 
 # Loom groups (CI runs these too)
 sh loom/check unit-tests ; xvfb-run -a sh loom/check native direct ; sh loom/check goldens
 ```
 
-GPU checks in a container: `sh gpu/prepare.sh` (or `vel task graphics prepare`), `apt-get install -y mesa-vulkan-drivers libvulkan1`, then `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` (lavapipe) or SwiftShader from the Playwright Chromium. Browser suites: `CHROMIUM=/opt/pw-browsers/chromium`.
+GPU checks in a container: `sh gpu/prepare.sh` (or `silk task graphics prepare`), `apt-get install -y mesa-vulkan-drivers libvulkan1`, then `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json` (lavapipe) or SwiftShader from the Playwright Chromium. Browser suites: `CHROMIUM=/opt/pw-browsers/chromium`.
 
 Original Silk toolchain (the oracle for every comparison): pinned `0.1.0-dev.119+69cd26ea5991`, install per `notes/silk-toolchain.md`. Keep a `silk-lang/modules` checkout at `f87d615` in `../modules`.
 
 Differential benchmarks: `python3 benchmarks/differential/run.py <subsystem> --cpu 2` (see `notes/differential-benchmarks.md`). Each area should end its work with its suite refreshed.
 
-SilkJS native runtime build and Node compat harness: `notes/vel-modules-build-setup.md`, `notes/silkjs-node-api-parity.md`. Test262: `notes/silkjs-test262.md`.
+SilkJS native runtime build and Node compat harness: `notes/silk-modules-build-setup.md`, `notes/silkjs-node-api-parity.md`. Test262: `notes/silkjs-test262.md`.
 
 ## Pitfalls that cost the most time
 
-- **Stale caches.** Delete `~/.silk/cache` and every `.vel-cache` after switching compilers or when generic code looks stale (a generic struct gaining a field could reuse old code before vel PR 24). `benchmarks/differential` reuses `build/differential/<suite>/<backend>/` binaries if present: delete them before rerunning. `vel task check` can report success from a stale build.
-- `vel build --target` ignores `-o`; output is in `.vel-cache/out/<name>`.
-- Private Vel functions have no symbols: for profiling, build a scratch copy with `fn` replaced by `pub fn`, or relink LLVM objects with clang. Under valgrind PIE binaries load at 0x108000.
+- **Stale caches.** Delete `~/.silk/cache` and every `.silk-cache` after switching compilers or when generic code looks stale (a generic struct gaining a field could reuse old code before vel PR 24). `benchmarks/differential` reuses `build/differential/<suite>/<backend>/` binaries if present: delete them before rerunning. `silk task check` can report success from a stale build.
+- `silk build --target` ignores `-o`; output is in `.silk-cache/out/<name>`.
+- Private Silk functions have no symbols: for profiling, build a scratch copy with `fn` replaced by `pub fn`, or relink LLVM objects with clang. Under valgrind PIE binaries load at 0x108000.
 - Compare Test262 runs by the set of failing paths, against a runner built from current main, not by totals. Cap memory (`ulimit -v`) and use `-j 3` at most on 16 GB.
-- SilkJS has two dispatch loops (`instructions` and `tier` in `silkjs/runtime.vel`) plus JIT helpers; opcode semantic changes must go into all of them.
+- SilkJS has two dispatch loops (`instructions` and `tier` in `silkjs/runtime.silk`) plus JIT helpers; opcode semantic changes must go into all of them.
 - The original Silk's own downloader (`$ORIGINAL_SILK use`) fails TLS behind HTTPS proxies: download toolchain and Dawn archives with curl.
-- Vel language gotchas collected across areas: declare functions and types before use (fields and params may now name later types), `inline`/`double`/`run`/`memo`/`switch`/`auto`/`owned`/`default` are keywords, Option has no `==`, append new fields at the END of hot generic structs (older direct releases disagreed on offsets), f32 through fn pointers was broken before release 698.
+- Silk language gotchas collected across areas: declare functions and types before use (fields and params may now name later types), `inline`/`double`/`run`/`memo`/`switch`/`auto`/`owned`/`default` are keywords, Option has no `==`, append new fields at the END of hot generic structs (older direct releases disagreed on offsets), f32 through fn pointers was broken before release 698.
 - Wasm32 guests: no std.io/fs/env/thread; gate host code with `static if (Target.os != TargetOs.Freestanding)`; the Loom canvas guest has no libm fmin/fmax.
 
 ## Map of this folder
 
-- `notes/`: one file per area with setup, test loops, PR history and pitfalls (verbatim copies of the working notes, lightly edited to remove references to private tools). Snapshot notes (`migration-state.md`, `port-conversion.md`, `build-environment.md`, `vel-modules-build.md`) describe how the port reached `main` and are historical.
+- `notes/`: one file per area with setup, test loops, PR history and pitfalls (verbatim copies of the working notes, lightly edited to remove references to private tools). Snapshot notes (`migration-state.md`, `port-conversion.md`, `build-environment.md`, `silk-modules-build.md`) describe how the port reached `main` and are historical.
 - `migration/`: backlog, plans, reference images, compiler repros and the translator. See `migration/README.md`.
 
 Other docs already in the repo: `porting/README.md`, `porting/TESTS.md`, `porting/VERIFICATION.md`, `porting/GFX_PARITY.md`, `benchmarks/differential/README.md` and `RESULTS.md`, per-package `PORTING.md`/`PARITY.md` files.

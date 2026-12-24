@@ -1,6 +1,6 @@
-"""Compares the Vel inspector clients with the original Silk's ui-inspect-cli and ui-inspect-mcp.
+"""Compares the Silk inspector clients with the original Silk's ui-inspect-cli and ui-inspect-mcp.
 
-Usage: python3 tools/inspect/compare_original.py ORIGINAL_BIN_DIR [VEL_BIN_DIR]
+Usage: python3 tools/inspect/compare_original.py ORIGINAL_BIN_DIR [SILK_BIN_DIR]
 
 Build the originals with `silk build --manifest-path modules/inspect/cli/silk.toml` and
 `silk build --manifest-path modules/inspect/mcp/silk.toml` in the silk-ui checkout. Both
@@ -256,14 +256,14 @@ def show(label, x, y):
             b = y[i] if i < len(y) else ""
             if a != b:
                 k = next((j for j in range(min(len(a), len(b))) if a[j] != b[j]), min(len(a), len(b)))
-                print(f"  {label}[{i}] at {k}\n    original: {a[max(0, k - 120):k + 120]!r}\n    vel : {b[max(0, k - 120):k + 120]!r}")
+                print(f"  {label}[{i}] at {k}\n    original: {a[max(0, k - 120):k + 120]!r}\n    silk : {b[max(0, k - 120):k + 120]!r}")
     else:
-        print(f"  {label}\n    original: {x!r}\n    vel : {y!r}")
+        print(f"  {label}\n    original: {x!r}\n    silk : {y!r}")
 
 
 def main():
     original = Path(sys.argv[1]).resolve()
-    vel = Path(sys.argv[2] if len(sys.argv) > 2 else ".vel-cache/out").resolve()
+    silk = Path(sys.argv[2] if len(sys.argv) > 2 else ".silk-cache/out").resolve()
     bad = total = 0
     with tempfile.TemporaryDirectory() as tmp:
         sock, log, work = tmp + "/app.sock", tmp + "/log", tmp + "/work"
@@ -272,7 +272,7 @@ def main():
             total += 1
             args = shlex.split(case)
             a = run_cli(str(original / "ui-inspect-cli"), args, work, sock, log)
-            b = run_cli(str(vel / "ui-inspect-cli"), args, work, sock, log)
+            b = run_cli(str(silk / "ui-inspect-cli"), args, work, sock, log)
             if a != b:
                 bad += 1
                 print("CLI differs:", case)
@@ -284,7 +284,7 @@ def main():
                 total += 1
                 end = "" if name in UNTERMINATED else "\n"
                 a = run_mcp(str(original / "ui-inspect-mcp"), lines, connect, sock, log, end)
-                b = run_mcp(str(vel / "ui-inspect-mcp"), lines, connect, sock, log, end)
+                b = run_mcp(str(silk / "ui-inspect-mcp"), lines, connect, sock, log, end)
                 if a != b:
                     bad += 1
                     print("MCP differs:", name, connect)

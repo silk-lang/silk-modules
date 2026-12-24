@@ -16,7 +16,7 @@ gfx = modules / "lib/gfx/modules"
 version = tomllib.loads((modules / "silk.toml").read_text())["workspace"]["silk-version"]
 (root / "fixtures").mkdir(exist_ok=True)
 subprocess.run([sys.executable, str(root / "make_ribbon.py"), str(root / "fixtures/ribbon.glb")], check=True)
-work = root / ".vel-cache/original"
+work = root / ".silk-cache/original"
 src = work / "src"
 if src.exists():
     shutil.rmtree(src)

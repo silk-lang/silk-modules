@@ -1,4 +1,4 @@
-// Studio frame pipeline in the browser. The Vel guest runs the native
+// Studio frame pipeline in the browser. The Silk guest runs the native
 // CanvasEngine and drives WebGPU through the C-ABI host shared with gpu/browser.
 // Each frame renders into the engine's own target; the host copies it onto
 // the canvas, or reads it back on request.

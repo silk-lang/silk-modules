@@ -11,7 +11,7 @@ const { run } = await import(pathToFileURL(resolve(cases,"cases.js")).href);
 const expected = JSON.parse(gunzipSync(readFileSync(resolve(cases,"chromium.json.gz"))));
 const noop = () => {};
 globalThis.__ui = { create:noop, append:noop, insertBefore:noop, remove:noop, setText:noop, root:noop };
-globalThis.__velUI = noop;
+globalThis.__silkUI = noop;
 const core = await import("../core.js");
 const actual = await run({
   element: () => core.createBox(),

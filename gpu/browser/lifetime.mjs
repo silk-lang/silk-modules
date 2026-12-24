@@ -1,4 +1,4 @@
-// Exercise cancellation and adapter errors with the actual Vel callbacks,
+// Exercise cancellation and adapter errors with the actual Silk callbacks,
 // including a late promise arriving after the same slot has been reused.
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';

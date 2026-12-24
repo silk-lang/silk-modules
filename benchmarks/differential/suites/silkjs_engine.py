@@ -1,4 +1,4 @@
-"""JavaScript engine workloads on the original Silk and Vel SilkJS engines."""
+"""JavaScript engine workloads on the original Silk and Silk SilkJS engines."""
 import importlib.util
 import json
 import math
@@ -11,7 +11,7 @@ from harness import ROOT, Case, Program, Skip, run_checked
 TITLE = "SilkJS engine"
 ABOUT = (
     "The same JavaScript files on the original Silk's release `silkjs-engine` CLI (built as one codegen unit with "
-    "`silk task release`, the build its README says to measure) and on the Vel `silkjs` CLI from "
+    "`silk task release`, the build its README says to measure) and on the Silk `silkjs` CLI from "
     "[silkjs_runtime](../../silkjs_runtime/), run with `--max-steps` raised so the step budget never "
     "ends a run. Macro programs are checked against the C QuickJS outputs in `macro/expected.json`. "
     "The eight V8 benchmarks run a fixed number of iterations and validate themselves; process CPU "
@@ -54,8 +54,8 @@ def original_engine(ctx):
     return ctx.original_build(package, "silkjs-engine")
 
 
-def vel_cli(ctx, backend):
-    return ctx.vel_target("silkjs_runtime", "silkjs", backend)
+def silk_cli(ctx, backend):
+    return ctx.silk_target("silkjs_runtime", "silkjs", backend)
 
 
 def stdout_check(out, err):
@@ -71,7 +71,7 @@ def probe(program, seconds=600):
         return f"did not finish within {seconds} s"
     if job.returncode:
         lines = (job.stderr or job.stdout).strip().splitlines() or [f"exit {job.returncode}"]
-        return f"Vel engine fails: {lines[-1][:240]}"
+        return f"Silk engine fails: {lines[-1][:240]}"
     return None
 
 
@@ -98,7 +98,7 @@ def load_object_cases():
 
 def cases(ctx):
     original = original_engine(ctx)
-    clis = {backend: vel_cli(ctx, backend) for backend in ctx.backends}
+    clis = {backend: silk_cli(ctx, backend) for backend in ctx.backends}
     bench = ctx.modules / ENGINE / "bench"
     scripts = ctx.work / "scripts"
     scripts.mkdir(exist_ok=True)
@@ -143,7 +143,7 @@ def cases(ctx):
         yield checked(f"object {name}", script, parse=stdout_check, expect=want.decode() + "\n")
 
     yield ("lexer and parser corpus",
-           "silkjs/bench.vel times Vel's internal Lexer and Parser API, which has no original Silk driver; "
+           "silkjs/bench.silk times Silk's internal Lexer and Parser API, which has no original Silk driver; "
            "parse cost through the CLI is covered by macro parse and macro startup")
 
     # QuickJS microbench with a shorter calibration loop.

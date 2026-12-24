@@ -1,5 +1,5 @@
 // The shared object supplies C symbols for the dynamic linker. JavaScript
-// handles and the implementation of the Node-API operations live in Vel.
+// handles and the implementation of the Node-API operations live in Silk.
 #define _GNU_SOURCE
 #define NAPI_VERSION 10
 #include "node_api.h"
@@ -33,7 +33,7 @@ struct napi_env__ {
 #endif
 };
 static uintptr_t bits(double x) { uint64_t raw; memcpy(&raw,&x,8); return raw; }
-static napi_status vel_dispatch(napi_env env, uint32_t op, uintptr_t *args) {
+static napi_status silk_dispatch(napi_env env, uint32_t op, uintptr_t *args) {
     if (!env || !pthread_equal(pthread_self(),env->owner)) return napi_invalid_arg;
     if (!env->state) return napi_closing;
     napi_status s = env->dispatch(env,op,args);
@@ -71,7 +71,7 @@ static _Thread_local struct {
     size_t thread;
     char path[4096];
 } fatal_target;
-void vel_napi_fatal_target(void *fn,const char *path,size_t length,size_t thread) {
+void silk_napi_fatal_target(void *fn,const char *path,size_t length,size_t thread) {
     fatal_target.write=NULL;
     if (!path || !length || length>=sizeof(fatal_target.path)) return;
     memcpy(fatal_target.path,path,length);
@@ -122,5 +122,5 @@ static napi_env load(const char *path, const char *filename, dispatch_fn dispatc
 static void release(napi_env env);
 static int pump(napi_env env, int closing);
 static const void *api[] = { load,release,pump };
-const void *vel_napi_api(void) { return api; }
+const void *silk_napi_api(void) { return api; }
 #include "async.inc"

@@ -1,6 +1,6 @@
 # GPU scenes
 
-This package implements the sparse scene recorder, WebGPU scene renderer and image filter passes from `lib/graphics/modules/gpu_scene`. Import it as a path dependency named `gpu_scene`. [The test package](tests/vel.toml) shows the related imports.
+This package implements the sparse scene recorder, WebGPU scene renderer and image filter passes from `lib/graphics/modules/gpu_scene`. Import it as a path dependency named `gpu_scene`. [The test package](tests/silk.toml) shows the related imports.
 
 ## Recording and drawing
 
@@ -21,12 +21,12 @@ From the repository root on x86-64 Linux, prepare the pinned Dawn library and se
 ```sh
 sh gpu/prepare.sh
 cd graphics/gpu_scene/tests
-vel run --backend=direct
-vel run --backend=llvm -O3
+silk run --backend=direct
+silk run --backend=llvm -O3
 ```
 
-The test executable makes 100 comparisons of all 49,152 channels of a frame. 79 use the original Silk CPU output with the original per-case tolerances: seven scenes, a second layer render and 71 filter results. Seven rebuild the recordings through the Vel recorder. Seven build the upstream scenes from Vel paths, strokes and strip coverage, compare the GPU with the Vel CPU fill, and require the CPU pixels and scene streams to equal the original Silk's. Seven repeat filters through the entry points shared with the CPU filter. Tests also check coverage packing, stop interpolation, malformed recordings, mask stack errors, draw counts and specific boundary pixels.
+The test executable makes 100 comparisons of all 49,152 channels of a frame. 79 use the original Silk CPU output with the original per-case tolerances: seven scenes, a second layer render and 71 filter results. Seven rebuild the recordings through the Silk recorder. Seven build the upstream scenes from Silk paths, strokes and strip coverage, compare the GPU with the Silk CPU fill, and require the CPU pixels and scene streams to equal the original Silk's. Seven repeat filters through the entry points shared with the CPU filter. Tests also check coverage packing, stop interpolation, malformed recordings, mask stack errors, draw counts and specific boundary pixels.
 
-Both compiler backends have been exercised with SwiftShader and Lavapipe. This validates software Vulkan. The same comparisons also pass in Chromium on WebGPU with SwiftShader, built for wasm32 (`vel task graphics scene-browser both`). Metal results remain unverified. [The parity notes](PARITY.md) list the remaining differences from the original Silk and the timing comparison. `vel run --backend=llvm -O3 -- bench` in the test package prints the timings.
+Both compiler backends have been exercised with SwiftShader and Lavapipe. This validates software Vulkan. The same comparisons also pass in Chromium on WebGPU with SwiftShader, built for wasm32 (`silk task graphics scene-browser both`). Metal results remain unverified. [The parity notes](PARITY.md) list the remaining differences from the original Silk and the timing comparison. `silk run --backend=llvm -O3 -- bench` in the test package prints the timings.
 
 Run `python3 embed.py` from this package after changing WGSL. The checked-in shaders match the upstream sources. To regenerate `tests/reference.zlib`, run `python3 tests/reference.py /path/to/modules` with the matching original Silk toolchain on PATH or set `SILK` to the compiler path. The script builds a temporary original Silk package in the ignored test cache, using the original fixture builders and CPU routines. Test runs require neither the original Silk nor Python.

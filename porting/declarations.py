@@ -1,6 +1,6 @@
-"""List public declarations and point reviewers to same-name candidates in Vel.
+"""List public declarations and point reviewers to same-name candidates in Silk.
 
-Reads the CSV from vel task inventory on stdin. The two checkouts must contain
+Reads the CSV from silk task inventory on stdin. The two checkouts must contain
 the source paths used to create that inventory. A match is a search result,
 never a parity assertion.
 """
@@ -31,7 +31,7 @@ def declarations(file):
 
 def candidates(directory):
     index = defaultdict(list)
-    for file in sorted((ROOT / directory).rglob('*.vel')):
+    for file in sorted((ROOT / directory).rglob('*.silk')):
         name = file.relative_to(ROOT)
         if any(part.startswith('.') or part == 'build' for part in name.parts):
             continue
@@ -48,13 +48,13 @@ def main():
     args = parser.parse_args()
     inventory = csv.DictReader(sys.stdin)
     if not inventory.fieldnames or 'original_file' not in inventory.fieldnames:
-        parser.error('expected the output of vel task inventory on stdin')
+        parser.error('expected the output of silk task inventory on stdin')
     indexes = {}
     out = csv.writer(sys.stdout, lineterminator='\n')
     out.writerow(['original_file', 'line', 'package', 'kind', 'name',
-                  'manifest_coverage', 'vel_directories', 'same_name_locations'])
+                  'manifest_coverage', 'silk_directories', 'same_name_locations'])
     for row in inventory:
-        dirs = row['vel_directories'].split()
+        dirs = row['silk_directories'].split()
         for directory in dirs:
             if directory not in indexes:
                 indexes[directory] = candidates(directory)
@@ -62,7 +62,7 @@ def main():
             hits = dict.fromkeys(location for directory in dirs
                                  for location in indexes[directory].get((kind, symbol), ()))
             out.writerow([row['original_file'], line, row['package'], kind, symbol,
-                          row['manifest_coverage'], row['vel_directories'], ' '.join(hits)])
+                          row['manifest_coverage'], row['silk_directories'], ' '.join(hits)])
 
 
 if __name__ == '__main__':

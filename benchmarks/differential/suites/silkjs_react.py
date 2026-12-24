@@ -39,7 +39,7 @@ def cases(ctx):
     original = ctx.original_build(src / "silkjs/modules/engine/bench/react/driver", "silkjs-react-bench")
     drivers = {"original": original}
     for backend in ctx.backends:
-        drivers[backend] = ctx.vel_target("silkjs_react", None, backend,
+        drivers[backend] = ctx.silk_target("silkjs_react", None, backend,
                                           flags=("--no-cache", *optimize_flags(backend)), out_name="silkjs-react-bench")
     workloads = [("mount", 200 if ctx.quick else 1000, 0),
                  ("stream", 50 if ctx.quick else 200, 50 if ctx.quick else 200)]

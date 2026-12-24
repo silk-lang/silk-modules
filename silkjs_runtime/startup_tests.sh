@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-cli=${1:-.vel-cache/out/silkjs-native}
+cli=${1:-.silk-cache/out/silkjs-native}
 actual=$("$cli" builtins/startup.cjs)
 test "$actual" = 'Fork JSON IPC framing and disconnect passed'
 echo "$actual"

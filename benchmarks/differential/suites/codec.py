@@ -7,9 +7,9 @@ import shutil
 from harness import Case, Program, Skip, run_checked
 
 TITLE = "Image codecs"
-ABOUT = ("Silk's `jpeg_bench.silk` against [codec/jpeg_bench.vel](../../codec/jpeg_bench.vel), both speaking "
+ABOUT = ("Silk's `jpeg_bench.silk` against [codec/jpeg_bench.silk](../../codec/jpeg_bench.silk), both speaking "
          "`decode FILE ITERATIONS WARMUP`. Time is the decoder's own clock per decode, without input I/O "
-         "or hashing. The FNV-1a checksum of the RGBA output and the image size must match. Vel reuses "
+         "or hashing. The FNV-1a checksum of the RGBA output and the image size must match. Silk reuses "
          "caller storage while the original Silk allocates inside each decode, so the figures include that API "
          "difference. The original Silk decoder is built with its LLVM backend, as in [JPEG.md](../../codec/JPEG.md). "
          "The 512 × 384 fixtures are generated with Pillow from the formulas in that file.")
@@ -74,7 +74,7 @@ def cases(ctx):
     iterations, warmup = (3, 1) if ctx.quick else (10, 2)
     exes = {"original": original_decoder(ctx)}
     for backend in ctx.backends:
-        exes[backend] = ctx.vel_file("codec/jpeg_bench.vel", backend)
+        exes[backend] = ctx.silk_file("codec/jpeg_bench.silk", backend)
     for label, name, reason in fixtures(ctx, data):
         if reason:
             yield (f"JPEG decode, {label}", reason)
@@ -84,5 +84,5 @@ def cases(ctx):
                     for key, exe in exes.items()}
         yield Case(f"JPEG decode, {label}", programs, parser(iterations, warmup),
                    primary="decode_ms", unit="ms")
-    yield ("PNG encode and decode (benchmarks/codec_cpu.vel)",
-           "Silk has no PNG benchmark program; the Vel driver only compares Vel revisions")
+    yield ("PNG encode and decode (benchmarks/codec_cpu.silk)",
+           "Silk has no PNG benchmark program; the Silk driver only compares Silk revisions")

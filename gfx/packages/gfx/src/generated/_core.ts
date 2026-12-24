@@ -51,7 +51,7 @@ export class DisposedHandleError extends SilkWasmError {}
 export class ForeignHandleError extends SilkWasmError {}
 
 export interface InstantiateOptions {
-  readonly vel?: object;
+  readonly silk?: object;
   readonly extraImports?: WebAssembly.Imports;
   readonly onInstantiate?: (instance: WebAssembly.Instance) => void;
 }

@@ -10,9 +10,9 @@ prints the median and the fastest of 20 frames in milliseconds.
 both and run them pinned to one CPU:
 
 ```sh
-vel build --backend=llvm -O3
+silk build --backend=llvm -O3
 (cd original && $ORIGINAL_SILK build --optimization speed --ignore-warnings)
-taskset -c 3 .vel-cache/out/graphics_vector_glyph_bench
+taskset -c 3 .silk-cache/out/graphics_vector_glyph_bench
 taskset -c 3 original/build/x86_64-unknown-linux-gnu/release/graphics-glyph-bench
 ```
 

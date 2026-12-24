@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Attach a Vel SilkJS application blob to a Linux runtime."""
+"""Attach a Silk SilkJS application blob to a Linux runtime."""
 import argparse
 import json
 import shutil
@@ -16,7 +16,7 @@ def package(runtime, blob, output):
         raise ValueError("The output must be separate from both inputs")
     data = blob.read_bytes()
     if len(data) < 22 or data[:8] != MAGIC or zlib.crc32(data[:-4]) != struct.unpack_from('<I', data, len(data)-4)[0]:
-        raise ValueError("Invalid Vel SilkJS application blob")
+        raise ValueError("Invalid Silk SilkJS application blob")
     source, cache = struct.unpack_from('<II', data, 8)
     assets = json.loads(data[16+source+cache:-4])
     if not isinstance(assets, list) or any(not isinstance(pair, list) or len(pair) != 2 or

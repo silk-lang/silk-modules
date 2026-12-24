@@ -1,4 +1,4 @@
-"""Compare the release original Silk crdt-bench binary with both Vel -O3 backends."""
+"""Compare the release original Silk crdt-bench binary with both Silk -O3 backends."""
 import argparse
 import csv
 from pathlib import Path

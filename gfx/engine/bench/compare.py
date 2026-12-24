@@ -5,14 +5,14 @@ import statistics
 import subprocess
 import time
 
-cache = Path(__file__).parent.resolve() / ".vel-cache"
+cache = Path(__file__).parent.resolve() / ".silk-cache"
 programs = {
     "original": next((cache / "original/build").glob("*/release/pick-bench")),
-    "vel": cache / "out/gfx_engine_bench",
+    "silk": cache / "out/gfx_engine_bench",
 }
 timings = {name: [] for name in programs}
 for trial in range(8):
-    for name in (("original", "vel") if trial % 2 == 0 else ("vel", "original")):
+    for name in (("original", "silk") if trial % 2 == 0 else ("silk", "original")):
         cpu = resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime
         start = time.monotonic_ns()
         subprocess.run([programs[name]], check=True, stdout=subprocess.PIPE)

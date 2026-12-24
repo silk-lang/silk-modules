@@ -1,7 +1,7 @@
 """Differential check against the original Silk renderer.
 
 Renders the same inputs with the original svg-render-test-harness (built with
-the original Silk from a modules checkout) and with the Vel harness, then compares pixels.
+the original Silk from a modules checkout) and with the Silk harness, then compares pixels.
 compare.py uses references drawn by the renderer under test, so it cannot see
 behaviour that is wrong in both the input and the reference. This check can.
 
@@ -85,7 +85,7 @@ def classify(pa, pb):
     wa, ha, da = decode(pa)
     wb, hb, db = decode(pb)
     if (wa, ha) != (wb, hb):
-        return dict(result='size', original=[wa, ha], vel=[wb, hb])
+        return dict(result='size', original=[wa, ha], silk=[wb, hb])
     if da == db:
         return dict(result='same')
     worst = count = huge = total = 0
@@ -106,7 +106,7 @@ def classify(pa, pb):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--original', help='original harness (default: release build below --checkout)')
-    parser.add_argument('--vel', default=str(ROOT / 'build/svg-render-test-harness-direct'))
+    parser.add_argument('--silk', default=str(ROOT / 'build/svg-render-test-harness-direct'))
     parser.add_argument('--checkout', type=Path, default=None,
                         help='original modules checkout (default: ../modules, else ../../modules for a worktree)')
     parser.add_argument('--corpus', type=Path, help='compare every SVG below this directory instead of the manifests')
@@ -161,18 +161,18 @@ def main():
         suite, name, src, extra = job
         key = f'{suite}__{name}'.replace('/', '_')
         a = args.out / (key + '.silk.png')
-        b = args.out / (key + '.vel.png')
+        b = args.out / (key + '.silk.png')
         a.unlink(missing_ok=True)
         b.unlink(missing_ok=True)
         t = time.time()
         ca, pa, ea = render(args.original, args.fonts, src, a, extra)
         ta = time.time()-t
         t = time.time()
-        cb, pb, eb = render(args.vel, args.fonts, src, b, extra)
+        cb, pb, eb = render(args.silk, args.fonts, src, b, extra)
         tb = time.time()-t
-        r = dict(suite=suite, name=name, src=str(src), args=extra, original_code=ca, vel_code=cb, original_s=round(ta, 3), vel_s=round(tb, 3))
+        r = dict(suite=suite, name=name, src=str(src), args=extra, original_code=ca, silk_code=cb, original_s=round(ta, 3), silk_s=round(tb, 3))
         if ca != cb or (pa is None) != (pb is None):
-            r.update(result='status', original_err=ea, vel_err=eb)
+            r.update(result='status', original_err=ea, silk_err=eb)
         elif pa is None:
             r['result'] = 'same'
         else:
@@ -194,9 +194,9 @@ def main():
     if args.list:
         for r in results:
             if r['result'] != 'same':
-                print(r['result'], r['suite'], r['name'], *(f'{k}={r[k]}' for k in ('maxd', 'huge', 'mad', 'original_code', 'vel_code', 'original', 'vel') if k in r))
+                print(r['result'], r['suite'], r['name'], *(f'{k}={r[k]}' for k in ('maxd', 'huge', 'mad', 'original_code', 'silk_code', 'original', 'silk') if k in r))
     total = Counter(r['result'] for r in results)
-    print('total', dict(sorted(total.items())), 'original_s', round(sum(r['original_s'] for r in results), 1), 'vel_s', round(sum(r['vel_s'] for r in results), 1))
+    print('total', dict(sorted(total.items())), 'original_s', round(sum(r['original_s'] for r in results), 1), 'silk_s', round(sum(r['silk_s'] for r in results), 1))
     return 1 if any(ORDER.index(k) > ORDER.index(args.allow) for k in total) else 0
 
 

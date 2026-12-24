@@ -234,7 +234,7 @@ export const instantiate = async (
   let mod: BindgenApiModule
   try {
     mod = await instantiateBindgen(wasmSource, {
-      vel: { ...options, gpu },
+      silk: { ...options, gpu },
       extraImports: {
         webgpu: gpuHost.imports,
         math: mathImports,
@@ -267,7 +267,7 @@ export const instantiate = async (
   let disposed = false
   return {
     engineId,
-    gpuHost: (mod as unknown as { velHost?: WebGPUHost }).velHost ?? gpuHost,
+    gpuHost: (mod as unknown as { silkHost?: WebGPUHost }).silkHost ?? gpuHost,
     mod,
     scene,
     canvasSelector: options.canvasSelector,

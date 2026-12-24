@@ -6,7 +6,7 @@ import subprocess
 from harness import ROOT, Case, Program, Skip
 
 TITLE = "Fonts"
-ABOUT = ("Shaping runs the original Silk's `font-shape-bench` against the Vel port in [fonts/tools](../../fonts/tools/) "
+ABOUT = ("Shaping runs the original Silk's `font-shape-bench` against the Silk port in [fonts/tools](../../fonts/tools/) "
          "over the corpora in `modules/lib/fonts/modules/shape/bench/corpora`, by line and by word. "
          "Parsing runs `font-parse-bench` against [fonts/parse_bench](../../fonts/parse_bench/). "
          "Times are the programs' own `compute_ns`, per pass over the corpus or per parse iteration. "
@@ -84,8 +84,8 @@ def cases(ctx):
     shape = {"original": original_shape}
     parse = {"original": original_parse}
     for backend in ctx.backends:
-        shape[backend] = ctx.vel_target("fonts/tools", "font-shape-bench", backend)
-        parse[backend] = ctx.vel_target("fonts/parse_bench", "font-parse-bench", backend)
+        shape[backend] = ctx.silk_target("fonts/tools", "font-shape-bench", backend)
+        parse[backend] = ctx.silk_target("fonts/parse_bench", "font-parse-bench", backend)
     fonts = fetched_fonts(ctx)
     corpora = ctx.modules / "lib/fonts/modules/shape/bench/corpora"
     iterations = 3 if ctx.quick else 20
@@ -108,4 +108,4 @@ def cases(ctx):
             yield Case(f"parse {mode}, {name_of(font)}",
                        {key: Program([exe, mode, font, count]) for key, exe in parse.items()},
                        parse_parser(count), primary="iteration_ms", unit="ms")
-    yield ("WOFF decode (webfonts/bench.vel)", "Silk's font-web package has no benchmark program")
+    yield ("WOFF decode (webfonts/bench.silk)", "Silk's font-web package has no benchmark program")

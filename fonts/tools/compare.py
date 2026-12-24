@@ -51,9 +51,9 @@ def build(backend, work):
     # modules, including the standard library, can be inlined.
     lto = ['-flto=thin'] if backend == 'llvm' else []
     for target in TARGETS:
-        subprocess.run([os.environ.get('VEL', 'vel'), 'build', '--target', target,
+        subprocess.run([os.environ.get('SILK', 'silk'), 'build', '--target', target,
                         f'--backend={backend}', '-O3', *lto], cwd=HERE, check=True)
-        shutil.copy2(HERE/'.vel-cache/out'/target, output/target)
+        shutil.copy2(HERE/'.silk-cache/out'/target, output/target)
     return output
 
 

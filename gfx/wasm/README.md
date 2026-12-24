@@ -1,6 +1,6 @@
 # Gfx WebAssembly
 
-Run from the repository root with Vel and wasm-ld on PATH, or set VEL and
+Run from the repository root with Silk and wasm-ld on PATH, or set SILK and
 WASM_LD to absolute paths. Node 24 and the pinned development dependency
 are only needed for headless Dawn tests.
 
@@ -37,11 +37,11 @@ runGfxM1bSuite() and gfx-smoke.html exposes runGfxSmokeSuite().
 ## Coverage
 
 All 51 named reactor exports from lib/gfx/modules/{wasm_core,wasm_motion,
-wasm_showcase,gfx_wasm_smoke} are built from Vel. Each instance has one
+wasm_showcase,gfx_wasm_smoke} are built from Silk. Each instance has one
 live renderer. Commands use borrowed synchronous input/output spans in
 place of the original Silk webgpu C imports. Use the supplied host and wrappers
 together. Polling observes asynchronous completion without suspending a
-Vel stack or retaining a guest buffer across memory growth.
+Silk stack or retaining a guest buffer across memory growth.
 
 - Core covers animated checker cube, sprite, canvas sizing, aligned and
   unaligned RGBA readbacks, validation errors, device loss, generation
@@ -49,7 +49,7 @@ Vel stack or retaining a guest buffer across memory growth.
 - Motion covers the two caption grid, seeking, clipping, reflow, independent
   sibling crops, RGBA16Float premultiplication checks, live display,
   material spheres and the animated tower. The fixture rasterizes Latin
-  and Arabic from the uploaded face in Vel. The most recent face supplies
+  and Arabic from the uploaded face in Silk. The most recent face supplies
   both runs. The fallback name is validated but multi-face fallback and
   general UI tree revision tracking remain open. The fixed tower evaluates
   the two joints and radial morph directly from the sample geometry.
@@ -58,7 +58,7 @@ Vel stack or retaining a guest buffer across memory growth.
   rings, monoliths, 24 moving lights, orbit camera and post controls.
 - Smoke renders twice and fences the queue after each submission.
 
-The browser renderer shares the Vel primitive meshes, camera math, text
+The browser renderer shares the Silk primitive meshes, camera math, text
 extrusion and shader graph with the native code. WebGPU uses a depth
 shadow map, HDR scene pass and combined post pass. Forward lighting,
 ambient occlusion, depth blur, bloom, tone mapping and edge smoothing
@@ -66,12 +66,12 @@ use simpler algorithms than the original clustered and multipass studio
 renderer. Materials, environment lighting and mesh detail differ. The
 WebGL2 SDR fallback is included for browser testing.
 
-The scene and full engine profiles share [light clustering](../engine/clusters.vel) with the native renderer. Above 16 lights, the guest appends 256 cluster masks to the instance index upload. Sparse surface draws use separate index storage and follow the linear light loop. The [engine check](engine-check.mjs) compares readbacks at 16 lights and after eight distant lights activate clustering.
+The scene and full engine profiles share [light clustering](../engine/clusters.silk) with the native renderer. Above 16 lights, the guest appends 256 cluster masks to the instance index upload. Sparse surface draws use separate index storage and follow the linear light loop. The [engine check](engine-check.mjs) compares readbacks at 16 lights and after eight distant lights activate clustering.
 
 ## Studio frame pipeline (WebGPU)
 
 On WebGPU the scene and full guests hand their frame to the Studio guest
-(`studio/main.vel`), which runs the native `CanvasEngine` over the C-ABI WebGPU
+(`studio/main.silk`), which runs the native `CanvasEngine` over the C-ABI WebGPU
 host and shares the page's `GPUDevice`. `EngineHost` composites its output and
 the UI overlays into the canvas. WebGL2 and failures fall back to the compact
 renderer, and `studioFrames`/`studioFailures` count each path.
@@ -86,12 +86,12 @@ renderer, and `studioFrames`/`studioFailures` count each path.
   textured quad before and after text, layer and resize changes.
 - Surfaces become composer layers (world planes with depth). Overlays are still
   composited in JS.
-- The npm package embeds the guest (`vel.studio` section) in the full profile
+- The npm package embeds the guest (`silk.studio` section) in the full profile
   only; core stays within its 1 MiB budget and keeps the compact renderer.
 - The LLVM build links with a 16 MiB stack, like the other LLVM guests.
   `CanvasEngine` is about 85 KiB, and the driver links LLVM Wasm with
   wasm-ld's 64 KiB default stack and ignores `-Wl` flags. `build.sh` therefore
-  points `VEL_CLANG` at a temporary directory whose `wasm-ld` adds
+  points `SILK_CLANG` at a temporary directory whose `wasm-ld` adds
   `-z stack-size=16777216`. The Direct linker's default stack is 1 MiB.
 
 ## Validation
@@ -129,11 +129,11 @@ Both sides ran the same M1b and M2 browser suite (`run-browser-tests.mjs`,
 the original Silk's `lib/gfx/web/run-browser-tests.mjs` at f87d615 built with
 `$ORIGINAL_SILK task build-wasm`) in headless Chromium 1243 on SwiftShader. Every run
 passed its gates and budgets. The original Silk copy of the runner only gained
-`--no-sandbox` and the profile cleanup retry that the Vel runner already has.
-Values are medians of 7 interleaved runs (Vel release 691) on a shared 4-core
+`--no-sandbox` and the profile cleanup retry that the Silk runner already has.
+Values are medians of 7 interleaved runs (Silk release 691) on a shared 4-core
 VM, so millisecond values are noisy.
 
-| Metric | Original Silk | Vel Direct | Vel LLVM |
+| Metric | Original Silk | Silk Direct | Silk LLVM |
 |---|---:|---:|---:|
 | core compile (ms) | 5.8 | 3.6 | 3.7 |
 | core instantiate (ms) | 0.2 | 0.6 | 0.7 |
@@ -149,7 +149,7 @@ VM, so millisecond values are noisy.
 | core size, raw / gzip (bytes) | 407,585 / 138,469 | 29,587 / 13,426 | 34,028 / 14,481 |
 | motion size, raw / gzip (bytes) | 11,923,386 / 4,602,054 | 573,089 / 197,710 | 624,462 / 217,977 |
 
-The call counts are instrumented host imports, and the Vel guests call a
+The call counts are instrumented host imports, and the Silk guests call a
 coarser JavaScript host than the original Silk's per-function WebGPU bridge, so they do not
 compare WebGPU work one to one. The size gap reflects that host split and how
 much code each reactor links; it is not a feature difference, since both
@@ -161,32 +161,32 @@ cover the Studio pipeline; the engine comparison below does.
 The `full` profile of both npm packages rendered the same scene (64 boxes and
 tori, 8 point lights, default sun and post effects, 512x512) through
 `createEngine` and `renderFrame`. The original Silk is `lib/gfx/packages/gfx` at f87d615
-with its committed `gfx-full.wasm`; Vel is this package built from LLVM guests,
-and every Vel frame went through the Studio guest (`studioFrames` 71 of 71).
+with its committed `gfx-full.wasm`; Silk is this package built from LLVM guests,
+and every Silk frame went through the Studio guest (`studioFrames` 71 of 71).
 The runs used Dawn from the `webgpu` npm package on the same SwiftShader Vulkan
 driver as Chromium, not a Chromium page, and waited on
 `onSubmittedWorkDone` after each frame. Values are medians of 5 interleaved
 runs with a load average near 8, so they are noisy.
 
-| Metric | Original Silk | Vel LLVM |
+| Metric | Original Silk | Silk LLVM |
 |---|---:|---:|
 | createEngine (ms) | 101 | 135 |
 | first frame (ms) | 510 | 737 |
 | steady frame, median of 60 (ms) | 167 | 173 |
 | gfx-full.wasm raw / gzip (bytes) | 12,148,583 / 4,666,362 | 6,309,755 / 2,757,718 |
 
-Steady frames are within 4%. The first Vel frame is about 45% slower: the
+Steady frames are within 4%. The first Silk frame is about 45% slower: the
 Studio guest compiles its pipelines and uploads the custom resources during
 that frame, in up to three rebuild rounds. Prewarming those pipelines in
 `createEngine` is the open fix, and a Chromium page run of this scene is still
-to do. The Vel gzip size includes the embedded Studio guest.
+to do. The Silk gzip size includes the embedded Studio guest.
 
 In headless Chromium 1243 (SwiftShader Vulkan, under Xvfb), with the LLVM
-build, `node gfx/wasm/bench-engine.mjs <vel dist> <silk dist> 3` gave these
+build, `node gfx/wasm/bench-engine.mjs <silk dist> <silk dist> 3` gave these
 interleaved medians. `firstCpu` is the synchronous part of the first frame and
 `firstGpu` the wait for the device to go idle.
 
-| Metric | Original Silk | Vel |
+| Metric | Original Silk | Silk |
 |---|---:|---:|
 | created (ms) | 295 | 288 |
 | first (ms) | 314 | 345 |
@@ -195,19 +195,19 @@ interleaved medians. `firstCpu` is the synchronous part of the first frame and
 | steady (ms) | 58 | 54 |
 | gfx-full.wasm raw / gzip (bytes) | 12148583 / 4741100 | 6310100 / 2825574 |
 
-Before the change below the Vel first frame took 391 ms. Like the original Silk, the Studio
+Before the change below the Silk first frame took 391 ms. Like the original Silk, the Studio
 renderer now builds the cluster pipeline, the shadow pipelines and each mood's
 environment cube on first use instead of at init. Set `BENCH_COUNT=1` to log
 the pipelines and textures each package creates, `BENCH_PROFILE=1` for main
 thread self times and `BENCH_SHOT=<prefix>` to save both canvases.
 
-The demo verifier waits `DEMO_WAIT_MS` (90 s on Linux, where the original Silk and Vel both
+The demo verifier waits `DEMO_WAIT_MS` (90 s on Linux, where the original Silk and Silk both
 draw the typography demo at about 0.3 fps on SwiftShader). `DEMO_CHROME_LOG=1`
 forwards Chrome's GPU log lines.
 
 ## UI surfaces
 
-The full profile lays out UI surfaces with the Vel UI guest. Text is
+The full profile lays out UI surfaces with the Silk UI guest. Text is
 measured, shaped and drawn with the engine's registered faces, so raster
 and `extrudeUiSurface` share fonts, fallback and line breaks. Each text
 node wraps at its laid out box width. Paint order and the hit mirror

@@ -11,8 +11,8 @@ new display list. The fixture indices and dimensions follow
 After preparing [Dawn](../../../gpu/README.md), run the tests from this directory.
 
 ```sh
-(cd tests && vel run --backend=direct -O3)
-(cd tests && vel run --backend=llvm -O3)
+(cd tests && silk run --backend=direct -O3)
+(cd tests && silk run --backend=llvm -O3)
 ```
 
 The test renders all 16 scenes on one device in both RGBA and BGRA,

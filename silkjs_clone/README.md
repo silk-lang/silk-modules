@@ -4,9 +4,9 @@ This package ports the same-realm path of
 [SilkJS web structured cloning](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/ext/web/structured_clone.js)
 and its [worker clone logic](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/ext/node/internal/worker/clone.js).
 The [runtime](../silkjs_runtime/) embeds the adapter and dispatches its
-native operations to [lib.vel](lib.vel).
+native operations to [lib.silk](lib.silk).
 
-- A Vel work list and identity map clone ordinary graphs without recursive
+- A Silk work list and identity map clone ordinary graphs without recursive
   JS calls. Shared references and cycles survive. The general path reads
   enumerable own string properties, invokes getters and tracks identity
   across objects, arrays, maps, sets, supported errors, RegExp, typed
@@ -31,8 +31,8 @@ as the reference.
 
 ```sh
 for backend in direct llvm; do
-  (cd ../silkjs_runtime && vel build --target silkjs --backend="$backend" -O3 --cfg allocChecks)
-  python3 check.py ../silkjs_runtime/.vel-cache/out/silkjs --upstream --modules ../../modules
+  (cd ../silkjs_runtime && silk build --target silkjs --backend="$backend" -O3 --cfg allocChecks)
+  python3 check.py ../silkjs_runtime/.silk-cache/out/silkjs --upstream --modules ../../modules
 done
 ```
 
@@ -70,8 +70,8 @@ attached, so these timings illustrate the cost of choosing each operation.
 ## Scope
 
 This package supplies local communication within a VM. The
-[native runtime](../silkjs_runtime/workers.vel) adds independent worker
-threads and [cross-thread routing](../silkjs_runtime/routing.vel).
+[native runtime](../silkjs_runtime/workers.silk) adds independent worker
+threads and [cross-thread routing](../silkjs_runtime/routing.silk).
 Exact ref/unref process lifetime semantics and full EventTarget behavior
 remain open. The general clone path
 uses the JS call stack. Browser-only

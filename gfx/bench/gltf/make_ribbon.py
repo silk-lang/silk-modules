@@ -88,7 +88,7 @@ while len(bin_data) % 4:
     bin_data += b"\0"
 
 doc = {
-    "asset": {"version": "2.0", "generator": "vel-modules gfx bench"},
+    "asset": {"version": "2.0", "generator": "silk-modules gfx bench"},
     "scene": 0,
     "scenes": [{"nodes": [0, 1]}],
     "nodes": [

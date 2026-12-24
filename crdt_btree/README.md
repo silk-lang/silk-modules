@@ -1,7 +1,7 @@
 # Persistent B+ tree
 
-Vel port of `lib/crdt/modules/btree/src/tree.silk`. The [text CRDT](../crdt_text/)
-uses the tree to retain historical fragments. Import `crdt_btree { Tree, Root }` and see [tests.vel](tests.vel)
+Silk port of `lib/crdt/modules/btree/src/tree.silk`. The [text CRDT](../crdt_text/)
+uses the tree to retain historical fragments. Import `crdt_btree { Tree, Root }` and see [tests.silk](tests.silk)
 for a working example with counts, visible widths and maximum keys.
 
 ## Versions and summaries

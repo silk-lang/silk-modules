@@ -150,7 +150,7 @@ registerHooks({resolve(specifier, context, next) {
 for (const bytes of [[1,1,0,0], [1,1,0,0,0,0,0,0,0,5,1,0,0,0,5,0,0,0,65], [255,0,0,0,0]]) {
   const host = await run();
   for (const byte of bytes) host.calls.byte(byte);
-  assert.throws(() => host.frame(), /Vel UI frame failed/);
+  assert.throws(() => host.frame(), /Silk UI frame failed/);
   host.close();
 }
 console.log('ui-js-web checks passed');

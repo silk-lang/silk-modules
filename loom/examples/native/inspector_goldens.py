@@ -44,7 +44,7 @@ def timed(binary, output):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=SOURCE / "devtools/tests/goldens")
-    parser.add_argument("--binary", type=Path, default=HERE / ".vel-cache/out/inspector")
+    parser.add_argument("--binary", type=Path, default=HERE / ".silk-cache/out/inspector")
     parser.add_argument("--wire", type=Path, default=HERE / "frames.jsonl")
     parser.add_argument("--strict", action="store_true", help="enforce the upstream per-channel tolerance of two")
     parser.add_argument("--exact", action="store_true", help="require identical decoded RGBA values")

@@ -5,7 +5,7 @@ from harness import Case, Program, Skip, patch_text
 
 TITLE = "CRDT documents"
 ABOUT = ("The seeded 20,000 character editor from the original Silk's `crdt-bench` against "
-         "[crdt_sync/bench.vel](../../crdt_sync/bench.vel). The original Silk copy is patched to print "
+         "[crdt_sync/bench.silk](../../crdt_sync/bench.silk). The original Silk copy is patched to print "
          "nanoseconds instead of whole milliseconds. Each workload prints its own time and a checksum.")
 NAMES = ("type", "remote", "checkout x50", "textAt x50", "spans x100", "save+load")
 LINE = re.compile(r"^(?:crdt_sync )?(.+?) (\d+) (ms|ns)\s+checksum (\d+)$", re.MULTILINE)
@@ -27,5 +27,5 @@ def cases(ctx):
         patch_text(main, '"{name} {ms} ms  checksum {checksum}\\n"', '"{name} {ms} ns  checksum {checksum}\\n"')
     programs = {"original": Program([ctx.original_build(main.parents[1], "crdt-bench")])}
     for backend in ctx.backends:
-        programs[backend] = Program([ctx.vel_file("crdt_sync/bench.vel", backend)])
+        programs[backend] = Program([ctx.silk_file("crdt_sync/bench.silk", backend)])
     yield Case("editor", programs, parse, rows=[(name, name, "ms") for name in NAMES])

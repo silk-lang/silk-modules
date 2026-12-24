@@ -10,4 +10,4 @@ for index, sample in enumerate(manifest["samples"]):
     path = here.parent / "shaders" / (sample["name"] + ".wgsl")
     source.append("  " + json.dumps(path.read_text()) + ",")
 source.append("}")
-(here / "shaders.vel").write_text("\n".join(source) + "\n")
+(here / "shaders.silk").write_text("\n".join(source) + "\n")

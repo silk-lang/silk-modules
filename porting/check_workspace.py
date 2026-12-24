@@ -5,8 +5,8 @@ import subprocess
 import shutil
 import os
 
-vel = os.environ.get("VEL", "vel")
-module = Path(__file__).with_name("workspace.vel")
+silk = os.environ.get("SILK", "silk")
+module = Path(__file__).with_name("workspace.silk")
 with tempfile.TemporaryDirectory() as work:
     root = Path(work)
 
@@ -21,13 +21,13 @@ with tempfile.TemporaryDirectory() as work:
         invoke("git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", "commit", "-qm", "test")
 
     def selection(*args):
-        return {key for key, value in (s.split("=") for s in invoke(vel, "task", "ci-plan",
+        return {key for key, value in (s.split("=") for s in invoke(silk, "task", "ci-plan",
                 *args).splitlines()) if value == "true"}
 
     invoke("git", "init", "-q")
     shutil.copy(module, root)
-    (root / ".gitignore").write_text(".vel-cache/\n")
-    (root / "tasks.vel").write_text("""import std.build
+    (root / ".gitignore").write_text(".silk-cache/\n")
+    (root / "tasks.silk").write_text("""import std.build
 import workspace { ciPlan, formatWorkspace }
 fn configure(b: &mut build.Build) -> i32 {
   _ = b.task("ci-plan","ci",ciPlan)
@@ -40,9 +40,9 @@ fn main(argc: i32, argv: **u8) -> i32 { return build.runMain(argc, argv, configu
                      ("loom", None), ("docs", None)]:
         path = root / pkg
         path.mkdir()
-        (path / "vel.toml").write_text(f'[package]\nname = "{pkg}"\nsource = "."\n'
+        (path / "silk.toml").write_text(f'[package]\nname = "{pkg}"\nsource = "."\n'
              + (f'[dependencies]\nother = {{ path = "../{dep}" }}\n' if dep else ""))
-    sample = root / "css/sample file.vel"
+    sample = root / "css/sample file.silk"
     sample.write_text("fn a()->i32{return 0}\n")
     commit()
     assert len(selection()) == 9
@@ -51,21 +51,21 @@ fn main(argc: i32, argv: **u8) -> i32 { return build.runMain(argc, argv, configu
     commit()
     base = ("--base", "HEAD^")
     assert selection(*base) == {"core", "macos", "gpu", "browser", "silkjs"}
-    sample.rename(root / "docs/example.vel")
+    sample.rename(root / "docs/example.silk")
     commit()
     assert selection(*base) == {"core", "macos", "gpu", "browser", "silkjs", "docs"}
     for pkg in ("css_numeric", "web_encoding", "css_lexer", "css_geometry", "css_scan", "css_syntax", "css_properties", "layout_style"):
         path = root / pkg
         path.mkdir()
-        (path / "mod.vel").write_text("pub const N: usize = 1\n")
+        (path / "mod.silk").write_text("pub const N: usize = 1\n")
         commit()
         assert selection(*base) == {"core", "macos"}
     output = root / "outputs"
     output.write_text("keep=one\n")
-    invoke(vel, "task", "ci-plan", *base, "--github-output", str(output))
+    invoke(silk, "task", "ci-plan", *base, "--github-output", str(output))
     assert output.read_text().startswith("keep=one\ncore=true\n")
-    invoke(vel, "task", "format", "--check", expected=1)
-    invoke(vel, "task", "format")
-    invoke(vel, "task", "format", "--check")
-    assert "return 1" in (root / "docs/example.vel").read_text()
+    invoke(silk, "task", "format", "--check", expected=1)
+    invoke(silk, "task", "format")
+    invoke(silk, "task", "format", "--check")
+    assert "return 1" in (root / "docs/example.silk").read_text()
 print("CI job selection, reverse dependencies, rename, output and format checks passed")

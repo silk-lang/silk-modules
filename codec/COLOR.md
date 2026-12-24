@@ -8,7 +8,7 @@ Use `codec.sniff(data)` to choose between the two entry points. Both require cal
 
 ### PNG and APNG
 
-```vel
+```silk
 import codec
 import codec.icc
 import graphics.png
@@ -31,7 +31,7 @@ The decoder parses the file once. `codec.decodeWithMetadata` places the decompre
 
 ### JPEG
 
-```vel
+```silk
 import codec.icc
 import codec.jpeg
 import codec.jpeg_decode
@@ -63,15 +63,15 @@ Use `icc.fromProfile(data)` for the rendering intent in the ICC header, `icc.fro
 - As in the original Silk, the profile header's declared size only has to fit the buffer, and tags are bounded by the bytes present.
 - Unsupported or malformed ICC contents return `.None` from the transform builders and leave decoded samples unchanged. This fallback applies only after successful extraction of the profile from its container.
 
-Run `vel task check codec both` and `vel task optimized codec both`. [The color tests](icc_tests.vel) cover matrix and gray profiles, all three LUT formats, alpha preservation, rendering intents, PNG color precedence, EXIF rotation, short buffers and invalid data.
+Run `silk task check codec both` and `silk task optimized codec both`. [The color tests](icc_tests.silk) cover matrix and gray profiles, all three LUT formats, alpha preservation, rendering intents, PNG color precedence, EXIF rotation, short buffers and invalid data.
 
 ## Comparison with the original Silk
 
 Profile coverage matches the original Silk's [icc.silk](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/icc.silk) at the pinned revision. Neither implementation offers output profiles, proofing or black-point compensation.
 
-[The comparison script](compare.py) also times `decodeSrgb` (`image_codec.decodeOwnedSrgb` in Vel) on a 512 by 384 image with two embedded profiles: a matrix and gamma 1.8 profile, and an 8-bit 9-point CLUT (`mft1`) profile with a Lab connection space. The original Silk and both Vel backends produced identical bytes for all four files. Median milliseconds per decode, including decoding, conversion and, for JPEG, orientation, on the host and settings described in the [JPEG notes](JPEG.md#comparison-with-silk):
+[The comparison script](compare.py) also times `decodeSrgb` (`image_codec.decodeOwnedSrgb` in Silk) on a 512 by 384 image with two embedded profiles: a matrix and gamma 1.8 profile, and an 8-bit 9-point CLUT (`mft1`) profile with a Lab connection space. The original Silk and both Silk backends produced identical bytes for all four files. Median milliseconds per decode, including decoding, conversion and, for JPEG, orientation, on the host and settings described in the [JPEG notes](JPEG.md#comparison-with-silk):
 
-| Input | Original Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |
+| Input | Original Silk LLVM | Silk LLVM -O3 | Silk direct -O3 |
 |---|---:|---:|---:|
 | JPEG, matrix profile | 19.719 | 11.983 | 13.543 |
 | PNG, matrix profile | 20.717 | 15.927 | 16.764 |

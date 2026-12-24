@@ -17,7 +17,7 @@ OUT = HERE.parent / "build" / "native"
 # Node v24.22.3, the revision prepare.py also pins for zlib.
 REV = "e63cab040c09d43ceef8cb35508c40044614e906"
 URL = f"https://raw.githubusercontent.com/nodejs/node/{REV}/deps/zstd"
-# Node's deps/zstd/zstd.gyp defines, plus ZSTD_NO_TRACE: vel's linker has no
+# Node's deps/zstd/zstd.gyp defines, plus ZSTD_NO_TRACE: silk's linker has no
 # undefined weak symbols, and tracing is off in Node builds anyway.
 FLAGS = "-O3 -fPIC -DXXH_NAMESPACE=ZSTD_ -DZSTD_MULTITHREAD -DZSTD_DISABLE_ASM -DZSTD_NO_TRACE".split()
 

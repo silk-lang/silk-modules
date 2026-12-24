@@ -2,15 +2,15 @@
 
 Use `codec.sniff(data)` to distinguish PNG, JPEG and unknown signatures. See [JPEG decoding and metadata](JPEG.md) and [color management and orientation](COLOR.md). `codec.orient(width, height, orientation, src, dst)` applies all eight EXIF orientations to disjoint packed pixel buffers. Unknown values copy the original. Orientations 5–8 exchange width and height.
 
-Separate Vel packages provide [owned images](../rgba_image/), [PNG](../png_codec/), [JPEG](../jpeg/) and [sRGB decoding](../image_codec/). The original direct-file and workspace APIs remain available.
+Separate Silk packages provide [owned images](../rgba_image/), [PNG](../png_codec/), [JPEG](../jpeg/) and [sRGB decoding](../image_codec/). The original direct-file and workspace APIs remain available.
 
 ## Raw PNG
 
-A Vel port of [the original Silk's PNG decoder](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/png_decode.silk). It uses its own [zlib decoder](../png_codec/decoder.vel), which accepts and rejects exactly the streams that `std.compress.inflateZlib` does but resolves short codes with one table lookup and copies matches eight bytes at a time, slicing-by-eight CRC-32 for files of 16 KiB or more, and the [graphics](../graphics) module's premultiplied pixel format.
+A Silk port of [the original Silk's PNG decoder](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/graphics/modules/codec/src/png_decode.silk). It uses its own [zlib decoder](../png_codec/decoder.silk), which accepts and rejects exactly the streams that `std.compress.inflateZlib` does but resolves short codes with one table lookup and copies matches eight bytes at a time, slicing-by-eight CRC-32 for files of 16 KiB or more, and the [graphics](../graphics) module's premultiplied pixel format.
 
 ## Round trip
 
-```vel
+```silk
 import codec
 import graphics.png
 
@@ -39,15 +39,15 @@ Supply exactly `info.pixelCount` words and a separate workspace of `info.scratch
 
 ## Verification
 
-Run `vel task check codec both` from the repository root. [Tests](tests.vel) cover the encoder round trip, truncation at every byte, undersized buffers, a split zlib header, gamma and ICC metadata. [Independent original Silk fixtures](vectors.vel) verify 33 valid images byte-for-byte and reject 27 malformed images plus every strict prefix of another image. These include invalid palette indices, corrupt checksums, excess inflation and bad APNG frame controls.
+Run `silk task check codec both` from the repository root. [Tests](tests.silk) cover the encoder round trip, truncation at every byte, undersized buffers, a split zlib header, gamma and ICC metadata. [Independent original Silk fixtures](vectors.silk) verify 33 valid images byte-for-byte and reject 27 malformed images plus every strict prefix of another image. These include invalid palette indices, corrupt checksums, excess inflation and bad APNG frame controls.
 
-Run `python3 codec/check_vectors.py ../modules` from the repository root to compare each embedded input, expected pixel and dimension with the pinned original Silk files. The script also loads the original profile-size limit case from the original Silk checkout and runs all 33 valid and 29 invalid cases with allocation checks under both optimized backends. Set `--vel /path/to/vel` to choose a compiler. See [codec tests by upstream file](UPSTREAM.md).
+Run `python3 codec/check_vectors.py ../modules` from the repository root to compare each embedded input, expected pixel and dimension with the pinned original Silk files. The script also loads the original profile-size limit case from the original Silk checkout and runs all 33 valid and 29 invalid cases with allocation checks under both optimized backends. Set `--silk /path/to/silk` to choose a compiler. See [codec tests by upstream file](UPSTREAM.md).
 
 ## Comparison with the original Silk
 
-[The comparison script](compare.py) decodes the same generated PNGs with the original Silk's `png.decode` and Vel's `png_codec.decodeOwned`. All outputs were identical. Median milliseconds per decode, on the host and settings described in the [JPEG notes](JPEG.md#comparison-with-silk):
+[The comparison script](compare.py) decodes the same generated PNGs with the original Silk's `png.decode` and Silk's `png_codec.decodeOwned`. All outputs were identical. Median milliseconds per decode, on the host and settings described in the [JPEG notes](JPEG.md#comparison-with-silk):
 
-| Input (512 by 384) | Original Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |
+| Input (512 by 384) | Original Silk LLVM | Silk LLVM -O3 | Silk direct -O3 |
 |---|---:|---:|---:|
 | 8-bit gray | 2.332 | 1.074 | 0.855 |
 | 8-bit RGB | 4.136 | 1.464 | 1.737 |
@@ -57,4 +57,4 @@ Run `python3 codec/check_vectors.py ../modules` from the repository root to comp
 | Noisy RGB, level 9 (499 KB) | 5.109 | 2.235 | 3.352 |
 | RGBA with an iCCP chunk, raw samples | 6.815 | 4.408 | 5.071 |
 
-Before the dedicated zlib decoder, the noisy image took 6.06 ms with Vel LLVM, so the decoder was slower than the original Silk on high-entropy data.
+Before the dedicated zlib decoder, the noisy image took 6.06 ms with Silk LLVM, so the decoder was slower than the original Silk on high-entropy data.

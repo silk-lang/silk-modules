@@ -1,12 +1,12 @@
 // Derived from the original Silk gpu-webgpu-sys/native/callbacks.c at f87d6157.
-// Vel passes string-view records by address to avoid target-specific by-value ABI rules.
+// Silk passes string-view records by address to avoid target-specific by-value ABI rules.
 #include <webgpu/webgpu.h>
 
 _Static_assert(WGPUFeatureName_ShaderModuleCompilationOptions == 0x0005002e,
                "Update shared.FEATURE_SHADER_COMPILATION_OPTIONS for the pinned Dawn ABI");
 
 /* Dawn's native extension is deliberately opt-in per shader, not a device-wide math toggle. */
-WGPUShaderModule velWebgpuCreateShaderModuleStrict(WGPUDevice device,
+WGPUShaderModule silkWebgpuCreateShaderModuleStrict(WGPUDevice device,
                                                   const WGPUShaderModuleDescriptor *descriptor) {
     WGPUShaderModuleDescriptor strict = *descriptor;
     WGPUShaderModuleCompilationOptions options = WGPU_SHADER_MODULE_COMPILATION_OPTIONS_INIT;
@@ -38,7 +38,7 @@ typedef struct SilkWebgpuCache {
     char directory[];
 } SilkWebgpuCache;
 
-static void velWebgpuCacheMakeDirectories(char *path) {
+static void silkWebgpuCacheMakeDirectories(char *path) {
     for (char *at = path + 1; *at; at++) {
         if (*at != '/' && *at != '\\') continue;
         char saved = *at;
@@ -57,7 +57,7 @@ static void velWebgpuCacheMakeDirectories(char *path) {
 #endif
 }
 
-static void velWebgpuCachePath(const SilkWebgpuCache *cache, char *out, size_t outSize,
+static void silkWebgpuCachePath(const SilkWebgpuCache *cache, char *out, size_t outSize,
                                 size_t keySize, const uint8_t *key) {
     uint64_t a = 0xcbf29ce484222325ull, b = 0x84222325cbf29ce4ull;
     for (size_t i = 0; i < keySize; i++) {
@@ -68,12 +68,12 @@ static void velWebgpuCachePath(const SilkWebgpuCache *cache, char *out, size_t o
              (unsigned long long)b);
 }
 
-static size_t velWebgpuCacheLoad(size_t keySize, uint8_t const *key, size_t valueSize,
+static size_t silkWebgpuCacheLoad(size_t keySize, uint8_t const *key, size_t valueSize,
                                   uint8_t *value, void *userdata1, void *userdata2) {
     (void)userdata2;
     const SilkWebgpuCache *cache = userdata1;
     char path[4200];
-    velWebgpuCachePath(cache, path, sizeof path, keySize, key);
+    silkWebgpuCachePath(cache, path, sizeof path, keySize, key);
     FILE *file = fopen(path, "rb");
     if (!file) return 0;
     uint64_t header[2] = {0, 0};
@@ -94,14 +94,14 @@ static size_t velWebgpuCacheLoad(size_t keySize, uint8_t const *key, size_t valu
     return result;
 }
 
-static void velWebgpuCacheStore(size_t keySize, uint8_t const *key, size_t valueSize,
+static void silkWebgpuCacheStore(size_t keySize, uint8_t const *key, size_t valueSize,
                                  uint8_t const *value, void *userdata1, void *userdata2) {
     (void)userdata2;
     const SilkWebgpuCache *cache = userdata1;
     static unsigned long counter;
     unsigned long unique = __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
     char path[4200], temporary[4300];
-    velWebgpuCachePath(cache, path, sizeof path, keySize, key);
+    silkWebgpuCachePath(cache, path, sizeof path, keySize, key);
     snprintf(temporary, sizeof temporary, "%s.%p.%lu.tmp", path, (void *)&unique, unique);
     FILE *file = fopen(temporary, "wb");
     if (!file) return;
@@ -122,7 +122,7 @@ static void velWebgpuCacheStore(size_t keySize, uint8_t const *key, size_t value
 /* The chain link that gives a device the cache in `directory` (made if missing). One link per
  * directory, kept for the process, since a device calls back into it for as long as it lives.
  * NULL when the directory name is too long or memory runs out: the device then has no cache. */
-WGPUChainedStruct *velWebgpuCacheChain(const uint8_t *directory, size_t length) {
+WGPUChainedStruct *silkWebgpuCacheChain(const uint8_t *directory, size_t length) {
     static SilkWebgpuCache *caches;
     static int lock;
     if (length == 0 || length > 4000) return NULL;
@@ -138,11 +138,11 @@ WGPUChainedStruct *velWebgpuCacheChain(const uint8_t *directory, size_t length) 
             memcpy(cache->directory, directory, length);
             cache->directory[length] = 0;
             cache->length = length;
-            velWebgpuCacheMakeDirectories(cache->directory);
+            silkWebgpuCacheMakeDirectories(cache->directory);
             WGPUDawnCacheDeviceDescriptor descriptor = WGPU_DAWN_CACHE_DEVICE_DESCRIPTOR_INIT;
-            descriptor.dawnLoadCacheDataCallbackInfo.callback = velWebgpuCacheLoad;
+            descriptor.dawnLoadCacheDataCallbackInfo.callback = silkWebgpuCacheLoad;
             descriptor.dawnLoadCacheDataCallbackInfo.userdata1 = cache;
-            descriptor.dawnStoreCacheDataCallbackInfo.callback = velWebgpuCacheStore;
+            descriptor.dawnStoreCacheDataCallbackInfo.callback = silkWebgpuCacheStore;
             descriptor.dawnStoreCacheDataCallbackInfo.userdata1 = cache;
             cache->descriptor = descriptor;
             cache->next = caches;
@@ -154,7 +154,7 @@ WGPUChainedStruct *velWebgpuCacheChain(const uint8_t *directory, size_t length) 
 }
 
 /* Dawn's shared texture memory and shared fences: Dawn extensions outside the webgpu.h schema the
- * generated bindings follow. These helpers take flat arguments so Vel never mirrors Dawn's
+ * generated bindings follow. These helpers take flat arguments so Silk never mirrors Dawn's
  * extension structs; gpu-webgpu's `shared_texture` module wraps them. */
 _Static_assert(WGPUFeatureName_SharedTextureMemoryDmaBuf == 0x0005001f, "Update shared_texture.FEATURE_DMA_BUF");
 _Static_assert(WGPUFeatureName_SharedTextureMemoryOpaqueFD == 0x00050020, "Update shared_texture.FEATURE_OPAQUE_FD");
@@ -177,7 +177,7 @@ static WGPUSharedTextureMemory silkImport(WGPUDevice device, const WGPUStringVie
     return wgpuDeviceImportSharedTextureMemory(device, &descriptor);
 }
 
-WGPUSharedTextureMemory velWebgpuImportDmaBuf(WGPUDevice device, const WGPUStringView *label, uint32_t width,
+WGPUSharedTextureMemory silkWebgpuImportDmaBuf(WGPUDevice device, const WGPUStringView *label, uint32_t width,
                                                uint32_t height, uint32_t drmFormat, uint64_t drmModifier,
                                                size_t planeCount, const int32_t *fds,
                                                const uint64_t *offsets, const uint32_t *strides) {
@@ -201,7 +201,7 @@ WGPUSharedTextureMemory velWebgpuImportDmaBuf(WGPUDevice device, const WGPUStrin
     return silkImport(device, label, &dmaBuf.chain);
 }
 
-WGPUSharedTextureMemory velWebgpuImportOpaqueFd(WGPUDevice device, const WGPUStringView *label,
+WGPUSharedTextureMemory silkWebgpuImportOpaqueFd(WGPUDevice device, const WGPUStringView *label,
                                                  const void *vkImageCreateInfo, int32_t memoryFd,
                                                  uint32_t memoryTypeIndex, uint64_t allocationSize,
                                                  uint32_t dedicatedAllocation) {
@@ -214,13 +214,13 @@ WGPUSharedTextureMemory velWebgpuImportOpaqueFd(WGPUDevice device, const WGPUStr
     return silkImport(device, label, &opaque.chain);
 }
 
-WGPUSharedTextureMemory velWebgpuImportIOSurface(WGPUDevice device, const WGPUStringView *label, void *ioSurface) {
+WGPUSharedTextureMemory silkWebgpuImportIOSurface(WGPUDevice device, const WGPUStringView *label, void *ioSurface) {
     WGPUSharedTextureMemoryIOSurfaceDescriptor surface = WGPU_SHARED_TEXTURE_MEMORY_IO_SURFACE_DESCRIPTOR_INIT;
     surface.ioSurface = ioSurface;
     return silkImport(device, label, &surface.chain);
 }
 
-WGPUSharedTextureMemory velWebgpuImportDxgiSharedHandle(WGPUDevice device, const WGPUStringView *label,
+WGPUSharedTextureMemory silkWebgpuImportDxgiSharedHandle(WGPUDevice device, const WGPUStringView *label,
                                                          void *handle, uint32_t useKeyedMutex) {
     WGPUSharedTextureMemoryDXGISharedHandleDescriptor shared = WGPU_SHARED_TEXTURE_MEMORY_DXGI_SHARED_HANDLE_DESCRIPTOR_INIT;
     shared.handle = handle;
@@ -229,7 +229,7 @@ WGPUSharedTextureMemory velWebgpuImportDxgiSharedHandle(WGPUDevice device, const
 }
 
 /* out: width, height, format, usage low word, usage high word. */
-WGPUStatus velWebgpuSharedTextureMemoryProperties(WGPUSharedTextureMemory memory, uint32_t *out) {
+WGPUStatus silkWebgpuSharedTextureMemoryProperties(WGPUSharedTextureMemory memory, uint32_t *out) {
     WGPUSharedTextureMemoryProperties properties = WGPU_SHARED_TEXTURE_MEMORY_PROPERTIES_INIT;
     WGPUStatus status = wgpuSharedTextureMemoryGetProperties(memory, &properties);
     out[0] = properties.size.width;
@@ -240,7 +240,7 @@ WGPUStatus velWebgpuSharedTextureMemoryProperties(WGPUSharedTextureMemory memory
     return status;
 }
 
-WGPUTexture velWebgpuSharedTextureMemoryCreateTexture(WGPUSharedTextureMemory memory, const WGPUStringView *label) {
+WGPUTexture silkWebgpuSharedTextureMemoryCreateTexture(WGPUSharedTextureMemory memory, const WGPUStringView *label) {
     WGPUSharedTextureMemoryProperties properties = WGPU_SHARED_TEXTURE_MEMORY_PROPERTIES_INIT;
     if (wgpuSharedTextureMemoryGetProperties(memory, &properties) != WGPUStatus_Success) {
         return wgpuSharedTextureMemoryCreateTexture(memory, NULL);
@@ -255,7 +255,7 @@ WGPUTexture velWebgpuSharedTextureMemoryCreateTexture(WGPUSharedTextureMemory me
 
 /* A Vulkan layout pair applies only when useVkLayout is nonzero (images a Vulkan producer handed
  * over in a known layout). */
-WGPUStatus velWebgpuSharedTextureMemoryBeginAccess(WGPUSharedTextureMemory memory, WGPUTexture texture,
+WGPUStatus silkWebgpuSharedTextureMemoryBeginAccess(WGPUSharedTextureMemory memory, WGPUTexture texture,
                                                     uint32_t initialized, uint32_t concurrentRead,
                                                     size_t fenceCount, const WGPUSharedFence *fences,
                                                     const uint64_t *signaledValues, uint32_t useVkLayout,
@@ -279,7 +279,7 @@ WGPUStatus velWebgpuSharedTextureMemoryBeginAccess(WGPUSharedTextureMemory memor
  * Vulkan the layouts the image was left in. `fences` and `values` hold `capacity` entries;
  * `out` receives initialized, fence count (which may exceed capacity: in which case the
  * call returns an error and transfers no references), Vulkan old layout, Vulkan new layout. */
-WGPUStatus velWebgpuSharedTextureMemoryEndAccess(WGPUSharedTextureMemory memory, WGPUTexture texture,
+WGPUStatus silkWebgpuSharedTextureMemoryEndAccess(WGPUSharedTextureMemory memory, WGPUTexture texture,
                                                   uint32_t useVkLayout, size_t capacity,
                                                   WGPUSharedFence *fences, uint64_t *values,
                                                   int32_t *out) {
@@ -309,15 +309,15 @@ WGPUStatus velWebgpuSharedTextureMemoryEndAccess(WGPUSharedTextureMemory memory,
     return status;
 }
 
-uint32_t velWebgpuSharedTextureMemoryIsDeviceLost(WGPUSharedTextureMemory memory) {
+uint32_t silkWebgpuSharedTextureMemoryIsDeviceLost(WGPUSharedTextureMemory memory) {
     return wgpuSharedTextureMemoryIsDeviceLost(memory) ? 1 : 0;
 }
 
-void velWebgpuSharedTextureMemoryAddRef(WGPUSharedTextureMemory memory) {
+void silkWebgpuSharedTextureMemoryAddRef(WGPUSharedTextureMemory memory) {
     wgpuSharedTextureMemoryAddRef(memory);
 }
 
-void velWebgpuSharedTextureMemoryRelease(WGPUSharedTextureMemory memory) {
+void silkWebgpuSharedTextureMemoryRelease(WGPUSharedTextureMemory memory) {
     wgpuSharedTextureMemoryRelease(memory);
 }
 
@@ -327,25 +327,25 @@ static WGPUSharedFence silkImportFence(WGPUDevice device, WGPUChainedStruct *cha
     return wgpuDeviceImportSharedFence(device, &descriptor);
 }
 
-WGPUSharedFence velWebgpuImportSyncFdFence(WGPUDevice device, int32_t fd) {
+WGPUSharedFence silkWebgpuImportSyncFdFence(WGPUDevice device, int32_t fd) {
     WGPUSharedFenceSyncFDDescriptor sync = WGPU_SHARED_FENCE_SYNC_FD_DESCRIPTOR_INIT;
     sync.handle = fd;
     return silkImportFence(device, &sync.chain);
 }
 
-WGPUSharedFence velWebgpuImportVkSemaphoreOpaqueFdFence(WGPUDevice device, int32_t fd) {
+WGPUSharedFence silkWebgpuImportVkSemaphoreOpaqueFdFence(WGPUDevice device, int32_t fd) {
     WGPUSharedFenceVkSemaphoreOpaqueFDDescriptor semaphore = WGPU_SHARED_FENCE_VK_SEMAPHORE_OPAQUE_FD_DESCRIPTOR_INIT;
     semaphore.handle = fd;
     return silkImportFence(device, &semaphore.chain);
 }
 
-WGPUSharedFence velWebgpuImportMtlSharedEventFence(WGPUDevice device, void *event) {
+WGPUSharedFence silkWebgpuImportMtlSharedEventFence(WGPUDevice device, void *event) {
     WGPUSharedFenceMTLSharedEventDescriptor shared = WGPU_SHARED_FENCE_MTL_SHARED_EVENT_DESCRIPTOR_INIT;
     shared.sharedEvent = event;
     return silkImportFence(device, &shared.chain);
 }
 
-WGPUSharedFence velWebgpuImportDxgiSharedHandleFence(WGPUDevice device, void *handle) {
+WGPUSharedFence silkWebgpuImportDxgiSharedHandleFence(WGPUDevice device, void *handle) {
     WGPUSharedFenceDXGISharedHandleDescriptor shared = WGPU_SHARED_FENCE_DXGI_SHARED_HANDLE_DESCRIPTOR_INIT;
     shared.handle = handle;
     return silkImportFence(device, &shared.chain);
@@ -353,7 +353,7 @@ WGPUSharedFence velWebgpuImportDxgiSharedHandleFence(WGPUDevice device, void *ha
 
 /* The fence's type, and its handle: a file descriptor in *fd for the FD types, a pointer in
  * *handle for the others. Handles stay owned by the fence. */
-uint32_t velWebgpuSharedFenceExport(WGPUSharedFence fence, int32_t *fd, void **handle) {
+uint32_t silkWebgpuSharedFenceExport(WGPUSharedFence fence, int32_t *fd, void **handle) {
     /* The first call asks for the type alone: a fence takes only its own type's chain. */
     WGPUSharedFenceExportInfo info = WGPU_SHARED_FENCE_EXPORT_INFO_INIT;
     wgpuSharedFenceExportInfo(fence, &info);
@@ -393,11 +393,11 @@ uint32_t velWebgpuSharedFenceExport(WGPUSharedFence fence, int32_t *fd, void **h
     }
 }
 
-void velWebgpuSharedFenceAddRef(WGPUSharedFence fence) {
+void silkWebgpuSharedFenceAddRef(WGPUSharedFence fence) {
     wgpuSharedFenceAddRef(fence);
 }
 
-void velWebgpuSharedFenceRelease(WGPUSharedFence fence) {
+void silkWebgpuSharedFenceRelease(WGPUSharedFence fence) {
     wgpuSharedFenceRelease(fence);
 }
 
@@ -414,7 +414,7 @@ static CFNumberRef silkNumber(int32_t value) {
 }
 
 /* A BGRA8 IOSurface with one reference the caller releases, or NULL. */
-void *velWebgpuCreateIOSurface(uint32_t width, uint32_t height) {
+void *silkWebgpuCreateIOSurface(uint32_t width, uint32_t height) {
     const void *keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement, kIOSurfacePixelFormat};
     const void *values[] = {silkNumber((int32_t)width), silkNumber((int32_t)height), silkNumber(4),
                             silkNumber(0x42475241 /* 'BGRA' */)};
@@ -429,31 +429,31 @@ void *velWebgpuCreateIOSurface(uint32_t width, uint32_t height) {
     return (void *)surface;
 }
 
-void velWebgpuReleaseIOSurface(void *surface) {
+void silkWebgpuReleaseIOSurface(void *surface) {
     if (surface != NULL) {
         CFRelease((CFTypeRef)surface);
     }
 }
 
 /* Whether a process (WindowServer, Core Animation) still uses the surface: 1, 0, or -1 for none. */
-int32_t velWebgpuIOSurfaceInUse(void *surface) {
+int32_t silkWebgpuIOSurfaceInUse(void *surface) {
     if (surface == NULL) {
         return -1;
     }
     return IOSurfaceIsInUse((IOSurfaceRef)surface) ? 1 : 0;
 }
 #else
-void *velWebgpuCreateIOSurface(uint32_t width, uint32_t height) {
+void *silkWebgpuCreateIOSurface(uint32_t width, uint32_t height) {
     (void)width;
     (void)height;
     return NULL;
 }
 
-void velWebgpuReleaseIOSurface(void *surface) {
+void silkWebgpuReleaseIOSurface(void *surface) {
     (void)surface;
 }
 
-int32_t velWebgpuIOSurfaceInUse(void *surface) {
+int32_t silkWebgpuIOSurfaceInUse(void *surface) {
     (void)surface;
     return -1;
 }
@@ -465,10 +465,10 @@ int32_t velWebgpuIOSurfaceInUse(void *surface) {
 
 /* Whether the fence reached `value`, without waiting: 1 yes, 0 not yet, -1 when this fence type
  * cannot be asked here (the caller then passes the fence to BeginAccess, which waits on the GPU). */
-int32_t velWebgpuSharedFenceIsSignaled(WGPUSharedFence fence, uint64_t value) {
+int32_t silkWebgpuSharedFenceIsSignaled(WGPUSharedFence fence, uint64_t value) {
     int32_t fd = -1;
     void *handle = NULL;
-    uint32_t type = velWebgpuSharedFenceExport(fence, &fd, &handle);
+    uint32_t type = silkWebgpuSharedFenceExport(fence, &fd, &handle);
     (void)type;
     (void)value;
 #ifndef _WIN32

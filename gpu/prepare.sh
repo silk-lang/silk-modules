@@ -43,12 +43,12 @@ done
 set -- "$d/abi.o" "$d/callbacks.o" "$d/extensions.o"
 if [ "$release" = ubuntu-latest ]; then
   # Bind internal Dawn calls locally, as in the upstream static link.
-  output="$d/libvel_dawn.so"
+  output="$d/libsilk_dawn.so"
   "${CXX:-c++}" -shared -o "$output.tmp" "$@" \
     -Wl,--whole-archive "$d/dawn/lib64/libwebgpu_dawn.a" -Wl,--no-whole-archive \
     -pthread -ldl -Wl,-z,defs,-Bsymbolic-functions
 else
-  output="$d/libvel_dawn.dylib"
+  output="$d/libsilk_dawn.dylib"
   "${CXX:-c++}" -dynamiclib -o "$output.tmp" "$@" \
     -Wl,-force_load,"$d/dawn/lib/libwebgpu_dawn.a" \
     -framework CoreFoundation -framework Foundation -framework IOSurface \

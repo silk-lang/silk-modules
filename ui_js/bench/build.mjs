@@ -1,10 +1,10 @@
-// Reuse the pinned dependencies installed by vel task ui-packages. Copy the
+// Reuse the pinned dependencies installed by silk task ui-packages. Copy the
 // application sources to isolated build output so Vite can resolve modules.
 import { cpSync, existsSync, mkdirSync, lstatSync, readlinkSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import velStylesheets from '../packages/vite.mjs';
+import silkStylesheets from '../packages/vite.mjs';
 const src = dirname(fileURLToPath(import.meta.url));
 const dir = resolve(src,'../../build/js-bench');
 const modules = resolve(process.argv[2] || join(src,'node_modules'));
@@ -25,5 +25,5 @@ if (process.argv[3]) {
 process.chdir(dir);
 const require = createRequire(join(dir,'package.json'));
 const { build } = await import(pathToFileURL(require.resolve('vite')));
-await build({configFile:'vite.original.config.js',plugins:[velStylesheets()]});
+await build({configFile:'vite.original.config.js',plugins:[silkStylesheets()]});
 await build({configFile:'vite.web.config.js'});

@@ -1,14 +1,14 @@
 # SilkJS runtime and command
 
-This package ports a subset of [SilkJS runtime and CLI at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime) to [the Vel SilkJS engine](../silkjs/). The executable runs JavaScript in that engine. It does not launch another JavaScript runtime. See [the upstream license](LICENSE.silkjs) and [the engine notices](../silkjs/LICENSE.quickjs).
+This package ports a subset of [SilkJS runtime and CLI at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime) to [the Silk SilkJS engine](../silkjs/). The executable runs JavaScript in that engine. It does not launch another JavaScript runtime. See [the upstream license](LICENSE.silkjs) and [the engine notices](../silkjs/LICENSE.quickjs).
 
 ## Build and run
 
 Use the self-hosted compiler with local package support and cross-module private-field Drop linkage. The executable links the system SQLite library and OpenSSL 3 (libssl and libcrypto) for the public package registry. The embedding example only needs SQLite. [SQLite prerequisites](../silkjs_sqlite/README.md) include column metadata, sessions, window functions and serialization. In this directory run the following commands.
 
 ```sh
-vel build --target silkjs --backend=direct -O3
-exe="$PWD/.vel-cache/out/silkjs"
+silk build --target silkjs --backend=direct -O3
+exe="$PWD/.silk-cache/out/silkjs"
 "$exe" --help
 "$exe" -p 'const x = 6; x * 7'
 "$exe" -e "console.log(require('node:path').join('a', 'b'))"
@@ -28,21 +28,21 @@ The CLI gives scripts access to the process environment and ordinary OS files, i
 
 ~~~sh
 python3 ../silkjs_amaro/prepare.py
-vel build --target silkjs-native --backend=direct -O3
-native="$PWD/.vel-cache/out/silkjs-native"
+silk build --target silkjs-native --backend=direct -O3
+native="$PWD/.silk-cache/out/silkjs-native"
 "$native" -p 'const value: number = 42; value'
 "$native" --experimental-transform-types -p 'enum Answer { Yes = 42 } Answer.Yes'
 "$native" -p "require('node:module').stripTypeScriptTypes('const x: number = 42;')"
 sh native_tests.sh
 ~~~
 
-The native executable adds [an in-process inspector](../silkjs_inspector/) with a limited VM module, [WAMR](../silkjs_wamr/), [WASI Preview 1](../silkjs_wasi/), [Amaro](../silkjs_amaro/), the OpenSSL-backed crypto subset, [TLS contexts and memory sessions](../silkjs_tls/), and HTTP/1 and HTTP/2 provider hooks. See [native.vel](native.vel) for registration. [native_tests.sh](native_tests.sh) checks four compiler configurations with allocation checks, comparing crypto operations and TLS context diagnostics against Node and exercising SQLite and WebAssembly alongside HTTP callbacks. The TLS pair tests require the openssl command to create temporary certificates. They open no sockets.
+The native executable adds [an in-process inspector](../silkjs_inspector/) with a limited VM module, [WAMR](../silkjs_wamr/), [WASI Preview 1](../silkjs_wasi/), [Amaro](../silkjs_amaro/), the OpenSSL-backed crypto subset, [TLS contexts and memory sessions](../silkjs_tls/), and HTTP/1 and HTTP/2 provider hooks. See [native.silk](native.silk) for registration. [native_tests.sh](native_tests.sh) checks four compiler configurations with allocation checks, comparing crypto operations and TLS context diagnostics against Node and exercising SQLite and WebAssembly alongside HTTP callbacks. The TLS pair tests require the openssl command to create temporary certificates. They open no sockets.
 
 [Node compression](../silkjs_zlib/) provides zlib, Brotli, Zstandard and Web compression streams. The default native build links the system zlib, Zstandard and Brotli libraries. Install their development files before linking. To reproduce the reference deflate byte stream, run `python3 ../silkjs_zlib/prepare.py` and add `--cfg nodeZlib` to the build. The core CLI has no dependency on those libraries.
 
 To load trusted native `.node` addons, build the [Node-API provider](../silkjs_napi/) and set `SILKJS_NAPI_PROVIDER` to its absolute shared library path for `silkjs-native`. This enables CommonJS and ES module default imports, `process.dlopen`, and asynchronous native work. Addons run with full host process permissions. Without that setting the CLI leaves native addon loading disabled.
 
-The native loader uses [a separate parser VM](typescript.vel) without file, environment or SQLite access. It instantiates Amaro only when needed and reuses it across the module graph, then releases it before application code runs. The public stripTypeScriptTypes API has its own lazily initialized parser in the application realm. Embedders can configure a TypeParser, pass it to Runtime.buildWithParser and release it after compilation.
+The native loader uses [a separate parser VM](typescript.silk) without file, environment or SQLite access. It instantiates Amaro only when needed and reuses it across the module graph, then releases it before application code runs. The public stripTypeScriptTypes API has its own lazily initialized parser in the application realm. Embedders can configure a TypeParser, pass it to Runtime.buildWithParser and release it after compilation.
 
 - Files ending in .ts, .mts and .cts are stripped by default, including imports and literal requires. The latter two select ES modules and CommonJS respectively. Explicit file extensions are recommended. Files under node_modules cannot be stripped.
 - Eval and stdin first try JavaScript unless an explicit input type was provided. Both --input-type=module-typescript and --input-type=commonjs-typescript request TypeScript directly. The --check option checks the entry without execution.
@@ -95,7 +95,7 @@ signal and `--watch-preserve-output` retains the previous terminal output.
 
 ## Package commands
 
-The CLI integrates [silkjs_pm](../silkjs_pm/), the Vel translation of the original Silk package manager. From a directory with a package.json, these commands install dependencies, change them, and run scripts and commands. The examples below assume a workspace with a package named `app`.
+The CLI integrates [silkjs_pm](../silkjs_pm/), the Silk translation of the original Silk package manager. From a directory with a package.json, these commands install dependencies, change them, and run scripts and commands. The examples below assume a workspace with a package named `app`.
 
 ```sh
 "$exe" install
@@ -114,7 +114,7 @@ The CLI integrates [silkjs_pm](../silkjs_pm/), the Vel translation of the origin
 
 ## Embedding
 
-[The example](example/main.vel) supplies a module as an in-memory string, exports two native host functions, drives timers, runs a SQLite callback on a later turn and checks filesystem, environment and exit behavior. Its command is `cd example && vel run --backend=direct`.
+[The example](example/main.silk) supplies a module as an in-memory string, exports two native host functions, drives timers, runs a SQLite callback on a later turn and checks filesystem, environment and exit behavior. Its command is `cd example && silk run --backend=direct`.
 
 - Call `Runtime.build` with an allocator, normalized absolute entry filename, source, parsing mode, argument strings, `Capabilities` and an empty diagnostic buffer. A compile or link failure returns `.None` with details in the buffer. `Runtime.buildWith` additionally accepts an array of `MemoryModule` values containing a name and source. These sources precede disk lookup.
 - Empty capabilities disable OS file reads and writes, environment enumeration and SQLite. Enable `files`, `writes`, `environment` and `sqlite` as required. SQLite defaults to in-memory databases unless both file permissions are on. The host still exposes the working directory, OS, CPU architecture, process ID and clocks.
@@ -125,42 +125,42 @@ The CLI integrates [silkjs_pm](../silkjs_pm/), the Vel translation of the origin
 
 ## Current behavior
 
-[The loader](loader.vel) follows static ES imports and re-exports, dynamic imports and literal CommonJS `require` calls. It resolves relative paths, absolute paths and packages in enclosing `node_modules` directories, including package.json main entries, index files and JSON data. [Package lookup](resolution.vel) handles scoped names, self references, relative import maps, conditional exports and wildcard subpaths. Conditions follow package key order, with `node`, `default` and either `require` or `import` enabled. Add more with `-C name`, `--conditions=name` or simple whitespace-separated condition flags in `NODE_OPTIONS`. Supplied memory modules use the same lookup rules and take precedence. Disk fallback requires `Capabilities.files`. Disk dependencies resolve symlinks before searching for further imports, so isolated installs resolve transitive dependencies from the virtual store. ES module imports use live bindings. CommonJS factories execute on first use and cache their exports. Default imports of common `.cjs` and JSON files are supported.
+[The loader](loader.silk) follows static ES imports and re-exports, dynamic imports and literal CommonJS `require` calls. It resolves relative paths, absolute paths and packages in enclosing `node_modules` directories, including package.json main entries, index files and JSON data. [Package lookup](resolution.silk) handles scoped names, self references, relative import maps, conditional exports and wildcard subpaths. Conditions follow package key order, with `node`, `default` and either `require` or `import` enabled. Add more with `-C name`, `--conditions=name` or simple whitespace-separated condition flags in `NODE_OPTIONS`. Supplied memory modules use the same lookup rules and take precedence. Disk fallback requires `Capabilities.files`. Disk dependencies resolve symlinks before searching for further imports, so isolated installs resolve transitive dependencies from the virtual store. ES module imports use live bindings. CommonJS factories execute on first use and cache their exports. Default imports of common `.cjs` and JSON files are supported.
 
 For computed imports the runtime retains the original resolver configuration and compiles unseen dependencies on demand. New modules link against existing namespaces and keep their live bindings across collection. [The regression test](builtins/dynamic-import.cjs) creates a cycle, exercises a failed link, then adds a CommonJS dependency that imports JSON. Late TypeScript transformation and arbitrary computed `require` targets remain limited.
 
-The native CLI loads [the WebSocket client](builtins/websocket.vel) on first use. When the package resolver finds an installed `ws` package, its CommonJS and ESM entry points share [one implementation](builtins/ws.vel) using the HTTP upgrade event and the native socket reactor. Per-message deflate is not negotiated. [Network tests](network_tests.sh) exercise the upstream installed-package and real-peer cases when given the upstream tests directory.
+The native CLI loads [the WebSocket client](builtins/websocket.silk) on first use. When the package resolver finds an installed `ws` package, its CommonJS and ESM entry points share [one implementation](builtins/ws.silk) using the HTTP upgrade event and the native socket reactor. Per-message deflate is not negotiated. [Network tests](network_tests.sh) exercise the upstream installed-package and real-peer cases when given the upstream tests directory.
 
-[The event loop](loop.vel) uses monotonic deadlines with a timer heap and separate FIFO queues for next ticks, microtasks and immediates. [The bootstrap](bootstrap.vel) provides process arguments, exit and lifecycle listeners, console and process streams, `performance.now`, `Date.now`, timers, promises, event emitters and basic globals. [The native host](host.vel) implements OS and database calls. Builtin subsets include `node:buffer`, `node:util`, `node:util/types`, `node:process`, `node:console`, `node:path`, `node:os`, `node:events`, `node:module`, `node:perf_hooks`, `node:assert`, `node:fs`, `node:fs/promises`, `node:timers`, `node:timers/promises` and [`node:sqlite`](../silkjs_sqlite/). The Node version fields indicate the target API level. `process.versions.silkjs` identifies this implementation.
+[The event loop](loop.silk) uses monotonic deadlines with a timer heap and separate FIFO queues for next ticks, microtasks and immediates. [The bootstrap](bootstrap.silk) provides process arguments, exit and lifecycle listeners, console and process streams, `performance.now`, `Date.now`, timers, promises, event emitters and basic globals. [The native host](host.silk) implements OS and database calls. Builtin subsets include `node:buffer`, `node:util`, `node:util/types`, `node:process`, `node:console`, `node:path`, `node:os`, `node:events`, `node:module`, `node:perf_hooks`, `node:assert`, `node:fs`, `node:fs/promises`, `node:timers`, `node:timers/promises` and [`node:sqlite`](../silkjs_sqlite/). The Node version fields indicate the target API level. `process.versions.silkjs` identifies this implementation.
 
-[Promises](../silkjs/promises.vel) keep hidden reaction records in the VM. The [promise checks](promises.cjs) cover thenable adoption, first settlement, custom constructors and species, iterator closing, ordered combinators, `finally`, `try` and `withResolvers`. The SilkJS extensions `allKeyed` and `allSettledKeyed` preserve enumerable string and symbol keys in null-prototype results.
+[Promises](../silkjs/promises.silk) keep hidden reaction records in the VM. The [promise checks](promises.cjs) cover thenable adoption, first settlement, custom constructors and species, iterator closing, ordered combinators, `finally`, `try` and `withResolvers`. The SilkJS extensions `allKeyed` and `allSettledKeyed` preserve enumerable string and symbol keys in null-prototype results.
 
 ## Embedded calls and object lifetime
 
-After `Runtime.start()`, use `callText(allocator, name, inputs, slots, out)` to call a global function by name with string arguments. The function must return a string. The runtime appends its bytes to the supplied buffer. Call this method between turns, before the runtime finishes. An empty extension slice is valid. The [React driver](../silkjs_react/main.vel) demonstrates repeated calls with one runtime.
+After `Runtime.start()`, use `callText(allocator, name, inputs, slots, out)` to call a global function by name with string arguments. The function must return a string. The runtime appends its bytes to the supplied buffer. Call this method between turns, before the runtime finishes. An empty extension slice is valid. The [React driver](../silkjs_react/main.silk) demonstrates repeated calls with one runtime.
 
-`Runtime.collect()` traces queued callbacks and all ordinary VM roots. It returns false before startup, after allocation failure during startup, when SQLite is enabled, or when the host has passed nonempty native extension slots. External providers can retain JS values beyond a turn and have no root enumeration hook yet. Collection only runs on explicit request. In a traceable embedding, set `Capabilities.exposeGC` to expose a guest `gc()` that requests collection at the next turn boundary. See [the engine API](../silkjs/README.md) for lower-level embedding rules. The [embedding example](example/main.vel) checks callback and closure lifetime over repeated collections.
+`Runtime.collect()` traces queued callbacks and all ordinary VM roots. It returns false before startup, after allocation failure during startup, when SQLite is enabled, or when the host has passed nonempty native extension slots. External providers can retain JS values beyond a turn and have no root enumeration hook yet. Collection only runs on explicit request. In a traceable embedding, set `Capabilities.exposeGC` to expose a guest `gc()` that requests collection at the next turn boundary. See [the engine API](../silkjs/README.md) for lower-level embedding rules. The [embedding example](example/main.silk) checks callback and closure lifetime over repeated collections.
 
-`Runtime.snapshot(a)` captures a [heap graph](../silkjs/README.md#heap-snapshots) including queued callbacks. It follows the same startup and host restrictions as collection and can run without collecting first. Pass a separate allocator to keep diagnostics outside guest accounting. Run `vel build --target heap-tests --backend=direct -O3 --cfg allocChecks` and `.vel-cache/out/heap-tests` to check the guest JSON consumer, shared backing stores, conditional ownership, numeric ID limits and allocation balance.
+`Runtime.snapshot(a)` captures a [heap graph](../silkjs/README.md#heap-snapshots) including queued callbacks. It follows the same startup and host restrictions as collection and can run without collecting first. Pass a separate allocator to keep diagnostics outside guest accounting. Run `silk build --target heap-tests --backend=direct -O3 --cfg allocChecks` and `.silk-cache/out/heap-tests` to check the guest JSON consumer, shared backing stores, conditional ownership, numeric ID limits and allocation balance.
 
-[Collections](collections.vel) implement insertion order, live iteration, deletion, NaN and signed zero keys for Map and Set. The [collection CLI tests](collections.cjs) cover set algebra, insertion helpers, constructor errors and grouping. Small tables use linear searches. Larger tables use a native hash index which stores positions into ordinary traced arrays. Deletion-heavy tables compact while preserving the insertion order of live iterators. WeakMap, WeakSet, WeakRef and FinalizationRegistry use private VM slots. After a successful collection, registries queue immediate cleanup jobs. Holdings stay alive while their target and unregister token are weak. Unregistering before delivery cancels matching cells. WeakMap values are traced only when both the map and its key remain reachable. Explicit collections between turns clear unreachable weak references before IDs can be reused. Non-registered symbols are valid weak targets. Run `vel build --target weak-tests --backend=direct -O3 --cfg allocChecks` and `.vel-cache/out/weak-tests` to exercise weak-key cycles, chained retention, cleanup cancellation and object ID reuse. Pass the original `../../modules/silkjs/modules/engine/tests/silkjs/weak_collection_ephemerons.js` path to the executable to check host scheduling and weak-key cycles across timers. [cli_tests.sh](cli_tests.sh) compares [semantics.cjs](semantics.cjs) against Node, including collection, descriptor and regular-expression cases.
+[Collections](collections.silk) implement insertion order, live iteration, deletion, NaN and signed zero keys for Map and Set. The [collection CLI tests](collections.cjs) cover set algebra, insertion helpers, constructor errors and grouping. Small tables use linear searches. Larger tables use a native hash index which stores positions into ordinary traced arrays. Deletion-heavy tables compact while preserving the insertion order of live iterators. WeakMap, WeakSet, WeakRef and FinalizationRegistry use private VM slots. After a successful collection, registries queue immediate cleanup jobs. Holdings stay alive while their target and unregister token are weak. Unregistering before delivery cancels matching cells. WeakMap values are traced only when both the map and its key remain reachable. Explicit collections between turns clear unreachable weak references before IDs can be reused. Non-registered symbols are valid weak targets. Run `silk build --target weak-tests --backend=direct -O3 --cfg allocChecks` and `.silk-cache/out/weak-tests` to exercise weak-key cycles, chained retention, cleanup cancellation and object ID reuse. Pass the original `../../modules/silkjs/modules/engine/tests/silkjs/weak_collection_ephemerons.js` path to the executable to check host scheduling and weak-key cycles across timers. [cli_tests.sh](cli_tests.sh) compares [semantics.cjs](semantics.cjs) against Node, including collection, descriptor and regular-expression cases.
 
 ## Binary data and filesystem access
 
 [Blobs and files](../silkjs_blob/) support object URLs, file-backed reads
 and byte streams. [Structured cloning](../silkjs_clone/) handles cyclic
 graphs, transfers ArrayBuffer storage and preserves shared buffers within
-one VM. The native executable also runs [workers](workers.vel) on system
+one VM. The native executable also runs [workers](workers.silk) on system
 threads. Each worker has its own runtime, event loop, module graph and
-native providers. The [routing directory](routing.vel) shares no VM values.
+native providers. The [routing directory](routing.silk) shares no VM values.
 It routes messages, pins shared buffers and coordinates atomic waits and
-[worker locks](worker_locks.vel). The JS worker implementation loads on
+[worker locks](worker_locks.silk). The JS worker implementation loads on
 first use in the parent and during worker initialization.
 
-The [Navigator getters](builtins/navigator.vel) expose the host platform,
+The [Navigator getters](builtins/navigator.silk) expose the host platform,
 Node user agent, default Intl language and hardware concurrency.
 `navigator.hardwareConcurrency` caches `os.availableParallelism()`, which
-reports the online CPU count from Vel's thread runtime. In native workers
+reports the online CPU count from Silk's thread runtime. In native workers
 `navigator.locks` and `require('node:worker_threads').locks` expose the
 same manager. Its queue grants shared readers in order, honors exclusive
 writers, supports cancellation and releases locks on worker exit.
@@ -168,33 +168,33 @@ writers, supports cancellation and releases locks on worker exit.
 releases wake queued work through microtasks. Outstanding requests poll
 for remote releases and revocations on a one-millisecond timer.
 
-[`node:diagnostics_channel`](builtins/diagnostics.vel) provides weakly
+[`node:diagnostics_channel`](builtins/diagnostics.silk) provides weakly
 registered named channels, scoped store binding, synchronous and asynchronous
 tracing, and callback tracing. Worker locks publish `locks.request.start`,
 `locks.request.grant`, `locks.request.miss` and `locks.request.end` to
 subscribed channels in the requesting runtime.
 
-[`node:async_hooks`](builtins/async_hooks.vel) instruments promise reactions,
+[`node:async_hooks`](builtins/async_hooks.silk) instruments promise reactions,
 timeouts, intervals, immediate callbacks, ticks and microtasks while hooks or
 async-local stores are active. DNS lookups, service requests and record queries register their own async resources. `AsyncLocalStorage.run` restores the previous
 context when its callback returns. Queued work inherits its captured context.
 Native resources outside these scheduling paths still lack lifecycle hooks.
 
-[`node:trace_events`](builtins/trace_events.vel) combines category ownership
+[`node:trace_events`](builtins/trace_events.silk) combines category ownership
 across callers. It writes JSON in batches of up to 128 events and flushes on
 disable and process exit. Main-thread producers cover asynchronous hooks,
 filesystem calls, diagnostic channels, explicit GC requests and
-[`perf_hooks`](builtins/perf_hooks.vel) marks, measures and timed functions.
+[`perf_hooks`](builtins/perf_hooks.silk) marks, measures and timed functions.
 Remote worker events and inspector trace collection remain unsupported.
 For example, the native CLI accepts the following flags.
 
 ```sh
-.vel-cache/out/silkjs-native --trace-event-categories=node.perf.usertiming \
+.silk-cache/out/silkjs-native --trace-event-categories=node.perf.usertiming \
   '--trace-event-file-pattern=events-${pid}-${rotation}.json' \
   -e "performance.mark('start')"
 ```
 
-The native [`node:v8` module](builtins/v8.vel) writes V8 wire format 15 and
+The native [`node:v8` module](builtins/v8.silk) writes V8 wire format 15 and
 reads formats 13 through 15. Its default serializer copies only the visible
 portion of a view. The [wire tests](builtins/v8-serialization.cjs) compare
 serialized values directly with Node. Object queries walk the reachable VM
@@ -204,7 +204,7 @@ CPU profiling and promise hooks share the runtime's existing instrumentation.
 V8-specific heap code statistics, C++ heap statistics and unsupported engine
 flags report `ERR_NOT_SUPPORTED`.
 
-With `--expose-gc`, [GCProfiler](builtins/gc_profile.vel) and
+With `--expose-gc`, [GCProfiler](builtins/gc_profile.silk) and
 `PerformanceObserver` report explicit GC requests. The profiler measures
 allocated VM storage and bytes retained by a nonmoving reachability pass
 over the active frames, VM roots and event loop. Space names describe the
@@ -215,7 +215,7 @@ the VM clears unreachable weak references and queues cleanup callbacks
 before the N-API provider processes its own weak handles. Use `Runtime.collect()` in a traceable host for
 physical reclamation.
 
-[Process diagnostics](builtins/process_script.vel) load when the program
+[Process diagnostics](builtins/process_script.silk) load when the program
 accesses the report, finalization, reference or active-resource APIs.
 The CLI accepts `--report-directory`, `--report-filename`, `--report-compact`,
 `--report-uncaught-exception`, `--report-on-fatalerror`, `--report-on-signal`
@@ -232,18 +232,18 @@ to the main CLI thread. This implementation of `process.kill` only supports
 the calling process. PBKDF2 callbacks and system DNS lookups are deferred
 to the event loop, where CPU-intensive or slow calls can delay other jobs.
 
-During a report, each [worker](worker_report.vel) copies its own heap sizes
+During a report, each [worker](worker_report.silk) copies its own heap sizes
 and stack at a safe point. A worker blocked inside native code can miss
 the 150 ms deadline. Its entry then records the reason for the missing
 snapshot. The report retains no references into a worker VM.
 
-Run `sh process_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
+Run `sh process_tests.sh .silk-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
 to check filesystem events, request ownership, startup options, report
 files, signals, exception handling, finalization and worker snapshots.
 An optional provider and addon pair also exercises
 [native fatal reports](../silkjs_napi/README.md#fatal-reports).
 
-Run `sh worker_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
+Run `sh worker_tests.sh .silk-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
 to check isolation, transfer, cancellation, script and module entry,
 options, thread routing, CPU and stack controls, heap limits, live CPU and
 allocation profiles, heap snapshots, locks and file-backed Blob
@@ -251,7 +251,7 @@ behavior against the original tests. Omit the second argument for the
 standalone isolation, context, timing and diagnostic tests. Portable and embedded hosts still provide local
 MessageChannel, MessagePort, receiveMessageOnPort and clone/transfer marks.
 
-[Worker profiling](worker_profiles.vel) runs requests on the owner VM during
+[Worker profiling](worker_profiles.silk) runs requests on the owner VM during
 instruction budget checks. This permits sampling and snapshots while a guest
 loop stays busy. The old-generation size option limits the worker's total VM
 allocation budget. The reported heap space sizes describe a unified heap.
@@ -278,24 +278,24 @@ SILKJS_RUNTIME_TESTS=../../modules/silkjs/modules/runtime/tests bash binary_test
 
 ## Startup and measurements
 
-The standard bootstrap is compiled once into [image.vel](image.vel). The image includes instructions, source offsets, constants, strings and function metadata for a single dependency-free module. Project-specific code, CommonJS factories and optional host providers still compile at startup. The loader checks the source hash, encoded payload and bytecode version, falling back to compilation of the embedded source when the image is stale. No on-disk cache is consulted. This is a private build artifact. The unpacker requires trusted, matching engine output.
+The standard bootstrap is compiled once into [image.silk](image.silk). The image includes instructions, source offsets, constants, strings and function metadata for a single dependency-free module. Project-specific code, CommonJS factories and optional host providers still compile at startup. The loader checks the source hash, encoded payload and bytecode version, falling back to compilation of the embedded source when the image is stale. No on-disk cache is consulted. This is a private build artifact. The unpacker requires trusted, matching engine output.
 
-After editing [bootstrap.vel](bootstrap.vel), [collections.vel](collections.vel), [util.vel](util.vel), [promises.vel](../silkjs/promises.vel) or [the binary prelude](../silkjs/binary.vel), run the generator from this directory. When the emitter, opcode assignments, value tags or module initialization change incompatibly, bump `PRELUDE_VERSION` in [bytecode.vel](../silkjs/bytecode.vel) as well. The generator round-trips the image before writing it. The check command reads and compares the existing file.
+After editing [bootstrap.silk](bootstrap.silk), [collections.silk](collections.silk), [util.silk](util.silk), [promises.silk](../silkjs/promises.silk) or [the binary prelude](../silkjs/binary.silk), run the generator from this directory. When the emitter, opcode assignments, value tags or module initialization change incompatibly, bump `PRELUDE_VERSION` in [bytecode.silk](../silkjs/bytecode.silk) as well. The generator round-trips the image before writing it. The check command reads and compares the existing file.
 
 ```sh
-vel run --target silkjs-image
-vel run --target silkjs-image -- --check
+silk run --target silkjs-image
+silk run --target silkjs-image -- --check
 ```
 
-The native CLI has its own image for the always-enabled providers. Node-API stays optional. After editing any of their scripts, run `vel run --target silkjs-native-image` and `vel run --target silkjs-native-image -- --check` with the native dependencies available. A source hash mismatch falls back to compiling the current scripts at startup. On Linux x86-64 with Direct at `-O3`, precompiling these providers reduced median child CPU time for `-p '1 + 1'` from 17.27 ms to 11.90 ms over 31 alternating pairs. The native binary grew by about 1 MiB.
+The native CLI has its own image for the always-enabled providers. Node-API stays optional. After editing any of their scripts, run `silk run --target silkjs-native-image` and `silk run --target silkjs-native-image -- --check` with the native dependencies available. A source hash mismatch falls back to compiling the current scripts at startup. On Linux x86-64 with Direct at `-O3`, precompiling these providers reduced median child CPU time for `-p '1 + 1'` from 17.27 ms to 11.90 ms over 31 alternating pairs. The native binary grew by about 1 MiB.
 
 [bench.py](bench.py) builds three optimized configurations, checks the output of each command, then reports median elapsed and child CPU time for separate processes. The source configuration recompiles the bootstrap and uses linear property searches. The image configuration restores the bootstrap and keeps linear searches. The default configuration also caches indices for named properties. The benchmark warms each configuration and rotates its position each round. The optional runtime tests directory must contain the trusted upstream codec fixture.
 
 ```sh
-VEL=/absolute/path/to/vel python3 bench.py --trials 15 --runtime-tests ../../modules/silkjs/modules/runtime/tests
+SILK=/absolute/path/to/silk python3 bench.py --trials 15 --runtime-tests ../../modules/silkjs/modules/runtime/tests
 ```
 
-The following Linux x86-64 medians compare the source and default builds over fifteen alternating rounds at -O3. Times include process startup. Other jobs shared the machine. The two configurations use the same Vel interpreter. See [the React comparison](../silkjs_react/README.md#comparison-with-silk) for measurements against the original Silk engine.
+The following Linux x86-64 medians compare the source and default builds over fifteen alternating rounds at -O3. Times include process startup. Other jobs shared the machine. The two configurations use the same Silk interpreter. See [the React comparison](../silkjs_react/README.md#comparison-with-silk) for measurements against the original Silk engine.
 
 | Workload | Direct CPU ms | Direct elapsed ms | LLVM CPU ms | LLVM elapsed ms |
 | --- | --- | --- | --- | --- |
@@ -309,11 +309,11 @@ The direct executable grew from 2,721,416 to 2,787,152 bytes and the LLVM execut
 
 ## Validation
 
-Set `VEL` to an absolute compiler path or use a `vel` on PATH. The CLI script builds executable variants with both backends and optimization levels 0 and 3. It creates a temporary local module graph and removes it on exit. The tests adapt scenarios from upstream [console-direct-smoke.cjs](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/console-direct-smoke.cjs) and [embed_smoke.silk](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/src/embed_smoke.silk).
+Set `SILK` to an absolute compiler path or use a `silk` on PATH. The CLI script builds executable variants with both backends and optimization levels 0 and 3. It creates a temporary local module graph and removes it on exit. The tests adapt scenarios from upstream [console-direct-smoke.cjs](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/console-direct-smoke.cjs) and [embed_smoke.silk](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/src/embed_smoke.silk).
 
 ```sh
 bash cli_tests.sh
-(cd example && vel run --backend=direct && vel run --backend=llvm)
+(cd example && silk run --backend=direct && silk run --backend=llvm)
 ```
 
 The package manager has its own tests and a side-by-side harness against the Silk original. See [silkjs_pm](../silkjs_pm/README.md#tests).
@@ -335,42 +335,42 @@ SILKJS_TESTS=../../modules/silkjs/modules/engine/tests bash cli_tests.sh
 
 The [embedding examples](smoke/) exercise a minimal core and a host with WAMR and native services. Use `Runtime.setVariable` and `Runtime.setDirectory` before starting the VM. With disk access disabled, `Runtime.addFile` populates a virtual directory tree under the configured path. All three methods copy their inputs. The virtual directory is for file operations. Bundled module resolution still uses `MemoryModule`.
 
-Run `vel task check` in [silkjs](../silkjs/) to exercise the engine, package manager, external runtime host and CLI with both backends. `vel task check-capabilities` checks the [runtime package graph](capabilities/graph.md) independently.
+Run `silk task check` in [silkjs](../silkjs/) to exercise the engine, package manager, external runtime host and CLI with both backends. `silk task check-capabilities` checks the [runtime package graph](capabilities/graph.md) independently.
 
 ## Socket reactor
 
 The CLI and its workers enable TCP, Unix domain streams and UDP. Embedded
 hosts opt in with `Capabilities.network`. The JS bindings for
-[`net` and `dgram`](builtins/net.vel) load on first use. Each event loop
-owns [its descriptors](builtins/sockets.vel). It polls them with the next
+[`net` and `dgram`](builtins/net.silk) load on first use. Each event loop
+owns [its descriptors](builtins/sockets.silk). It polls them with the next
 timer deadline, alternates socket and immediate callbacks when both are
 ready and retains callback roots until the handles close. Unreferenced
 sockets alone do not keep a CLI process alive.
 
-[`dns` and `dns/promises`](builtins/dns_script.vel) load only when requested
+[`dns` and `dns/promises`](builtins/dns_script.silk) load only when requested
 and require the network capability. Resolver instances support independent
 servers, local addresses, cancellation, timeouts and UDP requests with TCP
-fallback. [Vel](builtins/dns.vel) encodes each question, checks incoming
+fallback. [Silk](builtins/dns.silk) encodes each question, checks incoming
 transactions and calls the system resolver for `lookup` and `lookupService`.
 The system calls run on the event loop and can block it. Explicit record
 queries use the nonblocking socket reactor. Default servers come from
 `/etc/resolv.conf` when readable, otherwise the IPv4 loopback resolver.
 
-In the native CLI, [`http`](builtins/http.vel) combines the socket
+In the native CLI, [`http`](builtins/http.silk) combines the socket
 reactor with the [incremental parser](../silkjs_llhttp/). It queues
 pipelined responses in request order, supports streaming and trailers,
 and pools idle client sockets by origin. Upgrade handoff, CONNECT tunnels,
 the full Agent option set and Node's timeout policies remain incomplete.
 
-The [`silk:serve`](builtins/serve.vel) factory accepts a Fetch handler,
+The [`silk:serve`](builtins/serve.silk) factory accepts a Fetch handler,
 listens on an IP address or localhost and provides `url`, `pendingRequests`,
 `ref()`, `unref()` and `stop(force)`. The handler can return a Response
 or a promise. The adapter buffers incoming bodies before calling the
 handler. It streams outgoing ReadableStreams with backpressure, preserving
 the HTTP pipeline order. The native direct-write fast path in the original Silk has
-no separate Vel implementation yet.
+no separate Silk implementation yet.
 
-Run `sh network_tests.sh .vel-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
+Run `sh network_tests.sh .silk-cache/out/silkjs-native ../../modules/silkjs/modules/runtime/tests`
 with Node 24 to compare the original reactor test and selected HTTP, TCP and UDP fixtures against Node. The local
 tests also check immediate queue fairness, empty UDP datagrams, resolver
 isolation, system lookup and DNS packets against a local test server.
@@ -395,18 +395,18 @@ still missing.
 
 ## Address conversion
 
-The [inet module](inet/mod.vel) parses and formats IPv4 and IPv6 addresses with no heap allocation. The runtime package re-exports all five functions. Pass a writable slice of at least 16 bytes to `ip4Sockaddr`, or 28 to `ip6Sockaddr`. They write a Linux or Darwin socket address on success and return −22 on invalid input. A named IPv6 zone uses the local interface index. The port occupies bytes 2 and 3 in network order.
+The [inet module](inet/mod.silk) parses and formats IPv4 and IPv6 addresses with no heap allocation. The runtime package re-exports all five functions. Pass a writable slice of at least 16 bytes to `ip4Sockaddr`, or 28 to `ip6Sockaddr`. They write a Linux or Darwin socket address on success and return −22 on invalid input. A named IPv6 zone uses the local interface index. The port occupies bytes 2 and 3 in network order.
 
 `ip4Text` and `ip6Text` format raw octets into a caller buffer of at least 15 and 45 bytes respectively. `sockaddrText` accepts a complete socket address and appends a NUL. Give it at least 16 bytes for IPv4 or 46 for IPv6. The returned length excludes the NUL.
 
 ```sh
-vel --root inet --backend=direct -O3 -o /tmp/silkjs-inet-tests inet/tests.vel
+silk --root inet --backend=direct -O3 -o /tmp/silkjs-inet-tests inet/tests.silk
 /tmp/silkjs-inet-tests
 ```
 
 ## File providers
 
-The [files module](files/mod.vel) exposes the common `Files.execute` interface and the `FileCall` and `FileOutcome` records. Construct one outcome with `FileOutcome.new(a)` and reuse it across calls. The returned status and `out.code` are zero on success or a negated errno. The input data is borrowed only during the call. The outcome owns any returned text, bytes, or names.
+The [files module](files/mod.silk) exposes the common `Files.execute` interface and the `FileCall` and `FileOutcome` records. Construct one outcome with `FileOutcome.new(a)` and reuse it across calls. The returned status and `out.code` are zero on success or a negated errno. The input data is borrowed only during the call. The outcome owns any returned text, bytes, or names.
 
 - `MemoryFiles.new(a)` maintains directories, file contents and open descriptors beginning at 1000. `addFile` creates missing parent directories. The runtime uses this provider when the embedder seeds virtual files with disk access disabled. Scripts can read and write files in existing virtual directories subject to their write permission. They cannot reach the host disk through the mount.
 - `OsFiles` uses the supplied allocator and native filesystem. `RootedFiles.new(a,root)` places normalized paths beneath an absolute host directory and strips the prefix from returned paths. It follows symbolic links, so use a trusted tree.
@@ -418,10 +418,10 @@ The provider interface is synchronous. Callers must serialize access to a shared
 Run the provider tests and the script-level mount test in this directory.
 
 ```sh
-vel --root files --backend=direct -O3 -o /tmp/silkjs-file-tests files/tests.vel
+silk --root files --backend=direct -O3 -o /tmp/silkjs-file-tests files/tests.silk
 /tmp/silkjs-file-tests
-vel build --target mount-tests --backend=direct -O3 --cfg allocChecks
-.vel-cache/out/mount-tests
+silk build --target mount-tests --backend=direct -O3 --cfg allocChecks
+.silk-cache/out/mount-tests
 ```
 
 ### Web Storage
@@ -469,7 +469,7 @@ Installed postgres.js packages can accelerate complete DataRow batches.
 Unknown package layouts, transformed rows and custom parsers retain the
 package decoder.
 
-Run `sh module_tests.sh .vel-cache/out/silkjs-native` to verify linked file
+Run `sh module_tests.sh .silk-cache/out/silkjs-native` to verify linked file
 identity, startup and worker preloads, hooks, cache reuse, source maps, idle
 CPU and PostgreSQL output against the upstream tests.
 
@@ -496,7 +496,7 @@ For an application with `main.cjs` and `message.txt`, save this configuration in
 ```
 
 ```sh
-runtime="$PWD/.vel-cache/out/silkjs"
+runtime="$PWD/.silk-cache/out/silkjs"
 "$runtime" --experimental-sea-config sea.json
 python3 tools/sea.py --runtime "$runtime" --blob app.blob --output app
 ./app
@@ -520,7 +520,7 @@ library is loaded. Each `vm` context gets its own `Intl` namespace object over
 the same constructors. Temporal's `toLocaleString` methods format through the
 same `Intl.DateTimeFormat` when Temporal loads on first use.
 
-Run `NODE=/path/to/node sh intl_tests.sh .vel-cache/out/silkjs-native` with
+Run `NODE=/path/to/node sh intl_tests.sh .silk-cache/out/silkjs-native` with
 Node 24 to compare the upstream 48-report test in UTC. The script compares
 only the class of thrown errors and treats U+2009 as a space, because the
 engine's messages and its date range separator follow the original SilkJS

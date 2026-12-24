@@ -2,28 +2,28 @@
 // in the current realm so script values do not escape their VM.
 (function(native) {
   native.now = () => native.clock;
-  native.log = (level,line) => { if (!__velUI(200, level, line)) print(line); };
-  native.random = () => __velUI("random");
-  native.cpus = () => __velUI("cpus");
+  native.log = (level,line) => { if (!__silkUI(200, level, line)) print(line); };
+  native.random = () => __silkUI("random");
+  native.cpus = () => __silkUI("cpus");
   native.battery = () => 0;
-  native.matchMedia = query => __velUI(202,String(query),globalThis.innerWidth||800,globalThis.innerHeight||600);
-  native.scale = () => __velUI(201);
-  native.devSend = line => __velUI(207, String(line));
-  native.devReload = () => __velUI(208);
-  native.markdown = (text, flags) => __velUI(212, String(text), Number(flags));
-  native.imageDecode = bytes => __velUI(209, bytes);
-  native.geometry = index => __velUI(210, index);
-  native.imageTake = bytes => __velUI(211, bytes);
-  native.clipboardRead = id => __velUI(203, id) || queueMicrotask(() => native.clipboard(id,native.clipboardText));
+  native.matchMedia = query => __silkUI(202,String(query),globalThis.innerWidth||800,globalThis.innerHeight||600);
+  native.scale = () => __silkUI(201);
+  native.devSend = line => __silkUI(207, String(line));
+  native.devReload = () => __silkUI(208);
+  native.markdown = (text, flags) => __silkUI(212, String(text), Number(flags));
+  native.imageDecode = bytes => __silkUI(209, bytes);
+  native.geometry = index => __silkUI(210, index);
+  native.imageTake = bytes => __silkUI(211, bytes);
+  native.clipboardRead = id => __silkUI(203, id) || queueMicrotask(() => native.clipboard(id,native.clipboardText));
   native.clipboardWrite = (id,value) => {
-    if (__velUI(204, id, value)) return;
+    if (__silkUI(204, id, value)) return;
     native.clipboardText = value;
     native.clipboardHeader = undefined;
     queueMicrotask(() => native.clipboard(id));
   };
-  native.clipboardReadItem = id => __velUI(205, id) || queueMicrotask(() => native.clipboardItem(id,native.clipboardHeader||"",native.clipboardBody||""));
+  native.clipboardReadItem = id => __silkUI(205, id) || queueMicrotask(() => native.clipboardItem(id,native.clipboardHeader||"",native.clipboardBody||""));
   native.clipboardWriteItem = (id,header,body) => {
-    if (__velUI(206, id, header, body)) return;
+    if (__silkUI(206, id, header, body)) return;
     native.clipboardHeader = header;
     native.clipboardBody = body;
     native.clipboardText = undefined;
@@ -62,7 +62,7 @@
   // The rest of the web APIs (web_apis.js) are evaluated on their first use: parsing them
   // in every realm would make every app start slower.
   let web = null;
-  const api = () => (web ??= __velUI("web")()(native, shared));
+  const api = () => (web ??= __silkUI("web")()(native, shared));
   const forward = (object, part, names) => {
     for (const name of names) object[name] = (...args) => api()[part][name](...args);
   };
@@ -100,7 +100,7 @@
   native.rejected = (promise, reason) =>
     windowTarget !== null && !windowTarget.dispatchEvent(new globalThis.PromiseRejectionEvent("unhandledrejection", { promise, reason, cancelable: true }));
   let clipboardApi = null;
-  const clip = () => (clipboardApi ??= __velUI("clipboard")()(native));
+  const clip = () => (clipboardApi ??= __silkUI("clipboard")()(native));
   const clipboard = {};
   for (const name of ["readText", "writeText", "read", "write"]) clipboard[name] = (...args) => clip().clipboard[name](...args);
   Object.defineProperty(globalThis, "ClipboardItem", {

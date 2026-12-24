@@ -2,7 +2,7 @@
 
 The native SilkJS CLI installs `node:wasi` and `wasi` lazily. The adapter in
 [wasi.js](wasi.js) follows the upstream runtime's `ext/node/wasi.js`. It
-supports the `preview1` and `unstable` namespaces. The Vel provider implements
+supports the `preview1` and `unstable` namespaces. The Silk provider implements
 the 46 Preview 1 imports from `wamr/src/ext/wasi_host.silk`. The CLI uses
 WAMR's memory brand and bypasses user-defined buffer getters.
 
@@ -23,11 +23,11 @@ Run both the additional descriptor checks and the pinned original guests
 from the repository root with a built native binary.
 
 ```sh
-exe=silkjs_runtime/.vel-cache/out/silkjs-native
+exe=silkjs_runtime/.silk-cache/out/silkjs-native
 "$exe" silkjs_wasi/checks.cjs
 python3 silkjs_wasi/tests.py "$exe" ../modules/silkjs/modules/runtime/tests
 ```
 
 After editing the adapter, run `python3 silkjs_wasi/embed.py`. The native
 runtime compiles this builtin on demand. Changes to the registration in
-`silkjs_runtime/native_scripts.vel` also require a native image rebuild.
+`silkjs_runtime/native_scripts.silk` also require a native image rebuild.

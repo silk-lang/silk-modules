@@ -1,4 +1,4 @@
-// Adapt @silkui/core's numeric protocol to the embedded Vel UI realm.
+// Adapt @silkui/core's numeric protocol to the embedded Silk UI realm.
 {
   const ui = globalThis.__ui;
   const fonts = [], styles = [];
@@ -13,7 +13,7 @@
         fonts[font - 65536] ? prefix + "font-family:" + fonts[font - 65536] : raw);
     }
     const css = styles[id] ??= [];
-    if (css[state]) delta = __velUI(100, css[state] + ";" + delta);
+    if (css[state]) delta = __silkUI(100, css[state] + ";" + delta);
     css[state] = delta;
     if (!state && ui.nodes) ui.nodes[id].style._text = delta;
     return style(id, delta, state);
@@ -107,7 +107,7 @@
   ui.query = (mode,id,selector) => {
     const scope = nodes[id];
     if (!scope) return 0;
-    const matches = node => __velUI(106,node,selector,scope);
+    const matches = node => __silkUI(106,node,selector,scope);
     try {
       if (!mode) return +matches(scope);
       if (mode === 1) {
@@ -130,16 +130,16 @@
       throw e;
     }
   };
-  ui.computed = (id,name) => nodes[id] && __velUI(112,nodes[id],name,1040,720);
+  ui.computed = (id,name) => nodes[id] && __silkUI(112,nodes[id],name,1040,720);
   const sheets = new Map();
-  ui.compileStyleSheet = source => __velUI(108,String(source));
+  ui.compileStyleSheet = source => __silkUI(108,String(source));
   ui.styleSheet = (action,id,bytes) => {
     if (!action) return;
     if (action === 3) sheets.delete(id);
     else {
       // Sheets from the original Silk plugin convert once to VCS1.
       const head = typeof bytes === "string" ? bytes.slice(0,7) : String.fromCharCode(...bytes.subarray(0,7));
-      if (head === "SILKCSS" || head === "SILKSHT") bytes = __velUI(119,bytes,true);
+      if (head === "SILKCSS" || head === "SILKSHT") bytes = __silkUI(119,bytes,true);
       sheets.set(id,{_text:bytes});
     }
     if (rootId) {

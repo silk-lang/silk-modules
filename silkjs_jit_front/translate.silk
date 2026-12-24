@@ -1,0 +1,980 @@
+//! Silk SilkJS bytecode to the JIT's SSA form (silkjs_jit.ssa), for the functions the first
+//! tier compiles: numeric code over the function's own locals.
+//!
+//! The translator runs one abstract interpreter twice over the function's instructions. The
+//! first run (`emit` off) finds every block start's state: the kind of each local and operand
+//! stack entry (a double, a bool, undefined or uninitialized) and the stack depth, joining the
+//! states of every way in. A join of different kinds, or anything the tier does not compile,
+//! refuses the function with a reason. The second run emits SSA: each block start becomes an
+//! SSA block with one parameter per local and stack entry (ssa.ValueInfo.state), the entry
+//! block guards the arguments, and every guard and loop poll gets an exit that writes the
+//! interpreter state as the general loop would have it before that instruction.
+//!
+//! Exit state layout (silkjs runtime.silk leanFrame): the function's `slots` locals, then the
+//! operand stack. A Silk number is always a double, so the code works on f64 values and boxes
+//! them back as Numbers.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.num { f64ToBits }
+import silkjs as js { Bytecode, FunctionCode, Instruction, Op as JsOp, Tag, Value }
+import silkjs_jit { Function, Op, Type, Own, RootKind, SlotMode, Imm, Cmp, NONE }
+
+// Token numbers of Binary and Unary modes (silkjs tokens.silk and character codes).
+const TOK_SHL: i32 = -106
+const TOK_SAR: i32 = -105
+const TOK_SHR: i32 = -104
+const TOK_LT: i32 = -103
+const TOK_LTE: i32 = -102
+const TOK_GT: i32 = -101
+const TOK_GTE: i32 = -100
+const TOK_EQ: i32 = -99
+const TOK_STRICT_EQ: i32 = -98
+const TOK_NEQ: i32 = -97
+const TOK_STRICT_NEQ: i32 = -96
+const TOK_VOID: i32 = -76
+
+// Function flags the tier refuses (silkjs ast.silk GENERATOR, ASYNC; bytecode.silk ASYNC_BODY,
+// READS_NEW_TARGET, WAITING, DEBUG_FRAME). leanCall refuses them before any run, so a
+// translated function never has them; the test is kept here for code given directly.
+pub const NO_SLOT: u32 = 4294967295
+/// Operand stack entries a compiled function may hold (runtime state buffer size).
+pub const MAX_DEPTH: u32 = 32
+/// Locals a compiled function may have.
+pub const MAX_LOCALS: u32 = 256
+/// Instructions a compiled function may have.
+pub const MAX_CODE: u32 = 4096
+
+const K_NONE: u8 = 0
+const K_F64: u8 = 1
+const K_BOOL: u8 = 2
+const K_UNDEF: u8 = 3
+const K_UNINIT: u8 = 4
+// A boxed value of any tag but Uninitialized (Type.Value): arguments, non-number constants,
+// and where numbers, bools and undefined meet each other.
+const K_VALUE: u8 = 5
+// Paths meeting with different kinds: never read before written again, written as
+// uninitialized on exits.
+const K_DEAD: u8 = 6
+
+pub enum TranslateError { OutOfMemory, Refused(str<'static>) }
+/// The instruction the translator looked at last (for refusal reports).
+
+struct Entry { kind: u8, v: u32 }
+
+fn fromAlloc<T>(r: Result<T, AllocError>) -> Result<T, TranslateError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) }
+}
+
+
+/// The abstract interpreter's state and, in the emitting run, the SSA under construction.
+owned struct Translator {
+  a: AllocRef,
+  emit: bool,
+  ssa: Function,
+  slots: u32,
+  start: u32,
+  end: u32,
+  // Per instruction (pc - start): whether a block starts there, its known state (kinds of
+  // locals then stack, with the depth), and its SSA block.
+  starts: Vec<bool>,
+  known: Vec<bool>,
+  depths: Vec<u32>,
+  kinds: Vec<u8>,
+  blocks: Vec<u32>,
+  work: Vec<u32>,
+  // The running state: locals then stack.
+  cur: Vec<Entry>,
+  block: u32,
+  // Per SSA block: its Imm values made so far (undefined, uninitialized), or NONE.
+  undefinedIn: u32,
+  uninitIn: u32,
+  maxDepth: u32,
+  lastPc: u32,
+  args: Vec<u32>,
+  // A function that makes closures runs on a VM frame; the locals its closures use
+  // (captured) live there, read and written through GET_VAR and PUT_VAR.
+  framed: bool,
+  captured: Vec<bool>,
+  // The block a jump to the function's end (an implicit `return undefined`) goes to.
+  endBlock: u32,
+}
+
+impl Translator {
+  fn width(self: &Self) -> usize { return @cast<usize>(self.slots + MAX_DEPTH) }
+
+  fn isCaptured(self: &Self, slot: u32) -> bool { return slot < self.slots && self.captured.asSlice()[@cast<usize>(slot)] }
+
+  /// GET_VAR of the variable the instruction at pc names (k is pc).
+  fn getVar(self: &mut Self, pc: u32) -> Result<u32, TranslateError> {
+    var v = NONE
+    if (self.emit) {
+      v = try fromAlloc(self.ssa.emit(self.block, Op.GetVar, true, Type.Value, Own.Owned, NONE, NONE, @cast<i32>(pc), pc))
+      try fromAlloc(self.exitHere(pc))
+    }
+    return .Ok(v)
+  }
+
+  /// PUT_VAR of e into the variable the instruction at pc names.
+  fn putVar(self: &mut Self, e: Entry, pc: u32) -> Result<bool, TranslateError> {
+    if (e.kind == K_DEAD) return .Err(.Refused("a store of a value whose kind differs where paths meet"))
+    if (self.emit) {
+      var b = try fromAlloc(self.boxed(e, pc))
+      _ = try fromAlloc(self.ssa.emit(self.block, Op.PutVar, false, Type.Value, Own.Imm, b, NONE, @cast<i32>(pc), pc))
+      try fromAlloc(self.exitHere(pc))
+    }
+    return .Ok(true)
+  }
+
+  fn imm(self: &mut Self, kind: u8) -> Result<u32, AllocError> {
+    if (kind == K_UNDEF) {
+      if (self.undefinedIn == NONE) self.undefinedIn = try self.ssa.emit(self.block, Op.Imm, true, Type.Value, Own.Imm, NONE, NONE, @cast<i32>(@cast<u8>(Imm.Undefined)), self.start)
+      return .Ok(self.undefinedIn)
+    }
+    if (self.uninitIn == NONE) self.uninitIn = try self.ssa.emit(self.block, Op.Imm, true, Type.Value, Own.Imm, NONE, NONE, @cast<i32>(@cast<u8>(Imm.Uninitialized)), self.start)
+    return .Ok(self.uninitIn)
+  }
+
+  // The SSA value of an entry in the current block (Imm kinds are made in the block).
+  fn valueOf(self: &mut Self, e: Entry) -> Result<u32, AllocError> {
+    if (e.kind == K_UNDEF || e.kind == K_UNINIT) return self.imm(e.kind)
+    if (e.kind == K_DEAD) return self.imm(K_UNINIT)
+    return .Ok(e.v)
+  }
+
+  // The boxed value of an entry (its kind is not dead).
+  fn boxed(self: &mut Self, e: Entry, pc: u32) -> Result<u32, AllocError> {
+    if (e.kind == K_VALUE) return .Ok(e.v)
+    if (e.kind == K_F64) return self.ssa.emit(self.block, Op.BoxF64, true, Type.Value, Own.Imm, e.v, NONE, 0, pc)
+    if (e.kind == K_BOOL) return self.ssa.emit(self.block, Op.BoxBool, true, Type.Value, Own.Imm, e.v, NONE, 0, pc)
+    return self.imm(e.kind == K_UNINIT ? K_UNINIT : K_UNDEF)
+  }
+
+  fn push(self: &mut Self, kind: u8, v: u32) -> Result<bool, TranslateError> {
+    if (self.cur.len() >= @cast<usize>(self.slots + MAX_DEPTH)) return .Err(.Refused("an operand stack deeper than the tier keeps"))
+    try fromAlloc(self.cur.push(Entry { kind: kind, v: v }))
+    var depth = @cast<u32>(self.cur.len()) - self.slots
+    if (depth > self.maxDepth) self.maxDepth = depth
+    return .Ok(true)
+  }
+
+  fn pop(self: &mut Self) -> Result<Entry, TranslateError> {
+    if (self.cur.len() <= @cast<usize>(self.slots)) return .Err(.Refused("an operand stack underflow"))
+    var e = self.cur.asSlice()[self.cur.len() - 1]
+    self.cur.truncate(self.cur.len() - 1)
+    return .Ok(e)
+  }
+
+  fn peek(self: &Self) -> Result<Entry, TranslateError> {
+    if (self.cur.len() <= @cast<usize>(self.slots)) return .Err(.Refused("an operand stack underflow"))
+    return .Ok(self.cur.asSlice()[self.cur.len() - 1])
+  }
+
+  // Gives the instruction emitted last an exit at pc with the state `cur` holds now.
+  fn exitHere(self: &mut Self, pc: u32) -> Result<bool, AllocError> {
+    var last = self.ssa.lastInst()
+    var depth = @cast<u32>(self.cur.len()) - self.slots
+    _ = try self.ssa.exitFor(last, pc, depth)
+    for (var i: usize = 0; i < self.cur.len(); i++) {
+      var e = self.cur.asSlice()[i]
+      if (e.kind == K_F64) try self.ssa.slotAt(e.v, SlotMode.F64, NONE)
+      else if (e.kind == K_BOOL) try self.ssa.slotAt(e.v, SlotMode.Bool, NONE)
+      else if (e.kind == K_VALUE) try self.ssa.slotAt(e.v, SlotMode.Dup, NONE)
+      else { var v = try self.imm(e.kind == K_DEAD ? K_UNINIT : e.kind)
+        try self.ssa.slotAt(v, SlotMode.Imm, NONE) }
+    }
+    return .Ok(true)
+  }
+
+  // A double operand: refuses any other kind.
+  // Makes the stack entry `fromTop` below the top a double: a boxed value is unboxed with a
+  // guard that leaves at pc (the state before the instruction). Refuses other kinds.
+  fn numeric(self: &mut Self, fromTop: usize, pc: u32) -> Result<bool, TranslateError> {
+    if (self.cur.len() <= @cast<usize>(self.slots) + fromTop) return .Err(.Refused("an operand stack underflow"))
+    var at = self.cur.len() - 1 - fromTop
+    var e = self.cur.asSlice()[at]
+    if (e.kind == K_F64) return .Ok(true)
+    if (e.kind != K_VALUE) return .Err(.Refused("an operator on a value that is not known to be a number"))
+    var v = NONE
+    if (self.emit) {
+      v = try fromAlloc(self.ssa.emit(self.block, Op.UnboxF64, true, Type.F64, Own.Unboxed, e.v, NONE, 0, pc))
+      try fromAlloc(self.exitHere(pc))
+    }
+    self.cur.asMutSlice()[at] = Entry { kind: K_F64, v: v }
+    return .Ok(true)
+  }
+
+  // ToBoolean of an entry, as a bool.
+  fn truthy(self: &mut Self, e: Entry, pc: u32) -> Result<Entry, TranslateError> {
+    if (e.kind == K_BOOL) return .Ok(e)
+    if (e.kind == K_DEAD) return .Err(.Refused("a test of a value whose kind differs where paths meet"))
+    if (!self.emit) return .Ok(Entry { kind: K_BOOL, v: NONE })
+    var b = try fromAlloc(self.boxed(e, pc))
+    return .Ok(Entry { kind: K_BOOL, v: try fromAlloc(self.ssa.emit(self.block, Op.Truthy, true, Type.Bool, Own.Unboxed, b, NONE, 0, pc)) })
+  }
+
+  // Whether an equality's operands are all known numbers (then it compares doubles).
+  fn numbersOnly(self: &Self, y: u32, constants: &[Value]) -> bool {
+    var n = self.cur.len()
+    if (n < @cast<usize>(self.slots) + 1 || self.cur.asSlice()[n - 1].kind != K_F64) return false
+    if (y != 0) return constants[@cast<usize>(y - 1)].tag == Tag.Number
+    return n >= @cast<usize>(self.slots) + 2 && self.cur.asSlice()[n - 2].kind == K_F64
+  }
+
+  fn number(self: &mut Self) -> Result<u32, TranslateError> {
+    var e = try self.pop()
+    if (e.kind != K_F64) return .Err(.Refused("an operator on a value that is not known to be a number"))
+    return .Ok(e.v)
+  }
+
+  fn constF64(self: &mut Self, x: f64, pc: u32) -> Result<u32, AllocError> {
+    var index = @cast<i32>(self.ssa.numbers.len())
+    try self.ssa.numbers.push(f64ToBits(x))
+    return self.ssa.emit(self.block, Op.ConstF64, true, Type.F64, Own.Unboxed, NONE, NONE, index, pc)
+  }
+
+  fn f64Op(self: &mut Self, op: Op, a: u32, b: u32, pc: u32) -> Result<u32, AllocError> {
+    return self.ssa.emit(self.block, op, true, Type.F64, Own.Unboxed, a, b, 0, pc)
+  }
+
+  fn toInt(self: &mut Self, a: u32, pc: u32) -> Result<u32, AllocError> {
+    return self.ssa.emit(self.block, Op.ToInt32, true, Type.I32, Own.Unboxed, a, NONE, 0, pc)
+  }
+
+  fn toDouble(self: &mut Self, a: u32, pc: u32) -> Result<u32, AllocError> {
+    return self.ssa.emit(self.block, Op.ToF64, true, Type.F64, Own.Unboxed, a, NONE, 0, pc)
+  }
+
+  // Records the state flowing to target: the first way in fixes it, later ones must agree.
+  fn join(self: &mut Self, target: u32) -> Result<bool, TranslateError> {
+    if (target == self.end) return .Ok(true)
+    if (target < self.start || target >= self.end) return .Err(.Refused("a jump out of the function"))
+    var at = @cast<usize>(target - self.start)
+    var depth = @cast<u32>(self.cur.len()) - self.slots
+    var row = at * self.width()
+    if (!self.known.asSlice()[at]) {
+      self.known.asMutSlice()[at] = true
+      self.depths.asMutSlice()[at] = depth
+      for (var i: usize = 0; i < self.cur.len(); i++) self.kinds.asMutSlice()[row + i] = self.cur.asSlice()[i].kind
+      try fromAlloc(self.work.push(target))
+      return .Ok(true)
+    }
+    if (self.depths.asSlice()[at] != depth) return .Err(.Refused("operand stacks of different depths meet"))
+    var widened = false
+    for (var i: usize = 0; i < self.cur.len(); i++) {
+      var have = self.kinds.asSlice()[row + i]
+      var kind = self.cur.asSlice()[i].kind
+      if (have == kind || have == K_DEAD) continue
+      // Different kinds meet: boxed where both can be, dead where one is uninitialized (any
+      // read of it refuses the function); the target runs again with the wider state.
+      var wider = (have == K_UNINIT || kind == K_UNINIT || kind == K_DEAD) ? K_DEAD : K_VALUE
+      if (wider == have) continue
+      self.kinds.asMutSlice()[row + i] = wider
+      widened = true
+    }
+    if (widened) {
+      if (self.emit) return .Err(.Refused("a state that widened while emitting"))
+      try fromAlloc(self.work.push(target))
+    }
+    return .Ok(true)
+  }
+
+  // The edge to the block at target with the running state as its arguments.
+  fn edgeTo(self: &mut Self, target: u32) -> Result<u32, AllocError> {
+    if (target == self.end) {
+      // The function's end returns undefined, whatever the state.
+      if (self.endBlock == NONE) {
+        var block = self.block
+        var undefinedIn = self.undefinedIn
+        var uninitIn = self.uninitIn
+        self.endBlock = try self.ssa.block()
+        self.block = self.endBlock
+        self.undefinedIn = NONE
+        self.uninitIn = NONE
+        var u = try self.imm(K_UNDEF)
+        try self.ssa.terminate(self.endBlock, Op.Return, u, NONE, self.end - 1)
+        self.block = block
+        self.undefinedIn = undefinedIn
+        self.uninitIn = uninitIn
+      }
+      return self.ssa.newEdge(self.endBlock)
+    }
+    var at = @cast<usize>(target - self.start)
+    var row = at * self.width()
+    var target = self.blocks.asSlice()[at]
+    // Imm values and boxes first, so that none is made between the edges of a branch.
+    _ = try self.imm(K_UNDEF)
+    _ = try self.imm(K_UNINIT)
+    self.args.truncate(0)
+    for (var i: usize = 0; i < self.cur.len(); i++) {
+      var e = self.cur.asSlice()[i]
+      var want = self.kinds.asSlice()[row + i]
+      if (want == K_DEAD) e = Entry { kind: K_DEAD, v: NONE }
+      else if (want == K_VALUE) { var at = self.lastPc
+        e = Entry { kind: K_VALUE, v: try self.boxed(e, at) } }
+      var v = try self.valueOf(e)
+      try self.args.push(v)
+    }
+    var edge = try self.ssa.newEdge(target)
+    for (var i: usize = 0; i < self.args.len(); i++) try self.ssa.edgeArgument(self.args.asSlice()[i])
+    return .Ok(edge)
+  }
+
+  // Starts emitting the block at pc: its parameters become the running state.
+  fn enter(self: &mut Self, pc: u32) -> Result<bool, AllocError> {
+    var at = @cast<usize>(pc - self.start)
+    self.block = self.blocks.asSlice()[at]
+    self.undefinedIn = NONE
+    self.uninitIn = NONE
+    self.cur.truncate(0)
+    var count = @cast<usize>(self.slots + self.depths.asSlice()[at])
+    var row = at * self.width()
+    for (var i: usize = 0; i < count; i++) {
+      var kind = self.kinds.asSlice()[row + i]
+      var ty = Type.Value
+      var own = Own.Imm
+      if (kind == K_F64) { ty = Type.F64
+        own = Own.Unboxed }
+      else if (kind == K_BOOL) { ty = Type.Bool
+        own = Own.Unboxed }
+      else if (kind == K_VALUE) own = Own.Owned
+      var v = try self.ssa.addParam(self.block, ty, own)
+      try self.cur.push(Entry { kind: kind, v: v })
+    }
+    _ = try self.imm(K_UNDEF)
+    _ = try self.imm(K_UNINIT)
+    return .Ok(true)
+  }
+
+  // A conditional transfer on the bool `cond`: true goes to `yes`, false to `no`.
+  fn branch(self: &mut Self, cond: u32, yes: u32, no: u32, pc: u32) -> Result<bool, TranslateError> {
+    try self.join(yes)
+    try self.join(no)
+    if (!self.emit) return .Ok(true)
+    var edge = try fromAlloc(self.edgeTo(yes))
+    _ = try fromAlloc(self.edgeTo(no))
+    try fromAlloc(self.ssa.terminate(self.block, Op.Branch, cond, edge, pc))
+    return .Ok(true)
+  }
+
+  fn jump(self: &mut Self, target: u32, pc: u32) -> Result<bool, TranslateError> {
+    try self.join(target)
+    if (!self.emit) return .Ok(true)
+    if (target <= pc) {
+      // A back edge polls the interrupt counter, leaving at the loop header.
+      _ = try fromAlloc(self.ssa.emit(self.block, Op.Poll, false, Type.I32, Own.Unboxed, NONE, NONE, 0, target))
+      try fromAlloc(self.exitHere(target))
+    }
+    var edge = try fromAlloc(self.edgeTo(target))
+    try fromAlloc(self.ssa.terminate(self.block, Op.Jump, NONE, edge, pc))
+    return .Ok(true)
+  }
+
+  fn compare(self: &mut Self, cmp: Cmp, a: u32, b: u32, pc: u32) -> Result<u32, AllocError> {
+    return self.ssa.emit(self.block, Op.CmpF64, true, Type.Bool, Own.Unboxed, a, b, @cast<i32>(@cast<u8>(cmp)), pc)
+  }
+
+  // The result of Binary `mode` on doubles a and b: (kind, value).
+  fn binary(self: &mut Self, rawMode: i32, a: u32, b: u32, pc: u32) -> Result<Entry, TranslateError> {
+    var mode = rawMode
+    if (mode == 60) mode = TOK_LT
+    if (mode == 62) mode = TOK_GT
+    if (!self.emit) {
+      if (mode == 43 || mode == 45 || mode == 42 || mode == 47 || mode == 37 || mode == 38 || mode == 124 || mode == 94 ||
+          mode == TOK_SHL || mode == TOK_SAR || mode == TOK_SHR) return .Ok(Entry { kind: K_F64, v: NONE })
+      if (mode == TOK_LT || mode == TOK_LTE || mode == TOK_GT || mode == TOK_GTE || mode == TOK_EQ || mode == TOK_STRICT_EQ ||
+          mode == TOK_NEQ || mode == TOK_STRICT_NEQ) return .Ok(Entry { kind: K_BOOL, v: NONE })
+      return .Err(.Refused("an operator the tier does not compile"))
+    }
+    if (mode == 43) return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.f64Op(Op.AddF64, a, b, pc)) })
+    if (mode == 45) return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.f64Op(Op.SubF64, a, b, pc)) })
+    if (mode == 42) return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.f64Op(Op.MulF64, a, b, pc)) })
+    if (mode == 47) return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.f64Op(Op.DivF64, a, b, pc)) })
+    if (mode == 37) return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.f64Op(Op.ModF64, a, b, pc)) })
+    if (mode == 38 || mode == 124 || mode == 94 || mode == TOK_SHL || mode == TOK_SAR) {
+      var x = try fromAlloc(self.toInt(a, pc))
+      var y = try fromAlloc(self.toInt(b, pc))
+      var op = Op.BitAnd
+      if (mode == 124) op = Op.BitOr
+      else if (mode == 94) op = Op.BitXor
+      else if (mode == TOK_SHL) op = Op.Shl
+      else if (mode == TOK_SAR) op = Op.Sar
+      var r = try fromAlloc(self.ssa.emit(self.block, op, true, Type.I32, Own.Unboxed, x, y, 0, pc))
+      return .Ok(Entry { kind: K_F64, v: try fromAlloc(self.toDouble(r, pc)) })
+    }
+    if (mode == TOK_SHR) return .Err(.Refused("an unsigned shift"))
+    var cmp = Cmp.Lt
+    if (mode == TOK_LTE) cmp = Cmp.Le
+    else if (mode == TOK_GT) cmp = Cmp.Gt
+    else if (mode == TOK_GTE) cmp = Cmp.Ge
+    else if (mode == TOK_EQ || mode == TOK_STRICT_EQ) cmp = Cmp.Eq
+    else if (mode == TOK_NEQ || mode == TOK_STRICT_NEQ) cmp = Cmp.Ne
+    else if (mode != TOK_LT) return .Err(.Refused("an operator the tier does not compile"))
+    return .Ok(Entry { kind: K_BOOL, v: try fromAlloc(self.compare(cmp, a, b, pc)) })
+  }
+
+  // Runs the block that starts at pc until it transfers control.
+  fn run(self: &mut Self, program: &Bytecode, f: &FunctionCode, startPc: u32) -> Result<bool, TranslateError> {
+    var pc = startPc
+    var code = program.instructions.asSlice()
+    var constants = program.constants()
+    while (true) {
+      if (pc >= self.end) {
+        // Running off the end returns undefined.
+        if (!self.emit) return .Ok(true)
+        var u = try fromAlloc(self.imm(K_UNDEF))
+        try fromAlloc(self.ssa.terminate(self.block, Op.Return, u, NONE, self.end - 1))
+        return .Ok(true)
+      }
+      if (pc != startPc && self.starts.asSlice()[@cast<usize>(pc - self.start)]) return self.jump(pc, pc - 1)
+      var inst = code[@cast<usize>(pc)]
+      self.lastPc = pc
+      var op = inst.op
+      var mode = @cast<i32>(inst.mode)
+      var x = inst.x
+      var y = inst.y
+      var next = pc + 1
+      if (op == JsOp.Constant) {
+        var c = constants[@cast<usize>(x)]
+        if (c.tag == Tag.Number) {
+          var v = NONE
+          if (self.emit) v = try fromAlloc(self.constF64(c.number, pc))
+          try self.push(K_F64, v)
+        } else if (c.tag == Tag.Undefined) try self.push(K_UNDEF, NONE)
+        else if (c.tag == Tag.Pattern) return .Err(.Refused("a RegExp literal"))
+        else {
+          var v = NONE
+          if (self.emit) {
+            v = try fromAlloc(self.ssa.emit(self.block, Op.AtomValue, true, Type.Value, Own.Owned, NONE, NONE, 0, pc))
+            try fromAlloc(self.exitHere(pc))
+          }
+          try self.push(K_VALUE, v)
+        }
+      } else if (op == JsOp.Undefined) {
+        try self.push(K_UNDEF, NONE)
+      } else if ((op == JsOp.Call || op == JsOp.Construct) && (mode & (1 | 8 | 16)) == 0 && x <= 8) {
+        // A call through the CALL_FAST helper (the interpreter's call path). Its exit, the
+        // state before the call, is taken only when the callee threw, and then the call ends.
+        var operands: usize = (mode & 2) != 0 ? 1 : 2
+        var count = @cast<usize>(x)
+        if (self.cur.len() < @cast<usize>(self.slots) + operands + count) return .Err(.Refused("an operand stack underflow"))
+        var first = self.cur.len() - count
+        for (var i: usize = first - operands; i < self.cur.len(); i++) {
+          if (self.cur.asSlice()[i].kind == K_DEAD) return .Err(.Refused("a call operand whose kind differs where paths meet"))
+        }
+        var v = NONE
+        if (self.emit) {
+          var calleeEntry = self.cur.asSlice()[first - 1]
+          var callee = try fromAlloc(self.boxed(calleeEntry, pc))
+          var receiver = NONE
+          if (operands == 2) { var receiverEntry = self.cur.asSlice()[first - 2]
+            receiver = try fromAlloc(self.boxed(receiverEntry, pc)) }
+          else receiver = try fromAlloc(self.imm(K_UNDEF))
+          self.args.truncate(0)
+          for (var i: usize = 0; i < count; i++) {
+            var argEntry = self.cur.asSlice()[first + i]
+            var b = try fromAlloc(self.boxed(argEntry, pc))
+            try fromAlloc(self.args.push(b))
+          }
+          for (var i: usize = 0; i < count; i++) {
+            var arg = self.args.asSlice()[i]
+            _ = try fromAlloc(self.ssa.emit(self.block, Op.CallArg, false, Type.Value, Own.Imm, arg, NONE, @cast<i32>(i), pc))
+          }
+          v = try fromAlloc(self.ssa.emit(self.block, Op.Call, true, Type.Value, Own.Owned, callee, receiver, @cast<i32>(count), pc))
+          try fromAlloc(self.exitHere(pc))
+        }
+        self.cur.truncate(first - operands)
+        if ((mode & 4) == 0) try self.push(K_VALUE, v)
+      } else if (op == JsOp.LoadField && (mode > 0 || self.isCaptured(x & 0x3fffffffu32))) {
+        // A captured or enclosing variable's property: GET_VAR, then GET_KEY.
+        var obj = try self.getVar(pc)
+        var v = NONE
+        if (self.emit) {
+          var key = try fromAlloc(self.ssa.emit(self.block, Op.AtomValue, true, Type.Value, Own.Owned, NONE, NONE, 0, pc))
+          try fromAlloc(self.exitHere(pc))
+          v = try fromAlloc(self.ssa.emit(self.block, Op.GetKey, true, Type.Value, Own.Owned, obj, key, 0, pc))
+          try fromAlloc(self.exitHere(pc))
+        }
+        try self.push(K_VALUE, v)
+      } else if (op == JsOp.Closure) {
+        // A closure over this function's frame, made through CALL_FAST (jitStep).
+        if (!self.framed) return .Err(.Refused("a closure in a function without a frame"))
+        var v = NONE
+        if (self.emit) {
+          var u = try fromAlloc(self.imm(K_UNDEF))
+          v = try fromAlloc(self.ssa.emit(self.block, Op.Call, true, Type.Value, Own.Owned, u, u, 0, pc))
+          try fromAlloc(self.exitHere(pc))
+        }
+        try self.push(K_VALUE, v)
+      } else if ((op == JsOp.Load || op == JsOp.Store || op == JsOp.Init || op == JsOp.Update) && y == 0 && self.isCaptured(x & 0x3fffffffu32)) {
+        // A captured local, kept in the frame.
+        if (op == JsOp.Load) {
+          var v = try self.getVar(pc)
+          try self.push(K_VALUE, v)
+        } else if (op == JsOp.Store || op == JsOp.Init) {
+          if (op == JsOp.Store && (x & 0x40000000u32) != 0) return .Err(.Refused("an assignment to a constant"))
+          var e = Entry { kind: K_NONE, v: NONE }
+          if (op == JsOp.Store && mode == 0) e = try self.peek()
+          else e = try self.pop()
+          _ = try self.putVar(e, pc)
+        } else {
+          if ((x & 0x40000000u32) != 0) return .Err(.Refused("an update of a constant"))
+          var cell = try self.getVar(pc)
+          var old = NONE
+          var v = NONE
+          if (self.emit) {
+            old = try fromAlloc(self.ssa.emit(self.block, Op.UnboxF64, true, Type.F64, Own.Unboxed, cell, NONE, 0, pc))
+            try fromAlloc(self.exitHere(pc))
+            var one = try fromAlloc(self.constF64(mode > 0 ? 1.0 : -1.0, pc))
+            v = try fromAlloc(self.f64Op(Op.AddF64, old, one, pc))
+          }
+          _ = try self.putVar(Entry { kind: K_F64, v: v }, pc)
+          try self.push(K_F64, mode == 2 || mode == -2 ? old : v)
+        }
+      } else if (op == JsOp.LoadField && mode == 0) {
+        // A local's property (the fused Load + Get): the local, then GET_KEY.
+        var slot = x & 0x3fffffffu32
+        if (slot >= self.slots) return .Err(.Refused("a local outside the frame"))
+        var local = self.cur.asSlice()[@cast<usize>(slot)]
+        if (local.kind == K_DEAD || local.kind == K_UNINIT) return .Err(.Refused("a property read of a local that may be uninitialized"))
+        var v = NONE
+        if (self.emit) {
+          var obj = try fromAlloc(self.boxed(local, pc))
+          var key = try fromAlloc(self.ssa.emit(self.block, Op.AtomValue, true, Type.Value, Own.Owned, NONE, NONE, 0, pc))
+          try fromAlloc(self.exitHere(pc))
+          v = try fromAlloc(self.ssa.emit(self.block, Op.GetKey, true, Type.Value, Own.Owned, obj, key, 0, pc))
+          try fromAlloc(self.exitHere(pc))
+        }
+        try self.push(K_VALUE, v)
+      } else if (op == JsOp.Global && y == 0 && (mode == 0 || mode == 1)) {
+        // A global read through GET_VAR, which tells it from a Load by the instruction at k.
+        var v = NONE
+        if (self.emit) {
+          v = try fromAlloc(self.ssa.emit(self.block, Op.GetVar, true, Type.Value, Own.Owned, NONE, NONE, @cast<i32>(pc), pc))
+          try fromAlloc(self.exitHere(pc))
+        }
+        try self.push(K_VALUE, v)
+      } else if ((op == JsOp.Load || op == JsOp.Store) && y != 0) {
+        // An enclosing function's variable, through the GET_VAR and PUT_VAR helpers (k is
+        // the instruction's index; they leave where the interpreter must act).
+        if (op == JsOp.Load) {
+          var v = NONE
+          if (self.emit) {
+            v = try fromAlloc(self.ssa.emit(self.block, Op.GetVar, true, Type.Value, Own.Owned, NONE, NONE, @cast<i32>(pc), pc))
+            try fromAlloc(self.exitHere(pc))
+          }
+          try self.push(K_VALUE, v)
+        } else {
+          var e = try self.peek()
+          if (e.kind == K_DEAD) return .Err(.Refused("a store of a value whose kind differs where paths meet"))
+          if (self.emit) {
+            var b = try fromAlloc(self.boxed(e, pc))
+            _ = try fromAlloc(self.ssa.emit(self.block, Op.PutVar, false, Type.Value, Own.Imm, b, NONE, @cast<i32>(pc), pc))
+            try fromAlloc(self.exitHere(pc))
+          }
+          if (mode != 0) { _ = try self.pop() }
+        }
+      } else if (op == JsOp.This) {
+        var v = NONE
+        if (self.emit) {
+          v = try fromAlloc(self.ssa.emit(self.block, Op.This, true, Type.Value, Own.Borrowed, NONE, NONE, 0, pc))
+          self.ssa.setOwnership(v, Own.Borrowed, RootKind.Argument, f.params)
+        }
+        try self.push(K_VALUE, v)
+      } else if ((op == JsOp.Get && (mode & 4) == 0) || (op == JsOp.Method && mode != 1 && x != 0)) {
+        // A property read through the GET_KEY helper (getters run in it; it leaves when the
+        // read threw). Method keeps the object under the result, for the call's receiver.
+        if (x == 0 && self.cur.len() < @cast<usize>(self.slots) + 2) return .Err(.Refused("an operand stack underflow"))
+        if (self.cur.len() < @cast<usize>(self.slots) + 1) return .Err(.Refused("an operand stack underflow"))
+        var n = self.cur.len()
+        var objEntry = self.cur.asSlice()[x == 0 ? n - 2 : n - 1]
+        var keyEntry = self.cur.asSlice()[n - 1]
+        if (objEntry.kind == K_DEAD || (x == 0 && keyEntry.kind == K_DEAD)) return .Err(.Refused("a read of a value whose kind differs where paths meet"))
+        var v = NONE
+        if (self.emit) {
+          var obj = try fromAlloc(self.boxed(objEntry, pc))
+          var key = NONE
+          if (x != 0) {
+            key = try fromAlloc(self.ssa.emit(self.block, Op.AtomValue, true, Type.Value, Own.Owned, NONE, NONE, 0, pc))
+            try fromAlloc(self.exitHere(pc))
+          } else key = try fromAlloc(self.boxed(keyEntry, pc))
+          v = try fromAlloc(self.ssa.emit(self.block, Op.GetKey, true, Type.Value, Own.Owned, obj, key, 0, pc))
+          try fromAlloc(self.exitHere(pc))
+        }
+        if (op == JsOp.Get) {
+          _ = try self.pop()
+          if (x == 0) { _ = try self.pop() }
+        }
+        try self.push(K_VALUE, v)
+      } else if (op == JsOp.Load || op == JsOp.Store || op == JsOp.Init || op == JsOp.Update) {
+        var slot = x & 0x3fffffffu32
+        if (y != 0) return .Err(.Refused("a variable of an enclosing function"))
+        if (slot >= self.slots) return .Err(.Refused("a local outside the frame"))
+        var index = @cast<usize>(slot)
+        var local = self.cur.asSlice()[index]
+        var tdz = (x & 0x80000000u32) != 0
+        if (local.kind == K_DEAD && op != JsOp.Init && !(op == JsOp.Store && !tdz)) return .Err(.Refused("a read of a local whose kind differs where paths meet"))
+        if (op == JsOp.Load) {
+          if (local.kind == K_UNINIT) {
+            if (tdz) return .Err(.Refused("a read that throws before initialization"))
+            try self.push(K_UNDEF, NONE)
+          } else try self.push(local.kind, local.v)
+        } else if (op == JsOp.Store || op == JsOp.Init) {
+          if (op == JsOp.Store && (x & 0x40000000u32) != 0) return .Err(.Refused("an assignment to a constant"))
+          if (op == JsOp.Store && tdz && local.kind == K_UNINIT) return .Err(.Refused("a write that throws before initialization"))
+          var value = Entry { kind: K_NONE, v: NONE }
+          if (op == JsOp.Store && mode == 0) value = try self.peek()
+          else value = try self.pop()
+          self.cur.asMutSlice()[index] = value
+        } else {
+          if ((x & 0x40000000u32) != 0) return .Err(.Refused("an update of a constant"))
+          if (local.kind == K_VALUE) {
+            // Unboxed with a guard that leaves before the update.
+            var u = NONE
+            if (self.emit) {
+              u = try fromAlloc(self.ssa.emit(self.block, Op.UnboxF64, true, Type.F64, Own.Unboxed, local.v, NONE, 0, pc))
+              try fromAlloc(self.exitHere(pc))
+            }
+            local = Entry { kind: K_F64, v: u }
+          }
+          if (local.kind != K_F64) return .Err(.Refused("an update of a value that is not known to be a number"))
+          var v = NONE
+          if (self.emit) {
+            var one = try fromAlloc(self.constF64(mode > 0 ? 1.0 : -1.0, pc))
+            v = try fromAlloc(self.f64Op(Op.AddF64, local.v, one, pc))
+          }
+          self.cur.asMutSlice()[index] = Entry { kind: K_F64, v: v }
+          try self.push(K_F64, mode == 2 || mode == -2 ? local.v : v)
+        }
+      } else if (op == JsOp.Arg) {
+        if (x >= f.params) return .Err(.Refused("an argument past the declared parameters"))
+        var v = NONE
+        if (self.emit) {
+          var cell = try fromAlloc(self.ssa.emit(self.block, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, @cast<i32>(x), pc))
+          self.ssa.setOwnership(cell, Own.Borrowed, RootKind.Argument, x)
+          v = cell
+        }
+        if (y != 0 && self.isCaptured(y - 1)) {
+          _ = try self.putVar(Entry { kind: K_VALUE, v: v }, pc)
+        } else if (y != 0) {
+          if (y - 1 >= self.slots) return .Err(.Refused("a local outside the frame"))
+          self.cur.asMutSlice()[@cast<usize>(y - 1)] = Entry { kind: K_VALUE, v: v }
+        } else try self.push(K_VALUE, v)
+      } else if (op == JsOp.Pop) {
+        _ = try self.pop()
+      } else if (op == JsOp.Dup) {
+        var e = try self.peek()
+        try self.push(e.kind, e.v)
+      } else if (op == JsOp.Unary) {
+        if (mode == 45 || mode == 43 || mode == 126) try self.numeric(0, pc)
+        var e = try self.pop()
+        if (mode == TOK_VOID) try self.push(K_UNDEF, NONE)
+        else if (mode == 33) {
+          e = try self.truthy(e, pc)
+          var v = NONE
+          if (self.emit) v = try fromAlloc(self.ssa.emit(self.block, Op.NotBool, true, Type.Bool, Own.Unboxed, e.v, NONE, 0, pc))
+          try self.push(K_BOOL, v)
+        } else {
+          if (e.kind != K_F64) return .Err(.Refused("an operator on a value that is not known to be a number"))
+          var v = e.v
+          if (mode == 45) { if (self.emit) v = try fromAlloc(self.f64Op(Op.NegF64, e.v, NONE, pc)) }
+          else if (mode == 126) {
+            if (self.emit) {
+              var i = try fromAlloc(self.toInt(e.v, pc))
+              var n = try fromAlloc(self.ssa.emit(self.block, Op.BitNot, true, Type.I32, Own.Unboxed, i, NONE, 0, pc))
+              v = try fromAlloc(self.toDouble(n, pc))
+            }
+          } else if (mode != 43) return .Err(.Refused("an operator the tier does not compile"))
+          try self.push(K_F64, v)
+        }
+      } else if (op == JsOp.Binary && (mode == TOK_STRICT_EQ || mode == TOK_STRICT_NEQ || mode == TOK_EQ || mode == TOK_NEQ) &&
+                 !self.numbersOnly(y, constants)) {
+        // Equality of values that are not all numbers: the equals helper (== leaves where it
+        // would coerce).
+        if (y == 0 && self.cur.len() < @cast<usize>(self.slots) + 2) return .Err(.Refused("an operand stack underflow"))
+        if (self.cur.len() < @cast<usize>(self.slots) + 1) return .Err(.Refused("an operand stack underflow"))
+        var r = NONE
+        if (self.emit) {
+          var top = self.cur.asSlice()[self.cur.len() - 1]
+          if (top.kind == K_DEAD) return .Err(.Refused("a test of a value whose kind differs where paths meet"))
+          var left = NONE
+          var right = NONE
+          if (y != 0) {
+            var c = constants[@cast<usize>(y - 1)]
+            left = try fromAlloc(self.boxed(top, pc))
+            if (c.tag == Tag.Number) { var k = try fromAlloc(self.constF64(c.number, pc))
+              right = try fromAlloc(self.boxed(Entry { kind: K_F64, v: k }, pc)) }
+            else if (c.tag == Tag.Undefined) right = try fromAlloc(self.imm(K_UNDEF))
+            else {
+              right = try fromAlloc(self.ssa.emit(self.block, Op.AtomValue, true, Type.Value, Own.Owned, NONE, NONE, 0, pc))
+              try fromAlloc(self.exitHere(pc))
+            }
+          } else {
+            var under = self.cur.asSlice()[self.cur.len() - 2]
+            if (under.kind == K_DEAD) return .Err(.Refused("a test of a value whose kind differs where paths meet"))
+            left = try fromAlloc(self.boxed(under, pc))
+            right = try fromAlloc(self.boxed(top, pc))
+          }
+          var strict = mode == TOK_STRICT_EQ || mode == TOK_STRICT_NEQ ? 1 : 0
+          r = try fromAlloc(self.ssa.emit(self.block, Op.Equals, true, Type.Bool, Own.Unboxed, left, right, strict, pc))
+          try fromAlloc(self.exitHere(pc))
+          if (mode == TOK_STRICT_NEQ || mode == TOK_NEQ) r = try fromAlloc(self.ssa.emit(self.block, Op.NotBool, true, Type.Bool, Own.Unboxed, r, NONE, 0, pc))
+        } else if (y != 0 && constants[@cast<usize>(y - 1)].tag == Tag.Pattern) return .Err(.Refused("a RegExp literal"))
+        _ = try self.pop()
+        if (y == 0) { _ = try self.pop() }
+        if (x != 0) return self.branch(r, next, x, pc)
+        try self.push(K_BOOL, r)
+      } else if (op == JsOp.Binary) {
+        var b = NONE
+        try self.numeric(0, pc)
+        if (y == 0) try self.numeric(1, pc)
+        if (y != 0) {
+          var c = constants[@cast<usize>(y - 1)]
+          if (c.tag != Tag.Number) return .Err(.Refused("an operator with a constant that is not a number"))
+          if (self.emit) b = try fromAlloc(self.constF64(c.number, pc))
+        } else b = try self.number()
+        var a = try self.number()
+        var r = try self.binary(mode, a, b, pc)
+        if (x != 0) {
+          if (r.kind != K_BOOL) return .Err(.Refused("a branch on a value that is not known to be a bool"))
+          return self.branch(r.v, next, x, pc)
+        }
+        try self.push(r.kind, r.v)
+      } else if (op == JsOp.Jump) {
+        return self.jump(x, pc)
+      } else if (op == JsOp.FalseJump || op == JsOp.TrueJump) {
+        var e = try self.pop()
+        e = try self.truthy(e, pc)
+        if (op == JsOp.FalseJump) return self.branch(e.v, next, x, pc)
+        return self.branch(e.v, x, next, pc)
+      } else if (op == JsOp.Object || op == JsOp.Array || op == JsOp.Append
+          || ((op == JsOp.Define || op == JsOp.Set) && x != 0 && y == 0 && mode != -1 && (op == JsOp.Define || (mode & 5) == 0))) {
+        // Literals and constant-key stores through CALL_FAST (jitStep in the runtime does the
+        // instruction at pc with the operands as callee and receiver). Being calls, they keep
+        // their order against other effects.
+        var operands: usize = op == JsOp.Object || op == JsOp.Array ? 0 : 2
+        if (self.cur.len() < @cast<usize>(self.slots) + operands) return .Err(.Refused("an operand stack underflow"))
+        var n = self.cur.len()
+        for (var i: usize = n - operands; i < n; i++) {
+          if (self.cur.asSlice()[i].kind == K_DEAD) return .Err(.Refused("a store of a value whose kind differs where paths meet"))
+        }
+        var v = NONE
+        if (self.emit) {
+          var a = NONE
+          var b = NONE
+          if (operands == 2) {
+            var ea = self.cur.asSlice()[n - 2]
+            var eb = self.cur.asSlice()[n - 1]
+            a = try fromAlloc(self.boxed(ea, pc))
+            b = try fromAlloc(self.boxed(eb, pc))
+          } else {
+            a = try fromAlloc(self.imm(K_UNDEF))
+            b = try fromAlloc(self.imm(K_UNDEF))
+          }
+          v = try fromAlloc(self.ssa.emit(self.block, Op.Call, true, Type.Value, Own.Owned, a, b, 0, pc))
+          try fromAlloc(self.exitHere(pc))
+        }
+        if (op == JsOp.Object || op == JsOp.Array) try self.push(K_VALUE, v)
+        else if (op == JsOp.Append || op == JsOp.Define) { _ = try self.pop() }
+        else {
+          _ = try self.pop()
+          _ = try self.pop()
+          if ((mode & 2) == 0) try self.push(K_VALUE, v)
+        }
+      } else if (op == JsOp.ShortCircuit && y == 0 && (mode == -94 || mode == -95)) {
+        // || (-94) and && (-95): the value stays for x when it decides, else it is popped.
+        var e = try self.peek()
+        if (e.kind == K_DEAD) return .Err(.Refused("a condition whose kind differs where paths meet"))
+        var c = try self.truthy(e, pc)
+        try self.join(x)
+        _ = try self.pop()
+        try self.join(next)
+        if (!self.emit) return .Ok(true)
+        var first = NONE
+        if (mode == -94) {
+          try self.push(e.kind, e.v)
+          first = try fromAlloc(self.edgeTo(x))
+          _ = try self.pop()
+          _ = try fromAlloc(self.edgeTo(next))
+        } else {
+          first = try fromAlloc(self.edgeTo(next))
+          try self.push(e.kind, e.v)
+          _ = try fromAlloc(self.edgeTo(x))
+        }
+        try fromAlloc(self.ssa.terminate(self.block, Op.Branch, c.v, first, pc))
+        return .Ok(true)
+      } else if (op == JsOp.Throw) {
+        // PUT_VAR at a Throw sets the pending exception and fails, so the code leaves and
+        // the call ends with it (compiled functions have no handlers).
+        var e = try self.peek()
+        if (e.kind == K_DEAD) return .Err(.Refused("a throw of a value whose kind differs where paths meet"))
+        if (!self.emit) return .Ok(true)
+        var b = try fromAlloc(self.boxed(e, pc))
+        _ = try fromAlloc(self.ssa.emit(self.block, Op.PutVar, false, Type.Value, Own.Imm, b, NONE, @cast<i32>(pc), pc))
+        try fromAlloc(self.exitHere(pc))
+        _ = try self.pop()
+        var u = try fromAlloc(self.imm(K_UNDEF))
+        try fromAlloc(self.ssa.terminate(self.block, Op.Return, u, NONE, pc))
+        return .Ok(true)
+      } else if (op == JsOp.Return) {
+        var e = try self.pop()
+        if (e.kind == K_DEAD) return .Err(.Refused("a return of a value whose kind differs where paths meet"))
+        if (!self.emit) return .Ok(true)
+        var boxed = NONE
+        if (e.kind == K_F64) boxed = try fromAlloc(self.ssa.emit(self.block, Op.BoxF64, true, Type.Value, Own.Imm, e.v, NONE, 0, pc))
+        else if (e.kind == K_BOOL) boxed = try fromAlloc(self.ssa.emit(self.block, Op.BoxBool, true, Type.Value, Own.Imm, e.v, NONE, 0, pc))
+        else if (e.kind == K_VALUE) boxed = try fromAlloc(self.ssa.emit(self.block, Op.Retain, true, Type.Value, Own.Owned, e.v, NONE, 0, pc))
+        else boxed = try fromAlloc(self.imm(e.kind == K_UNINIT ? K_UNDEF : e.kind))
+        try fromAlloc(self.ssa.terminate(self.block, Op.Return, boxed, NONE, pc))
+        return .Ok(true)
+      } else return .Err(.Refused("an instruction the tier does not compile"))
+      pc = next
+    }
+    return .Ok(true)
+  }
+}
+
+/// Block starts: the entry, every jump target and every instruction after a transfer.
+fn findStarts(t: &mut Translator, code: &[Instruction]) -> Result<bool, TranslateError> {
+  t.starts.asMutSlice()[0] = true
+  for (var pc = t.start; pc < t.end; pc++) {
+    var inst = code[@cast<usize>(pc)]
+    var op = inst.op
+    var target = NONE
+    var transfers = false
+    if (op == JsOp.Jump || op == JsOp.FalseJump || op == JsOp.TrueJump) { target = inst.x
+      transfers = true }
+    else if (op == JsOp.Binary && inst.x != 0) { target = inst.x
+      transfers = true }
+    else if (op == JsOp.ShortCircuit && inst.y == 0) { target = inst.x
+      transfers = true }
+    else if (op == JsOp.Return || op == JsOp.Throw) transfers = true
+    if (target != NONE) {
+      if (target == t.end) { if (transfers && pc + 1 < t.end) t.starts.asMutSlice()[@cast<usize>(pc + 1 - t.start)] = true
+        continue }
+      if (target < t.start || target >= t.end) return .Err(.Refused("a jump out of the function"))
+      t.starts.asMutSlice()[@cast<usize>(target - t.start)] = true
+    }
+    if (transfers && pc + 1 < t.end) t.starts.asMutSlice()[@cast<usize>(pc + 1 - t.start)] = true
+  }
+  return .Ok(true)
+}
+
+/// What translation gives: the SSA, the deepest operand stack an exit writes, and for a
+/// function that makes closures (framed) the locals they capture.
+pub owned struct Translated { pub ssa: Function, pub maxDepth: u32, pub framed: bool, pub captured: Vec<u32> }
+
+// Marks in captured the locals of the function `depth` levels out that function fid (and
+// the functions it makes) reads or writes. False when one of them can reach the frame in a
+// way the scan cannot see (direct eval, with, debugger).
+fn captureScan(program: &Bytecode, fid: u32, depth: u32, captured: &mut Vec<bool>, slots: u32) -> bool {
+  if (depth > 8) return false
+  var g = program.functions()[@cast<usize>(fid)]
+  var code = program.instructions.asSlice()
+  for (var pc = g.start; pc < g.end; pc++) {
+    var inst = code[@cast<usize>(pc)]
+    var op = inst.op
+    if ((op == JsOp.Call && (inst.mode & 8) != 0) || op == JsOp.With || op == JsOp.EvalVars || op == JsOp.Debug) return false
+    var level: u32 = 0xffffffffu32
+    if (op == JsOp.Load || op == JsOp.Store || op == JsOp.Init || op == JsOp.Update) level = inst.y
+    else if (op == JsOp.LoadField && inst.mode >= 0) level = @cast<u32>(inst.mode)
+    if (level == depth) {
+      var slot = inst.x & 0x3fffffffu32
+      if (slot >= slots) return false
+      captured.asMutSlice()[@cast<usize>(slot)] = true
+    }
+    if (op == JsOp.Closure && !captureScan(program, inst.x, depth + 1, captured, slots)) return false
+  }
+  return true
+}
+
+/// Translates function `fid` of program.
+pub fn translate(a: AllocRef, program: &Bytecode, fid: u32, failPc: *u32) -> Result<Translated, TranslateError> {
+  var f = program.functions()[@cast<usize>(fid)]
+  if (f.end <= f.start || f.end - f.start > MAX_CODE) return .Err(.Refused("a function too long or empty for the tier"))
+  if (f.slots > MAX_LOCALS) return .Err(.Refused("too many locals"))
+  if (f.selfSlot != NO_SLOT) return .Err(.Refused("a function that names itself"))
+  if (f.directArgs && f.params > f.slots) return .Err(.Refused("parameters outside the frame"))
+  if (f.params > 16) return .Err(.Refused("too many parameters"))
+  var count = @cast<usize>(f.end - f.start)
+  var t = Translator {
+    a: a, emit: false, ssa: Function.make(a, f.params, f.slots), slots: f.slots, start: f.start, end: f.end,
+    starts: Vec<bool>.new(a), known: Vec<bool>.new(a), depths: Vec<u32>.new(a), kinds: Vec<u8>.new(a),
+    blocks: Vec<u32>.new(a), work: Vec<u32>.new(a), cur: Vec<Entry>.new(a), block: 0,
+    undefinedIn: NONE, uninitIn: NONE, maxDepth: 0, lastPc: f.start, args: Vec<u32>.new(a),
+    framed: false, captured: Vec<bool>.new(a), endBlock: NONE,
+  }
+  t.ssa.uncounted = true
+  try fromAlloc(t.captured.pushRepeated(false, @cast<usize>(f.slots)))
+  {
+    var code0 = program.instructions.asSlice()
+    for (var pc = f.start; pc < f.end; pc++) {
+      var inst = code0[@cast<usize>(pc)]
+      if (inst.op == JsOp.Closure) {
+        t.framed = true
+        if (!captureScan(program, inst.x, 1, &mut t.captured, f.slots)) return .Err(.Refused("a closure that reaches its frame through eval, with or debugger"))
+      }
+    }
+  }
+  try fromAlloc(t.starts.pushRepeated(false, count))
+  try fromAlloc(t.known.pushRepeated(false, count))
+  try fromAlloc(t.depths.pushRepeated(0, count))
+  try fromAlloc(t.kinds.pushRepeated(K_NONE, count * t.width()))
+  try fromAlloc(t.blocks.pushRepeated(NONE, count))
+  var code = program.instructions.asSlice()
+  try findStarts(&mut t, code)
+  // The state at the first instruction: parameters as guarded doubles, the rest uninitialized.
+  for (var i: u32 = 0; i < f.slots; i++) {
+    var kind = K_UNINIT
+    if (f.directArgs && i < f.params) kind = K_VALUE
+    try fromAlloc(t.cur.push(Entry { kind: kind, v: NONE }))
+  }
+  try t.join(f.start)
+  while (t.work.len() != 0) {
+    var pc = t.work.asSlice()[t.work.len() - 1]
+    t.work.truncate(t.work.len() - 1)
+    var at = @cast<usize>(pc - t.start)
+    t.cur.truncate(0)
+    var row = at * t.width()
+    var n = @cast<usize>(t.slots + t.depths.asSlice()[at])
+    for (var i: usize = 0; i < n; i++) try fromAlloc(t.cur.push(Entry { kind: t.kinds.asSlice()[row + i], v: NONE }))
+    var r = t.run(program, &f, pc)
+    unsafe { *failPc = t.lastPc }
+    match r { .Err(e) => { return .Err(e) }, .Ok(_) => {} }
+  }
+  // Emit: an entry block that guards the arguments, then one block per reached start.
+  t.emit = true
+  var entry = try fromAlloc(t.ssa.block())
+  for (var i: usize = 0; i < count; i++) {
+    if (t.known.asSlice()[i]) t.blocks.asMutSlice()[i] = try fromAlloc(t.ssa.block())
+  }
+  t.block = entry
+  t.undefinedIn = NONE
+  t.uninitIn = NONE
+  _ = try fromAlloc(t.imm(K_UNDEF))
+  _ = try fromAlloc(t.imm(K_UNINIT))
+  t.cur.truncate(0)
+  var cells = Vec<u32>.new(a)
+  for (var i: u32 = 0; i < f.slots; i++) {
+    if (f.directArgs && i < f.params) {
+      var cell = try fromAlloc(t.ssa.emit(entry, Op.Arg, true, Type.Value, Own.Borrowed, NONE, NONE, @cast<i32>(i), f.start))
+      t.ssa.setOwnership(cell, Own.Borrowed, RootKind.Argument, i)
+      try fromAlloc(cells.push(cell))
+      try fromAlloc(t.cur.push(Entry { kind: K_VALUE, v: cell }))
+    } else try fromAlloc(t.cur.push(Entry { kind: K_UNINIT, v: NONE }))
+  }
+  var first = try fromAlloc(t.edgeTo(f.start))
+  try fromAlloc(t.ssa.terminate(entry, Op.Jump, NONE, first, f.start))
+  for (var i: usize = 0; i < count; i++) {
+    if (!t.known.asSlice()[i]) continue
+    var pc = t.start + @cast<u32>(i)
+    try fromAlloc(t.enter(pc))
+    var r = t.run(program, &f, pc)
+    unsafe { *failPc = t.lastPc }
+    match r { .Err(e) => { return .Err(e) }, .Ok(_) => {} }
+  }
+  try fromAlloc(t.ssa.compact())
+  var list = Vec<u32>.new(a)
+  for (var i: u32 = 0; i < f.slots; i++) { if (t.captured.asSlice()[@cast<usize>(i)]) try fromAlloc(list.push(i)) }
+  return .Ok(Translated { ssa: t.ssa, maxDepth: t.maxDepth, framed: t.framed, captured: list })
+}

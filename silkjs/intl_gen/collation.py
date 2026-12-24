@@ -1,7 +1,7 @@
-"""Converts the original Silk engine's CLDR collation tables to Vel.
+"""Converts the original Silk engine's CLDR collation tables to Silk.
 
 Reads intl_collation_data.silk (generated in the original Silk repository by
-scripts/generate_intl_collation.py) and writes intl_collation_data.vel with
+scripts/generate_intl_collation.py) and writes intl_collation_data.silk with
 the same constants and byte tables: each original Silk `b"..."` table becomes a
 `str<'static>` function returning the identical bytes.
 
@@ -80,7 +80,7 @@ def convert(source: str) -> str:
 def main():
     path = Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT
     text = convert(path.read_text())
-    (SILKJS / 'intl_collation_data.vel').write_text(text)
+    (SILKJS / 'intl_collation_data.silk').write_text(text)
 
 
 if __name__ == '__main__':

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-cli=${1:-.vel-cache/out/silkjs-native}
+cli=${1:-.silk-cache/out/silkjs-native}
 tests=${2:-../../modules/silkjs/modules/runtime/tests}
 export TZ=UTC
 temp=$(mktemp -d)

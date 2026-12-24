@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""GPU throughput per document for Vel (both backends) and the original Silk on the GPU test inputs.
+"""GPU throughput per document for Silk (both backends) and the original Silk on the GPU test inputs.
 
-Writes the 650 inputs of svg/gpu/tests as files with a manifest, runs main.vel with the
+Writes the 650 inputs of svg/gpu/tests as files with a manifest, runs main.silk with the
 direct and llvm backends and, with --original-lib, the original Silk counterpart in original/ built against
 that original Silk lib directory, then prints lowering counts and medians and totals of the timings.
 
@@ -83,12 +83,12 @@ def parse(output):
     return rows
 
 
-def run_vel(backend, out, iterations):
+def run_silk(backend, out, iterations):
     bench = ROOT / 'svg' / 'gpu' / 'bench'
-    p = subprocess.run(['vel', 'run', '--backend=' + backend, '-O3', '--', str(out / 'manifest.tsv'),
+    p = subprocess.run(['silk', 'run', '--backend=' + backend, '-O3', '--', str(out / 'manifest.tsv'),
                         str(ROOT / 'fonts' / 'fixtures'), str(iterations)], cwd=bench, capture_output=True, text=True)
     if p.returncode != 0:
-        sys.exit('vel %s failed: %s' % (backend, p.stderr[-2000:]))
+        sys.exit('silk %s failed: %s' % (backend, p.stderr[-2000:]))
     return parse(p.stdout)
 
 
@@ -150,7 +150,7 @@ def main():
     names = export(out)
     results = {}
     for backend in ('direct', 'llvm'):
-        results['Vel ' + backend] = run_vel(backend, out, args.iterations)
+        results['Silk ' + backend] = run_silk(backend, out, args.iterations)
     if args.original_lib:
         results['Original'] = run_original(Path(args.original_lib).resolve(), out, args.iterations)
     print('| Renderer | Inputs | CPU ranges | Documents with ranges | Whole | Record median us | Lower median us | GPU median us | Lower total ms | GPU total ms |')

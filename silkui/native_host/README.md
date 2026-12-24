@@ -29,8 +29,8 @@ window's WebGPU device was ready. Hosts report it as the original Silk's `gpuMs`
 ## Checking
 
 ```sh
-python3 window/bridge/check.py linux   # builds build/window/native/libvelwindow.so
-vel task graphics prepare              # downloads build/gpu/libvel_dawn.so
+python3 window/bridge/check.py linux   # builds build/window/native/libsilkwindow.so
+silk task graphics prepare              # downloads build/gpu/libsilk_dawn.so
 VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json python3 silkui/native_host/check.py
 ```
 

@@ -1,12 +1,12 @@
 # Vector rasterization and paint
 
 The graphics package follows the original Silk's `lib/graphics/modules/vector` at modules
-`f87d615`: flattening in [flatten.vel](flatten.vel), the sparse strip
-rasterizer in [strips.vel](strips.vel), shaders and fills in
-[paint.vel](paint.vel), [paint_shader.vel](paint_shader.vel) and
-[paint_image.vel](paint_image.vel), layers, masks and blend modes in
-[paint_layer.vel](paint_layer.vel), and projective paint in
-[projective.vel](projective.vel) and [projective_paint.vel](projective_paint.vel).
+`f87d615`: flattening in [flatten.silk](flatten.silk), the sparse strip
+rasterizer in [strips.silk](strips.silk), shaders and fills in
+[paint.silk](paint.silk), [paint_shader.silk](paint_shader.silk) and
+[paint_image.silk](paint_image.silk), layers, masks and blend modes in
+[paint_layer.silk](paint_layer.silk), and projective paint in
+[projective.silk](projective.silk) and [projective_paint.silk](projective_paint.silk).
 Coverage and flattening tolerance are the same as the original Silk's, so callers such as
 SVG can rely on the same bytes.
 
@@ -32,24 +32,24 @@ SVG can rely on the same bytes.
   `fillShaderLinearRgb` paint byte storage through the same kernels.
 
 For example, a 0.75 px band from y = 0.375 covers row 0 with 159 and row 1
-with 32, as in the original Silk. `subpixelBand` in [vector_tests.vel](vector_tests.vel)
+with 32, as in the original Silk. `subpixelBand` in [vector_tests.silk](vector_tests.silk)
 checks this.
 
 ## Checks
 
 ```sh
-vel task check graphics both
-vel task optimized graphics both
-vel task graphics vector both
+silk task check graphics both
+silk task optimized graphics both
+silk task graphics vector both
 ```
 
-`vel task graphics vector` runs two benchmarks against the six the original Silk image
+`silk task graphics vector` runs two benchmarks against the six the original Silk image
 digests in [vector/bench/silk.sha256](vector/bench/silk.sha256). The
 [vector package bench](vector/bench) uses the separate fused `vector`
 package. The [API bench](vector/api_bench) draws the same scenes through
 `graphics.VectorPath`, `graphics.Stroker`, `graphics.Rasterizer` and
 `graphics.fill`, the calls the upstream bench makes. All six images equal
-the original Silk's checksums on both Vel backends.
+the original Silk's checksums on both Silk backends.
 
 ## Performance
 
@@ -57,10 +57,10 @@ Median milliseconds per frame over 20 frames, median of five interleaved
 launches (`compare.py --api --runs 5`), all pinned to one logical CPU of an
 Intel Xeon at 2.30 GHz shared with other work, on December 17 2026 (load
 average about 0.1 to 0.5). The original Silk is compiler 0.1.0-dev.119 with
-`--optimization speed --backend llvm`. Vel is release 716-c6d82654c2d9 at
+`--optimization speed --backend llvm`. Silk is release 716-c6d82654c2d9 at
 `-O3`, from main 13190c2.
 
-| Scene | Original Silk LLVM | Vel LLVM, graphics API | Ratio | Vel direct, graphics API | Ratio |
+| Scene | Original Silk LLVM | Silk LLVM, graphics API | Ratio | Silk direct, graphics API | Ratio |
 |---|---:|---:|---:|---:|---:|
 | fills | 4.223 | 4.397 | 1.04 | 6.59 | 1.56 |
 | strokes | 5.737 | 6.265 | 1.09 | 8.58 | 1.50 |
@@ -69,14 +69,14 @@ average about 0.1 to 0.5). The original Silk is compiler 0.1.0-dev.119 with
 | icons | 10.466 | 11.088 | 1.06 | 14.34 | 1.37 |
 | images | 4.788 | 4.079 | 0.85 | 4.65 | 0.97 |
 
-The original Silk's direct backend takes 14 to 89 ms on the same scenes, so Vel direct is
+The original Silk's direct backend takes 14 to 89 ms on the same scenes, so Silk direct is
 3 to 16 times faster than it. The host ran about 20 percent slower than in
 the previous measurement for both compilers; the ratios are what to compare.
 
 Splitting the icons scene (4,000 small circles and stars) showed most of the
-remaining gap is flattening: 1.17 ms in Vel against 0.91 ms in the original Silk per
+remaining gap is flattening: 1.17 ms in Silk against 0.91 ms in the original Silk per
 frame, while rasterizing and painting are within 6 percent. Switching to the
-hardware square root cut Vel's flattening from 1.59 ms and its stroke scene
+hardware square root cut Silk's flattening from 1.59 ms and its stroke scene
 from 6.2 ms.
 
 ### Glyph-sized fills
@@ -89,19 +89,19 @@ interleaved launches pinned to one CPU, on December 17 2026 with release
 716-c6d82654c2d9 (main 13190c2). The original Silk direct is from the earlier run with
 release 690.
 
-| Scene | Original Silk LLVM | Vel LLVM | Ratio | Vel direct | Ratio | Original Silk direct |
+| Scene | Original Silk LLVM | Silk LLVM | Ratio | Silk direct | Ratio | Original Silk direct |
 |---|---:|---:|---:|---:|---:|---:|
 | glyphs (2000, coverage) | 6.84 | 6.43 | 0.94 | 7.20 | 1.05 | 21.06 |
 | small (4000, coverage) | 6.24 | 6.57 | 1.05 | 8.08 | 1.29 | 21.22 |
 | painted (glyphs + solid) | 8.33 | 9.02 | 1.08 | 10.73 | 1.29 | 52.23 |
 
 Median frames were 7.30, 7.93 and 9.16 ms (glyphs), 8.02, 8.35 and 10.24 ms
-(small) and 10.2, 11.01 and 13.94 ms (painted) for the original Silk LLVM, Vel LLVM and
-Vel direct.
+(small) and 10.2, 11.01 and 13.94 ms (painted) for the original Silk LLVM, Silk LLVM and
+Silk direct.
 
-Vel LLVM is level with the original Silk LLVM on glyphs and 5 to 8 percent behind on small
-and painted; Vel direct is 2.6 to 4.9 times faster than the original Silk direct. On the direct backend about half the time is
-`accumulate` and `resolve` in [strips.vel](strips.vel), spread evenly rather
+Silk LLVM is level with the original Silk LLVM on glyphs and 5 to 8 percent behind on small
+and painted; Silk direct is 2.6 to 4.9 times faster than the original Silk direct. On the direct backend about half the time is
+`accumulate` and `resolve` in [strips.silk](strips.silk), spread evenly rather
 than in one loop. Variants that kept the coverage bytes identical measured
 as follows; none was kept.
 

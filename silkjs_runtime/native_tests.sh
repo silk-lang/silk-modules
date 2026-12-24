@@ -2,7 +2,7 @@
 # Compare the supported Node builtins with an independent JS runtime.
 set -eu
 cd "$(dirname "$0")"
-vel=${VEL:-vel}
+silk=${SILK:-silk}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cat > "$work/crypto.mjs" <<'JS'
@@ -52,8 +52,8 @@ cat > "$work/combined" <<'EXPECTED'
 EXPECTED
 for backend in direct llvm; do
   for level in 0 3; do
-    "$vel" build --target silkjs-native --backend="$backend" -O"$level" --cfg allocChecks
-    exe=.vel-cache/out/silkjs-native
+    "$silk" build --target silkjs-native --backend="$backend" -O"$level" --cfg allocChecks
+    exe=.silk-cache/out/silkjs-native
     "$exe" "$work/crypto.mjs" > "$work/result"
     diff -u "$work/expected" "$work/result"
     "$exe" ../silkjs_openssl/interop.cjs

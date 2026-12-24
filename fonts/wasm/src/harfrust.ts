@@ -1,6 +1,6 @@
 import { instantiate } from './runtime.mjs'
 /**
- * harfrust shaping compiled from Vel to WebAssembly.
+ * harfrust shaping compiled from Silk to WebAssembly.
  *
  * The module keeps no state between calls: every call copies the font and
  * inputs into wasm memory, shapes, and copies the results back out.

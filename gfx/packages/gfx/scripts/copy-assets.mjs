@@ -48,7 +48,7 @@ for(const name of ['gfx-scene.wasm','gfx-full.wasm']){
   let wasm=namespaced(bytes)
   if(name==='gfx-full.wasm'){
     const ui=readFileSync(resolve(repo,'build/wasm',process.env.GFX_BACKEND??'direct','gfx-ui.wasm'))
-    const tag=Buffer.from('vel.silkui')
+    const tag=Buffer.from('silk.silkui')
     let size=ui.length+1+tag.length
     const header=[0]
     while(size>=128){header.push((size&127)|128);size>>>=7}
@@ -61,7 +61,7 @@ for(const name of ['gfx-scene.wasm','gfx-full.wasm']){
   let studio
   try{studio=readFileSync(studioPath)}catch{}
   if(studio&&name==='gfx-full.wasm'){
-    const tag=Buffer.from('vel.studio')
+    const tag=Buffer.from('silk.studio')
     let size=studio.length+1+tag.length
     const header=[0]
     while(size>=128){header.push((size&127)|128);size>>>=7}

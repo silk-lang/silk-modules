@@ -1,5 +1,5 @@
 // Run after check.sh for each backend. Reads the original upstream compiler
-// without linking it into the Vel package or the Vite plugin.
+// without linking it into the Silk package or the Vite plugin.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'

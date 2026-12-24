@@ -1,7 +1,7 @@
 // A subset of ui-js/src/webgpu.js using the same numeric wire records.
 // The embedded VM uses ordinary byte arrays. A {number} field is an f64.
 import { createElement } from "@silkui/core";
-const send = fields => globalThis.__velUI(3000, fields);
+const send = fields => globalThis.__silkUI(3000, fields);
 const f = number => ({number});
 const id = obj => obj ? obj._id : 0;
 const formats = {"r8unorm":1,"rgba8unorm":22,"rgba8unorm-srgb":23,"bgra8unorm":27,
@@ -72,7 +72,7 @@ globalThis.__ui.gpuReplyBytes = (index,out) => {
   return true;
 };
 globalThis.__ui.gpu = function (bytes) {
-  const replies = globalThis.__velUI(3001,bytes);
+  const replies = globalThis.__silkUI(3001,bytes);
   if (replies.length && typeof __ui.gpuReplies === "function") {
     queueMicrotask(() => {
       currentReplies=replies;

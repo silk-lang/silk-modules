@@ -9,9 +9,9 @@ Import this package by path to turn vector outlines into indexed PBR meshes with
 
 Start with `ExtrudeConfig.defaults()`. Depth, XY scale and curve tolerance must be positive. Set bevel size to zero for flat caps, or supply up to 16 segments per side. The bevel radius is limited by the extrusion depth and adjacent edge lengths. Bevel strips share indexed vertices. Their normals follow the circular profile and meet the straight wall with zero Z component. Curves are flattened by midpoint subdivision as in the original Silk, and rings drop near duplicate and collinear points. Each outer ring is joined to the holes it directly contains by bridges, then ear clipped on the inset cap ring, so triangle counts match the original Silk. The original Silk's own default tolerance is 0.35 em, while `defaults()` keeps the engine's 0.015. The returned mesh has +Y up, front faces at positive Z, local indices and position, normal, UV and tangent attributes.
 
-The [standalone test](../engine/example/main.vel) checks a rectangular path with a hole, a variable-weight font, slot replacement and the rendered counter of an O on both RGBA and BGRA canvases.
+The [standalone test](../engine/example/main.silk) checks a rectangular path with a hole, a variable-weight font, slot replacement and the rendered counter of an O on both RGBA and BGRA canvases.
 
-The [shaping checks](../engine/example/shaped_tests.vel) use the bundled Roboto Flex and Amiri subsets. They also check color glyph diagnostics when the upstream Twitter Color Emoji subset is present in the adjacent modules checkout.
+The [shaping checks](../engine/example/shaped_tests.silk) use the bundled Roboto Flex and Amiri subsets. They also check color glyph diagnostics when the upstream Twitter Color Emoji subset is present in the adjacent modules checkout.
 
 ## Text from a laid-out UI
 
@@ -27,4 +27,4 @@ Use `planarizePath(allocator, segments, transform, scale, flipY, rule, tolerance
 
 `extrudePlanarMesh(allocator, &planar, config, mode, centerXY)` constructs caps and bevels. The geometry is already scaled, so this step uses only the depth and bevel settings. Choose `.BoundsNormalized` or `.ViewportMapped(viewport)` for the cap UVs. `extrudeFilledPath(allocator, segments, rule, config)` combines these steps for centered meshes in Y-up world coordinates.
 
-[Planar tests](../engine/example/planar_tests.vel) cover nested rings, crossings, pinched contours, shared edges, smooth curved walls, viewport coordinates and transformed rectangles with independently counted winding areas.
+[Planar tests](../engine/example/planar_tests.silk) cover nested rings, crossings, pinched contours, shared edges, smooth curved walls, viewport coordinates and transformed rectangles with independently counted winding areas.

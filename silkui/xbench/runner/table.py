@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Medians per app and scene from a cpu.jsonl written by xbench_vel.py, as Markdown tables.
+"""Medians per app and scene from a cpu.jsonl written by xbench_silk.py, as Markdown tables.
 
   python3 runner/table.py [results/cpu.jsonl] [--session SESSION]
 

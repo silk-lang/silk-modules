@@ -90,7 +90,7 @@ async function test(browser) {
   await button("Count them").click();
   await id("found").waitFor();
   assert.equal(await id("found").innerText(), "348513 primes");
-  console.log("Dice and cancellable Vel worker passed");
+  console.log("Dice and cancellable Silk worker passed");
 
   await open("hello");
   await button("-").click();

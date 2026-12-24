@@ -1,13 +1,13 @@
-"""ECMA-402 Intl workloads on the original Silk and Vel SilkJS engines."""
+"""ECMA-402 Intl workloads on the original Silk and Silk SilkJS engines."""
 from pathlib import Path
 
 from harness import Case, Skip
-from suites.silkjs_engine import STEPS, probe, original_engine, vel_cli
+from suites.silkjs_engine import STEPS, probe, original_engine, silk_cli
 
 TITLE = "SilkJS Intl"
 ABOUT = (
     "ECMA-402 workloads from [intl_js](suites/intl_js/) on the original Silk's release `silkjs-engine` CLI (with `--experimental`, which installs Intl) and on "
-    "the Vel `silkjs` CLI. Each script times its own loop with `Date.now()` after a short warmup and "
+    "the Silk `silkjs` CLI. Each script times its own loop with `Date.now()` after a short warmup and "
     "prints a checksum of every formatted string, which must match across engines. `empty loop` is a "
     "plain counting loop, the generic VM baseline against which the Intl rows can be read.")
 
@@ -28,7 +28,7 @@ def parse(out, err):
 
 def cases(ctx):
     original = original_engine(ctx)
-    clis = {backend: vel_cli(ctx, backend) for backend in ctx.backends}
+    clis = {backend: silk_cli(ctx, backend) for backend in ctx.backends}
     scripts = ctx.work / "scripts"
     scripts.mkdir(exist_ok=True)
     common = (HERE / "_common.js").read_text()

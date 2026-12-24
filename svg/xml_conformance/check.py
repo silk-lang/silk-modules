@@ -1,4 +1,4 @@
-"""Run Vel against the W3C XML 1.0 Fifth Edition suite with the original Silk's selection policy."""
+"""Run Silk against the W3C XML 1.0 Fifth Edition suite with the original Silk's selection policy."""
 
 import argparse
 from collections import Counter
@@ -76,8 +76,8 @@ def main():
     args = parser.parse_args()
     suite = fetch(args.offline)
     runner = CACHE / ('xml-conformance-' + args.backend)
-    subprocess.run([os.environ.get('VEL', 'vel'), '--root', '.', '--backend=' + args.backend,
-                    '-O3', '-o', runner, 'svg/xml_conformance/main.vel'], cwd=ROOT, check=True)
+    subprocess.run([os.environ.get('SILK', 'silk'), '--root', '.', '--backend=' + args.backend,
+                    '-O3', '-o', runner, 'svg/xml_conformance/main.silk'], cwd=ROOT, check=True)
     selected, skipped = [], Counter()
     for test in cases(suite):
         reason = skip(test)

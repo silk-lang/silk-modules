@@ -64,7 +64,7 @@ if __name__ == "__main__":
     parser.add_argument("--source", type=Path, default=SOURCE)
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    target = HERE / "opcodes.vel"
+    target = HERE / "opcodes.silk"
     generated = "\n".join(generate(args.source)) + "\n"
     if args.check:
         if target.read_text() != generated:

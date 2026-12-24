@@ -1,7 +1,7 @@
-// Runs the counter in silkui/web/main.vel in Chromium on a WebGPU canvas and
+// Runs the counter in silkui/web/main.silk in Chromium on a WebGPU canvas and
 // clicks it, as ui-tree-window's `browser test --click 90,35` does upstream.
 // The frames are read back from the canvas texture the page draws on.
-//   xvfb-run -a node silkui/web/test.cjs .vel-cache/out/ui-web-window
+//   xvfb-run -a node silkui/web/test.cjs .silk-cache/out/ui-web-window
 // Headless Chromium loses its WebGPU instance once a canvas is configured, so
 // the browser runs with a window; set WEBGPU_HEADLESS=1 where that works.
 const { chromium } = require('playwright');

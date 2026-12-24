@@ -1,4 +1,4 @@
-"""Cross-check every generated Vel init field against Dawn's C initializers."""
+"""Cross-check every generated Silk init field against Dawn's C initializers."""
 import os
 from pathlib import Path
 import re
@@ -14,7 +14,7 @@ macros = {name: macro for macro, name in re.findall(
 macros["WGPUChainedStruct"] = "{0}"
 records = {name: re.findall(r"  pub (\w+): (.*),", body)
            for name, body in re.findall(r"pub struct (WGPU\w+) \{\n(.*?)\n\}",
-                                        (package / "lib.vel").read_text(), re.S)}
+                                        (package / "lib.silk").read_text(), re.S)}
 assert len(records) == 92
 
 
@@ -71,11 +71,11 @@ def run(directory):
                 value += 'U'
             checks.append(f'  if ({expr} != {value}) {{ io.println("{name}{path}")\n    return 1 }}')
     checks.extend(['  return 0', '}'])
-    (directory / 'main.vel').write_text('\n'.join(checks))
-    (directory / 'vel.toml').write_text('[package]\nname="init_check"\nsource="."\n'
+    (directory / 'main.silk').write_text('\n'.join(checks))
+    (directory / 'silk.toml').write_text('[package]\nname="init_check"\nsource="."\n'
                                         f'[dependencies]\nwebgpu_sys={{path="{os.path.relpath(package,directory)}"}}\n')
     for backend in ('direct', 'llvm'):
-        subprocess.run([os.environ.get("VEL", "vel"), "run", "--backend=" + backend, "-O3"],
+        subprocess.run([os.environ.get("SILK", "silk"), "run", "--backend=" + backend, "-O3"],
                        cwd=directory, check=True)
         print(f'{backend} verified {len(records)} WebGPU initializers')
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generates time_zone_data.vel, the time zone database of the engine.
+"""Generates time_zone_data.silk, the time zone database of the engine.
 
 Zone and alias names come from the original engine's
 temporal_timezone_data.silk (IANA tzdata 2026f) and the rules from the
@@ -273,7 +273,7 @@ pub fn rules(zone: usize) -> str<'static> { return slice(RULE_DATA, RULE_OFFSETS
 pub fn region(index: usize) -> str<'static> { return slice(REGION_DATA, REGION_OFFSETS, index) }
 pub fn regionZones(index: usize) -> str<'static> { return slice(REGION_ZONES_DATA, REGION_ZONES_OFFSETS, index) }
 '''.lstrip('\n')]
-    (ROOT / 'time_zone_data.vel').write_text(''.join(out))
+    (ROOT / 'time_zone_data.silk').write_text(''.join(out))
     print('zones', len(zones), 'names', len(names), 'rule bytes', sum(len(r) for r in rules))
 
 

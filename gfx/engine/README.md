@@ -1,6 +1,6 @@
 # gfx_engine
 
-Use a path dependency on `gfx/engine`. The [example manifest](example/vel.toml) uses the name `engine`. This package depends on the parent graphics facade and the native WebGPU packages. It does not need the original Silk repository or a TypeScript runtime at build time.
+Use a path dependency on `gfx/engine`. The [example manifest](example/silk.toml) uses the name `engine`. This package depends on the parent graphics facade and the native WebGPU packages. It does not need the original Silk repository or a TypeScript runtime at build time.
 
 ## Frames
 
@@ -16,7 +16,7 @@ Use `CanvasEngine.loadFont(bytes)` and `setText(slot,text,weight,depth,bevel)` b
 
 Use `CanvasEngine.setMesh(slot,mesh)` to install prebuilt indexed PBR triangles into the same slots. The method checks the indices and finite positions, copies the geometry and publishes its local bounds. The caller retains ownership of the source mesh.
 
-The [extrusion package](../extrude/lib.vel) also exposes `extrudePathToPbrMesh` for SVG path segments and `extrudeTextToPbrMesh` for shaped runs. They center the resulting geometry, orient Y up and generate indexed PBR vertices. Weight affects variable fonts. Curves are flattened with the original Silk's midpoint subdivision. The bevel follows the original Silk miter and inset bounds. Caps are ear clipped after bridging holes into their outer ring, as in the original Silk, with the same triangle count. For self-intersections and overlapping contours, use `extrudeFilledPath` with `.NonZero` or `.EvenOdd`. For an entire SVG display list, use the [SVG package](../svg).
+The [extrusion package](../extrude/lib.silk) also exposes `extrudePathToPbrMesh` for SVG path segments and `extrudeTextToPbrMesh` for shaped runs. They center the resulting geometry, orient Y up and generate indexed PBR vertices. Weight affects variable fonts. Curves are flattened with the original Silk's midpoint subdivision. The bevel follows the original Silk miter and inset bounds. Caps are ear clipped after bridging holes into their outer ring, as in the original Silk, with the same triangle count. For self-intersections and overlapping contours, use `extrudeFilledPath` with `.NonZero` or `.EvenOdd`. For an entire SVG display list, use the [SVG package](../svg).
 
 For wrapped, bidirectional or variable-font text use `extrudeShapedTextToPbrMesh` with parsed font faces, then `CanvasEngine.setMesh`. [The extrusion package](../extrude/README.md) describes the coordinate scale and diagnostics.
 
@@ -24,9 +24,9 @@ For wrapped, bidirectional or variable-font text use `extrudeShapedTextToPbrMesh
 
 Create a `CanvasEngine` with an allocator, Dawn library path, WebGPU backend, application surface ID, width, height and format preference. Update `engine.scene` and call `renderAndPresent()`. Borrow `engine.target.image()` until the next render or resize. Call `engine.resize(w,h)` between frames. The engine uploads one indexed mesh for all primitive LODs, retains GPU resources, and batches instances by geometry, projected error and material variant. Only visible indices, uniforms and packed instance data need uploading each frame. Presentation waits for the readback buffer.
 
-For same-device compositing use `renderShared()` to submit without CPU readback. The returned texture and view are valid for the published frame until the next render or resize. Use `engine.current(token)` to check availability, `engine.device()` to record a subsequent GPU pass, or `engine.readbackShared(token)` to obtain pixels. Release temporary consumer resources before resizing or changing text or post-processing resources. The [example](example/main.vel) samples a published frame into a second color target.
+For same-device compositing use `renderShared()` to submit without CPU readback. The returned texture and view are valid for the published frame until the next render or resize. Use `engine.current(token)` to check availability, `engine.device()` to record a subsequent GPU pass, or `engine.readbackShared(token)` to obtain pixels. Release temporary consumer resources before resizing or changing text or post-processing resources. The [example](example/main.silk) samples a published frame into a second color target.
 
-The physical shader supports unlit colors, alpha cutoff, emissive materials, direct GGX lighting, clearcoat, Charlie sheen, absorption, nonuniform transforms and point lights. `FLAG_CLUSTERED` enables point lights in SK3D packets. Above 16 active lights the [cluster builder](clusters.vel) projects each light sphere into 8 by 4 screen tiles and eight logarithmic depth slices. Each cluster uses a 32-bit mask in the visible-index buffer. All 24 lights fit without truncation. The shader visits lights in input order. Smaller scenes skip the mask upload. Sun shadows use three independently culled 512-pixel depth targets with texel-snapped transforms and five-tap PCF. The optional HDR pass uses RGBA16F and applies AgX with the upstream coefficients. In this compact profile, bloom, ambient occlusion, depth of field and edge smoothing use small screen-space filters. The studio profile below uses the full original Silk pass chain.
+The physical shader supports unlit colors, alpha cutoff, emissive materials, direct GGX lighting, clearcoat, Charlie sheen, absorption, nonuniform transforms and point lights. `FLAG_CLUSTERED` enables point lights in SK3D packets. Above 16 active lights the [cluster builder](clusters.silk) projects each light sphere into 8 by 4 screen tiles and eight logarithmic depth slices. Each cluster uses a 32-bit mask in the visible-index buffer. All 24 lights fit without truncation. The shader visits lights in input order. Smaller scenes skip the mask upload. Sun shadows use three independently culled 512-pixel depth targets with texel-snapped transforms and five-tap PCF. The optional HDR pass uses RGBA16F and applies AgX with the upstream coefficients. In this compact profile, bloom, ambient occlusion, depth of field and edge smoothing use small screen-space filters. The studio profile below uses the full original Silk pass chain.
 
 For pixel layers, `LayerSpec.transparency` fades the sampled image from its original alpha at zero to invisible at one. Set `singleSided` to discard back faces. Both options update uniforms without recompiling the shader or re-uploading pixels.
 
@@ -44,9 +44,9 @@ The studio profile uses the instanced physical renderer. Material variants compi
 
 Fill these vectors on `engine.studio` before rendering:
 
-* `sparseDraws`: custom meshes as `SparseMeshDraw` (`sparse.vel`). Each has its own model matrix and physical material, an optional albedo view with straight or premultiplied alpha, and an alpha cutoff that also cuts the shadow. Transparent draws sort back to front. Up to `MAX_SPARSE_DRAWS` (128).
-* `planeDraws`: UI or SVG images placed in the world as `SurfacePlaneDraw` (`planes.vel`). `LinearMipPreparer` converts each image into a linear half-float mip chain. The planes are depth tested into the HDR image before tone mapping. `raycastPlanes(origin,dir,planes)` maps a pointer ray to plane pixel coordinates. Up to `MAX_WORLD_PLANES` (64).
-* `overlays`: premultiplied RGBA8 views composited in order over the finished frame (`overlay.vel`).
+* `sparseDraws`: custom meshes as `SparseMeshDraw` (`sparse.silk`). Each has its own model matrix and physical material, an optional albedo view with straight or premultiplied alpha, and an alpha cutoff that also cuts the shadow. Transparent draws sort back to front. Up to `MAX_SPARSE_DRAWS` (128).
+* `planeDraws`: UI or SVG images placed in the world as `SurfacePlaneDraw` (`planes.silk`). `LinearMipPreparer` converts each image into a linear half-float mip chain. The planes are depth tested into the HDR image before tone mapping. `raycastPlanes(origin,dir,planes)` maps a pointer ray to plane pixel coordinates. Up to `MAX_WORLD_PLANES` (64).
+* `overlays`: premultiplied RGBA8 views composited in order over the finished frame (`overlay.silk`).
 
 The original Silk creates views and bind groups for these on every frame. Here they are created once per image or texture and kept.
 
@@ -54,10 +54,10 @@ The original Silk creates views and bind groups for these on every frame. Here t
 
 These are standalone renderers from `gfx/modules/advanced` that the studio profile does not need:
 
-* `PhysicalRenderer` (`physical.vel`) draws `PhysicalDraw` meshes with clearcoat, sheen, transmission, clustered lights and a three-cascade soft shadow map into RGBA16Float and Depth32Float targets.
-* `AdvancedPostFx` (`postfx.vel`) runs GTAO, bokeh depth of field and two-pass SMAA on those targets with the original Silk kernels.
-* `BatchedMeshBuilder` and `BatchedIndirectRenderer` (`batched.vel`) merge sub-meshes into one buffer, cull them in a compute pass and draw them with `drawIndexedIndirect`. `readbackIndirectResults` returns the visible sub-meshes.
-* `uploadKtx2Texture` and `uploadExrHdrTexture` (`textures_io.vel`) upload decoded KTX2 mip chains and OpenEXR images as RGBA16Float.
+* `PhysicalRenderer` (`physical.silk`) draws `PhysicalDraw` meshes with clearcoat, sheen, transmission, clustered lights and a three-cascade soft shadow map into RGBA16Float and Depth32Float targets.
+* `AdvancedPostFx` (`postfx.silk`) runs GTAO, bokeh depth of field and two-pass SMAA on those targets with the original Silk kernels.
+* `BatchedMeshBuilder` and `BatchedIndirectRenderer` (`batched.silk`) merge sub-meshes into one buffer, cull them in a compute pass and draw them with `drawIndexedIndirect`. `readbackIndirectResults` returns the visible sub-meshes.
+* `uploadKtx2Texture` and `uploadExrHdrTexture` (`textures_io.silk`) upload decoded KTX2 mip chains and OpenEXR images as RGBA16Float.
 
 ## Transform composition
 
@@ -74,11 +74,11 @@ Run the [GPU preparation script](../../gpu/README.md) from the root, then run th
 ```sh
 sh gpu/prepare.sh
 cd gfx/engine/example
-vel run --backend=direct
-vel run --backend=llvm -O3
+silk run --backend=direct
+silk run --backend=llvm -O3
 ```
 
-With the native dependencies prepared, `VEL_GFX_CPU_ONLY=1 vel run` runs the packet and picking checks without opening a device.
+With the native dependencies prepared, `SILK_GFX_CPU_ONLY=1 silk run` runs the packet and picking checks without opening a device.
 
 The 752-byte [fixture](example/frame.bin) comes from the original TypeScript packet writers. To regenerate it, place the upstream `modules` repository beside this checkout and run `node fixture.mjs` from the example using Node 24. Tests include every truncation of the fixture, unaligned reads, invalid fields, full-capacity packets, retained updates, nearest-hit picking and light markers. Rendering tests cover prism transforms, shader replacement, rejection of malformed WGSL and retained pipeline counts. They check exact unlit colors on both RGBA and BGRA canvases, check the lit red channel, exercise alpha cutoff and culling, and verify stable resource counts, odd-width row padding, compositing alpha, resize and node replacement.
 
@@ -100,5 +100,5 @@ each mesh and RGBA8 texture and keeps the GPU copies just above the canvas
 target, so text, layer and post changes keep them. A resize or a pipeline
 rebuild drops the GPU copies and the next frame uploads them again. A same-size
 texture update writes in place. Destroying a mesh or texture removes the draws
-that use it, and stale handles return `InvalidHandle`. `example/custom_tests.vel`
+that use it, and stale handles return `InvalidHandle`. `example/custom_tests.silk`
 covers these cases.

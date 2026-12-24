@@ -18,7 +18,7 @@ def cpu():
 
 def previous_adapter(revision):
     source = subprocess.check_output(
-        ["git", "show", f"{revision}:silkjs_zlib/bootstrap.vel"], cwd=HERE, text=True)
+        ["git", "show", f"{revision}:silkjs_zlib/bootstrap.silk"], cwd=HERE, text=True)
     lo = source.index('  "function byteStream(bytes)')
     hi = source.index('  "if (!globalThis.Response)', lo)
     body = ''.join(json.loads(line.strip()) for line in source[lo:hi].splitlines())

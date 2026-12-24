@@ -6,10 +6,10 @@ import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { compileStylesheet } from './compiler/compiler.mjs';
 
-export default function velStylesheets({strict = false} = {}) {
+export default function silkStylesheets({strict = false} = {}) {
   let config, reportDropped, standardize, fontAssetResolver, emitted;
   return {
-    name: 'vel:stylesheets',
+    name: 'silk:stylesheets',
     apply: 'build',
     enforce: 'post',
     async configResolved(resolved) {

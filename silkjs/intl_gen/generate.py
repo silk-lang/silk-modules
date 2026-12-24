@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regenerates the Intl data tables (intl_table_*.vel, intl_tables.vel).
+"""Regenerates the Intl data tables (intl_table_*.silk, intl_tables.silk).
 
   python3 silkjs/intl_gen/generate.py --quickjs QUICKJS --original MODULES
 

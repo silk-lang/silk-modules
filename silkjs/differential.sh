@@ -3,13 +3,13 @@
 # This executes the named upstream JavaScript sources, including in Node.
 set -euo pipefail
 
-compiler=${VEL:-vel}
+compiler=${SILK:-silk}
 engine=${SILKJS_TESTS:-../modules/silkjs/modules/engine/tests}
 mkdir -p build/silkjs-differential
 out=build/silkjs-differential
 for backend in direct llvm; do
-  "$compiler" --root "$PWD/silkjs" -O3 --backend="$backend" -o "$out/$backend" silkjs/run.vel
-  "$compiler" --root "$PWD/silkjs" -O3 --backend="$backend" -o "$out/$backend-module" silkjs/module_runner.vel
+  "$compiler" --root "$PWD/silkjs" -O3 --backend="$backend" -o "$out/$backend" silkjs/run.silk
+  "$compiler" --root "$PWD/silkjs" -O3 --backend="$backend" -o "$out/$backend-module" silkjs/module_runner.silk
 done
 count=0
 while IFS= read -r name; do

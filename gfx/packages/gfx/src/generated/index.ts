@@ -1,4 +1,4 @@
-import { instantiateVel } from "../engine/vel.ts";
+import { instantiateSilk } from "../engine/silk.ts";
 
 // Auto-generated TypeScript WASM bindings (silk.wasm.bindgen).
 // Do not edit by hand.
@@ -753,8 +753,8 @@ export class BindgenApiModule {
     const module = value instanceof WebAssembly.Module ? value :
       value instanceof Response ? await WebAssembly.compileStreaming(value) :
       await WebAssembly.compile(value);
-    if (WebAssembly.Module.exports(module).some(e => e.name === 'vel_scene_create'))
-      return instantiateVel(module, options);
+    if (WebAssembly.Module.exports(module).some(e => e.name === 'silk_scene_create'))
+      return instantiateSilk(module, options);
     const rt = await WasmRuntime.instantiate(module, options);
     return new BindgenApiModule(rt);
   }

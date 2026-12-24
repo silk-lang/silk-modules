@@ -1,4 +1,4 @@
-"""Generate Vel WebGPU declarations, browser imports and LP64 ABI probes from the original Silk schema."""
+"""Generate Silk WebGPU declarations, browser imports and LP64 ABI probes from the original Silk schema."""
 import json
 import re
 from pathlib import Path
@@ -11,12 +11,12 @@ handles = {f["args"][0]["type"] for f in schema["functions"] if f["name"].endswi
 flags = {"WGPUBufferUsage", "WGPUColorWriteMask", "WGPUMapMode", "WGPUShaderStage", "WGPUTextureUsage"}
 callbacks = {c["name"] for c in schema["callbacks"]}
 
-def vel(t):
+def silk(t):
     if t == "()":
         return "void"
     if t.startswith("?"):
         prefix = "*const " if "const " in t else "*"
-        return prefix + vel(t.split()[-1])
+        return prefix + silk(t.split()[-1])
     if t in records:
         return t
     if t in handles or t in callbacks or t == "WGPUProc":
@@ -40,7 +40,7 @@ v = [header, 'import std.num { f32FromBits }', 'static if (Target.os != TargetOs
 probe = [header, '#include <webgpu/webgpu.h>', '#include <stddef.h>']
 flag_checks = []
 for name, value in schema["constants"].items():
-    t = vel(name.split("_")[0])
+    t = silk(name.split("_")[0])
     v.append(f"pub const {name}: {t} = {value}")
     if t == "u64":
         flag_checks.append(f"  if ({name} != {value}ULL) return NULL;")
@@ -67,11 +67,11 @@ for i, (name, members) in enumerate(ordered.items()):
     layout.append(f"sizeof({name})")
     for member in members:
         f = member["name"]
-        v.append(f'  pub {field(f)}: {vel(member["type"])},')
+        v.append(f'  pub {field(f)}: {silk(member["type"])},')
         checks.append(f"  if (@cast<usize>(@cast<*const void>(&x{i}.{field(f)})) - @cast<usize>(@cast<*const void>(&x{i})) != layout[{len(layout)}]) return false")
         layout.append(f"offsetof({name}, {f})")
     v.append("}")
-probe.append("\nconst size_t* velWebgpuLayout(size_t count) {\n  static const size_t layout[] = {")
+probe.append("\nconst size_t* silkWebgpuLayout(size_t count) {\n  static const size_t layout[] = {")
 probe.extend("    " + item + "," for item in layout)
 probe.append("  };")
 probe.append("  if (count != sizeof(layout) / sizeof(*layout)) return NULL;")
@@ -149,10 +149,10 @@ for f in schema["functions"]:
     result = f["result"]
     args = [a["type"] for a in f["args"]]
     symbol = name
-    # Vel's indirect-call ABI does not promise C aggregate passing. Keep the
+    # Silk's indirect-call ABI does not promise C aggregate passing. Keep the
     # actual C signatures on the C side, and pass those records by pointer.
     if any(t in records for t in args) or result in records:
-        symbol = "vel_" + name
+        symbol = "silk_" + name
         argtypes = [("const " + t + "*" if t in records else c(t)) + f" x{i}" for i,t in enumerate(args)]
         vals = [("*" if t in records else "") + f"x{i}" for i,t in enumerate(args)]
         call = name + "(" + ", ".join(vals) + ")"
@@ -162,15 +162,15 @@ for f in schema["functions"]:
         assert result not in records
         ret = "" if result == "()" else "return "
         probe.append(f"{c(result)} {symbol}({', '.join(argtypes)}) {{ {ret}{call}; }}")
-    signature = ", ".join(("*const " if t in records else "") + vel(t) for t in args)
-    ty = f"*fn({signature}) -> {vel(result)}"
+    signature = ", ".join(("*const " if t in records else "") + silk(t) for t in args)
+    ty = f"*fn({signature}) -> {silk(result)}"
     # Browser host reads record arguments from linear memory. Its only
     # scalarized return record is WGPUFuture, represented by the u64 ID.
     named = ", ".join(f"x{i}: {kind}" for i,kind in enumerate(signature.split(", ")) if kind)
-    browser.append(f"  pub extern fn {name}({named}) -> {vel(result)}")
+    browser.append(f"  pub extern fn {name}({named}) -> {silk(result)}")
     args = ", ".join(f"x{i}" for i,kind in enumerate(signature.split(", ")) if kind)
-    body = f"unsafe {{ {name}({args}) }}" if vel(result) == "void" else f"return unsafe {{ {name}({args}) }}"
-    host.append(f"  fn host_{name}({named}) -> {vel(result)} {{ {body} }}")
+    body = f"unsafe {{ {name}({args}) }}" if silk(result) == "void" else f"return unsafe {{ {name}({args}) }}"
+    host.append(f"  fn host_{name}({named}) -> {silk(result)} {{ {body} }}")
     hostLoad.append(f"    api.{name} = host_{name}")
     v.append(f"  pub {name}: {ty},")
     load.append(f'  api.{name} = match symbol(lib, "{symbol}\\0") {{\n    .Some(p) => unsafe {{ @cast<{ty}>(p) }}, .None => {{ return false }}\n  }}')
@@ -187,7 +187,7 @@ v.append("""  return true
 }
 
 pub fn compatible(lib: &DynamicLib) -> bool {
-  var fetch = match symbol(lib, "velWebgpuLayout\\0") {
+  var fetch = match symbol(lib, "silkWebgpuLayout\\0") {
     .Some(p) => unsafe { @cast<*fn(usize) -> *const usize>(p) }, .None => { return false }
   }
   unsafe {
@@ -207,5 +207,5 @@ v.append("  pub fn loadHost(api: &mut Api) {")
 v.extend(hostLoad)
 v.append("  }")
 v.append("}")
-(out / "lib.vel").write_text("\n".join(v)+"\n")
+(out / "lib.silk").write_text("\n".join(v)+"\n")
 (out / "abi.c").write_text("\n".join(probe)+"\n")

@@ -48,7 +48,7 @@ export function originalDiff({cli,original,root,only,json,strict}) {
     total++;
     if (a.status!==0||b.status!==0) {
       if (a.status===b.status) {identical++;for (const s of sections) matched[s]++;}
-      else {status++;failures.push({name,originalStatus:a.status,velStatus:b.status});}
+      else {status++;failures.push({name,originalStatus:a.status,silkStatus:b.status});}
       continue;
     }
     const expected=JSON.parse(a.out),actual=JSON.parse(b.out);

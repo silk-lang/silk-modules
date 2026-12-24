@@ -11,11 +11,11 @@ This guest ports the [ui-tree-browser comparison](https://github.com/silk-lang/m
 
 ## Verification
 
-Run the following from the repository root with Vel, Playwright and system Chromium available. Set `WASM_LD` for LLVM if wasm-ld is not on the path.
+Run the following from the repository root with Silk, Playwright and system Chromium available. Set `WASM_LD` for LLVM if wasm-ld is not on the path.
 
 ```sh
 for b in direct llvm; do
-  vel run --target ui-browser-layout-tests --backend="$b" -O3 --cfg allocChecks
+  silk run --target ui-browser-layout-tests --backend="$b" -O3 --cfg allocChecks
   sh graphics/ui_renderer/browser/build.sh tree "$b"
   node silkui/browser/tests.mjs "build/wasm/$b/ui_tree.wasm"
   node graphics/ui_renderer/browser/test.cjs "build/wasm/$b/ui_tree.wasm" 8
@@ -24,27 +24,27 @@ done
 
 [The test page](test-page.html) also provides the upstream `window.runTrees(indices, timeout)` entry point when the repository root is served over localhost. Append `?backend=llvm` to select the LLVM guest. Each result includes the index, dimensions and tightly packed RGBA8 arrays from the CPU and GPU.
 
-The [fixture builder](fixtures.vel) uses block and flex styles for all four trees. The [painter](scene.vel) measures intrinsic text widths with Noto Sans, resolves the available space and reflows constrained paragraphs. The same paragraphs drive painting. The highlighted phrase wraps with its body text, with padding and rounded corners at the two ends. This case supports a single left-to-right decoration. The browser guest uses a preset selection and wheel event. The [native demo](../demo/) handles interactive editing.
+The [fixture builder](fixtures.silk) uses block and flex styles for all four trees. The [painter](scene.silk) measures intrinsic text widths with Noto Sans, resolves the available space and reflows constrained paragraphs. The same paragraphs drive painting. The highlighted phrase wraps with its body text, with padding and rounded corners at the two ends. This case supports a single left-to-right decoration. The browser guest uses a preset selection and wheel event. The [native demo](../demo/) handles interactive editing.
 
-[Layout tests](layout_tests.vel) resize each retained tree, check a narrow and wide card body, replace text and remove and reuse an inbox row. The [editing tests](editing_tests.vel) use glyph coordinates from the same bundled fonts to exercise selection, wrapped-line movement, clipboard requests, composition, graphemes, grouped undo, caret blink timing and horizontal scrolling. They compare every CPU pixel of an edited frame with a freshly constructed tree, then verify that cancelling a composition restores the previous pixels. The browser snapshots keep the original viewport dimensions for comparison.
+[Layout tests](layout_tests.silk) resize each retained tree, check a narrow and wide card body, replace text and remove and reuse an inbox row. The [editing tests](editing_tests.silk) use glyph coordinates from the same bundled fonts to exercise selection, wrapped-line movement, clipboard requests, composition, graphemes, grouped undo, caret blink timing and horizontal scrolling. They compare every CPU pixel of an edited frame with a freshly constructed tree, then verify that cancelling a composition restores the previous pixels. The browser snapshots keep the original viewport dimensions for comparison.
 
 The Node test checks the guest request lifecycle and byte-exact unpadding of synthetic readbacks for both channel orders. All eight browser fixtures passed on both direct and LLVM Wasm builds in Chromium with SwiftShader.
 
 The initial snapshot also serializes the live tree, style metadata, focused selection and each measured line rectangle. The text must match the upstream description byte for byte.
 
-The [strict comparison](../TASKS.md) runs with `vel task ui goldens both`. It calls `golden_start` to capture the initial frames before the inbox wheel event. All four CPU images match the original Silk RGBA bytes exactly on both backends. The test fails if any pixel changes. The sibling `../modules` checkout provides the reference images.
+The [strict comparison](../TASKS.md) runs with `silk task ui goldens both`. It calls `golden_start` to capture the initial frames before the inbox wheel event. All four CPU images match the original Silk RGBA bytes exactly on both backends. The test fails if any pixel changes. The sibling `../modules` checkout provides the reference images.
 
 The painter snaps decoration edges independently of glyph placements, keeps fractional scroll clips and uses the [analytic vector rasterizer](../../vector_coverage) for monochrome glyphs, icon masks and canvas paths. Checks against the GPU use separate tolerances because the shaders approximate corner and stroke coverage.
 
 ## Texture reuse and benchmark
 
-[The fixture painter](scene.vel) packs a glyph once per raster index, including its typeface, size and fractional phase. It skips clipped glyphs. [The Node 24 benchmark](bench.mjs) measures four scene builds, CPU draws and command transfers per sample, excluding browser GPU work. It discards two warmups and reports the median of eleven samples. Pass several guests to alternate their order and require byte-identical CPU images.
+[The fixture painter](scene.silk) packs a glyph once per raster index, including its typeface, size and fractional phase. It skips clipped glyphs. [The Node 24 benchmark](bench.mjs) measures four scene builds, CPU draws and command transfers per sample, excluding browser GPU work. It discards two warmups and reports the median of eleven samples. Pass several guests to alternate their order and require byte-identical CPU images.
 
 ```sh
 node silkui/browser/bench.mjs build/wasm/direct/ui_tree.wasm build/wasm/llvm/ui_tree.wasm
 ```
 
-Before the layout updates, on this shared Linux host, the previous Vel implementation generated 447,488 texture bytes for the four fixtures. The revised implementation generated 326,656, a 27% reduction. Both backends produced identical CPU images before and after the change. Two paired runs pinned to one core gave these median per-thread CPU times in milliseconds.
+Before the layout updates, on this shared Linux host, the previous Silk implementation generated 447,488 texture bytes for the four fixtures. The revised implementation generated 326,656, a 27% reduction. Both backends produced identical CPU images before and after the change. Two paired runs pinned to one core gave these median per-thread CPU times in milliseconds.
 
 | Backend | Before | With reuse |
 |---|---|---|

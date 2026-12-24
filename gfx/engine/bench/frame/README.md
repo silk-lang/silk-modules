@@ -6,7 +6,7 @@ Build the [Dawn library](../../../../gpu/README.md) and install the original Sil
 
 ```sh
 python3 build-reference.py ../../../../../modules
-vel build --backend=llvm -O3
+silk build --backend=llvm -O3
 VK_DRIVER_FILES=/opt/lavapipe/lvp_icd.json python3 compare.py
 ```
 
@@ -16,14 +16,14 @@ In `gfx/src/material.silk`, `GeometryKind.Plane.toU32()` returns 5, which select
 
 ## Results
 
-Vel release 690, LLVM `-O3`, Mesa lavapipe on a shared 4-core Linux VM. CPU is process CPU time. Lavapipe rasterizes on its own threads, so it includes the GPU work. Recording is the CPU time of the thread that encodes and submits.
+Silk release 690, LLVM `-O3`, Mesa lavapipe on a shared 4-core Linux VM. CPU is process CPU time. Lavapipe rasterizes on its own threads, so it includes the GPU work. Recording is the CPU time of the thread that encodes and submits.
 
-| Median of 8, ms | Original Silk | Vel |
+| Median of 8, ms | Original Silk | Silk |
 |---|---:|---:|
 | Wall, 240 frames | 5050.66 | 4743.67 |
 | Process CPU | 12721.60 | 12646.14 |
 | Recording thread CPU | 21.86 | 17.39 |
 
-In the final frame, 127 of 64,000 pixels differ, by at most 12 in a channel. Process CPU time is equal and Vel records each frame with about 20% less CPU. Other builds started during this run and the load average rose from 1.4 to 5.6, so the wall times are noisy. A six-run sample just before it gave 8171 ms for the original Silk and 5671 ms for Vel. An earlier run with release 687 at load 2 to 4 gave Vel 8.6% more wall time with equal CPU time. Across these runs the wall difference changes sign while CPU time stays equal, so it comes from load rather than from the engine.
+In the final frame, 127 of 64,000 pixels differ, by at most 12 in a channel. Process CPU time is equal and Silk records each frame with about 20% less CPU. Other builds started during this run and the load average rose from 1.4 to 5.6, so the wall times are noisy. A six-run sample just before it gave 8171 ms for the original Silk and 5671 ms for Silk. An earlier run with release 687 at load 2 to 4 gave Silk 8.6% more wall time with equal CPU time. Across these runs the wall difference changes sign while CPU time stays equal, so it comes from load rather than from the engine.
 
-If `silk` reports that its version is not installed although `$ORIGINAL_SILK use` ran before, set `SILK_HOME` to the directory that holds its toolchains.
+If the original Silk reports that its version is not installed, install it with `sh tools/install-original-silk.sh` from the repository root.

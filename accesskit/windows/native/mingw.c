@@ -1,4 +1,4 @@
-// Vel currently emits the MSVC ABI and uses a POSIX-shaped libc allocator.
+// Silk currently emits the MSVC ABI and uses a POSIX-shaped libc allocator.
 // The MinGW runtime exports the same stack probe under the GNU symbol.
 #include <errno.h>
 #include <stdint.h>

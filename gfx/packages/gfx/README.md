@@ -2,7 +2,7 @@
 
 The TypeScript API, worker protocol, optional Effect service and declarative
 Effect UI bindings are adapted from the upstream lib/gfx/packages/gfx
-workspace. The bundled core and full reactors are built with Vel. When
+workspace. The bundled core and full reactors are built with Silk. When
 a caller supplies an original Silk binary, the original generated bindings still
 handle it.
 
@@ -41,8 +41,8 @@ engine.dispose()
 
 ## From a source checkout
 
-Use Node 24, Vel and optionally wasm-ld. Set VEL and WASM_LD to absolute
-paths if they are outside PATH. Start in the vel-modules repository root.
+Use Node 24, Silk and optionally wasm-ld. Set SILK and WASM_LD to absolute
+paths if they are outside PATH. Start in the silk-modules repository root.
 
 ```sh
 npm ci --prefix gfx/packages --ignore-scripts
@@ -56,7 +56,7 @@ VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json node gfx/wasm/engine-c
 ```
 
 Use GFX_BACKEND=llvm for both sync-wasm and build to test LLVM assets.
-The full profile embeds a direct-compiled Vel UI guest in a custom section
+The full profile embeds a direct-compiled Silk UI guest in a custom section
 for both backends. It shares the browser UI bridge's opcodes. Keep custom
 sections when optimizing this binary. The checker uses a texture in place
 of a browser swapchain and exercises the real GPU queue. Use a valid
@@ -66,7 +66,7 @@ local Vulkan driver when SwiftShader is unavailable.
 
 The SK3D decoder, per-instance LOD and culling, three shadow cascades,
 PBR and post shaders, primitive meshes, font outlines and SVG extrusion
-share the native gfx implementation. Vel owns retained transforms and
+share the native gfx implementation. Silk owns retained transforms and
 instance slots. Reacquire memory views after allocations that can grow
 the Wasm memory. The host owns asynchronous WebGPU work, textures and
 generational surface handles. Each module has one live scene.

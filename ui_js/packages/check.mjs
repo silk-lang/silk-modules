@@ -1,4 +1,4 @@
-// Bundle the upstream applications unchanged, then drive the Vel tree
+// Bundle the upstream applications unchanged, then drive the Silk tree
 // through the public Node host. Node 24, npm, Git and tar are required.
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
@@ -9,7 +9,7 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const host = join(root, 'ui_js/node');
 const launcher = join(root, 'ui_js/app');
 const revision = 'f87d6157f4d38a09894a14c2003acfd984765eb7';
-const [vel = 'vel', checkout = resolve(root, '../modules'), mode = 'check'] = process.argv.slice(2);
+const [silk = 'silk', checkout = resolve(root, '../modules'), mode = 'check'] = process.argv.slice(2);
 if (!['check', 'prepare', 'upstream'].includes(mode)) throw new Error('Expected check, prepare or upstream');
 const work = join(root, 'build/ui-packages', revision);
 const js = join(work, 'js');
@@ -46,7 +46,7 @@ if (mode === 'prepare' || !existsSync(prepared) || !existsSync(join(js,'node_mod
 if (mode !== 'upstream') {
   const bundle = join(root,'ui_js/packages/bundle.mjs');
   const sheets = new Set(['react-counter','browser-globals','text-showcase','effect-ui-showcase']);
-  run('sh', ['ui_js/packages/compiler/build.sh','direct'], root, {env:{...process.env,VEL:vel}});
+  run('sh', ['ui_js/packages/compiler/build.sh','direct'], root, {env:{...process.env,SILK:silk}});
   run(process.execPath,[join(launcher,'starters.mjs'),bundle,work,revision,checkout],root);
   for (const app of bundles) {
     const dir = join(js,'examples',app);
@@ -66,9 +66,9 @@ if (mode === 'upstream') run('npm', ['test'], js);
 if (mode === 'check') {
   const cache = join(work, 'cache');
   for (const backend of ['direct','llvm']) {
-    run(vel, ['build', '--target', 'node', '--backend='+backend, '--cache-dir', cache, '--cfg', 'allocChecks', '-O3'], host);
+    run(silk, ['build', '--target', 'node', '--backend='+backend, '--cache-dir', cache, '--cfg', 'allocChecks', '-O3'], host);
     for (const target of ['app','native-primes']) {
-      run(vel,['build','--target',target,'--backend='+backend,'--cache-dir',cache,'--cfg','allocChecks','-O3'],launcher);
+      run(silk,['build','--target',target,'--backend='+backend,'--cache-dir',cache,'--cfg','allocChecks','-O3'],launcher);
     }
     run(process.execPath,[join(launcher,'watch-test.mjs'),join(cache,'out/app')],root);
     for (const name of ['js','react','foldkit','native']) {

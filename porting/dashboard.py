@@ -33,7 +33,7 @@ for row in decl:
 files = defaultdict(list)
 for row in sources:
     files[row["source_manifest"]].append([row["original_file"], pool[row["original_file"]]])
-fields = ["package", "source_manifest", "coverage", "kind", "vel_directories"]
+fields = ["package", "source_manifest", "coverage", "kind", "silk_directories"]
 data = [[row[key] for key in fields] + [files[row["source_manifest"]]] for row in catalog]
 if sum(len(row[-1]) for row in data) != len(sources):
     parser.error("the source inventory and catalog disagree")
@@ -52,7 +52,7 @@ if args.tests:
     for case in tests:
         file, manifest = case["original_file"], case["source_manifest"]
         if file not in source or any(source[file][key] != case[key] for key in
-                                    ("package", "source_manifest", "vel_directories")):
+                                    ("package", "source_manifest", "silk_directories")):
             parser.error(f"test and source inventories disagree for {file}")
         if not all(case[key] is not None for key in FIELDS) or not case["line"].isdecimal() or not case["name"]:
             parser.error(f"incomplete test entry for {file}")
@@ -62,7 +62,7 @@ if args.tests:
         seen.add((file, line))
         if (suites.setdefault(manifest, case["test_files"]) != case["test_files"] or
                 stems.setdefault(file, case["same_file_stem"]) != case["same_file_stem"]):
-            parser.error(f"inconsistent Vel test locations for {file}")
+            parser.error(f"inconsistent Silk test locations for {file}")
         by_file[file].append([line, case["name"], case["same_name_locations"], case["suffix_locations"], case.get("reviewed_checks") or ""])
     for row in data:
         for item in row[-1]:
@@ -80,7 +80,7 @@ if args.companions:
         path, owner = item["source_path"], item["source_manifest"]
         if not path or path.endswith(".silk") or path in seen or owner not in manifests:
             parser.error(f"invalid or duplicate companion entry for {path}")
-        if any(item[k] != manifests[owner][k] for k in ("package", "vel_directories")):
+        if any(item[k] != manifests[owner][k] for k in ("package", "silk_directories")):
             parser.error(f"companion and package inventories disagree for {path}")
         seen.add(path)
         companions[owner].append([path, item["category"], item["same_content"], item["object_id"]])
@@ -135,7 +135,7 @@ if args.backlog:
 
 html = """<!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>the original Silk to Vel · Port inventory</title>
+<title>the original Silk to Silk · Port inventory</title>
 <style>
 *{box-sizing:border-box}[hidden]{display:none!important}#views{margin-bottom:14px}#out{overflow-wrap:anywhere}select,input{max-width:100%}body{margin:0;background:#f6f7f5;color:#182722;font:15px/1.5 system-ui,sans-serif}
 main{width:min(1140px,94%);margin:38px auto}h1{font-size:clamp(28px,5vw,46px);margin:0;letter-spacing:-.04em}
@@ -153,7 +153,7 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:5px 1
 </style>
 <main><small>SILK MODULES · f87d615</small><h1>Port inventory</h1>
 <p>TOTALS</p>
-<p>A partial port has a Vel counterpart with outstanding work or verification. Filter by package type, then expand a file to compare public names. Links open the pinned original Silk source.</p>
+<p>A partial port has a Silk counterpart with outstanding work or verification. Filter by package type, then expand a file to compare public names. Links open the pinned original Silk source.</p>
 <section aria-label="Review scope">
 <select id="area" aria-label="Subsystem"><option value="">All subsystems</option></select>
 <button id="review" hidden>Review unmapped tests</button><button id="reset">Reset filters</button>
@@ -163,16 +163,16 @@ table{width:100%;border-collapse:collapse;table-layout:fixed}td,th{padding:5px 1
 <nav id="filters" aria-label="Package types"></nav>
 <section><input type="search" id="search" aria-label="Search" placeholder="Find a package, source path or declaration">
 <select id="order" aria-label="Sort"><option>Most the original Silk files</option><option>Most declarations</option><option>Package name</option></select>
-<select id="locations" aria-label="Vel test locations" hidden>
+<select id="locations" aria-label="Silk test locations" hidden>
 <option value="all">All tests</option>
 <option value="reviewed">Reviewed suite mapping</option><option value="unreviewed">No reviewed mapping</option><option value="exact">Same function name</option>
 <option value="suffix">Test suffix removed</option><option value="stem">Same file stem</option>
-<option value="none">No function or file name candidate</option><option value="no-suite">No mapped Vel test file</option></select>
+<option value="none">No function or file name candidate</option><option value="no-suite">No mapped Silk test file</option></select>
 <select id="category" aria-label="File type" hidden><option value="">All file types</option></select>
-<select id="bytes" aria-label="Content match" hidden><option value="">All contents</option><option value="same">Identical in Vel</option><option value="different">No identical copy</option></select>
+<select id="bytes" aria-label="Content match" hidden><option value="">All contents</option><option value="same">Identical in Silk</option><option value="different">No identical copy</option></select>
 <label id="missingLabel"><input type="checkbox" id="missing" style="min-width:auto"> Only declarations without a name match</label></section>
 <p class="dim" id="count" aria-live="polite"></p>
-<p class="dim" id="testNote" hidden>Reviewed mappings link whole files or individual tests to Vel checks. A missing mapping means the comparison is still open. Each test links to its original Silk declaration. Vel locations come from mapped test files. A function or file name may point to a helper or an unrelated check. These results do not measure port coverage or test outcomes.</p>
+<p class="dim" id="testNote" hidden>Reviewed mappings link whole files or individual tests to Silk checks. A missing mapping means the comparison is still open. Each test links to its original Silk declaration. Silk locations come from mapped test files. A function or file name may point to a helper or an unrelated check. These results do not measure port coverage or test outcomes.</p>
 <p class="dim" id="declarationNote">Candidate locations have the same declaration kind and name. Renames can leave empty results. A name match alone cannot verify behavior or performance.</p>
 <p class="dim" id="companionNote" hidden>Files are grouped by the nearest manifest. A Git object match shows identical bytes or a shared submodule revision. Rewritten code and generated fixtures can have different bytes. A matching file may still need integration.</p>
 <div id="out"></div></main>
@@ -248,7 +248,7 @@ function matchesLocation(row,stem,suites){
 }
 function table(file,entries){
  const t=el('table'),h=el('tr');
- h.append(el('th',tests?'Silk test':'Silk declaration'),el('th',tests?'Vel function locations':'Vel candidates'));t.append(h);
+ h.append(el('th',tests?'Silk test':'Silk declaration'),el('th',tests?'Silk function locations':'Silk candidates'));t.append(h);
  for(let row of entries){
   const tr=el('tr'),l=el('td'),right=el('td',undefined,'dim');
   l.append(link(file,row[0]),el('code',' '+(tests?row[1]:row[1]+' '+row[2])));
@@ -269,10 +269,10 @@ function groupFor(r,unit){
  group.append(head);
  group.ontoggle=()=>{
   if(!group.open||group.children.length>1)return;
-  const a=el('article');group.append(a);a.append(link(r.path),el('p',r.dirs?'Vel directories · '+r.dirs:'No mapped directory · '+r.kind,'dim'));
+  const a=el('article');group.append(a);a.append(link(r.path),el('p',r.dirs?'Silk directories · '+r.dirs:'No mapped directory · '+r.kind,'dim'));
   if(companions){
    const t=el('table'),head=el('tr');
-   head.append(el('th','Upstream path'),el('th','Identical in Vel'));t.append(head);
+   head.append(el('th','Upstream path'),el('th','Identical in Silk'));t.append(head);
    for(const [path,type,copy,oid] of r.files){
     const row=el('tr'),src=el('td');
     src.append(link(path),el('div',type+' · '+oid.slice(0,12),'dim'));
@@ -283,9 +283,9 @@ function groupFor(r,unit){
   if(tests){
    if(r.suites){
     const list=el('details',undefined,'suites');
-    list.append(el('summary','Vel test files in mapped directories · '+r.suites.split(' ').length),...r.suites.split(' ').map(path=>el('div',path,'dim')));
+    list.append(el('summary','Silk test files in mapped directories · '+r.suites.split(' ').length),...r.suites.split(' ').map(path=>el('div',path,'dim')));
     a.append(list)
-   }else a.append(el('p','No named Vel test files found in the mapped directories.','dim'))
+   }else a.append(el('p','No named Silk test files found in the mapped directories.','dim'))
   }
   for(const [file,entries,stem] of r.files){
    const item=el('details');item.append(el('summary',file+' · '+entries.length));a.append(item);

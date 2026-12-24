@@ -1,6 +1,6 @@
 # SilkJS fixed-work benchmark
 
-This is the [SilkJS WASI benchmark](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/engine/bench/wasi) port. [main.vel](main.vel) embeds the unmodified `fib.js` and `closures.js` macros from the sibling upstream `engine/bench/macro` directory at f87d615. [The test script](../silkjs_wasm/tests.sh) compares those bytes when a modules checkout is available. Set `SILKJS_MACRO` to override the directory.
+This is the [SilkJS WASI benchmark](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/engine/bench/wasi) port. [main.silk](main.silk) embeds the unmodified `fib.js` and `closures.js` macros from the sibling upstream `engine/bench/macro` directory at f87d615. [The test script](../silkjs_wasm/tests.sh) compares those bytes when a modules checkout is available. Set `SILKJS_MACRO` to override the directory.
 
 Each invocation creates a fresh VM and times parsing, compilation and execution with a monotonic clock. The VM captures the final console output in memory. The runner compares that text with the expected checksum before reporting success. This includes VM setup and in-memory console formatting in the measured interval, while the upstream timer excludes realm setup and uses the completion value. Host writes and process startup are excluded from `compute_ns`.
 

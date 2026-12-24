@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def pixels(png):
-    # The Vel encoder produces 8-bit RGBA with filter zero.
+    # The Silk encoder produces 8-bit RGBA with filter zero.
     width, height = struct.unpack_from('>II', png, 16)
     assert png[:8] == b'\x89PNG\r\n\x1a\n' and png[24:29] == b'\x08\x06\0\0\0'
     offset = 8

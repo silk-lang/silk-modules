@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-# Same Set(k, v) delta and document ID as sqlite_store/tests.vel.
+# Same Set(k, v) delta and document ID as sqlite_store/tests.silk.
 DELTA = bytes.fromhex("01 01 02 00 01 04 09 01 02 01 6b 01 76 00 00")
 PUSH = bytes.fromhex("01 05 02 01 02 01 02 01") + DELTA
 PULL = bytes.fromhex("01 05 00 00")

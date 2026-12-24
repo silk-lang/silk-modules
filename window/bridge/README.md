@@ -5,7 +5,7 @@ The optional `platform_window_bridge` package shares the existing
 host come from `modules/lib/native/modules/platform/window`, revision
 `f87d6157f4d38a09894a14c2003acfd984765eb7`. The bridge implementation is
 included as source, along with the Wayland protocol files and key tables.
-`python3 window/bridge/generate.py` regenerates [raw.vel](raw.vel) and
+`python3 window/bridge/generate.py` regenerates [raw.silk](raw.silk) and
 the browser import list from the two C headers.
 
 Use `BridgePlatform.start(alloc)` once per process on the main thread.
@@ -16,7 +16,7 @@ all 34 event variants and copies text and path payloads before the next
 poll. Retain the allocator for their lifetimes. Frame requests coalesce.
 Release the GPU surfaces and their devices before closing the windows they reference.
 
-[lib.vel](lib.vel) provides typed window, surface, IME, menu, rich clipboard
+[lib.silk](lib.silk) provides typed window, surface, IME, menu, rich clipboard
 and desktop APIs. The unsafe `raw` module exposes 59 cross-platform and
 72 Apple bridge functions, including native dialogs and the Darwin
 Core Animation/IOSurface transaction API. Raw reads follow the lifetime
@@ -41,7 +41,7 @@ The native drag wire format uses newlines. `startFileDragPaths` rejects empty
 paths, newlines and embedded NULs. Linux currently only receives file drops.
 
 For direct AppKit accessibility publication, call
-[`accessibility.begin`](accessibility.vel), then `node` and optional `range`
+[`accessibility.begin`](accessibility.silk), then `node` and optional `range`
 for each element, followed by `end`. Bounds are in logical window coordinates.
 Use stable nonzero IDs, parent zero for roots and the public Silk UI role ordinal.
 Read `actionText` for a `ReplaceText` action before polling again.
@@ -65,7 +65,7 @@ bridge.
 
 ## Linux
 
-Run from the repository root with Vel, Python 3, a C compiler, Xvfb and
+Run from the repository root with Silk, Python 3, a C compiler, Xvfb and
 the development packages for X11, libxkbcommon and Wayland.
 
 ```sh
@@ -79,11 +79,11 @@ VK_DRIVER_FILES="$(sh gpu/bench/lavapipe.sh)" python3 window/bridge/check.py way
 The Linux smoke runs on an isolated Xvfb display with a deterministic
 dialog command. It covers frame pacing, resize, typed text, IME, keyboard
 shortcuts, file drags, mouse input, cursor updates, multi-format clipboard,
-dialog completion and close. A second allocation-checked [typed API test](typed_tests.vel) verifies copied dialog paths and clipboard payloads across the native ABI. Tray icons and desktop notifications have
+dialog completion and close. A second allocation-checked [typed API test](typed_tests.silk) verifies copied dialog paths and clipboard payloads across the native ABI. Tray icons and desktop notifications have
 no automated desktop service check. The demo additionally requires the
-[pinned Dawn runtime](../../gpu/README.md) at `build/gpu/libvel_dawn.so`.
+[pinned Dawn runtime](../../gpu/README.md) at `build/gpu/libsilk_dawn.so`.
 The bounded mode presents three frames through Vulkan and resizes once.
-The tests passed on Linux with both Vel backends, Xvfb and SwiftShader.
+The tests passed on Linux with both Silk backends, Xvfb and SwiftShader.
 The Wayland command starts Weston with a headless output and the kiosk
 shell on a private socket. It forces the Wayland backend and runs the same
 smoke, including both open and save dialogs. The portal command starts an
@@ -103,13 +103,13 @@ inline Wayland protocol functions that ordinary Linux builds omit from the
 shared library. The WebGPU adapter reports `Incompatible` on that combination.
 Use Mesa for this check.
 
-Use `VEL`, `CC`, `CFLAGS`, `WINDOW_LIBS` and `XVFB` or `WESTON` for alternative tool or
+Use `SILK`, `CC`, `CFLAGS`, `WINDOW_LIBS` and `XVFB` or `WESTON` for alternative tool or
 header/library locations. The Linux check builds
-`build/window/native/libvelwindow.so`. To run interactively afterwards:
+`build/window/native/libsilkwindow.so`. To run interactively afterwards:
 
 ```sh
 cd window/bridge
-LD_LIBRARY_PATH=../../build/window/native vel run --target platform_window --backend=llvm -O2
+LD_LIBRARY_PATH=../../build/window/native silk run --target platform_window --backend=llvm -O2
 ```
 
 Move the mouse to adjust the clear color and IME caret, press Space
@@ -126,10 +126,10 @@ python3 window/bridge/check.py apple-objects
 python3 window/bridge/check.py appkit
 ```
 
-The Windows command cross-links a Vel MSVC object with the Win32
+The Windows command cross-links a Silk MSVC object with the Win32
 bridge and the MinGW CRT via Zig 0.14.1. Use `ZIG` for an alternate
 executable path. Launch `build/window/smoke.exe` on a Windows desktop.
-The Apple object check cross-compiles the Vel smoke for arm64 and
+The Apple object check cross-compiles the Silk smoke for arm64 and
 x86_64. The AppKit command additionally needs a macOS 14+ session,
 Xcode command line tools and the Apple frameworks. It tests IME,
 keyboard input, resizing, clipboard, AppKit accessibility objects and actions, CAMetalLayer and detached

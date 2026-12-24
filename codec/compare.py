@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Compare JPEG, PNG and display-ready (ICC) decoding with the original Silk.
 
-Run from the vel-modules root with a sibling `modules` checkout, `vel` and
+Run from the silk-modules root with a sibling `modules` checkout, `silk` and
 `silk` on PATH, and Pillow installed. The script generates the inputs, builds
-codec/codec_bench.vel with both backends and a copy of the original Silk's jpeg_bench.silk
+codec/codec_bench.silk with both backends and a copy of the original Silk's jpeg_bench.silk
 extended with `png` and `srgb` modes, checks that all three produce the same
 pixel checksum, and prints median milliseconds per decode over seven launches
 of ten decodes after two warmups, pinned to one CPU. The original Silk's bench resolves
@@ -104,12 +104,12 @@ def main():
     out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True)
     generate(out); originalBench(os.path.abspath(a.modules), out)
     for b in ('llvm', 'direct'):
-        subprocess.run(['vel', '--root', os.getcwd(), f'--backend={b}', '-O3', '-o', f'{out}/{b}', 'codec/codec_bench.vel'], check=True)
+        subprocess.run(['silk', '--root', os.getcwd(), f'--backend={b}', '-O3', '-o', f'{out}/{b}', 'codec/codec_bench.silk'], check=True)
     cases = [(f, 'jpeg') for f in ('L-baseline.jpg', 'L-progressive.jpg', 'RGB-baseline.jpg', 'RGB-progressive.jpg', 'photo-icc.jpg')]
     cases += [(f, 'png') for f in ('L.png', 'RGB.png', 'RGBA.png', 'gray16.png', 'palette.png', 'noisy.png', 'photo-icc.png')]
     cases += [(f, 'srgb') for f in ('photo-icc.jpg', 'photo-icc.png', 'photo-lut.jpg', 'photo-lut.png')]
     failed = False
-    print('| Input | Mode | Original Original LLVM | Vel LLVM -O3 | Vel direct -O3 |\n|---|---|---:|---:|---:|')
+    print('| Input | Mode | Original Original LLVM | Silk LLVM -O3 | Silk direct -O3 |\n|---|---|---:|---:|---:|')
     for f, m in cases:
         times = {k: [] for k in ('original', 'llvm', 'direct')}; sums = set()
         for _ in range(7):

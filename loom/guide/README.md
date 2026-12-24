@@ -2,12 +2,12 @@
 
 This directory ports the applications in
 [SilkUI's guide](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/docs/examples/apps).
-Run `loom/tests.vel` from the repository root to exercise the
+Run `loom/tests.silk` from the repository root to exercise the
 [14 guide sessions](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/docs/tests/src).
-The [model checks](tests.vel) cover timers, file dialogs, worker replies and
-undo. The [tree sessions](tree_tests.vel) replay Loom hydration batches
+The [model checks](tests.silk) cover timers, file dialogs, worker replies and
+undo. The [tree sessions](tree_tests.silk) replay Loom hydration batches
 through SilkUI and dispatch pointer, keyboard and text input. The
-[stylesheet sessions](sheet_tests.vel) load the same CSS files as the
+[stylesheet sessions](sheet_tests.silk) load the same CSS files as the
 browser, including both generated Tailwind sheets.
 
 | Upstream app | Browser query | Native command |
@@ -23,7 +23,7 @@ browser, including both generated Tailwind sheets.
 
 ## Browser
 
-Run from the root of vel-modules. The LLVM build uses `wasm-ld` on PATH
+Run from the root of silk-modules. The LLVM build uses `wasm-ld` on PATH
 or the executable in `WASM_LD`. The two builds produce freestanding
 WebAssembly modules with no WASI or server dependencies. Serve
 `build/wasm/direct/guide/` or `build/wasm/llvm/guide/` over HTTP with
@@ -32,7 +32,7 @@ and File System Access APIs. The tests use Node, Playwright and local
 Chromium, with no external requests. Set `CHROMIUM` if needed.
 
 ```sh
-export VEL=vel
+export SILK=silk
 for backend in direct llvm
 do
   sh loom/guide/build.sh "$backend" || exit 1
@@ -41,32 +41,32 @@ do
 done
 ```
 
-[app.vel](app.vel) owns the models and renders escaped Loom views.
+[app.silk](app.silk) owns the models and renders escaped Loom views.
 [guide.mjs](guide.mjs) provides browser services and patches the DOM
 synchronously. It preserves keyed thumbnail identity, selection, text
 composition and undo history. This standalone host has its own entry
 points. For the original Loom DOM call and mutation protocol see
 [loom/wasm](../wasm/README.md).
 
-- [Album](album.vel) starts at Moonrise with two likes. Search matches
+- [Album](album.silk) starts at Moonrise with two likes. Search matches
   ASCII letters case insensitively. Likes and the selected photo persist
   across filters. The twelve 160 × 120 photos, icons, Geist and Geist Mono
   in [assets](assets) come from the upstream app, including the
   [font license](assets/fonts/Geist-LICENSE-OFL.txt).
-- [Pad](pad.vel) supports New, Open, Save As, Copy Note, appearance changes,
+- [Pad](pad.silk) supports New, Open, Save As, Copy Note, appearance changes,
   keyboard shortcuts and a close guard. The editor keeps the note out of
   HTML patches. Dialog tickets discard stale replies, and an older save
   cannot clear a newer edit. Browser input is limited to 1 MiB of UTF-8.
   Use Chromium's file chooser for saving. The test substitutes dialog
   handles and clipboard access, then exercises the real browser editor.
-- [Dice](dice.vel) supports Roll and Roll 50. It uses rejection sampling
+- [Dice](dice.silk) supports Roll and Roll 50. It uses rejection sampling
   on browser random bytes and draws once after all replies. The tests
   substitute a loaded die and check the tally and rounded average.
-- [Search](search.vel) counts primes below five million using a segmented
+- [Search](search.silk) counts primes below five million using a segmented
   sieve in a dedicated [worker](primes.mjs). Each percentage point takes
   25,000 flags. The UI can cancel and restart without accepting a stale
   answer. The tests also check the full answer of 348,513.
-- [Swatches](swatches.vel) shares the chosen color with a second window.
+- [Swatches](swatches.silk) shares the chosen color with a second window.
   The user can close it from either window. Allow popups for this example.
 - Hello is the guide's decrement, increment and reset counter.
 
@@ -75,21 +75,21 @@ points. For the original Loom DOM call and mutation protocol see
 Open `/live/?app=board` from the generated guide directory for the original
 drag and drop board. Move cards with arrow keys, add or delete them,
 filter the list, and press Ctrl+Z or Cmd+Z to undo up to 50 actions.
-The [board model](board.vel) stores inverse edits and avoids serializing
+The [board model](board.silk) stores inverse edits and avoids serializing
 the board on every pointer movement. The remaining chapter names are
 
 - `card`, `clicker`, `field`, `remote` and `tree` for the bare tree.
 - `plans-sheet`, `plans-tailwind` and `inbox-tailwind` for CSS and themes.
 - `menu`, `order`, `pages`, `todo`, `focus-1` through `focus-4`, and
-  `stopwatch` for the [Core chapters](core.vel). The final Focus
+  `stopwatch` for the [Core chapters](core.silk). The final Focus
   example records local completion times for 15-second sessions.
 - `counter` and `plans` are aliases for Hello and the CSS picker.
   All standalone apps are also available. Live Pad uses a temporary
   in-memory file and live Swatches draws the preview inside its frame.
 
 To build the guide itself, place the source modules checkout alongside
-vel-modules, or pass its `silk-ui/docs` directory as the second argument.
-Run from the root of vel-modules with the browser dependencies above.
+silk-modules, or pass its `silk-ui/docs` directory as the second argument.
+Run from the root of silk-modules with the browser dependencies above.
 
 ```sh
 for backend in direct llvm
@@ -100,7 +100,7 @@ done
 ```
 
 Serve the resulting `build/wasm/<backend>/site/` at the origin root.
-The [renderer](site/render.vel) uses Loom HTML and Vel Markdown to emit
+The [renderer](site/render.silk) uses Loom HTML and Silk Markdown to emit
 34 ordinary pages, including 154 source listings and 20 live demo slots.
 The [bundler](site/build.cjs) reads the original route declarations and
 374 feature records. These describe the upstream Silk UI implementation.
@@ -136,7 +136,7 @@ browser has an adapter.
 [window.html](window.html) is the original's `live.html`: one example per
 frame (`/live/window.html?app=pad`), the first window filling the page,
 later windows (Swatches' preview) under it with a bar of their own, and a
-title bar with a close button for Pad. [native/web.vel](native/web.vel)
+title bar with a close button for Pad. [native/web.silk](native/web.silk)
 holds all twelve examples in one wasm32 module, like upstream's
 `docs/live`: the same loom.ui views, Scene and CPU painter as the shots
 and X11 windows, drawn at the canvas's device density and shown through
@@ -145,7 +145,7 @@ window bridge's browser backend. The album's photos, icons and fonts come
 with the module; Pad's open and save come back cancelled. A browser
 without WebGPU or JSPI, or an example that fails before its first frame,
 goes on to the DOM guest at `/live/?app=`, which tells the page the same
-things. `loom/guide/build.sh` builds it (`vel build --target
+things. `loom/guide/build.sh` builds it (`silk build --target
 loom-guide-web` in `native`) and copies the window host next to it.
 
 [window_tests.cjs](window_tests.cjs) opens each example in Chromium at the
@@ -163,23 +163,23 @@ xvfb-run -a node loom/guide/window_tests.cjs direct
 
 ## Native
 
-Use a current self-hosted Vel. Run the following from `loom/guide/native`,
+Use a current self-hosted Silk. Run the following from `loom/guide/native`,
 including when launching an existing binary, so that Album can read
 `../assets/`. Album, Hello, Pad, Search, Swatches and the tree window run the
 loom.ui ports of the original examples in [views](views) behind
-loom.host's `Host`, drawn on the CPU ([windows.vel](native/windows.vel)).
+loom.host's `Host`, drawn on the CPU ([windows.silk](native/windows.silk)).
 The commands require X11. For readback checks use a disposable 24-bit X
 server.
 
 ```sh
-vel run --backend=llvm -O3 -- album
-vel run --backend=direct -O3 -- swatches
+silk run --backend=llvm -O3 -- album
+silk run --backend=direct -O3 -- swatches
 for backend in direct llvm
 do
-  vel build --backend="$backend" -O3 --cfg allocChecks || exit 1
+  silk build --backend="$backend" -O3 --cfg allocChecks || exit 1
   for app in album hello search swatches tree-window pad
   do
-    .vel-cache/out/loom_guide_native "$app" --check || exit 1
+    .silk-cache/out/loom_guide_native "$app" --check || exit 1
   done
 done
 ```
@@ -205,7 +205,7 @@ pictures for the ported ones and `shots.py` compares them; all match
 exactly. `sh loom/check goldens` runs both.
 
 ```sh
-vel build --target loom-guide-shots --backend=direct -O3
+silk build --target loom-guide-shots --backend=direct -O3
 python3 shots.py --strict
 python3 shots.py --reference <ui-docs-shots output> --sheet /tmp/sheets native-hello
 ```
@@ -221,8 +221,8 @@ The older Pad with real menus, file dialogs and WebGPU drawing lives with
 commands from `loom/examples/native`.
 
 ```sh
-vel run --backend=llvm -O3 -- --pad --cpu
-vel run --backend=direct -O3 -- --pad --cpu --check
+silk run --backend=llvm -O3 -- --pad --cpu
+silk run --backend=direct -O3 -- --pad --cpu --check
 ```
 
 Its native check opens a temporary directory, writes and reopens a note,

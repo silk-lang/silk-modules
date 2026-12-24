@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 const noop=()=>{};
 globalThis.__ui = { create:noop, append:noop, insertBefore:noop, remove:noop,
   setText:noop, root:noop, listen:noop, attribute:noop };
-globalThis.__velUI=noop;
+globalThis.__silkUI=noop;
 const modulePath=process.argv[2] ? pathToFileURL(resolve(process.argv[2])) : new URL("../core.js",import.meta.url);
 const core=await import(modulePath.href);
 const leaves=[], ranges=[];

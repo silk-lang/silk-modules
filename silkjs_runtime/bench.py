@@ -32,15 +32,15 @@ CASES = {
 }
 
 
-def compile_variants(vel, backend, directory):
-    subprocess.run([vel, "run", "--target", "silkjs-image", "--backend=direct", "--", "--check"],
+def compile_variants(silk, backend, directory):
+    subprocess.run([silk, "run", "--target", "silkjs-image", "--backend=direct", "--", "--check"],
                    cwd=PACKAGE, check=True)
     programs = {}
     for kind, flags in VARIANTS.items():
-        cmd = [vel, "build", "--target", "silkjs", f"--backend={backend}", "-O3", *flags]
+        cmd = [silk, "build", "--target", "silkjs", f"--backend={backend}", "-O3", *flags]
         subprocess.run(cmd, cwd=PACKAGE, check=True)
         programs[kind] = directory / kind
-        shutil.copy2(PACKAGE / ".vel-cache/out/silkjs", programs[kind])
+        shutil.copy2(PACKAGE / ".silk-cache/out/silkjs", programs[kind])
     print(backend, "executable bytes", {k: v.stat().st_size for k, v in programs.items()}, flush=True)
     return programs
 
@@ -86,10 +86,10 @@ def main():
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("trials must be positive")
-    vel = os.environ.get("VEL", "vel")
+    silk = os.environ.get("SILK", "silk")
     with tempfile.TemporaryDirectory() as tmp:
         for backend in (["direct", "llvm"] if args.backend == "both" else [args.backend]):
-            programs = compile_variants(vel, backend, Path(tmp))
+            programs = compile_variants(silk, backend, Path(tmp))
             for name, case in CASES.items():
                 measure(programs, name, case, args.trials)
             if args.runtime_tests:

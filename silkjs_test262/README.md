@@ -1,14 +1,14 @@
 # Test262 runner
 
-The standalone Vel command ports the selection, metadata, execution and reporting paths in SilkJS's `run_test262.silk`. It depends on the local [silkjs](../silkjs) package. Test execution uses that package's parser, bytecode linker, VM, promise operations and typed array host. The runner needs no Node executable or QuickJS library.
+The standalone Silk command ports the selection, metadata, execution and reporting paths in SilkJS's `run_test262.silk`. It depends on the local [silkjs](../silkjs) package. Test execution uses that package's parser, bytecode linker, VM, promise operations and typed array host. The runner needs no Node executable or QuickJS library.
 
 ## Run
 
 Build from this directory and point the binary at a Test262 checkout.
 
 ```sh
-vel build --backend=direct -O3
-runner="$PWD/.vel-cache/out/run-test262"
+silk build --backend=direct -O3
+runner="$PWD/.silk-cache/out/run-test262"
 "$runner" -q -T 1 -n -v -a -f /path/to/test262/test/language/expressions/addition/S11.6.1_A2.1_T1.js
 "$runner" -q -T 2 -n -v -d /path/to/test262/test/language/expressions/addition
 "$runner" -N prepared-script.js
@@ -22,8 +22,8 @@ Each worker caches its most recent compiled harness. It compares include bytes i
 
 ```sh
 for backend in direct llvm; do
-  vel build --backend="$backend" -O3
-  python3 check.py .vel-cache/out/run-test262
+  silk build --backend="$backend" -O3
+  python3 check.py .silk-cache/out/run-test262
 done
 ```
 
@@ -35,10 +35,10 @@ The upstream process acceptance suite uses an independently built reference. Set
 make -C "$quickjs" run-test262
 engine=../../modules/silkjs/modules/engine
 for backend in direct llvm; do
-  vel build --backend="$backend" -O3
+  silk build --backend="$backend" -O3
   python3 "$engine/scripts/verify_test262_runner.py" \
     --source "$quickjs" --reference "$quickjs/run-test262" \
-    --native .vel-cache/out/run-test262 --output ".vel-cache/verify-$backend"
+    --native .silk-cache/out/run-test262 --output ".silk-cache/verify-$backend"
 done
 ```
 
@@ -62,7 +62,7 @@ Each realm has the engine's Map, Set, WeakMap, WeakSet, WeakRef, FinalizationReg
 mkdir run && cd run
 ln -s /path/to/test262 test262
 cp "$quickjs/test262.conf" .
-python3 ../corpus.py ../.vel-cache/out/run-test262 -c test262.conf -o after.json -j 3
+python3 ../corpus.py ../.silk-cache/out/run-test262 -c test262.conf -o after.json -j 3
 python3 ../corpus.py --diff before.json after.json
 ```
 
@@ -79,8 +79,8 @@ The command follows QuickJS's runner interface and help text. See [LICENSE.quick
 in the port.
 
 ```sh
-vel build --backend=llvm -O3
-python3 builtins.py .vel-cache/out/run-test262 --test262 "$TEST262" --quickjs "$quickjs" --failures failures.txt
+silk build --backend=llvm -O3
+python3 builtins.py .silk-cache/out/run-test262 --test262 "$TEST262" --quickjs "$quickjs" --failures failures.txt
 ```
 
 At Test262 `d53ebc8b` the sweep executes 26,855 files and 9,868 fail.
@@ -98,8 +98,8 @@ run the following with `TEST262` pointing at the checkout.
 
 ```sh
 for backend in direct llvm; do
-  vel build --backend="$backend" -O3 --cfg allocChecks
-  TZ=UTC .vel-cache/out/run-test262 -c date.conf -q -T 1 -n -v -d "$TEST262/test/built-ins/Date"
+  silk build --backend="$backend" -O3 --cfg allocChecks
+  TZ=UTC .silk-cache/out/run-test262 -c date.conf -q -T 1 -n -v -d "$TEST262/test/built-ins/Date"
 done
 ```
 
@@ -121,8 +121,8 @@ for method in fromEntries getOwnPropertyDescriptors getPrototypeOf hasOwn is isE
   options+=(-d "$root/Object/$method")
 done
 for backend in direct llvm; do
-  vel build --backend="$backend" -O3 --cfg allocChecks
-  .vel-cache/out/run-test262 "${options[@]}"
+  silk build --backend="$backend" -O3 --cfg allocChecks
+  .silk-cache/out/run-test262 "${options[@]}"
 done
 ```
 
@@ -138,8 +138,8 @@ Run this separately from the Object and Reflect selection.
 
 ```sh
 for backend in direct llvm; do
-  vel build --backend="$backend" -O3 --cfg allocChecks
-  .vel-cache/out/run-test262 -c object.conf -q -T 1 -v -d "$TEST262/test/built-ins/Array/length"
+  silk build --backend="$backend" -O3 --cfg allocChecks
+  .silk-cache/out/run-test262 -c object.conf -q -T 1 -v -d "$TEST262/test/built-ins/Array/length"
 done
 ```
 

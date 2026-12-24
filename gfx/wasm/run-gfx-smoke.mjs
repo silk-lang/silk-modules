@@ -193,7 +193,7 @@ async function startLinuxXvfb() {
 }
 
 async function launchChrome(chromePath, extraFlags, options = {}) {
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vel-gfx-smoke-chrome-'));
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'silk-gfx-smoke-chrome-'));
   const headless = options.headless ?? true;
   const args = [
     ...(headless ? ['--headless=new'] : []),
@@ -414,7 +414,7 @@ async function main() {
     assert.equal(res.framesRendered, 2, 'Expected 2 frames rendered');
     assert.equal(res.disposeStatus, 0, 'Expected gfx_smoke_dispose status 0 (no handle leaks)');
 
-    console.log('PASS vel-gfx WASM32 Smoke Suite');
+    console.log('PASS silk-gfx WASM32 Smoke Suite');
     console.log(JSON.stringify({
       chromePath,
       adapterMode: mode,

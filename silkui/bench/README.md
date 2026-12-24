@@ -1,14 +1,14 @@
 # SilkUI workloads
 
-This Vel package runs the 98 workloads named by
+This Silk package runs the 98 workloads named by
 [ui-bench](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/bench).
 Build and test from this directory.
 
 ```sh
-vel build --target ui-bench --backend=llvm -O3 --cfg allocChecks
+silk build --target ui-bench --backend=llvm -O3 --cfg allocChecks
 sh check.sh
-.vel-cache/out/ui-bench --quick showcase Cards
-.vel-cache/out/ui-bench --iterations 50 'trees::Text.ellipsis_long_line[Bytes=360K]'
+.silk-cache/out/ui-bench --quick showcase Cards
+.silk-cache/out/ui-bench --iterations 50 'trees::Text.ellipsis_long_line[Bytes=360K]'
 ```
 
 Both Direct and LLVM execute the smoke set. Preparation and setup are outside
@@ -29,7 +29,7 @@ Filters are substrings except for the exact name required by `--iterations`.
   `python3 generate_showcase.py /path/to/modules` regenerates the data
   tables from the upstream tree and version 8 stylesheet.
 
-These are Vel workloads. The declarative benchmark uses Vel's diff planner,
+These are Silk workloads. The declarative benchmark uses Silk's diff planner,
 the text paths use bundled Noto subsets and the showcase uses simplified
 colors, typography, mask and filter effects. The workloads do not assert
 pixel equivalence or directly comparable timings across languages.

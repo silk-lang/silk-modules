@@ -20,7 +20,7 @@ def vectors(directory):
     bad = cases(directory / "png_invalid_tests.silk")
     if (len(good), len(bad)) != (33, 29):
         raise ValueError("Expected the 33 valid and 29 invalid PNG cases at f87d615")
-    source = (ROOT / "codec/vectors.vel").read_text()
+    source = (ROOT / "codec/vectors.silk").read_text()
     embedded = dict(re.findall(r"  // (\w+)\n  if \(!((?:in)?valid\([^)]*\))", source))
     for name, body in good.items():
         image, pixels = re.findall(BYTES, body)
@@ -54,15 +54,15 @@ fn main() -> i32 {{
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("modules", type=Path)
-    parser.add_argument("--vel", default="vel")
+    parser.add_argument("--silk", default="silk")
     args = parser.parse_args()
     program = vectors(args.modules / "lib/graphics/modules/codec/src")
     with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
-        entry = Path(tmp) / "vectors.vel"
+        entry = Path(tmp) / "vectors.silk"
         entry.write_text(program)
         exe = Path(tmp) / "verify"
         for backend in ("direct", "llvm"):
-            subprocess.run([args.vel, "--root", ROOT, f"--backend={backend}", "-O3",
+            subprocess.run([args.silk, "--root", ROOT, f"--backend={backend}", "-O3",
                             "--cfg", "allocChecks", "-o", exe, entry], check=True)
             subprocess.run([exe], check=True, timeout=120)
             print(f"{backend} passed 33 valid and 29 invalid PNG cases")

@@ -1,22 +1,22 @@
 # Linux AT-SPI service for AccessKit
 
-This package adapts [the original Silk AccessKit Unix](https://github.com/silk-lang/modules/tree/f87d615/silk-ui/modules/accesskit/unix) to Vel. See the [AccessKit authors](../AUTHORS), [MIT](../LICENSE-MIT) and [Apache](../LICENSE-APACHE) licenses. AT-SPI constants follow the upstream mapping based on atspi-common by the Odilia contributors.
+This package adapts [the original Silk AccessKit Unix](https://github.com/silk-lang/modules/tree/f87d615/silk-ui/modules/accesskit/unix) to Silk. See the [AccessKit authors](../AUTHORS), [MIT](../LICENSE-MIT) and [Apache](../LICENSE-APACHE) licenses. AT-SPI constants follow the upstream mapping based on atspi-common by the Odilia contributors.
 
 Add `accesskit_unix = { path = "../accesskit/unix" }` to a neighboring package's dependencies. The service uses [AccessKit](../README.md) and [D-Bus](../../dbus/README.md) directly. It needs no graphical display. A session bus with the AT-SPI launcher and desktop registry is required for live publication.
 
 ## Integration
 
 * Use `accessibilityEnabled` to check desktop preferences and `accessibilityBusAddress` to discover the bus. Both honor a nonempty `AT_SPI_BUS_ADDRESS`. Pass an absolute monotonic deadline from `dbus.deadlineAfterMs` through startup to bound blocking calls.
-* [App.connect](adapter.vel) registers the application with the desktop via Socket.Embed. Publish each window with `addWindow` using an application-assigned u32 ID, full tree update, focus flag and outer and inner screen rectangles. Use `updateWindow` for subsequent deltas, `setWindowFocused` and `setWindowBounds` for host changes, and `removeWindow` at teardown. As upstream, `setWindowBounds` only records the new bounds and emits no event.
+* [App.connect](adapter.silk) registers the application with the desktop via Socket.Embed. Publish each window with `addWindow` using an application-assigned u32 ID, full tree update, focus flag and outer and inner screen rectangles. Use `updateWindow` for subsequent deltas, `setWindowFocused` and `setWindowBounds` for host changes, and `removeWindow` at teardown. As upstream, `setWindowBounds` only records the new bounds and emits no event.
 * Poll `app.descriptor()` for reads and for writes while `app.bus.hasPendingOutput()`. Call `app.pump()` to handle requests and flush replies without blocking. Drain `app.takeRequests()` and apply each `WindowRequest.get()` to its window before dropping the request. Text is owned by the queue entry. Publish the resulting toolkit changes normally.
-* For a custom transport use [AppState](model.vel), [handle](server.vel) and [signalOf](payload.vel). Keep the incoming packet and output writer alive until the response is encoded. Drain and clear the state event queue after each update.
-* [silkui_atspi](ui) is a separate opt-in adapter for one SilkUI window. Call `Session.connect`, `publish` after layout and `pump` on readiness. Actions pass through the generation checks in `uiAccessBridge` and produce normal runtime records. [The example](ui/smoke.vel) exercises a real cross-connection click and a subsequent frame update.
+* For a custom transport use [AppState](model.silk), [handle](server.silk) and [signalOf](payload.silk). Keep the incoming packet and output writer alive until the response is encoded. Drain and clear the state event queue after each update.
+* [silkui_atspi](ui) is a separate opt-in adapter for one SilkUI window. Call `Session.connect`, `publish` after layout and `pump` on readiness. Actions pass through the generation checks in `uiAccessBridge` and produce normal runtime records. [The example](ui/smoke.silk) exercises a real cross-connection click and a subsequent frame update.
 
 ## Design
 
 Each window keeps two consumer trees. The live tree answers D-Bus calls. A shadow tree holds the state before the latest update. `updateWindow` applies the update to the live tree, then derives events by comparing the old and new state of only the nodes in the consumer delta, as upstream's event collector does. Finally it applies a copy of the update to the shadow tree. Replies are computed on demand from the live tree. Nothing is cached per node.
 
-The package is organized like upstream: [node.vel](node.vel) holds states, interfaces, names and geometry, [text.vel](text.vel) maps AT-SPI offsets, granularities and attributes onto the consumer's text positions and ranges, [model.vel](model.vel) holds windows and event collection, [payload.vel](payload.vel) holds cache items and signals, and [server.vel](server.vel) answers method calls.
+The package is organized like upstream: [node.silk](node.silk) holds states, interfaces, names and geometry, [text.silk](text.silk) maps AT-SPI offsets, granularities and attributes onto the consumer's text positions and ranges, [model.silk](model.silk) holds windows and event collection, [payload.silk](payload.silk) holds cache items and signals, and [server.silk](server.silk) answers method calls.
 
 ## Coverage
 
@@ -42,15 +42,15 @@ Run the offline checks and two opt-in live tests from this directory. The privat
 
 ```sh
 for b in direct llvm; do
-  vel run --target tests --backend=$b --cfg allocChecks -O3
+  silk run --target tests --backend=$b --cfg allocChecks -O3
   for d in . ui; do
-    (cd "$d" && env -u AT_SPI_BUS_ADDRESS XDG_CACHE_HOME="$(mktemp -d)" dbus-run-session -- vel run --target smoke --backend=$b --cfg allocChecks -O3)
+    (cd "$d" && env -u AT_SPI_BUS_ADDRESS XDG_CACHE_HOME="$(mktemp -d)" dbus-run-session -- silk run --target smoke --backend=$b --cfg allocChecks -O3)
   done
 done
 ```
 
-[Model tests](tests.vel) and [server checks](server_tests.vel) port every upstream test and also exercise generated event signatures, paths, malformed requests, multibyte text, text attributes, hit testing, introspection, copied action data and no-reply behavior. Run `vel build --target bench -O3` and `.vel-cache/out/bench` for the timing above. [The live service test](smoke.vel) connects a second independent D-Bus client to read the cache and invoke a button.
+[Model tests](tests.silk) and [server checks](server_tests.silk) port every upstream test and also exercise generated event signatures, paths, malformed requests, multibyte text, text attributes, hit testing, introspection, copied action data and no-reply behavior. Run `silk build --target bench -O3` and `.silk-cache/out/bench` for the timing above. [The live service test](smoke.silk) connects a second independent D-Bus client to read the cache and invoke a button.
 
-The [SilkUI example](ui/smoke.vel) also supports external activation. From `ui/` run `vel run --target smoke -- --live` in a desktop session with AT-SPI enabled. The application publishes an Inbox heading, a Save draft button and a text input containing hello. Activate Save draft through the accessibility bus within 30 seconds. The button changes to Saved for one second before the program exits. Without the argument a second private bus connection activates the same button automatically.
+The [SilkUI example](ui/smoke.silk) also supports external activation. From `ui/` run `silk run --target smoke -- --live` in a desktop session with AT-SPI enabled. The application publishes an Inbox heading, a Save draft button and a text input containing hello. Activate Save draft through the accessibility bus within 30 seconds. The button changes to Saved for one second before the program exits. Without the argument a second private bus connection activates the same button automatically.
 
-To exercise the external client path on an isolated desktop bus, first build the target in `ui/` using `vel build --target smoke`, then run `sh check-live.sh`. This uses the system `dbus-send` tool. [The script](ui/check-live.sh) discovers the application through the registry, reads the button's name, invokes its action and verifies the updated name independently of Vel's D-Bus client.
+To exercise the external client path on an isolated desktop bus, first build the target in `ui/` using `silk build --target smoke`, then run `sh check-live.sh`. This uses the system `dbus-send` tool. [The script](ui/check-live.sh) discovers the application through the registry, reads the button's name, invokes its action and verifies the updated name independently of Silk's D-Bus client.

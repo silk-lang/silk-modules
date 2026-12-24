@@ -1,20 +1,20 @@
 # Calls across modules are never inlined (llvm backend without LTO, and direct)
 
-Vel compiles each module to its own unit: one LLVM module per Vel module on the llvm backend
+Silk compiles each module to its own unit: one LLVM module per Silk module on the llvm backend
 (`--dump=llvm` shows each callee of another module as a `declare`), and the link runs no LTO
 unless `-flto` is given. Monomorphized generics go into the unit that instantiates them. So
 every call from one module to a non-generic function of another module stays a call, however
 small the callee. `inline fn` adds only `inlinehint` and `[[gnu::always_inline]]` only
 `alwaysinline` to the callee's own unit; neither reaches the caller.
 
-`geom.vel` has small helpers (a NaN-propagating max, a by-reference getter, and three
-struct-in/struct-out helpers like css_layout's `Insets`/`Size` methods); `main.vel` calls
-them in a loop from another module, and calls copies of them defined in `main.vel`.
+`geom.silk` has small helpers (a NaN-propagating max, a by-reference getter, and three
+struct-in/struct-out helpers like css_layout's `Insets`/`Size` methods); `main.silk` calls
+them in a loop from another module, and calls copies of them defined in `main.silk`.
 
     source /home/user/env.sh
-    vel --backend=llvm -O2 --root . -o /tmp/cmi main.vel && /tmp/cmi
-    vel --backend=llvm -O2 -flto=full --root . -o /tmp/cmi main.vel && /tmp/cmi
-    vel --backend=direct -O2 --root . -o /tmp/cmi main.vel && /tmp/cmi
+    silk --backend=llvm -O2 --root . -o /tmp/cmi main.silk && /tmp/cmi
+    silk --backend=llvm -O2 -flto=full --root . -o /tmp/cmi main.silk && /tmp/cmi
+    silk --backend=direct -O2 --root . -o /tmp/cmi main.silk && /tmp/cmi
 
 Measured on the 4-core VM, release 687 (ms, two runs):
 
@@ -39,11 +39,11 @@ module. On the 823 benchmark fixtures (callgrind, only inside `engine.compute`):
 | build | instructions | compute time (benchcorpus.py, sum of medians) |
 | --- | --- | --- |
 | Original Silk release (`$ORIGINAL_SILK build --release --backend llvm`) | 283 M | 7.05 ms |
-| Vel llvm -O2 | 419 M | 11.3-11.7 ms |
-| Vel llvm -O2 -flto=thin | | 8.07 ms |
-| Vel llvm -O2 -flto=full | 295 M | 7.38 ms |
+| Silk llvm -O2 | 419 M | 11.3-11.7 ms |
+| Silk llvm -O2 -flto=thin | | 8.07 ms |
+| Silk llvm -O2 -flto=full | 295 M | 7.38 ms |
 
 121 M of the 136 M extra instructions are in functions that full LTO inlines away
 (their self cost in the -O2 profile); the 10 most-called are one-line helpers called 0.3 to
-1.5 million times each. `vel build --target <exe> --backend=llvm -O2 -flto=full` is
+1.5 million times each. `silk build --target <exe> --backend=llvm -O2 -flto=full` is
 available today (the `std.build` CLI passes `-flto` through); the direct backend ignores it.

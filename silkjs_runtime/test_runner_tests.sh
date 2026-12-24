@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-exe=${1:-.vel-cache/out/silkjs-native}
+exe=${1:-.silk-cache/out/silkjs-native}
 tests=${2-../../modules/silkjs/modules/runtime/tests}
 check_reporter() {
   output=$("$exe" --test --test-reporter="$1" builtins/test-context.mjs)

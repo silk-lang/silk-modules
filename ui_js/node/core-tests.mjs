@@ -1,4 +1,4 @@
-// Replay the upstream core tests with Vel declaration and markup adapters.
+// Replay the upstream core tests with Silk declaration and markup adapters.
 import { registerHooks } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -6,7 +6,7 @@ import { cssHost } from "../web/browser/style.mjs";
 
 import {createHTML} from "../web/browser/html.mjs";
 const style = cssHost({});
-globalThis.__velUI = (op,...args) => op === "html" ? () => createHTML : style(op,...args);
+globalThis.__silkUI = (op,...args) => op === "html" ? () => createHTML : style(op,...args);
 registerHooks({
   resolve(name,context,next) {
     if (name === "../src/url.js") return {shortCircuit:true,url:"node:url"};

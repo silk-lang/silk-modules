@@ -1,4 +1,4 @@
-// Run Vite's output directly, including the Vel CSS sidecar when present.
+// Run Vite's output directly, including the Silk CSS sidecar when present.
 // The examples directory is read-only. No network service is required.
 const { chromium } = require('playwright');
 const { readFileSync, existsSync } = require('node:fs');

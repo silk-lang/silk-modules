@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Differential runner: feeds the corpus to the original Silk oracle and the Vel driver and
+"""Differential runner: feeds the corpus to the original Silk oracle and the Silk driver and
 compares their answers exactly.
 
   python3 css/harness/run.py [--build] [--only SUBSTRING] [--json FILE] [--examples N]
-                             [--oracle PATH] [--vel PATH] [FILE...]
+                             [--oracle PATH] [--silk PATH] [FILE...]
 
 FILE defaults to every css/harness/corpus/*.txt. --only keeps requests whose
 escaped line contains SUBSTRING (an operation name such as "sheet\t" works too).
@@ -22,15 +22,15 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 ORACLE_DIR = os.environ.get("CSS_ORACLE_DIR", os.path.join(HERE, "oracle"))
 ORACLE = os.path.join(ORACLE_DIR, "build/x86_64-unknown-linux-gnu/release/css-oracle")
-VEL = os.path.join(ROOT, "build/css/harness-driver")
+SILK = os.path.join(ROOT, "build/css/harness-driver")
 END = b"@@END"
 
 
-def build(oracle_dir, vel_out):
+def build(oracle_dir, silk_out):
     subprocess.run(["original", "build", "--release"], cwd=oracle_dir, check=False)
-    os.makedirs(os.path.dirname(vel_out), exist_ok=True)
-    subprocess.run(["vel", "--root", ".", "--backend=llvm", "-O2", "-o", vel_out,
-                    "css/harness/main.vel"], cwd=ROOT, check=True)
+    os.makedirs(os.path.dirname(silk_out), exist_ok=True)
+    subprocess.run(["silk", "--root", ".", "--backend=llvm", "-O2", "-o", silk_out,
+                    "css/harness/main.silk"], cwd=ROOT, check=True)
 
 
 def run_driver(exe, lines, timeout=600):
@@ -81,17 +81,17 @@ def first_word(line):
 
 
 def categorize(op, a, b):
-    """A short label for how the Vel answer b differs from the oracle answer a."""
+    """A short label for how the Silk answer b differs from the oracle answer a."""
     ea = a.startswith("!")
     eb = b.startswith("!")
     if "!crash" in b or "!no-answer" in b:
-        return "vel-crash"
+        return "silk-crash"
     if "!crash" in a or "!no-answer" in a:
         return "oracle-crash"
     if ea and not eb:
         return "oracle-error %s" % a.split("\n")[0]
     if eb and not ea:
-        return "vel-error %s" % b.split("\n")[0]
+        return "silk-error %s" % b.split("\n")[0]
     if ea and eb:
         return "error-kind %s vs %s" % (a.split("\n")[0], b.split("\n")[0])
     la = a.rstrip("\n").split("\n")
@@ -127,12 +127,12 @@ def main():
     ap.add_argument("--json")
     ap.add_argument("--build", action="store_true")
     ap.add_argument("--oracle", default=ORACLE)
-    ap.add_argument("--vel", default=VEL)
+    ap.add_argument("--silk", default=SILK)
     ap.add_argument("--examples", type=int, default=1)
     ap.add_argument("--top", type=int, default=40)
     args = ap.parse_args()
     if args.build:
-        build(ORACLE_DIR, args.vel)
+        build(ORACLE_DIR, args.silk)
     files = args.files or sorted(glob.glob(os.path.join(HERE, "corpus", "*.txt")))
     lines = []
     for f in files:
@@ -151,9 +151,9 @@ def main():
     results = []
     for op, group in by_op.items():
         oracle = run_driver(args.oracle, group)
-        vel = run_driver(args.vel, group)
+        silk = run_driver(args.silk, group)
         s = stats.setdefault(op, collections.Counter())
-        for req, a, b in zip(group, oracle, vel):
+        for req, a, b in zip(group, oracle, silk):
             if a == b:
                 s["identical"] += 1
                 status = "identical"
@@ -170,7 +170,7 @@ def main():
                 categories[cat] += 1
                 if len(examples[cat]) < args.examples:
                     examples[cat].append((req, a, b))
-            results.append({"request": req, "status": status, "category": cat, "oracle": a, "vel": b})
+            results.append({"request": req, "status": status, "category": cat, "oracle": a, "silk": b})
     if args.json:
         with open(args.json, "w", encoding="utf-8") as f:
             json.dump({"stats": stats, "categories": categories.most_common(), "results": results}, f, indent=1)
@@ -188,14 +188,14 @@ def main():
         for req, a, b in examples[cat]:
             print("        request: %s" % req[:300])
             print("        oracle:  %s" % a.replace("\n", " ⏎ ")[:300])
-            print("        vel:     %s" % b.replace("\n", " ⏎ ")[:300])
+            print("        silk:     %s" % b.replace("\n", " ⏎ ")[:300])
             la, lb = a.split("\n"), b.split("\n")
             for i, (x, y) in enumerate(zip(la, lb)):
                 if x != y:
                     if i > 0:
                         print("        first difference, line %d:" % (i + 1))
                         print("          oracle: %s" % x[:300])
-                        print("          vel:    %s" % y[:300])
+                        print("          silk:    %s" % y[:300])
                     break
 
 

@@ -1,4 +1,4 @@
-"""Build the three original C workload files and run each Vel backend."""
+"""Build the three original C workload files and run each Silk backend."""
 import argparse
 import os
 from pathlib import Path
@@ -37,7 +37,7 @@ def main():
             flags = ['--full',str(binary),str(args.rounds)] if args.full else ['--quick',str(binary)]
             if args.crc:
                 flags = ['--crc']
-            sp.run([os.environ.get('VEL','vel'),'run','--backend='+backend,'-O3','--',*flags], cwd=BASE,check=True)
+            sp.run([os.environ.get('SILK','silk'),'run','--backend='+backend,'-O3','--',*flags], cwd=BASE,check=True)
 
 
 if __name__ == '__main__':

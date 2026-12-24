@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare Vel directory, core, layout, variation, AAT, CFF, model, phase 2 and full dumps with the corresponding original Silk fields.
+"""Compare Silk directory, core, layout, variation, AAT, CFF, model, phase 2 and full dumps with the corresponding original Silk fields.
 
 The default mode checks frozen hashes of outputs projected by the original Silk oracle.
 With --reference or --build-reference, also compare every emitted byte directly.
@@ -243,7 +243,7 @@ def profiles(reference, path, include_cff=False):
         if output.readline() != b'font-dump.version=9\n' or output.readline() != b'dump.scope=all\n':
             raise ValueError(f'{path.name}: expected original Silk dump format 9')
         directory = bytearray(b'font-dump.version=1\ndump.scope=directory\n')
-        metrics = bytearray(b'font-dump.version=1\ndump.scope=vel-metrics\n')
+        metrics = bytearray(b'font-dump.version=1\ndump.scope=silk-metrics\n')
         core = Core()
         variations = GraphDump(4,'variation')
         aat = GraphDump(6,'cff') if include_cff else GraphDump(5,'aat')
@@ -406,7 +406,7 @@ def fixture_dir(args, temp, kind):
     if args.fixture_dir is not None:
         return args.fixture_dir
     dest = temp/kind
-    subprocess.run([args.vel, 'task', 'generate-' + kind, dest], cwd=ROOT/'fonts/maintenance', check=True)
+    subprocess.run([args.silk, 'task', 'generate-' + kind, dest], cwd=ROOT/'fonts/maintenance', check=True)
     return dest
 
 
@@ -555,7 +555,7 @@ def compare(args, temp):
     backends = ('direct','llvm') if args.backend == 'both' else (args.backend,)
     for backend in backends:
         exe = temp/backend
-        subprocess.run([args.vel,'--root','.',f'--backend={backend}','-O3','-o',exe,'fonts/parse_harness/main.vel'],cwd=ROOT,check=True)
+        subprocess.run([args.silk,'--root','.',f'--backend={backend}','-O3','-o',exe,'fonts/parse_harness/main.silk'],cwd=ROOT,check=True)
         for arg, expected in [([],2),(['--tables'],2),(['--metrics'],2),(['--layout'],2),(['--variations'],2),(['--aat'],2),(['--cff'],2),(['--model'],2),(['--phase2'],2),(['--all'],2),(['--version'],0),(['--help'],0),([temp/'missing'],2)]:
             if subprocess.run([exe,*arg],capture_output=True,timeout=5).returncode != expected:
                 raise ValueError(f'{backend}: unexpected CLI status for {arg}')
@@ -651,7 +651,7 @@ def compare(args, temp):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--fixture-dir',type=Path,help='use existing CFF, layout and AAT probes instead of generating them')
-    parser.add_argument('--vel',default=os.environ.get('VEL','vel'))
+    parser.add_argument('--silk',default=os.environ.get('SILK','silk'))
     parser.add_argument('--backend',choices=['direct','llvm','both'],default='both')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--reference',type=Path,help='Silk font-parse-test-harness executable')

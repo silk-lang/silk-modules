@@ -54,10 +54,10 @@ def main():
     target.mkdir(parents=True, exist_ok=True)
     binary = target / "bench"
     if not args.no_build:
-        subprocess.run([os.environ.get("VEL", "vel"), "build", "--backend=" + args.backend, "-O3"],
+        subprocess.run([os.environ.get("SILK", "silk"), "build", "--backend=" + args.backend, "-O3"],
                        cwd=package, check=True)
-        shutil.copy2(package / ".vel-cache/out" / product, binary)
-    executables = {"Vel": (binary, target)}
+        shutil.copy2(package / ".silk-cache/out" / product, binary)
+    executables = {"Silk": (binary, target)}
     if args.original:
         executables["Original"] = (args.original.resolve(), work / "original")
     measurements = {name: [] for name in executables}
@@ -73,9 +73,9 @@ def main():
     for scene in SCENES:
         timing = {k: statistics.median(v[scene] for v in group)
                   for k, group in measurements.items()}
-        result = f"{scene:10}  Vel {timing['Vel']:9.4f}"
+        result = f"{scene:10}  Silk {timing['Silk']:9.4f}"
         if args.original:
-            result += f"  the original Silk {timing['Original']:9.4f}  Vel/original {timing['Vel']/timing['Original']:.3f}"
+            result += f"  the original Silk {timing['Original']:9.4f}  Silk/original {timing['Silk']/timing['Original']:.3f}"
         print(result)
 
 

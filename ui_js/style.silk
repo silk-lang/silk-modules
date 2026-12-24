@@ -1,0 +1,675 @@
+// Adapt the JS node graph to the borrowed selectors and CSSOM in modules.
+// Never keep VM object references or scratch slices after a native call.
+import text_geometry
+import silkjs as js { Value, VM, NativeCall }
+import modules { uiTransformMotion, uiTransformScene, layout, uiText, css, cssom, silkui, uiBuildStyles, cssVariables, cssLexer, box, cssSheetLegacy }
+import std.mem.allocator { AllocRef }
+import std.collections.bytes { ByteBuf }
+import std.mem.layout { AllocError }
+import std.hash { Hasher128 }
+import std.text { startsWith, trimAscii, findByte, findStr }
+
+fn exception(vm: &mut VM, name: str, message: str) -> Result<Value, AllocError> {
+  var e = try vm.object(2)
+  var kind = try vm.string(name)
+  var text = try vm.string(message)
+  try vm.setField(e, "name", kind)
+  try vm.setField(e, "message", text)
+  return .Ok(vm.raise(e))
+}
+
+// Sheets that the original @silkui/vite plugin writes (SILKCSS v8 and v9)
+// and versioned Silk archives convert once into the compact VCS1 tree the
+// bridge stores. Returns .None for other bytes, and an empty buffer for a
+// legacy sheet that fails validation.
+pub fn legacySheet(a: AllocRef, bytes: str) -> Result<Option<ByteBuf>,AllocError> {
+  var limits = cssLexer.Limits.make()
+  limits.maxInputBytes = 1 << 26
+  if (startsWith(bytes,"SILKCSS\0")) {
+    var source = match cssSheetLegacy.source(a,bytes,limits) { .Ok(v)=>v, .Err(_)=>{ return .Ok(.Some(ByteBuf.new(a))) } }
+    return match uiBuildStyles.compiled(a,source.asStr()) {
+      .Ok(v) => .Ok(.Some(v)),
+      .Err(_) => .Ok(.Some(ByteBuf.new(a))),
+    }
+  }
+  if (startsWith(bytes,"SILKSHT\0")) {
+    var sheet = match cssSheetLegacy.native(bytes,limits) { .Some(v)=>v, .None=>{ return .Ok(.Some(ByteBuf.new(a))) } }
+    return .Ok(.Some(try ByteBuf.fromStr(a,sheet.encoded())))
+  }
+  return .Ok(.None)
+}
+
+// Validate the whole binary before letting a replacement reach the tree.
+pub fn compileSheet(a: AllocRef, vm: &mut VM, args: NativeCall) -> Result<Value,AllocError> {
+  var value = args.arg(vm,1)
+  var text = vm.asText(value)
+  if (args.arg(vm,2).id != 0) {
+    if (vm.hasBytes(value)) {
+      // Validate the actual typed array span. Take an immutable copy so a
+      // later write or buffer detachment cannot change an active sheet.
+      var bytes: str = vm.bytes(value)
+      if let .Some(converted) = try legacySheet(a,bytes) {
+        if let .None = css.CompiledSheet.decode(converted.asStr()) { return exception(vm,"SyntaxError","invalid compiled stylesheet") }
+        return vm.string(converted.asStr())
+      }
+      if let .None = css.CompiledSheet.decode(bytes) { return exception(vm,"SyntaxError","invalid compiled stylesheet") }
+      var copy = try ByteBuf.fromStr(a,bytes)
+      return vm.string(copy.asStr())
+    }
+    if (value.tag != .String) return exception(vm,"SyntaxError","invalid compiled stylesheet")
+    if let .Some(converted) = try legacySheet(a,text) {
+      if let .None = css.CompiledSheet.decode(converted.asStr()) { return exception(vm,"SyntaxError","invalid compiled stylesheet") }
+      return vm.string(converted.asStr())
+    }
+    if let .None = css.CompiledSheet.decode(text) { return exception(vm,"SyntaxError","invalid compiled stylesheet") }
+    return .Ok(value)
+  }
+  var bytes = match uiBuildStyles.compiled(a,text) {
+    .Ok(v) => v, .Err(_) => { return exception(vm,"SyntaxError","invalid stylesheet") },
+  }
+  return vm.string(bytes.asStr())
+}
+
+fn full(vm: &mut VM) -> Result<Value, AllocError> {
+  return exception(vm, "RangeError", "CSS capacity exceeded")
+}
+
+fn position(index: Value) -> usize {
+  if (index.tag != .Number || !(index.number >= 0 && index.number < 4294967295.0)) return ~0usize
+  return @cast<usize>(index.number)
+}
+
+fn declaration(vm: &mut VM, args: NativeCall, code: u32) -> Result<Value, AllocError> {
+  var source = vm.asText(args.arg(vm, 1))
+  var name = vm.asText(args.arg(vm, 2))
+  var declarations: [192]css.Declaration = {}
+  var style = match cssom.StyleDeclaration.parse(source, &mut declarations) {
+    .Ok(v) => v, .Err(_) => { return full(vm) },
+  }
+  if (code == 101) return .Ok(js.number(@cast<f64>(style.length())))
+  if (code == 102 || code == 104) {
+    var value = code == 102 ? style.item(position(args.arg(vm, 2))) : style.getPropertyPriority(name)
+    var copy: [1024]u8 = {}
+    if (value.len > 1024) return full(vm)
+    for (var i: usize = 0; i < value.len; i++) copy[i] = value[i]
+    var n = value.len
+    return vm.string(copy[..n])
+  }
+  if (code == 105) {
+    var value = vm.asText(args.arg(vm, 3))
+    var priority = vm.asText(args.arg(vm, 4))
+    if let .Err(_) = style.setProperty(name, value, priority) { return full(vm) }
+  }
+  var bytes: [16384]u8 = {}
+  var result = code == 103 ? style.getPropertyValue(name, &mut bytes) : style.cssText(&mut bytes)
+  return match result { .Some(s) => vm.string(s), .None => full(vm), }
+}
+
+fn textField<'a>(vm: &'a VM, object: Value, name: str) -> str<'a> {
+  return vm.asText(vm.getField(object, name))
+}
+
+fn element<'a>(vm: &'a VM, node: Value, scope: Value, storage: &mut [css.Attribute], used: &mut usize) -> css.Element<'a> {
+  var attrs = vm.getField(node, "_attrs")
+  for (var i: usize = 0; i < vm.size(attrs) && *used < storage.len; i++) {
+    storage[*used] = { vm.asText(vm.keyAt(attrs, i)), vm.asText(vm.valueAt(attrs, i)) }
+    *used += 1
+  }
+  var el: css.Element = {
+    .tag = textField(vm, node, "localName"), .id = textField(vm, attrs, "id"),
+    .classes = textField(vm, attrs, "class"), .language = textField(vm, attrs, "lang"),
+    .states = scope.tag == .Object && node.id == scope.id ? "scope" : textField(vm,node,"_controlStates"),
+  }
+  return el
+}
+
+struct Path {
+  nodes: [64]Value,
+  rows: [64]css.Element,
+  peers: [1088]css.Element,
+  attributes: [1024]css.Attribute,
+  stateBytes: [64][128]u8, stateLens: [64]usize,
+  count: usize,
+  peersRequired: bool,
+}
+
+fn listNeedsPeers(vm: &VM, list: Value) -> bool {
+  for (var i: usize = 0; i < vm.size(list); i++) {
+    var entry = vm.valueAt(list,i)
+    if (vm.getField(entry,"_disabled").id != 0) continue
+    // Uncompiled CSSOM sheets do not provide this metadata.
+    var flag = vm.getField(entry,"_needsPeers")
+    if (flag.tag != .Boolean || flag.id != 0) return true
+  }
+  return false
+}
+
+pub fn needsPeers(vm: &VM, node: Value) -> bool {
+  if (listNeedsPeers(vm,vm.getField(node,"_sheets"))) return true
+  return vm.getField(node,"parentNode").tag != .Object && listNeedsPeers(vm,vm.getField(node,"_buildSheets"))
+}
+
+impl Path {
+  fn capture(self: &mut Self, vm: &VM, leaf: Value, scope: Value, selector: str) -> bool {
+    var n = leaf
+    var includePeers = css.needsPeers(selector)
+    while (n.tag == .Object) {
+      if (self.count == 64) return false
+      self.nodes[self.count++] = n
+      if (selector.len == 0 && !includePeers) includePeers = needsPeers(vm,n)
+      n = vm.getField(n, "parentNode")
+    }
+    if (self.count == 0) return false
+    self.peersRequired = includePeers
+    var used: usize = 0
+    var peers: usize = 0
+    var offsets: [65]usize = {}
+    // Collect attributes before borrowing the arena. There is one end
+    // offset per row or peer, in the order that we visit them.
+    var ends: [1152]u16 = {}
+    for (var i: usize = 0; i < self.count; i++) {
+      var current = self.nodes[self.count - i - 1]
+      var row = element(vm, current, scope, &mut self.attributes, &mut used)
+      self.rows[i] = row
+      ends[i+peers] = @cast<u16>(used)
+      if (!includePeers) continue
+      var children = vm.getField(current, "childNodes")
+
+      for (var j: usize = 0; j < vm.size(children); j++) {
+        var child = vm.valueAt(children, j)
+        if (vm.getField(child, "nodeType").number != 1) continue
+        if (peers == self.peers[..].len) return false
+        var peer = element(vm, child, scope, &mut self.attributes, &mut used)
+        peer.index = child.id
+        self.peers[peers++] = peer
+        ends[i+peers] = @cast<u16>(used)
+      }
+      offsets[i+1] = peers
+    }
+    if (used >= 1024) return false
+    var attrs: &[css.Attribute] = self.attributes
+    var begin: usize = 0
+    for (var i: usize = 0; i < self.count; i++) {
+      var end: usize = ends[i+offsets[i]]
+      self.rows[i].attributes = attrs[begin..end]
+      begin = end
+      for (var j = offsets[i]; j < offsets[i+1]; j++) {
+        end = ends[i+j+1]
+        self.peers[j].attributes = attrs[begin..end]
+        begin = end
+      }
+    }
+    if (!includePeers) return true
+    var all: &[css.Element] = self.peers[..]
+    for (var i: usize = 0; i < self.count; i++) {
+      self.rows[i].children = all[offsets[i]..offsets[i+1]]
+      if (i > 0) {
+        var current = self.nodes[self.count - i - 1]
+        self.rows[i].siblings = all[offsets[i-1]..offsets[i]]
+        for (var j = offsets[i-1]; j < offsets[i]; j++) {
+          if (all[j].index == current.id) self.rows[i].index = j - offsets[i-1]
+        }
+      }
+    }
+    return true
+  }
+}
+
+fn selector(vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+  var subject = args.arg(vm, 1)
+  var selector = trimAscii(vm.asText(args.arg(vm, 2)))
+  if (selector.len == 0 || startsWith(selector, "..") || startsWith(selector, "##"))
+    return exception(vm, "SyntaxError", "invalid selector")
+  var path: Path = {}
+  if (!path.capture(vm, subject, args.arg(vm, 3), selector)) return full(vm)
+  // :scope and control validity may both apply to the selector subject.
+  var states: [128]u8 = {}
+  var control = textField(vm,subject,"_controlStates")
+  if (control.len > 0 && control.len <= 122 && path.rows[path.count-1].states == "scope") {
+    var prefix: str = "scope "
+    for (var i: usize = 0; i < 6; i++) states[i] = prefix[i]
+    for (var i: usize = 0; i < control.len; i++) states[i+6] = control[i]
+    path.rows[path.count-1].states = states[..6+control.len]
+  }
+  var found = match css.matches(selector, path.rows[..path.count]) { .Some(_) => true, .None => false }
+  return .Ok(js.boolean(found))
+}
+
+fn support(vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+  var key = trimAscii(vm.asText(args.arg(vm, 1)))
+  var value = args.arg(vm, 2)
+  if (value.tag == .String) return .Ok(js.boolean(css.supports(key, vm.asText(value))))
+  if (key.len > 10 && startsWith(key,"selector(") && key[key.len-1] == ')')
+    return .Ok(js.boolean(!startsWith(key[9..], "..")))
+  if (key.len > 0 && key[0] != '(') {
+    if let .Some(pos) = findByte(key, ':', 0) {
+      return .Ok(js.boolean(css.supports(trimAscii(key[..pos]), trimAscii(key[pos+1..]))))
+    }
+  }
+  return .Ok(js.boolean(css.matchesSupports(key)))
+}
+
+// Both the VM and its immutable string pool stay fixed while walking a
+// subtree. Reuse a validated sheet until another encoded string replaces it.
+struct Decoded {
+  encoded: Value,
+  sheet: css.CompiledSheet,
+}
+
+// The same scoped sheets feed JS reads and retained-tree style updates.
+fn sheets<'a>(vm: &'a VM, path: &Path, depth: usize, cascade: &mut css.Cascade<'a>, media: &css.Media, cached: &mut Decoded, index: &mut [css.IndexedSheet]) -> bool {
+  // Native controls expose zero-width solid borders. Authors can change
+  // a single physical width without opting into a browser-specific theme.
+  var tag = path.rows[depth-1].tag
+  if (tag == "input" || tag == "select" || tag == "button" || tag == "textarea") {
+    var ua = css.Priority.make(.UserAgent)
+    if (!cascade.declaration("border-style","solid",false,ua) ||
+        !cascade.declaration("border-width","0px",false,ua)) return false
+  }
+  var layers: [64]css.Layer = {}
+  var registry = css.Layers.make(&mut layers)
+  for (var i: usize = 0; i < depth; i++) {
+    var current = path.nodes[path.count - i - 1]
+    var built = i == 0 ? vm.getField(current,"_buildSheets") : js.undefined()
+    var list = vm.getField(current,"_sheets")
+    var first = built.tag == .Array ? vm.size(built) : 0
+    var count = first + (list.tag == .Array ? vm.size(list) : 0)
+    for (var j: usize = 0; j < count; j++) {
+      var entry = j < first ? vm.valueAt(built,j) : vm.valueAt(list,j-first)
+      if (vm.getField(entry, "_disabled").id != 0) continue
+      var encoded = vm.getField(entry, "_compiled")
+      if (encoded.tag == .String) {
+        if (cached.encoded.tag != .String || cached.encoded.id != encoded.id) {
+          var sheet = match css.CompiledSheet.decode(vm.asText(encoded)) {
+            .Some(v) => v, .None => { return false },
+          }
+          cached.sheet=sheet
+          if (index.len>0) index[0].reset(sheet)
+          cached.encoded = encoded
+        }
+        var env = css.Conditions.make(*media)
+        if (index.len>0) {
+          if (!index[0].apply(cascade,path.rows[..depth],css.Priority.make(.Author),&env,&mut registry)) return false
+        } else if (!cached.sheet.apply(cascade,path.rows[..depth],css.Priority.make(.Author),&env,&mut registry)) return false
+        continue
+      }
+      var text = textField(vm, entry, "_text")
+      if (!cascade.layeredSheet(text, path.rows[..depth], css.Priority.make(.Author), media, &mut registry)) return false
+    }
+  }
+  return true
+}
+
+// Within one restyle pass the VM and viewport stay fixed. Siblings with
+// identical selector inputs can reuse the matched declarations and parent
+// font metrics. Every node still contributes its own inline declarations.
+pub struct Batch {
+  valid: bool,
+  parent: Value,
+  tag: Value,
+  states: str,
+  inherited: css.Metrics,
+  decoded: Decoded,
+  depth: usize,
+  ancestors: [64]Value,
+  sizes: [64]css.Metrics,
+}
+
+// Plain text runs often alternate with a wrapper in the mutation log.
+// Two different wrappers can share a child's declarations when their
+// selector inputs and inherited inline metrics agree. Peers are excluded
+// before recording the batch, so ordinals and children cannot affect it.
+fn sameParent(vm: &VM, tree: &silkui.Tree, hover: u32, a: Value, b: Value) -> bool {
+  if (a.id == b.id) return true
+  if (vm.size(vm.getField(a,"_attrs")) != 0 || vm.size(vm.getField(b,"_attrs")) != 0 ||
+      vm.size(vm.getField(a,"_sheets")) != 0 || vm.size(vm.getField(b,"_sheets")) != 0) return false
+  var parent = vm.getField(a,"parentNode")
+  var other = vm.getField(b,"parentNode")
+  if (parent.tag != .Object || other.tag != .Object || parent.id != other.id) return false
+  var tag = vm.getField(a,"localName")
+  var name = vm.getField(b,"localName")
+  if (tag.tag != .String || name.tag != .String || tag.id != name.id) return false
+  var sa = vm.getField(vm.getField(a,"style"),"_text")
+  var sb = vm.getField(vm.getField(b,"style"),"_text")
+  if (sa.tag != .String || sb.tag != .String || sa.id != sb.id) return false
+  var first = position(vm.getField(a,"_id"))
+  var second = position(vm.getField(b,"_id"))
+  if (first >= 4294967295u32 || second >= 4294967295u32) return false
+  var one = tree.styleState(@cast<u32>(first),hover)
+  var two = tree.styleState(@cast<u32>(second),hover)
+  return one.names() == two.names()
+}
+
+// Allocate token and dependency scratch only on the var() path. Compute
+// each ancestor independently so descendants cannot rebind a parent's var.
+fn resolveInline(vm:&VM,target:Value,id:u32,tree:&mut silkui.Tree,cascade:&css.Cascade,m:&css.Metrics) -> silkui.Status {
+  var scopes:[64]cssVariables.Scope={}
+  var bindings:[128]cssVariables.Binding={}
+  var work:[128]cssVariables.Node={}
+  var registry:[1]cssVariables.Registered={}
+  var data:[8192]u8={}
+  var tokens:[512]cssLexer.Token={}
+  var refs:[512]css.TokenRef={}
+  var store:cssVariables.VariableStore={.scopes=scopes,.bindings=bindings,.nodes=work,.registry=registry,
+    .data=data,.tokens=tokens,.refs=refs}
+  var limits=cssLexer.Limits.make()
+  var path:Path={}
+  if (!path.capture(vm,target,js.undefined(),"")) return .OutOfRange
+  var media=css.Media.headless(m.width,m.height)
+  var decoded:Decoded={}
+  var index:&mut [css.IndexedSheet]={}
+  var scope:usize=0
+  for (var depth:usize=1;depth<path.count;depth++) {
+    var entries:[512]css.Entry={}
+    var parent=css.Cascade.make(&mut entries)
+    var n=path.nodes[path.count-depth]
+    if (!sheets(vm,&path,depth,&mut parent,&media,&mut decoded,index) ||
+        !parent.inlineStyle(textField(vm,vm.getField(n,"style"),"_text"))) return .OutOfRange
+    scope=match store.build(&parent,scope,limits) { .Ok(v)=>v,.Err(_)=>{return .OutOfRange} }
+  }
+  scope=match store.build(cascade,scope,limits) { .Ok(v)=>v,.Err(_)=>{return .OutOfRange} }
+  var slots:[512]css.Entry={}
+  var bytes:[8192]u8={}
+  var resolved=css.Cascade.make(&mut slots)
+  if let .Err(_)=store.resolvedInto(scope,cascade,&mut resolved,&mut bytes,limits) {return .OutOfRange}
+  return tree.publishCss(id,&resolved,box.style(&resolved,m))
+}
+
+fn finish(vm: &VM, target: Value, id: u32, tree: &mut silkui.Tree, rules: &silkui.InlineStyles,
+          inherited: &css.Metrics, hover: u32, cascade: &mut css.Cascade, root: bool, resultMetrics: &mut css.Metrics, trace: &mut [u64]) -> silkui.Status {
+  var local = *inherited
+  var saved = cascade.len()
+  if (!cascade.inlineStyle(textField(vm,vm.getField(target,"style"),"_text"))) return .OutOfRange
+  if let .Some(size) = css.resolveLength(cascade.get("font-size"), &local, local.em) {
+    if (size >= 0) local.em = size
+  }
+  if (root) local.rem = local.em
+  *resultMetrics=local
+  cascade.truncate(saved)
+  var result = tree.applyCss(id,hover,cascade,rules,&local)
+  if (result==.Ok) {
+    if let .Some(_)=findStr(rules.base,"var(",0) {result=resolveInline(vm,target,id,tree,cascade,&local)}
+  }
+  if (id<trace.len) {
+    var hash=Hasher128.new()
+    for (var i:usize=0;i<cascade.len();i++) {
+      if let .Some(d)=cascade.declarationAt(i) {
+        hash.writeLenPrefixed(d.name)
+        hash.writeLenPrefixed(d.value)
+        hash.writeByte(d.important?1:0)
+      }
+    }
+    trace[id]=hash.finish64()
+  }
+  cascade.truncate(saved)
+  return result
+}
+
+pub fn updateBatch(vm: &VM, target: Value, id: u32, tree: &mut silkui.Tree, rules: &silkui.InlineStyles,
+                   metrics: &css.Metrics, hover: u32, cascade: &mut css.Cascade, batch: &mut Batch, trace: &mut [u64], index: &mut [css.IndexedSheet]) -> silkui.Status {
+  var ancestor = vm.getField(target,"parentNode")
+  var tag = vm.getField(target,"localName")
+  var state = tree.styleState(id,hover)
+  var share = ancestor.tag == .Object && tag.tag == .String && vm.getField(target,"_controlStates").tag != .String && vm.size(vm.getField(target,"_attrs")) == 0 &&
+           vm.size(vm.getField(target,"_sheets")) == 0 && vm.getField(target,"_id").number == @cast<f64>(id)
+  if (batch.valid && share && batch.tag.id == tag.id && batch.states == state.names() && sameParent(vm,tree,hover,batch.parent,ancestor))
+  {
+    var unused: css.Metrics = {}
+    return finish(vm,target,id,tree,rules,&batch.inherited,hover,cascade,false,&mut unused,trace)
+  }
+  cascade.clear()
+  batch.valid = false
+  var path: Path = {}
+  if (!path.capture(vm, target, js.undefined(), "")) return .OutOfRange
+  for (var i: usize = 0; i < path.count; i++) {
+    var nodeId = vm.getField(path.nodes[path.count - i - 1], "_id")
+    if (nodeId.number >= 0 && nodeId.number < 4294967295.0) {
+      var rowState = tree.styleState(@cast<u32>(nodeId.number), hover)
+      var usual = rowState.names()
+      var control = path.rows[i].states
+      if (control.len == 0) path.rows[i].states = usual
+      else if (usual.len > 0) {
+        var size = usual.len+1+control.len
+        if (size > 128) return .OutOfRange
+        for (var j: usize = 0; j < usual.len; j++) path.stateBytes[i][j] = usual[j]
+        path.stateBytes[i][usual.len] = 32
+        for (var j: usize = 0; j < control.len; j++) path.stateBytes[i][usual.len+1+j] = control[j]
+        path.stateLens[i] = size
+      }
+    }
+  }
+  for (var i: usize = 0; i < path.count; i++) {
+    var size = path.stateLens[i]
+    if (size != 0) path.rows[i].states = path.stateBytes[i][..size]
+  }
+  var media = css.Media.headless(metrics.width, metrics.height)
+  if (!sheets(vm, &path, path.count, cascade, &media, &mut batch.decoded,index)) return .OutOfRange
+  var local = *metrics
+  // A shared prefix has identical stylesheet scope, selector input,
+  // interaction state and inherited metrics during this pass.
+  var shared: usize = 0
+  while (shared < batch.depth && shared+1 < path.count &&
+      batch.ancestors[shared].id == path.nodes[path.count-1-shared].id) shared++
+  if (shared>0) local=batch.sizes[shared-1]
+  batch.depth=shared
+  for (var depth = shared+1; depth < path.count; depth++) {
+    var parentEntries: [512]css.Entry = {}
+    var parent = css.Cascade.make(&mut parentEntries)
+    if (!sheets(vm, &path, depth, &mut parent, &media, &mut batch.decoded,index)) return .OutOfRange
+    var n = path.nodes[path.count - depth]
+    if (!parent.inlineStyle(textField(vm, vm.getField(n, "style"), "_text"))) return .OutOfRange
+    if let .Some(size) = css.resolveLength(parent.get("font-size"), &local, local.em) {
+      if (size >= 0) local.em = size
+    }
+    if (depth == 1) local.rem = local.em
+    batch.ancestors[depth-1]=n
+    batch.sizes[depth-1]=local
+    batch.depth=depth
+  }
+  if (share && !path.peersRequired) {
+    batch.valid = true
+    batch.parent = ancestor
+    batch.tag = tag
+    batch.states = state.names()
+    batch.inherited = local
+  }
+  batch.depth=path.count
+  batch.ancestors[path.count-1]=target
+  return finish(vm,target,id,tree,rules,&local,hover,cascade,path.count==1,&mut batch.sizes[path.count-1],trace)
+}
+
+pub fn update(vm: &VM, target: Value, id: u32, tree: &mut silkui.Tree, rules: &silkui.InlineStyles,
+              metrics: &css.Metrics, hover: u32, cascade: &mut css.Cascade) -> silkui.Status {
+  var batch: Batch = {}
+  var empty: [1]u64 = {}
+  var index: &mut [css.IndexedSheet] = {}
+  return updateBatch(vm,target,id,tree,rules,metrics,hover,cascade,&mut batch,empty[..0],index)
+}
+
+// Inspect the already-matched declarations before we clear the batch.
+// Most sheets never change the projection, so they need no second match.
+pub fn projects(c:&css.Cascade) -> bool {
+  return (c.mayStart('t') && (c.get("transform").len!=0 || c.get("translate").len!=0)) ||
+    (c.mayStart('r') && c.get("rotate").len!=0) ||
+    (c.mayStart('p') && c.get("perspective").len!=0) ||
+    (c.mayStart('s') && c.get("scale").len!=0) ||
+    (c.mayStart('w') && c.get("writing-mode").len!=0)
+}
+
+pub struct Visual { pub vertical:bool, pub local:uiTransformScene.Local }
+
+// Replay only the rules needed by the visual geometry path. Layout sizes
+// stay in their original coordinate space for offset and resize reads.
+pub fn geometryCascade(vm:&VM,target:Value,styled:bool,rules:&silkui.InlineStyles,
+    m:&css.Metrics,c:&mut css.Cascade) -> bool {
+  if (styled && target.tag==.Object) {
+    var path:Path={}
+    if (!path.capture(vm,target,js.undefined(),"")) return false
+    var media=css.Media.headless(m.width,m.height)
+    var decoded:Decoded={}
+    var index:&mut [css.IndexedSheet]={}
+    if (!sheets(vm,&path,path.count,c,&media,&mut decoded,index)) return false
+  }
+  if (rules.base.len!=0 && !c.inlineStyle(rules.base)) return false
+  return true
+}
+
+pub fn visual(a:AllocRef,vm:&VM,target:Value,styled:bool,rules:&silkui.InlineStyles,
+    m:&css.Metrics,b:layout.Rect,vertical:bool) -> Option<Visual> {
+  var entries:[512]css.Entry={}
+  var c=css.Cascade.make(&mut entries)
+  if (!geometryCascade(vm,target,styled,rules,m,&mut c)) return .None
+  var mode=c.get("writing-mode")
+  if (mode.len!=0 && mode!="inherit") vertical=startsWith(mode,"vertical") || startsWith(mode,"sideways")
+  var pose=match uiTransformMotion.Pose.fromCss(a,&c,m,b) { .Some(p)=>p,.None=>{return .None} }
+  return .Some({vertical,pose.local(b)})
+}
+
+fn computed(vm: &mut VM, args: NativeCall) -> Result<Value, AllocError> {
+  var target = args.arg(vm, 1)
+  var name = vm.asText(args.arg(vm, 2))
+  var custom = startsWith(name,"--")
+  var initial: str = ""
+  var customInitial = js.undefined()
+  var inherit = custom
+  if (custom) {
+    var registered = args.arg(vm,5)
+    if (registered.tag == .Object) {
+      inherit = vm.getField(registered,"inherits").id != 0
+      customInitial = vm.getField(registered,"initial")
+    }
+  }
+  if (!custom) {
+    var prop = match cssom.lookup(name) { .Some(p) => p, .None => { return vm.string("") }, }
+    if (prop.longhandCount > 1 && name != "white-space") return vm.string("")
+    inherit = prop.inherited
+    initial = prop.initial
+    if (name == "display") initial = "block"
+    if (name == "font-size") initial = "16px"
+    if (name == "white-space") { initial = "normal"
+      inherit = true }
+  }
+  var path: Path = {}
+  if (!path.capture(vm, target, js.undefined(), "")) return full(vm)
+  var media = css.Media.headless(args.arg(vm, 3).number, args.arg(vm, 4).number)
+  var depth = path.count
+  var decoded: Decoded = {}
+  var index: &mut [css.IndexedSheet] = {}
+  while (depth != 0) {
+    var entries: [512]css.Entry = {}
+    var cascade = css.Cascade.make(&mut entries)
+    if (!sheets(vm, &path, depth, &mut cascade, &media, &mut decoded,index)) return full(vm)
+    var node = path.nodes[path.count-depth]
+    var inlineRules = textField(vm, vm.getField(node, "style"), "_text")
+    if (!cascade.inlineStyle(inlineRules)) return full(vm)
+    var bytes: [16384]u8 = {}
+    if let .Some(s) = cascade.resolve(name, &mut bytes) {
+      if (s != "inherit" && s != "unset" && s != "initial" && s.len != 0) return vm.string(s)
+      if (s == "initial") break
+    }
+    if (!inherit) break
+    depth--
+  }
+  if (customInitial.tag == .String) return .Ok(customInitial)
+  return vm.string(initial)
+}
+
+fn sheet(vm: &mut VM, args: NativeCall, code: u32) -> Result<Value, AllocError> {
+  var text = vm.asText(args.arg(vm, 1))
+  var slots: [256]cssom.RuleSlot = {}
+  var store = cssom.StyleSheet.make(&mut slots)
+  if let .Err(_) = store.replaceSync(text) { return full(vm) }
+  if (code == 109) {
+    var at = position(args.arg(vm, 2))
+    var rule = vm.asText(args.arg(vm, 3))
+    if let .Err(reason) = store.insertRule(rule, at) {
+      if (reason == .Index) return exception(vm, "IndexSizeError", "invalid rule index")
+      return exception(vm, "SyntaxError", "invalid rule")
+    }
+  }
+  if (code == 110) {
+    var at = position(args.arg(vm, 2))
+    if let .Err(_) = store.deleteRule(at) { return exception(vm, "IndexSizeError", "invalid rule index") }
+  }
+  if (code == 111) {
+    var list = try vm.array(store.length())
+    for (var i: usize = 0; i < store.length(); i++) {
+      if let .Some(slot) = store.rule(store.item(i)) {
+        var entry = try vm.object(2)
+        var selector = try vm.string(slot.rule.selectors)
+        var body = try vm.string(slot.rule.body)
+        try vm.setField(entry, "selectorText", selector)
+        try vm.setField(entry, "body", body)
+        try vm.push(list, entry)
+      }
+    }
+    return .Ok(list)
+  }
+  var bytes: [65536]u8 = {}
+  return match store.cssText(&mut bytes) { .Some(s) => vm.string(s), .None => full(vm), }
+}
+
+pub fn call(vm: &mut VM, args: NativeCall, code: u32) -> Result<Value, AllocError> {
+  if (code <= 105) return declaration(vm, args, code)
+  if (code == 106) return selector(vm, args)
+  if (code == 107) return support(vm, args)
+  if (code >= 108 && code <= 111) return sheet(vm, args, code)
+  if (code == 112) return computed(vm, args)
+  if (code == 117) {
+    var text = vm.asText(args.arg(vm,1))
+    var name = vm.asText(args.arg(vm,2))
+    var media = css.Media.headless(0,0)
+    var out: [1]css.Registration = {}
+    var n = match css.registrations(text,&media,out) { .Some(v)=>v,.None=>0 }
+    return .Ok(js.boolean(n == 1 && out[0].name == name))
+  }
+  if (code == 113) {
+    var value = vm.asText(args.arg(vm, 1))
+    var color = match css.parseColor(value) { .Some(v) => js.number(@cast<f64>(v)), .None => js.undefined(), }
+    return .Ok(color)
+  }
+  if (code == 114) {
+    var value = vm.asText(args.arg(vm, 1))
+    var m = css.Metrics.viewport(args.arg(vm, 3).number, args.arg(vm, 4).number)
+    m.em = args.arg(vm, 2).number
+    var px = match css.resolveLength(value, &m, args.arg(vm, 5).number) {
+      .Some(v) => js.number(v), .None => js.undefined(),
+    }
+    return .Ok(px)
+  }
+  return exception(vm, "TypeError", "unrecognized CSS operation")
+}
+
+// A headless bridge can attach a font for layout reads. Project inline
+// boxes and shape actual text with the same TextSystem as the window.
+pub fn textLayout(vm:&VM,nodes:&[Value],tree:&mut silkui.Tree,rules:&[silkui.InlineStyles],
+    metrics:&css.Metrics,fonts:&mut uiText.TextSystem,cache:&mut text_geometry.Cache) -> bool {
+  var batch:Batch={}
+  var entries:[512]css.Entry={}
+  var cascade=css.Cascade.make(&mut entries)
+  var trace:&mut [u64]={}
+  var index:&mut [css.IndexedSheet]={}
+  var families:[1]str={"sans-serif"}
+  for (var id=tree.root();id!=silkui.NONE;id=tree.nextInTree(id)) {
+    if (id>=nodes.len||id>=rules.len||nodes[id].tag!=.Object) continue
+    if (updateBatch(vm,nodes[id],id,tree,&rules[id],metrics,silkui.NONE,&mut cascade,&mut batch,trace,index)!=.Ok) return false
+    var n=match tree.view(id) { .Some(v)=>v,.None=>{return false} }
+    if (n.style.display==.None) continue
+    var style=n.style
+    var inlineBox=n.kind==.Text || cascade.get("display")=="inline"
+    if (n.kind==.Text && n.value.len!=0) {
+      var size=batch.depth==0 ? metrics.em : batch.sizes[batch.depth-1].em
+      if (size<=0) continue
+      var key=match fonts.addStyle(uiText.TextStyle.make(families,@cast<f32>(size))) { .Ok(v)=>v,.Err(_)=>{return false} }
+      var p=match fonts.layout(key,n.value,uiText.Options.make(@cast<f32>(metrics.width))) { .Ok(v)=>v,.Err(_)=>{return false} }
+      if (tree.setMeasurement(id,p.measurement)!=.Ok) return false
+      if let .Err(_)=cache.add(id,p) {return false}
+    }
+    if (inlineBox) {
+      style.inlineLevel=true
+      style.fitContentWidth=true
+      if (tree.setStyle(id,style)!=.Ok) return false
+    }
+  }
+  return true
+}

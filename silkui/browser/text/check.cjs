@@ -5,7 +5,7 @@ const path = require('node:path');
 const { withPage } = require('../../../gpu/task_browser/runner.cjs');
 
 const root = path.resolve(__dirname, '../../..');
-const cli = path.resolve(process.argv[2] || '.vel-cache/out/ui-text-cli');
+const cli = path.resolve(process.argv[2] || '.silk-cache/out/ui-text-cli');
 const cases = require('./cases.json');
 const observer = readFileSync(path.join(__dirname, 'observe.js'), 'utf8');
 

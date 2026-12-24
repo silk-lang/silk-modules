@@ -17,17 +17,17 @@ css_layout calls or copies that original Silk's build does not have.
    harness corpus.
 
 ```
-export PATH=/tmp/vlatest/bin:$PATH    # Vel release 723
-vel --backend=llvm -O2 --root . -o /tmp/cml main.vel
+export PATH=/tmp/vlatest/bin:$PATH    # Silk release 723
+silk --backend=llvm -O2 --root . -o /tmp/cml main.silk
 for f in fill callLeaf callViaPrivate callViaOther; do
   objdump -dr --no-show-raw-insn --disassemble=$f /tmp/cml.units/*.o | grep -E 'PLT32|sub .*rsp'
 done
 clang -O2 -c -o /tmp/same.o same.c && objdump -dr --no-show-raw-insn /tmp/same.o
 ```
 
-Measured (Vel 723, 2026-12-17):
+Measured (Silk 723, 2026-12-17):
 
-| function | Vel llvm -O2 | clang -O2 / expected |
+| function | Silk llvm -O2 | clang -O2 / expected |
 | --- | --- | --- |
 | fill | call midZero + memcpy, frame 328 | one memset into `*out`, frame 0 |
 | callLeaf | inlined | inlined |
@@ -41,6 +41,6 @@ Measured (Vel 723, 2026-12-17):
   from and compared with literal values in place (PORTING.md §15). `Layout.zero()` still goes
   through a temporary at its call sites.
 - `StoredInput.pack` (4.4M Ir on the corpus) is not inlined into its callers.
-- At the default -O2 the harness corpus runs 296M Ir in Vel against 283.5M in the original Silk (+4.4%).
+- At the default -O2 the harness corpus runs 296M Ir in Silk against 283.5M in the original Silk (+4.4%).
   `-flto=full` removes these limits: with it, compute measured 5.39 ms against 5.716 ms
   without, before this branch's source changes.

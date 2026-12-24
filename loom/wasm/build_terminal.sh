@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
-vel=$(command -v "${VEL:-vel}")
-case "$vel" in /*) ;; *) vel="$PWD/$vel" ;; esac
+silk=$(command -v "${SILK:-silk}")
+case "$silk" in /*) ;; *) silk="$PWD/$silk" ;; esac
 out=$PWD/build/wasm/terminal
 src=loom/wasm
 vt=ghostty_vt/native
@@ -12,9 +12,9 @@ fi
 mkdir -p "$out"
 dir=$(mktemp -d "$out/build.XXXXXX")
 trap 'rm -rf "$dir"' EXIT
-# An isolated Vel cache keeps the per-package object files of just this
+# An isolated Silk cache keeps the per-package object files of just this
 # build, including modules compiled from the path dependencies.
-(cd "$src" && "$vel" build --target terminal --backend=llvm --cache-dir "$dir/cache" -O3)
+(cd "$src" && "$silk" build --target terminal --backend=llvm --cache-dir "$dir/cache" -O3)
 for f in bridge input; do
   "${ZIG:-zig}" cc -target wasm32-freestanding -O3 -ffreestanding -nostdlib -c "$vt/$f.c" -o "$dir/$f.o"
 done

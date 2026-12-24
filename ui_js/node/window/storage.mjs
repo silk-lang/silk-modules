@@ -1,4 +1,4 @@
-// Adapted from @silkui/core/src/storage.js for the Vel Node host.
+// Adapted from @silkui/core/src/storage.js for the Silk Node host.
 // `localStorage` and `sessionStorage`, as the Web Storage spec has them. Session storage lasts
 // as long as the realm. Local storage is kept in a JSON file when the runtime has `node:fs`
 // (the full SilkJS runtime), else it lasts as long as the realm too.

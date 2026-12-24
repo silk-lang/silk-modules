@@ -1,12 +1,12 @@
 # Web fonts
 
-A pure Vel port of [the original Silk font-web](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/web). Decode WOFF 1.0 or 2.0, use the result with [fonts](../fonts/README.md) and read top-level `@font-face` rules from CSS.
+A pure Silk port of [the original Silk font-web](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/fonts/modules/web). Decode WOFF 1.0 or 2.0, use the result with [fonts](../fonts/README.md) and read top-level `@font-face` rules from CSS.
 
 ## Load a WOFF font
 
 Run from the checkout root so the example can find the fixture.
 
-```vel
+```silk
 import webfonts
 import fonts
 import std.fs
@@ -43,11 +43,11 @@ The face borrows the decoded bytes. Keep them alive and unchanged while the face
 - `encodeStored` writes a single sfnt as WOFF using uncompressed tables. A round trip can change table order, padding and `head.checkSumAdjustment`.
 - `write`, `writeCollection`, `sortByTag` and `inflateInto` are the sfnt and zlib building blocks of the decoders, as in the original Silk.
 
-As in the original Silk, the WOFF 1.0 decoder checks only the header, bounds and sizes. It accepts an unsorted directory, repeated tags, overlapping or unaligned table data, a wrong declared size, any sfnt flavor, stale table checksums and bytes after a zlib stream. The sum of the declared table lengths is capped at 256 MiB. Metadata and private blocks are discarded. `decodeStrict`, `decodedSizeStrict` and `decodeIntoStrict` additionally require a TrueType or OpenType flavor, at most 4,095 tables, a sorted directory with distinct tags, aligned non-overlapping table ranges, valid metadata and private blocks, a matching declared size and valid table checksums, and cap the output at 256 MiB. The [WOFF2 decoder](woff2.vel) uses Vel’s Brotli decoder and reconstructs transformed glyf, loca and hmtx tables. It accepts standalone fonts and shared-table collections, with up to 4095 tables per face. As in the original Silk, transformed hmtx requires transformed glyf. Reconstructed glyph padding can change the total sfnt size. For WOFF2, `decodedSize` and `decodeInto` therefore perform a full decode using temporary system storage. Prefer `decode` for one pass with your allocator. This module handles containers. Applications accepting arbitrary fonts still need a font sanitizer.
+As in the original Silk, the WOFF 1.0 decoder checks only the header, bounds and sizes. It accepts an unsorted directory, repeated tags, overlapping or unaligned table data, a wrong declared size, any sfnt flavor, stale table checksums and bytes after a zlib stream. The sum of the declared table lengths is capped at 256 MiB. Metadata and private blocks are discarded. `decodeStrict`, `decodedSizeStrict` and `decodeIntoStrict` additionally require a TrueType or OpenType flavor, at most 4,095 tables, a sorted directory with distinct tags, aligned non-overlapping table ranges, valid metadata and private blocks, a matching declared size and valid table checksums, and cap the output at 256 MiB. The [WOFF2 decoder](woff2.silk) uses Silk’s Brotli decoder and reconstructs transformed glyf, loca and hmtx tables. It accepts standalone fonts and shared-table collections, with up to 4095 tables per face. As in the original Silk, transformed hmtx requires transformed glyf. Reconstructed glyph padding can change the total sfnt size. For WOFF2, `decodedSize` and `decodeInto` therefore perform a full decode using temporary system storage. Prefer `decode` for one pass with your allocator. This module handles containers. Applications accepting arbitrary fonts still need a font sanitizer.
 
 ## Select a stylesheet source
 
-```vel
+```silk
 import webfonts
 import std.text { eq }
 
@@ -68,15 +68,15 @@ The original Silk's `parse(css, base)` stores resolved sources. The same values 
 
 ## Fetch a remote stylesheet
 
-Import [`webfonts.fetch`](fetch.vel) and supply an implementation of `fetch.Http`. Its `get` method receives the encoded URL, User-Agent, Accept header and a 32 MiB response limit. It writes the body and the final URL after redirects into the provided buffers and returns the HTTP status. The helper also checks the size and rejects non-2xx statuses.
+Import [`webfonts.fetch`](fetch.silk) and supply an implementation of `fetch.Http`. Its `get` method receives the encoded URL, User-Agent, Accept header and a 32 MiB response limit. It writes the body and the final URL after redirects into the provided buffers and returns the HTTP status. The helper also checks the size and rejects non-2xx statuses.
 
-`fetch.stylesheet(allocator, client, url)` returns a sheet owning its body and effective URL. Iterate `sheet.rules()` while the sheet is alive. Resolve the first supported source with `fetch.resolve(allocator, &rule, sheet.finalUrl.asStr())` or load and decode it with `fetch.face(allocator, client, &rule, sheet.finalUrl.asStr())`. Use `fetch.font(allocator, client, url)` for a known URL. The [fixture client](fetch_tests.vel) exercises a redirect, source resolution, WOFF2 decoding and HTTP errors offline.
+`fetch.stylesheet(allocator, client, url)` returns a sheet owning its body and effective URL. Iterate `sheet.rules()` while the sheet is alive. Resolve the first supported source with `fetch.resolve(allocator, &rule, sheet.finalUrl.asStr())` or load and decode it with `fetch.face(allocator, client, &rule, sheet.finalUrl.asStr())`. Use `fetch.font(allocator, client, url)` for a known URL. The [fixture client](fetch_tests.silk) exercises a redirect, source resolution, WOFF2 decoding and HTTP errors offline.
 
 ### Native hosts
 
-[`webfonts.native_tls`](native_tls.vel) provides the client the original Silk hosts get from `NativeHttp`. Link the program with `-lssl -lcrypto` (OpenSSL 3).
+[`webfonts.native_tls`](native_tls.silk) provides the client the original Silk hosts get from `NativeHttp`. Link the program with `-lssl -lcrypto` (OpenSSL 3).
 
-```vel
+```silk
 import webfonts.native_tls as tls
 import webfonts.fetch
 import std.collections.bytes { ByteBuf }
@@ -97,25 +97,25 @@ The client behaves like the original Silk's `NativeHttp.fromEnvironment()`. Requ
 
 Transport failures are `FetchError` values with the original Silk's `HttpErrorKind` meaning: `InvalidUrl`, `Connect`, `Tls`, `Timeout`, `Protocol`, `TooLarge` and `Redirect`. A non-2xx final status is `Status(code)`. `client.inner.lastError` keeps the underlying `std.http.HttpError` and `client.inner.refused` tells why a redirect was refused.
 
-[`webfonts.native_http`](native_http.vel) holds this logic without OpenSSL. `NativeHttp<T>` takes the function that turns a connected socket into a stream, so plain-only programs can use `NativeHttp<Plain>.new(allocator, native_http.plainOnly)`.
+[`webfonts.native_http`](native_http.silk) holds this logic without OpenSSL. `NativeHttp<T>` takes the function that turns a connected socket into a stream, so plain-only programs can use `NativeHttp<Plain>.new(allocator, native_http.plainOnly)`.
 
-`silkui/window_loader.vel` takes an optional `&mut dyn fetch.Http` in `Loader.http`. A native host that links OpenSSL adopts this client by creating it once with `tls.fromEnvironment(allocator)` and setting `loader.http = .Some(&mut client)`. The loader then gets real HTTP and HTTPS loads, the final URL after redirects and the 32 MiB limit. Hosts without OpenSSL can pass a `NativeHttp<Plain>` for `http://` URLs only.
+`silkui/window_loader.silk` takes an optional `&mut dyn fetch.Http` in `Loader.http`. A native host that links OpenSSL adopts this client by creating it once with `tls.fromEnvironment(allocator)` and setting `loader.http = .Some(&mut client)`. The loader then gets real HTTP and HTTPS loads, the final URL after redirects and the 32 MiB limit. Hosts without OpenSSL can pass a `NativeHttp<Plain>` for `http://` URLs only.
 
 ## Verification
 
 ```sh
-vel task check webfonts both
-vel task optimized webfonts both
-vel task bench webfonts both
+silk task check webfonts both
+silk task optimized webfonts both
+silk task bench webfonts both
 ```
 
 The tests include the HTTPS client, so they link OpenSSL 3. The check task passes `-l:libssl.so.3 -l:libcrypto.so.3` on Linux, which needs only the runtime libraries and no headers or development package, and `-lssl -lcrypto` elsewhere. To build the tests by hand:
 
 ```sh
-vel --root . -o build/webfonts-tests webfonts/tests.vel -lssl -lcrypto && build/webfonts-tests
+silk --root . -o build/webfonts-tests webfonts/tests.silk -lssl -lcrypto && build/webfonts-tests
 ```
 
-[Tests](tests.vel) run a loopback HTTP server for the native client: every redirect status, a cross-origin redirect between two ports, the redirect limit, a refused HTTPS to HTTP redirect, oversized bodies with and without `Content-Length` and chunked, a chunked body, a 404, the deadline, connection reuse, both kinds of proxy and `NO_PROXY`, and a stylesheet whose relative source resolves against the URL after a redirect. HTTPS in these tests is plain TCP from a test stream function. [The TLS test](native_tls_tests.vel) uses a test certificate authority from `fixtures/tls` for a trusted and an untrusted handshake, connection reuse, a refused downgrade and `SSL_CERT_FILE`. The other tests compare individual tables to the original TTF and OTF, verify the sfnt checksum, rewrap and decode stored tables, and shape text. The transformed WOFF2 fixtures are compared byte for byte with the original Silk’s output. Tests also cover a two-face collection, compact directory integers, invalid directory ranges, stream corruption, bad checksums, target capacity and stylesheet selection. [The benchmark](bench.vel) measures 128 Roboto Flex decodes into reused storage, including decompression and sfnt checksums. File loading and whole-output Adler-32 fingerprints are outside the timed interval.
+[Tests](tests.silk) run a loopback HTTP server for the native client: every redirect status, a cross-origin redirect between two ports, the redirect limit, a refused HTTPS to HTTP redirect, oversized bodies with and without `Content-Length` and chunked, a chunked body, a 404, the deadline, connection reuse, both kinds of proxy and `NO_PROXY`, and a stylesheet whose relative source resolves against the URL after a redirect. HTTPS in these tests is plain TCP from a test stream function. [The TLS test](native_tls_tests.silk) uses a test certificate authority from `fixtures/tls` for a trusted and an untrusted handshake, connection reuse, a refused downgrade and `SSL_CERT_FILE`. The other tests compare individual tables to the original TTF and OTF, verify the sfnt checksum, rewrap and decode stored tables, and shape text. The transformed WOFF2 fixtures are compared byte for byte with the original Silk’s output. Tests also cover a two-face collection, compact directory integers, invalid directory ranges, stream corruption, bad checksums, target capacity and stylesheet selection. [The benchmark](bench.silk) measures 128 Roboto Flex decodes into reused storage, including decompression and sfnt checksums. File loading and whole-output Adler-32 fingerprints are outside the timed interval.
 
 ## Fixtures
 

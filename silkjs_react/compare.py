@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare original Silk and Vel React drivers with interleaved process timings."""
+"""Compare original Silk and Silk React drivers with interleaved process timings."""
 import argparse
 import hashlib
 from pathlib import Path

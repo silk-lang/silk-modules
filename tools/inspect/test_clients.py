@@ -13,7 +13,7 @@ import threading
 import zlib
 
 
-BIN = Path(sys.argv[1] if len(sys.argv) > 1 else ".vel-cache/out").resolve()
+BIN = Path(sys.argv[1] if len(sys.argv) > 1 else ".silk-cache/out").resolve()
 
 
 def chunk(kind, data):

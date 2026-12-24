@@ -6,7 +6,7 @@ const root=mount(createBox({width:'100%',height:'100%',backgroundColor:'#112233'
 const ctx=canvas.getContext('2d');
 ctx.fillStyle='#199acc';
 ctx.fillRect(0,0,64,64);
-desktop.setTitle("Vel Node X11");
+desktop.setTitle("Silk Node X11");
 await navigator.clipboard.writeText('héllo');
 assert.equal(await navigator.clipboard.readText(),'héllo');
 await navigator.clipboard.write([new ClipboardItem({'text/plain':'hello','text/html':'<em>hi</em>'})]);

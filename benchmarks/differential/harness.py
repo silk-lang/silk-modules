@@ -1,4 +1,4 @@
-"""Shared machinery for the original Silk versus Vel differential benchmarks.
+"""Shared machinery for the original Silk versus Silk differential benchmarks.
 
 A suite module under suites/ builds its programs and returns Case objects.
 The harness runs every program of a case in rotating order, checks that all
@@ -27,7 +27,7 @@ def original_command():
 
 
 def optimize_flags(backend):
-    """Vel optimization flags for a measured build.
+    """Silk optimization flags for a measured build.
 
     The original Silk compiles optimized executables for ThinLTO, so the LLVM backend
     links with ThinLTO too. Direct has no link-time optimization.
@@ -48,7 +48,7 @@ class Program:
 
 @dataclass
 class Case:
-    """One workload measured on the original Silk and on both Vel backends.
+    """One workload measured on the original Silk and on both Silk backends.
 
     parse(stdout, stderr) returns (check, metrics). check must be equal for
     every program on every run, and equal to expect when that is given.
@@ -76,7 +76,7 @@ class Context:
     suite: str
     modules: Path
     work: Path
-    vel: str
+    silk: str
     original: str
     backends: tuple
     quick: bool = False
@@ -143,35 +143,35 @@ class Context:
             raise Skip(f"silk build in {package_dir} produced {len(found)} files named {binary}")
         return found[0]
 
-    # Vel side ----------------------------------------------------------
-    def vel_target(self, package_dir, target, backend, flags=None, out_name=None):
-        """vel build --target in a package, copied aside per backend."""
+    # Silk side ----------------------------------------------------------
+    def silk_target(self, package_dir, target, backend, flags=None, out_name=None):
+        """silk build --target in a package, copied aside per backend."""
         flags = optimize_flags(backend) if flags is None else flags
         package_dir = (ROOT / package_dir).resolve()
         out = self.work / backend / (out_name or target)
         if out.exists():
             return out
-        cmd = [self.vel, "build"]
+        cmd = [self.silk, "build"]
         if target:
             cmd += ["--target", target]
         cmd += [f"--backend={backend}", *flags]
-        run_checked(cmd, cwd=package_dir, what=f"vel build {target or package_dir.name} {backend}")
-        built = package_dir / ".vel-cache/out" / (out_name or target)
+        run_checked(cmd, cwd=package_dir, what=f"silk build {target or package_dir.name} {backend}")
+        built = package_dir / ".silk-cache/out" / (out_name or target)
         if not built.exists():
             raise Skip(f"{built} was not produced")
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(built, out)
         return out
 
-    def vel_file(self, source, backend, root=".", flags=None, extra=()):
-        """Compile one entry file the way `vel task bench` does."""
+    def silk_file(self, source, backend, root=".", flags=None, extra=()):
+        """Compile one entry file the way `silk task bench` does."""
         flags = optimize_flags(backend) if flags is None else flags
         out = self.work / backend / Path(source).with_suffix("").as_posix().replace("/", "-")
         if out.exists():
             return out
         out.parent.mkdir(parents=True, exist_ok=True)
-        run_checked([self.vel, "--root", root, f"--backend={backend}", *flags, "-o", str(out),
-                     source, *extra], cwd=ROOT, what=f"vel {source} {backend}")
+        run_checked([self.silk, "--root", root, f"--backend={backend}", *flags, "-o", str(out),
+                     source, *extra], cwd=ROOT, what=f"silk {source} {backend}")
         return out
 
     def each_backend(self, build):
@@ -266,7 +266,7 @@ def quartiles(values):
 def run_case(case, rounds, cpu, log):
     labels = [l for l in LABELS if l in case.programs]
     if "original" not in labels or len(labels) < 2:
-        raise Skip("needs the original Silk program and at least one Vel backend")
+        raise Skip("needs the original Silk program and at least one Silk backend")
     rounds = case.rounds or rounds
     samples = {l: [] for l in labels}
     reference = None

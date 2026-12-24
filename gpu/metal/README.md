@@ -3,7 +3,7 @@
 The independent `gpu_metal` package exposes the pinned metal-rs revision
 `e47bc888d3837f85ea8b01c9e66ccf73236293b9` through the original MIT or
 Apache-2.0 Objective-C bridge. It includes the source under `native/` and
-the Vel translations of the upstream Silk declarations. No Apple SDK or
+the Silk translations of the upstream Silk declarations. No Apple SDK or
 precompiled native library is bundled.
 
 Import `metal { core, device, encoder, library, pipeline, raytracing, resources, runtime, types }`
@@ -22,7 +22,7 @@ portable on tested 64-bit hosts. The raw API is enabled on Darwin.
 
 ## Verification
 
-Run the following from the repository root with Vel and a C compiler on PATH.
+Run the following from the repository root with Silk and a C compiler on PATH.
 
 ```sh
 python3 gpu/metal/check.py
@@ -32,10 +32,10 @@ python3 gpu/metal/check.py --source ../modules/lib/native/modules/gpu/metal
 The optional inventory check compares 1,216 upstream method mappings with
 the generated declarations and checks the corresponding bridge symbols.
 The checks run 21 size and alignment comparisons, 70 field offsets, and
-by-value C calls for nested records and clear colors on both Vel backends.
+by-value C calls for nested records and clear colors on both Silk backends.
 They also cross-compile the package and examples to arm64 and x86_64 Mach-O
 using LLVM and run the unsupported-backend test from a relocated package
-tree on Linux. Use `VEL` to choose another compiler executable.
+tree on Linux. Use `SILK` to choose another compiler executable.
 
 The Linux checks passed. **Apple SDK compilation, macOS linking, hardware
 execution and performance remain unverified.** On macOS 14+ with the

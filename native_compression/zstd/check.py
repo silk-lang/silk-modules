@@ -7,7 +7,7 @@ import subprocess as sp
 import tempfile
 
 BASE = Path(__file__).resolve().parent
-VEL = os.environ.get('VEL', 'vel')
+SILK = os.environ.get('SILK', 'silk')
 ENV = {k:v for k,v in os.environ.items() if not k.startswith('Z')}
 
 
@@ -50,9 +50,9 @@ def verify(work, backends, original):
             tools[mode].append(original/('silkjs-zstd-'+mode))
         for backend in backends:
             project = BASE/mode
-            sp.run([VEL,'build','--backend='+backend,'-O3'], cwd=project, check=True)
+            sp.run([SILK,'build','--backend='+backend,'-O3'], cwd=project, check=True)
             binary = work/(backend+'-'+mode)
-            binary.write_bytes((project/'.vel-cache/out'/('silkjs_zstd_'+mode)).read_bytes())
+            binary.write_bytes((project/'.silk-cache/out'/('silkjs_zstd_'+mode)).read_bytes())
             binary.chmod(0o700)
             tools[mode].append(binary)
     dictionary = BASE/'tests/records.dict'

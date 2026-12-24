@@ -147,7 +147,7 @@ async function main() {
   writeFileSync(join(output,'diagnostics.json'),JSON.stringify(diagnostics));
   const reference=process.argv.includes('--reuse')?JSON.parse(read(join(output,'chromium.json'))):await capture(sheets);
   if (process.argv.includes('--capture')) return;
-  const binary=process.env.PARITY_BINARY||join(__dirname,'../.vel-cache/out/ui-stylesheet-parity');
+  const binary=process.env.PARITY_BINARY||join(__dirname,'../.silk-cache/out/ui-stylesheet-parity');
   const native=JSON.parse(execFileSync(resolve(binary),{cwd:root,encoding:'utf8',maxBuffer:64000000}));
   assert.equal(native.cases.length,cases.length);
   const failures=[];

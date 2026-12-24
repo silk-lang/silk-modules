@@ -57,12 +57,12 @@ def parser(workload, count, frames):
 
 
 def cases(ctx):
-    if not (ROOT / "build/gpu/libvel_dawn.so").exists():
-        raise Skip("build/gpu/libvel_dawn.so is missing; run sh gpu/prepare.sh from the repository root")
+    if not (ROOT / "build/gpu/libsilk_dawn.so").exists():
+        raise Skip("build/gpu/libsilk_dawn.so is missing; run sh gpu/prepare.sh from the repository root")
     icd = driver()
     exes = {"original": original_bench(ctx)}
     for backend in ctx.backends:
-        exes[backend] = ctx.vel_target("gpu/bench", None, backend, out_name="webgpu_bench")
+        exes[backend] = ctx.silk_target("gpu/bench", None, backend, out_name="webgpu_bench")
     frames = 5 if ctx.quick else 10
     count = 10000
     for index, workload in enumerate(WORKLOADS):

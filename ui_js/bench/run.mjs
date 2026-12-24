@@ -52,10 +52,10 @@ const median = (values) => {
 
 // ---------------------------------------------------------------- targets
 
-const velBuild = (name) => {
-  if (name==="ui-js-demo") return join(native,".vel-cache/out/window");
-  if (name==="ui-js-bench-headless") return join(here,".vel-cache/out",name);
-  return join(repo,".vel-cache/out",name);
+const silkBuild = (name) => {
+  if (name==="ui-js-demo") return join(native,".silk-cache/out/window");
+  if (name==="ui-js-bench-headless") return join(here,".silk-cache/out",name);
+  return join(repo,".silk-cache/out",name);
 };
 const electronDir = process.env.ELECTRON_DIST ? resolve(process.env.ELECTRON_DIST) :
   join(output, "electron/node_modules/electron/dist");
@@ -67,13 +67,13 @@ const webDist = join(output, "dist/web");
 const counterTargets = [
   {
     name: "ui-js",
-    label: "Vel UI (Node + React)",
-    command: velBuild("ui-js-demo"),
+    label: "Silk UI (Node + React)",
+    command: silkBuild("ui-js-demo"),
     args: [silkBundle],
     cwd: native,
     env: {},
-    title: "Vel UI",
-    ships: [["binary", velBuild("ui-js-demo")], ["bundle", silkBundle]],
+    title: "Silk UI",
+    ships: [["binary", silkBuild("ui-js-demo")], ["bundle", silkBundle]],
 
     bundle: silkBundle,
     interactive: true,
@@ -106,21 +106,21 @@ const counterTargets = [
   },
   {
     name: "ui-js-headless",
-    label: "Vel UI (Node, headless)",
+    label: "Silk UI (Node, headless)",
     bundle: silkBundle,
-    command: velBuild("ui-js-bench-headless"),
+    command: silkBuild("ui-js-bench-headless"),
     args: [silkBundle],
     cwd: repo,
     env: { NODE_OPTIONS:"--expose-gc" },
     title: null,
-    ships: [["binary", velBuild("ui-js-bench-headless")], ["bundle", silkBundle]],
+    ships: [["binary", silkBuild("ui-js-bench-headless")], ["bundle", silkBundle]],
     // It clicks itself (bench/headless): the same lines, no window, no GPU.
     scripted: true,
   },
   {
     name: "tree-window",
     label: "Native tree counter (no JS)",
-    command: velBuild("tree-window"),
+    command: silkBuild("tree-window"),
     args: [],
     cwd: repo,
     env: { SILK_UI_TRACE_FRAMES: "1" },
@@ -128,7 +128,7 @@ const counterTargets = [
     title: "Tree counter",
     // No JavaScript: the first frame is the first one presented.
     firstFrame: /^silk-ui: frame 1 presented/,
-    ships: [["binary", velBuild("tree-window")]],
+    ships: [["binary", silkBuild("tree-window")]],
     interactive: false,
   },
   {
@@ -154,14 +154,14 @@ const starterFirstFrame = /^react starter: first frame/;
 const starterTargets = [
   {
     name: "ui-js",
-    label: "Vel UI (Node + React)",
-    command: velBuild("ui-js-demo"),
+    label: "Silk UI (Node + React)",
+    command: silkBuild("ui-js-demo"),
     args: [join(starter, "dist/app.js")],
     cwd: native,
     env: {},
-    title: "Vel UI",
+    title: "Silk UI",
     firstFrame: starterFirstFrame,
-    ships: [["binary", velBuild("ui-js-demo")], ["bundle", join(starter, "dist/app.js")]],
+    ships: [["binary", silkBuild("ui-js-demo")], ["bundle", join(starter, "dist/app.js")]],
     bundle: join(starter, "dist/app.js"),
     interactive: false,
   },
@@ -232,7 +232,7 @@ function gzipSizeOf(paths) {
 }
 
 function strippedSizeOf(binary) {
-  const dir = mkdtempSync(join(tmpdir(),"vel-strip-"));
+  const dir = mkdtempSync(join(tmpdir(),"silk-strip-"));
   const copy = join(dir,"stripped");
   try {
     const r = spawnSync("strip", ["-o", copy, binary]);

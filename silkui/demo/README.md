@@ -1,6 +1,6 @@
 # Native SilkUI examples
 
-This package adapts [ui-tree-demo](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/tree/demo) and the [direct window examples](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/tree/window) for X11. A single event loop drives the Vel tree, layout, host runtime, [fixture painter](../browser/scene.vel), platform clipboard and IME. It uses [native WebGPU](../../graphics/ui_renderer/) or the CPU renderer.
+This package adapts [ui-tree-demo](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/tree/demo) and the [direct window examples](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/tree/window) for X11. A single event loop drives the Silk tree, layout, host runtime, [fixture painter](../browser/scene.silk), platform clipboard and IME. It uses [native WebGPU](../../graphics/ui_renderer/) or the CPU renderer.
 
 | Mode | Interaction |
 |---|---|
@@ -17,11 +17,11 @@ The inbox, editor, cards and form use the [browser fixture layout](../browser/RE
 
 The X11 editor highlights a drop target in teal. A drop places the caret at the pointer and inserts all paths as one undoable edit. It leaves files unopened. The editor reads clipboard data without blocking the event loop. Paste records include valid HTML and PNG bytes when offered. The editor inserts plain text and leaves a selection unchanged for image-only content. A focus change or edit while the selection owner is responding cancels the pending paste.
 
-The virtual lists accept the wheel, arrows, Page Up, Page Down, Home and End. [The controller](list.vel) reuses mounted nodes and label storage across range requests. It retains a focused row outside the viewport. The uniform million-row case uses no per-row allocation. Variable-height measurement uses the tree's indexed prefix sums.
+The virtual lists accept the wheel, arrows, Page Up, Page Down, Home and End. [The controller](list.silk) reuses mounted nodes and label storage across range requests. It retains a focused row outside the viewport. The uniform million-row case uses no per-row allocation. Variable-height measurement uses the tree's indexed prefix sums.
 
 ## Run
 
-From this directory use `vel run --backend=direct -O3 -- --cpu --editor` for an interactive CPU example. For WebGPU, first prepare [Dawn](../../gpu/README.md) with `sh gpu/prepare.sh` from the repository root. Omit `--cpu` to present through WebGPU. The triangle always requires Dawn. Its default path samples the BGRA canvas texture directly on the same device as the compositor. CPU composition and visual checks perform a GPU readback.
+From this directory use `silk run --backend=direct -O3 -- --cpu --editor` for an interactive CPU example. For WebGPU, first prepare [Dawn](../../gpu/README.md) with `sh gpu/prepare.sh` from the repository root. Omit `--cpu` to present through WebGPU. The triangle always requires Dawn. Its default path samples the BGRA canvas texture directly on the same device as the compositor. CPU composition and visual checks perform a GPU readback.
 
 For automated checks use a disposable, unobscured, 24-bit X11 screen. Set `VK_DRIVER_FILES` only when using the corresponding software Vulkan driver.
 

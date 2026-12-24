@@ -2,9 +2,9 @@
 // NSAccessibility protocol. Linked only into the native smoke executable.
 #import <Cocoa/Cocoa.h>
 
-uint32_t vel_test_accessibility(void) {
+uint32_t silk_test_accessibility(void) {
     for (NSWindow *window in NSApp.windows) {
-        if (![window.title isEqualToString:@"Vel AppKit smoke"]) continue;
+        if (![window.title isEqualToString:@"Silk AppKit smoke"]) continue;
         NSArray *children = window.contentView.accessibilityChildren;
         if (children.count != 3) return 0;
         id<NSAccessibility> button = children[0];

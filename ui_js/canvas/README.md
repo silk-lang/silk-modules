@@ -1,10 +1,10 @@
 # Canvas 2D
 
-This standalone package implements the draw command stream from the [upstream canvas](canvas2d.js) in Vel. It uses the parent repository's vector rasterizer, graphics compositing, font shaping, and embedded font subsets. Run `vel run` here for offline wire checks. In [the Node package](../node/), run `vel run --target tests` for the upstream demo and JS pixel tests.
+This standalone package implements the draw command stream from the [upstream canvas](canvas2d.js) in Silk. It uses the parent repository's vector rasterizer, graphics compositing, font shaping, and embedded font subsets. Run `silk run` here for offline wire checks. In [the Node package](../node/), run `silk run --target tests` for the upstream demo and JS pixel tests.
 
 ```sh
 cd ../node
-vel run --target node -- ../canvas/demo.js --headless ../canvas/headless.script
+silk run --target node -- ../canvas/demo.js --headless ../canvas/headless.script
 ```
 
 A `Store` owns premultiplied RGBA surfaces keyed by node ID. Call `Store.make(a)`, then `submit(bytes)` with whole batches of length-prefixed little-endian commands. Both consumers share the original eleven operation numbers. The implementation handles size/reset, fill and clear, quadratic and cubic paths, dashed strokes, shaped fill and stroke text, pixel upload, scaled or transformed image and canvas drawing, path clip masks, linear/radial/conic gradients, patterns, shadows and composite modes. Rectangles without effects paint directly. Command parsing rejects malformed sizes. Earlier successful commands survive later errors.

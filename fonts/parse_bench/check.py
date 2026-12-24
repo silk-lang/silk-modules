@@ -28,9 +28,9 @@ def build_reference(src, work):
 
 
 def build(backend, work):
-    subprocess.run([os.environ.get('VEL', 'vel'), 'build', '--target', TARGET,
+    subprocess.run([os.environ.get('SILK', 'silk'), 'build', '--target', TARGET,
                     '--backend='+backend, '-O3'], cwd=HERE, check=True)
-    return Path(shutil.copy2(HERE/'.vel-cache/out'/TARGET, work/backend))
+    return Path(shutil.copy2(HERE/'.silk-cache/out'/TARGET, work/backend))
 
 
 def run(binary, args):

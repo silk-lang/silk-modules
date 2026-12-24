@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createDemoServer, listenWithFallback } from './serve-demo.mjs';
 
 const screenshotOutDir =
-  process.env.DEMO_SCREENSHOT_DIR || path.join(os.tmpdir(), 'vel-gfx-demo-screenshots');
+  process.env.DEMO_SCREENSHOT_DIR || path.join(os.tmpdir(), 'silk-gfx-demo-screenshots');
 fs.mkdirSync(screenshotOutDir, { recursive: true });
 
 function findChromeExecutable() {
@@ -83,7 +83,7 @@ async function startLinuxXvfb() {
 async function launchChrome() {
   const chromePath = findChromeExecutable();
   const xvfb = await startLinuxXvfb();
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vel-gfx-demos-'));
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'silk-gfx-demos-'));
   const proc = spawn(
     chromePath,
     [

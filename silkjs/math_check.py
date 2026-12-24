@@ -121,9 +121,9 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         for backend in ("direct", "llvm"):
             exe = Path(tmp) / backend
-            subprocess.run([os.environ.get("VEL", "vel"), "--root", str(root),
+            subprocess.run([os.environ.get("SILK", "silk"), "--root", str(root),
                             f"--backend={backend}", "-O3", "-o", str(exe),
-                            str(root / "math_check.vel")], check=True)
+                            str(root / "math_check.silk")], check=True)
             check(exe)
 
 

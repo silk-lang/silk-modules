@@ -1,10 +1,10 @@
 // Stage the original optional comparison apps in isolated build directories.
-// Use the pinned JS workspace prepared by "vel task ui-packages".
+// Use the pinned JS workspace prepared by "silk task ui-packages".
 import { cpSync, existsSync, realpathSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath,pathToFileURL } from 'node:url';
-import velStylesheets from '../packages/vite.mjs';
+import silkStylesheets from '../packages/vite.mjs';
 
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'../..');
 const output=join(root,'build/js-bench');
@@ -42,7 +42,7 @@ writeFileSync(join(conditional,'src/conditional.js'),readFileSync(join(test,'src
   .replace('mount(createText(build))','mount(createBox({},createText(build)))'));
 const outDir=join(output,'conditional');
 await build({root:conditional,mode:'production',configFile:false,logLevel:'warn',
-  plugins:[silk({entry:'src/conditional.js'}),velStylesheets()],build:{outDir,emptyOutDir:true}});
+  plugins:[silk({entry:'src/conditional.js'}),silkStylesheets()],build:{outDir,emptyOutDir:true}});
 if (!readFileSync(join(outDir,'app.js'),'utf8').includes('portable build')) throw Error('Wrong Vite condition');
 writeFileSync(join(outDir,'check.script'),'wait --text "portable build"\n');
 
@@ -53,6 +53,6 @@ for (const scene of requested.length?requested:['feed-12','churn-12']) {
   if (!/^(feed|wall|stream|churn|canvas|chat|input)(-[1-9][0-9]*)?$/.test(scene)) throw Error('Invalid scene');
   process.env.VITE_XB_SCENE=scene;
   console.log('Building xbench',scene);
-  await build({configFile:'vite.config.js',plugins:[velStylesheets()],logLevel:'warn'});
+  await build({configFile:'vite.config.js',plugins:[silkStylesheets()],logLevel:'warn'});
   await build({configFile:'vite.web.config.js',logLevel:'warn'});
 }

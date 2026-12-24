@@ -1,4 +1,4 @@
-// Exercise Vel's event records and the packed package protocol on one tree.
+// Exercise Silk's event records and the packed package protocol on one tree.
 import assert from 'node:assert/strict';
 import { cssHost } from '../web/browser/style.mjs';
 const noop = () => {};
@@ -8,7 +8,7 @@ globalThis.__ui = {
   create:noop, setText:noop, listen:noop, append:noop, root:noop, capture:id=>captured.push(id),
   shell:(call,op,text)=>shell.push({call,op,text})
 };
-globalThis.__velUI = cssHost({});
+globalThis.__silkUI = cssHost({});
 const {createBox,mount,Event,setOuterTargets,registerShortcut,appWindow} = await import('../core.js');
 const child = createBox();
 const root = mount(createBox({},child));

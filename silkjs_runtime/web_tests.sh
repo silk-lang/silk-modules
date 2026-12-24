@@ -2,7 +2,7 @@
 # Web APIs using the same native entry point as the upstream Node peer.
 set -eu
 cd "$(dirname "$0")"
-exe=${1:-.vel-cache/out/silkjs-native}
+exe=${1:-.silk-cache/out/silkjs-native}
 tests=${2-../../modules/silkjs/modules/runtime/tests}
 test "$("$exe" -p 'typeof EventSource')" = undefined
 test "$("$exe" --experimental-eventsource --no-experimental-eventsource -p 'typeof EventSource')" = undefined

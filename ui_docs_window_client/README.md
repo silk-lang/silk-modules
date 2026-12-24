@@ -16,7 +16,7 @@ layout, hover, keyboard activation and state. The second runs the X11
 example. The last checks presentation with an actual window readback.
 
 ```sh
-vel run --target tests
-vel run --target window
-xvfb-run -a vel run --target window --backend=llvm -O3 -- --check
+silk run --target tests
+silk run --target window
+xvfb-run -a silk run --target window --backend=llvm -O3 -- --check
 ```

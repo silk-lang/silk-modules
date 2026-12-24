@@ -16,7 +16,7 @@ root = Path(__file__).resolve().parent
 modules = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root.parents[3] / 'modules'
 version = tomllib.loads((modules / 'silk.toml').read_text())['workspace']['silk-version']
 src = modules / 'lib/graphics/modules/gpu_scene'
-tmp = root / '.vel-cache/reference'
+tmp = root / '.silk-cache/reference'
 (tmp / 'src').mkdir(parents=True, exist_ok=True)
 (tmp / 'silk.toml').write_text(f'''[package]
 name = "graphics-scene-reference"

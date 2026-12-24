@@ -1,4 +1,4 @@
-// ui-js-web for Vel. Browser JS owns callbacks, text metrics and canvas objects.
+// ui-js-web for Silk. Browser JS owns callbacks, text metrics and canvas objects.
 // The Wasm tree owns layout, clipping geometry, focus and pointer defaults.
 import { createEditing } from './editing.mjs';
 import { createHTML } from './html.mjs';
@@ -159,7 +159,7 @@ export class JsHost {
       gpuLoad: () => globalThis.navigator?.gpu ? {context: node => this.context(node, 'webgpu')} : null,
       pageGlobals: () => {
         if (this.page) return this.page;
-        const page = { __ui:this.ui, __velUI:this.native, console, performance, localStorage, sessionStorage };
+        const page = { __ui:this.ui, __silkUI:this.native, console, performance, localStorage, sessionStorage };
         for (const key of ['setTimeout','setInterval','clearTimeout','clearInterval','queueMicrotask','requestAnimationFrame',
           'cancelAnimationFrame','atob','btoa','fetch','matchMedia','structuredClone','reportError']) {
           if (globalThis[key]) page[key] = globalThis[key].bind(globalThis);
@@ -312,7 +312,7 @@ export class JsHost {
     const result = await WebAssembly.instantiate(source, {env:this.imports});
     this.guest = (result.instance || result).exports;
     globalThis.__ui = this.ui;
-    globalThis.__velUI = this.native;
+    globalThis.__silkUI = this.native;
     return this;
   }
 
@@ -362,7 +362,7 @@ export class JsHost {
         bytes = new Uint8Array(guest.memory.buffer,guest.stylesheet(0),length).slice();
         encoded = '';
       }
-      if (!guest.stylesheet(bytes.length)) throw new SyntaxError('Invalid Vel stylesheet');
+      if (!guest.stylesheet(bytes.length)) throw new SyntaxError('Invalid Silk stylesheet');
       if (!action) return;
       if (!encoded) {
         let binary = '';
@@ -409,7 +409,7 @@ export class JsHost {
     this.boxes = [];
     this.unknownRoles.length = 0;
     const result = this.guest.frame(width, height, this.calls.length);
-    if (result !== 0) throw new Error('Vel UI frame failed (' + result + ')');
+    if (result !== 0) throw new Error('Silk UI frame failed (' + result + ')');
     this.focusChange();
     if (notify) this.ui.observe?.();
     this.ui.takeError?.();
@@ -675,7 +675,7 @@ export class JsHost {
     this.auto = false;
     for (const n of this.nodes.values()) n.gpu?.unconfigure();
     if (this.pending) cancelAnimationFrame(this.pending);
-    if (globalThis.__ui === this.ui) { delete globalThis.__ui; delete globalThis.__velUI; }
+    if (globalThis.__ui === this.ui) { delete globalThis.__ui; delete globalThis.__silkUI; }
   }
 }
 

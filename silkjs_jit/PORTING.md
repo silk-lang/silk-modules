@@ -1,7 +1,7 @@
 # Porting conventions for silkjs_jit
 
 Source: silk-lang/modules branch `claude/project-thread-wbaz42`, `silkjs/modules/jit/src/*.silk`
-(modules PR 2). Each `X.silk` becomes `X.vel` here with the same module name, the same public
+(modules PR 2). Each `X.silk` becomes `X.silk` here with the same module name, the same public
 names and the same comments, so a reader can diff a module against its Silk original.
 
 - Imports are bare module names (`import asm_x64 { Assembler }`); the package root is this
@@ -23,15 +23,15 @@ names and the same comments, so a reader can diff a module against its Silk orig
   `@cast<T>(x)`; `usize.MAX` is `0xffffffffffffffff` written as a named const.
 - `impl Copy for X {}` is dropped: plain structs without owned fields copy.
 - Constants the original Silk takes from the engine (`js_compiled.SITE_CALL`, `js_atom_data.JS_ATOM_length`,
-  `js_feedback.*`, `js_class_data.*`, opcode numbers) live in `engine_facts.vel` with the original Silk's
-  values, so the engine-independent passes compile alone. The front end that reads Vel SilkJS
+  `js_feedback.*`, `js_class_data.*`, opcode numbers) live in `engine_facts.silk` with the original Silk's
+  values, so the engine-independent passes compile alone. The front end that reads Silk SilkJS
   bytecode rebinds them.
-- Tests: each `*_tests.vel` module exposes `pub fn check(a: AllocRef) -> i32` returning 0 when
-  every case passes and a distinct nonzero code naming the failing case otherwise. `tests.vel`
+- Tests: each `*_tests.silk` module exposes `pub fn check(a: AllocRef) -> i32` returning 0 when
+  every case passes and a distinct nonzero code naming the failing case otherwise. `tests.silk`
   calls them all. Tests that need the original Silk engine (compiling JavaScript) are not ported here;
   list them at the top of the test module.
-- Build and run: `vel --root silkjs_jit --backend=direct -O0 -o /tmp/jit-tests silkjs_jit/tests.vel`
-  and the same with `--backend=llvm` (`vel task check silkjs_jit both` once wired in).
+- Build and run: `silk --root silkjs_jit --backend=direct -O0 -o /tmp/jit-tests silkjs_jit/tests.silk`
+  and the same with `--backend=llvm` (`silk task check silkjs_jit both` once wired in).
 - Declare before use: a free function, const or enum used by an earlier item fails with
   C0070 "use of undeclared identifier" (methods are fine). Order helpers first, or
   forward-declare them (`fn f(x: u32) -> bool`).
@@ -49,16 +49,16 @@ names and the same comments, so a reader can diff a module against its Silk orig
   `pub enum AsmError { OutOfMemory, UnboundLabel(usize) }` (the original Silk's `UnboundLabelError { label }`);
   `asm_x64.allocated(r)` lifts a `Result<T, AllocError>` into `AsmError` for `try`. `Code.link` and
   `linkSplit` keep the single `LinkError` struct (`Result<bool, LinkError>`); code_memory keeps the
-  single `MemoryError { code }` struct. `try` does not convert error types in Vel 687.
+  single `MemoryError { code }` struct. `try` does not convert error types in Silk 687.
 - Release 687 resolves top-level `fn`s and `const`s only after their declaration: declare a helper
   before its first use (methods inside one `impl` may come in any order).
-- The original Silk names that are Vel keywords are renamed: `short` -> `isShort` (asm_x64 `Fixup`), and locals
+- The original Silk names that are Silk keywords are renamed: `short` -> `isShort` (asm_x64 `Fixup`), and locals
   `signed`, `asm`, `as` take other names. The original Silk's `wrapping*` conversions are plain `@cast` (it
-  truncates) and Vel's `+`/`-` wrap.
-- ssa_translate.vel is the translator's interface only (FunctionInput, CallTarget, ConstructTarget,
+  truncates) and Silk's `+`/`-` wrap.
+- ssa_translate.silk is the translator's interface only (FunctionInput, CallTarget, ConstructTarget,
   SiteShape, RecordSlot, NumberConstant, Refusal, LoopRegion, the FIELD_/CONSTANT_/CLOSURE_/
   CONSTRUCT_PLAN_/RCONST_/RECIPE_/SLOT_ constants, unseenRead, shuffleOf); the original Silk bytecode
-  translator is not ported. `FunctionInput.make(a)` (an empty input) is a Vel addition.
+  translator is not ported. `FunctionInput.make(a)` (an empty input) is a Silk addition.
   `CallTarget.owned` is `ownedBits` (`owned` is a keyword). Two structs that hold each other
   (FunctionInput's `Vec<CallTarget>`, CallTarget's FunctionInput) need a forward declaration
   (`pub owned struct CallTarget;`): in 687 a `Vec<T>` field whose T is declared later breaks
@@ -68,7 +68,7 @@ names and the same comments, so a reader can diff a module against its Silk orig
   `borrowFields`, `commonValues`, `fixSlots`, `threadConditions`) return `Result<bool, AllocError>`
   with the original Silk's answer. `ssa_shapes.analyze`/`analyzeSites` give `Result<Shapes, AllocError>`;
   `Shapes.none(a)`; `ssa_ownership.Forward.make(f)` allocates from `f.a`.
-- Locals named like integer types (`i0`, `u1`, ...) are types in Vel: rename them. Write
+- Locals named like integer types (`i0`, `u1`, ...) are types in Silk: rename them. Write
   through a pointer parameter as `*p = x` (the original Silk `p.* = x`). The borrow checker rejects
   `v.asMutSlice()[i] = v.asSlice()[i] | x`: read into a local first.
 - Opcode numbers the passes need (`ssa_translate.shuffleOf`) are in engine_facts with the original Silk's
@@ -76,16 +76,16 @@ names and the same comments, so a reader can diff a module against its Silk orig
 - x64_regalloc: `Allocation.register` is `registerOf` (`register` and `double` are keywords;
   locals named `double` are `isDouble`). `allocate(f)`, `allocateIn`, `useCounts`, `shortcuts`
   take their allocator from `f.a`; `noShortcuts(a)`. Emitters (getI32, putF64, ...) return
-  `Result<bool, AllocError>`. `sumFunction(a)` lives in x64_test_functions.vel.
-- value_layout targets the Vel engine's 16-byte `Value` (tag u8 @0, id u32 @4, number f64 @8),
+  `Result<bool, AllocError>`. `sumFunction(a)` lives in x64_test_functions.silk.
+- value_layout targets the Silk engine's 16-byte `Value` (tag u8 @0, id u32 @4, number f64 @8),
   not the original Silk's NaN-boxed word; its header lists every changed meaning. Kinds are
   `value_layout.ValueKind` (the original Silk's js_value.ValueKind, the original Silk tag numbers via engineTag). A value
   in registers is `first` (id | tag << 32) and `second` (the number's bits): loadValue,
   storeValue, boxWords, immediateFirst, objectWords, testKindIn, jumpIfKindIn and
   jumpUnlessKindIn take `second` after `first`. int32At/int32In die (an Int is a double): use
   loadInt32/int32FromIn. Int/Float64/BigInt tests and Int writes clobber xmm1 (INT_TEST_XMM).
-- `vel --root silkjs_jit` cannot import the silkjs package (dependencies resolve only in package
-  mode), so value_layout_tests checks a field-for-field mirror of value.vel's `Value`.
+- `silk --root silkjs_jit` cannot import the silkjs package (dependencies resolve only in package
+  mode), so value_layout_tests checks a field-for-field mirror of value.silk's `Value`.
 - x64_backend imports x64_exits, so x64_exits cannot import x64_backend (V0005 cyclic import):
   `x64_exits.emit(Context { a, places, constantKnown, constantValues, exitLabels, records,
   inputs, frame }, function)` takes what it read of the original Silk's Emitter. x64_lower keeps only what

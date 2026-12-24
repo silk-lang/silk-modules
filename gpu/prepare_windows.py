@@ -40,10 +40,10 @@ def exports():
     # Keep the loader and the Windows export list synchronized when regenerating
     # the schema or adding an optional extension.
     names = set()
-    for path in ["sys/lib.vel", "lib.vel", "shared_texture.vel"]:
+    for path in ["sys/lib.silk", "lib.silk", "shared_texture.silk"]:
         source = (HERE / "webgpu" / path).read_text(encoding="utf-8")
-        names.update(re.findall(r'"((?:wgpu|vel)\w+)\\0"', source))
-    if len([s for s in names if s.startswith(("wgpu", "vel_wgpu"))]) < 202:
+        names.update(re.findall(r'"((?:wgpu|silk)\w+)\\0"', source))
+    if len([s for s in names if s.startswith(("wgpu", "silk_wgpu"))]) < 202:
         raise SystemExit("Incomplete WebGPU ABI export list")
     return sorted(names)
 
@@ -62,13 +62,13 @@ def build():
             "clang", "--target=x86_64-pc-windows-msvc", "-fuse-ld=lld", "-fms-runtime-lib=dll",
             "-std=c11", "-O2", "-D_CRT_SECURE_NO_WARNINGS", "-shared", "-I", temp / "include",
             *sources, temp / "lib/webgpu_dawn.lib", "-Wl,/def:exports.def", "-luser32",
-            "-lonecore_apiset", "-ldxguid", "-o", "vel_dawn.dll"
+            "-lonecore_apiset", "-ldxguid", "-o", "silk_dawn.dll"
         ], cwd=temp, check=True)
         with zipfile.ZipFile(dxc) as compiler:
             for name in ["dxcompiler.dll", "dxil.dll"]:
                 with compiler.open(f"bin/x64/{name}") as source, (temp / name).open("wb") as target:
                     shutil.copyfileobj(source, target)
-        for name in ["dxcompiler.dll", "dxil.dll", "vel_dawn.dll"]:
+        for name in ["dxcompiler.dll", "dxil.dll", "silk_dawn.dll"]:
             (temp / name).replace(OUT / name)
 
 

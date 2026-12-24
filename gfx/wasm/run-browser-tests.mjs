@@ -195,7 +195,7 @@ async function startLinuxXvfb() {
 }
 
 async function launchChrome(chromePath, extraFlags, options = {}) {
-  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vel-gfx-chrome-'));
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'silk-gfx-chrome-'));
   const headless = options.headless ?? true;
   const args = [
     ...(headless ? ['--headless=new'] : []),
@@ -503,7 +503,7 @@ async function main() {
       throw new Error(`Telemetry budget gate failed (${mode}):\n${violations.join('\n')}`);
     }
 
-    console.log('PASS vel-gfx M1b/M2 Browser Suite');
+    console.log('PASS silk-gfx M1b/M2 Browser Suite');
     console.log(JSON.stringify({
       chromePath,
       adapterMode: mode,

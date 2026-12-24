@@ -1,5 +1,5 @@
 // Device owner for the two @silkui/gfx engine profiles. Geometry, packets,
-// grouping, culling, lighting and shader sources come from the Vel guest.
+// grouping, culling, lighting and shader sources come from the Silk guest.
 import {WebGPUHost} from './host.mjs'
 import {createStudio} from './studio.mjs'
 

@@ -1,4 +1,4 @@
-"""Compare the release original Silk and Vel UI text tools on the upstream data."""
+"""Compare the release original Silk and Silk UI text tools on the upstream data."""
 import argparse
 import json
 import math
@@ -176,10 +176,10 @@ def compare_bench(modules, programs, rounds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--modules", type=Path, default=Path("../modules"))
-    parser.add_argument("--cli", nargs="+", type=Path, help="Silk CLI followed by Vel builds")
-    parser.add_argument("--bench", nargs="+", type=Path, help="Silk benchmark followed by Vel builds")
+    parser.add_argument("--cli", nargs="+", type=Path, help="Silk CLI followed by Silk builds")
+    parser.add_argument("--bench", nargs="+", type=Path, help="Silk benchmark followed by Silk builds")
     parser.add_argument("--corpora", nargs="+", type=Path,
-                        help="Silk CLI followed by Vel builds, on whole shaping corpora")
+                        help="Silk CLI followed by Silk builds, on whole shaping corpora")
     parser.add_argument("--rounds", type=int, default=7)
     args = parser.parse_args()
     if not (args.cli or args.bench or args.corpora) or args.rounds < 1:

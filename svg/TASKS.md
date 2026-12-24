@@ -1,16 +1,16 @@
 # SVG automation
 
-Run `vel task svg help` at the repository root. Unless indicated otherwise
-the [dispatcher](tasks.vel) accepts a final `direct`, `llvm` or `both`.
+Run `silk task svg help` at the repository root. Unless indicated otherwise
+the [dispatcher](tasks.silk) accepts a final `direct`, `llvm` or `both`.
 It defaults to `check both`.
 
-| Command after `vel task svg` | Coverage |
+| Command after `silk task svg` | Coverage |
 | --- | --- |
 | `check` | Optimized renderer tests and the local command-line smoke suite |
 | `unit` | Geometry, rendering, text, animation and XML compatibility tests |
 | `render` | Compile and test the [file-based renderer](render_harness/README.md) with Python 3 |
 | `oracle` | Match the reviewed manifests in a sibling `../modules` checkout and write `build/svg-manifest-BACKEND.json` |
-| `gpu` | Run [WebGPU scene tests](gpu/README.md) after `vel task graphics prepare` with a Vulkan adapter |
+| `gpu` | Run [WebGPU scene tests](gpu/README.md) after `silk task graphics prepare` with a Vulkan adapter |
 | `xml` | Download the SHA-256-pinned W3C suite, check the selected XML cases and write `build/xml-BACKEND.json` |
 | `xml-offline` | Repeat the XML checks using only the verified cache |
 | `build-wasm` | Compile the browser guest, requiring wasm-ld for LLVM |
@@ -36,19 +36,19 @@ and its timer with `$ORIGINAL_SILK build --manifest-path lib/svg/modules/bench/s
 | `python3 svg/render_harness/differential.py` | Local manifests against the original Silk oracle |
 | `... differential.py --corpus resvg/crates/resvg/tests/tests --depth 2` | resvg at the pinned revision |
 | `... differential.py --corpus w3c/svg` | W3C SVG 1.1 test suite 20110816 |
-| `python3 svg/render_harness/bench_compare.py --samples 3 --iterations 3` | Stage timing for the original Silk and both Vel backends |
+| `python3 svg/render_harness/bench_compare.py --samples 3 --iterations 3` | Stage timing for the original Silk and both Silk backends |
 
 The corpus pins are in the modules file
 `lib/svg/modules/tests/suites.lock.json`. Fetch resvg at that revision with
 `git fetch --depth 1 https://github.com/linebender/resvg 91455ee06d08ac2bfeab2b035ed2cfbfd0a68614`
 in an empty repository, then check out `FETCH_HEAD`. The last run had 22
 visible differences on the local manifests, 99 on resvg and 66 on W3C.
-Vel LLVM took 1.03 to 2.20 times the original Silk time per workload. The
+Silk LLVM took 1.03 to 2.20 times the original Silk time per workload. The
 [README](README.md#silk-oracle-and-timing) has the full tables.
 
 ## Bootstrap
 
-`vel task svg bootstrap` builds both native conformance dependencies.
+`silk task svg bootstrap` builds both native conformance dependencies.
 Use `install-lexbor` or `install-xerces` individually, or append
 `--offline` to any of these commands to use cached source archives.
 [The installer](bootstrap/install.py) pins the original revisions and

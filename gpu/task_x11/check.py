@@ -1,4 +1,4 @@
-"""Run Vel desktop tests on a private TCP-disabled 24-bit Xvfb display."""
+"""Run Silk desktop tests on a private TCP-disabled 24-bit Xvfb display."""
 import argparse
 import os
 from pathlib import Path
@@ -8,7 +8,7 @@ import subprocess as sp
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-VEL = os.environ.get("VEL", "vel")
+SILK = os.environ.get("SILK", "silk")
 
 
 def run_display(backend, demos, ui=False):
@@ -26,7 +26,7 @@ def run_display(backend, demos, ui=False):
             if not display.isdigit():
                 raise RuntimeError("Xvfb failed to open the test display")
             env = dict(os.environ, DISPLAY=':'+display, XAUTHORITY=str(auth),
-                       VEL_GPU_X11='1', VEL_GFX_DEMO_SMOKE='1')
+                       SILK_GPU_X11='1', SILK_GFX_DEMO_SMOKE='1')
             def run(*cmd, cwd=ROOT, timeout=180):
                 sp.run(cmd, check=True, env=env, cwd=cwd, timeout=timeout)
             flag = '--backend='+backend
@@ -35,17 +35,17 @@ def run_display(backend, demos, ui=False):
                 return
             if demos:
                 for mode in ('hybrid', 'fullscreen', 'viewer', 'spatial', 'poster'):
-                    run(VEL, 'run', flag, '-O3', '--', mode, cwd=ROOT/'gfx/loom/demo')
+                    run(SILK, 'run', flag, '-O3', '--', mode, cwd=ROOT/'gfx/loom/demo')
                 return
             out = ROOT / 'build/gpu'
             out.mkdir(exist_ok=True, parents=True)
             run(os.environ.get('CC','cc'), '-std=c11', '-O2', '-c', 'gpu/task_x11/capture.c',
                 '-o', tmp/'capture.o')
             run(os.environ.get('AR','ar'), 'rcs', out/'libtask_x11.a', tmp/'capture.o')
-            run(VEL,'run',flag,'-O3',cwd=ROOT/'gpu/task_x11')
-            run(VEL,flag,'-O2','-o',tmp/'x11_tests','window/x11_tests.vel')
+            run(SILK,'run',flag,'-O3',cwd=ROOT/'gpu/task_x11')
+            run(SILK,flag,'-O2','-o',tmp/'x11_tests','window/x11_tests.silk')
             run(tmp/'x11_tests')
-            run(VEL,'run',flag,'-O3',cwd=ROOT/'gpu')
+            run(SILK,'run',flag,'-O3',cwd=ROOT/'gpu')
         finally:
             server.terminate()
             server.wait()

@@ -4,7 +4,7 @@ The decoder accepts Huffman-coded 8-bit baseline, extended sequential and progre
 
 ## Block decoding
 
-For a single 8 × 8 inverse DCT, `jpeg.block(&coefficients, &quantization)` takes two 64-element arrays of `i32` and `u16` in natural order and returns a row-major `[64]u8`. The [exact sample tests](jpeg_idct_tests.vel) compare all 64 outputs with a separate direct-sum calculation from the original Silk. The full decoder keeps the packed [transform](../jpeg/idct.vel) interface to avoid unpacking intermediate blocks.
+For a single 8 × 8 inverse DCT, `jpeg.block(&coefficients, &quantization)` takes two 64-element arrays of `i32` and `u16` in natural order and returns a row-major `[64]u8`. The [exact sample tests](jpeg_idct_tests.silk) compare all 64 outputs with a separate direct-sum calculation from the original Silk. The full decoder keeps the packed [transform](../jpeg/idct.silk) interface to avoid unpacking intermediate blocks.
 
 ## Caller storage and limits
 
@@ -17,17 +17,17 @@ The input limit is 256 MiB and the canvas limit is 2²⁶ pixels. Scratch holds 
 
 ## Tests
 
-[Pixel tests](jpeg_decode_tests.vel) compare five pairs of sequential and progressive encodings, including partial edge blocks, 4:4:4, 4:2:2, 4:2:0 and restart markers. The suite also checks independent reference samples, direct RGB, noninterleaved scans, bad quantization and Huffman tables, invalid scan order and padding, short buffers and all truncated prefixes of two fixtures. Run the codec suite with `vel task check codec both` and `vel task optimized codec both`.
+[Pixel tests](jpeg_decode_tests.silk) compare five pairs of sequential and progressive encodings, including partial edge blocks, 4:4:4, 4:2:2, 4:2:0 and restart markers. The suite also checks independent reference samples, direct RGB, noninterleaved scans, bad quantization and Huffman tables, invalid scan order and padding, short buffers and all truncated prefixes of two fixtures. Run the codec suite with `silk task check codec both` and `silk task optimized codec both`.
 
 ## Comparison with the original Silk
 
-The supported formats and limits above are the same as the original Silk's at the pinned revision. [jpeg_header.silk](https://github.com/silk-lang/modules/blob/f87d615/lib/graphics/modules/codec/src/jpeg_header.silk) also rejects arithmetic and lossless coding and non-8-bit samples, [jpeg_decode.silk](https://github.com/silk-lang/modules/blob/f87d615/lib/graphics/modules/codec/src/jpeg_decode.silk) also decodes only one- and three-component images with nearest-neighbor chroma expansion, and neither decoder offers incremental previews. Vel adds the caller-storage API. The owned `jpeg.decodeOwned` matches the original Silk's allocating `jpeg.decode`.
+The supported formats and limits above are the same as the original Silk's at the pinned revision. [jpeg_header.silk](https://github.com/silk-lang/modules/blob/f87d615/lib/graphics/modules/codec/src/jpeg_header.silk) also rejects arithmetic and lossless coding and non-8-bit samples, [jpeg_decode.silk](https://github.com/silk-lang/modules/blob/f87d615/lib/graphics/modules/codec/src/jpeg_decode.silk) also decodes only one- and three-component images with nearest-neighbor chroma expansion, and neither decoder offers incremental previews. Silk adds the caller-storage API. The owned `jpeg.decodeOwned` matches the original Silk's allocating `jpeg.decode`.
 
-[The comparison script](compare.py) generates the inputs with Pillow, builds [the owned-image benchmark](codec_bench.vel) with both Vel backends and a copy of the original Silk's `jpeg_bench.silk` extended with `png` and `srgb` modes, and requires all three to produce the same FNV-1a checksum over the RGBA bytes. Every input below decoded to identical bytes in the original Silk and both Vel backends. Times are median milliseconds per decode over seven launches of ten decodes after two warmups, pinned to one logical CPU. Each decode allocates its image, as the original Silk does.
+[The comparison script](compare.py) generates the inputs with Pillow, builds [the owned-image benchmark](codec_bench.silk) with both Silk backends and a copy of the original Silk's `jpeg_bench.silk` extended with `png` and `srgb` modes, and requires all three to produce the same FNV-1a checksum over the RGBA bytes. Every input below decoded to identical bytes in the original Silk and both Silk backends. Times are median milliseconds per decode over seven launches of ten decodes after two warmups, pinned to one logical CPU. Each decode allocates its image, as the original Silk does.
 
-The run used Linux x86-64 on a shared 4-core VM on December 17 2026 (load average about 0.5), the original Silk 0.1.0-dev.119+69cd26ea5991 with `--optimization speed`, and Vel release 716-c6d82654c2d9 at `-O3` from main 13190c2. Earlier runs gave the same ordering, but absolute times for the RGB images moved by up to 2x between runs on this host, so compare within a run.
+The run used Linux x86-64 on a shared 4-core VM on December 17 2026 (load average about 0.5), the original Silk 0.1.0-dev.119+69cd26ea5991 with `--optimization speed`, and Silk release 716-c6d82654c2d9 at `-O3` from main 13190c2. Earlier runs gave the same ordering, but absolute times for the RGB images moved by up to 2x between runs on this host, so compare within a run.
 
-| Input | Original Silk LLVM | Vel LLVM -O3 | Vel direct -O3 |
+| Input | Original Silk LLVM | Silk LLVM -O3 | Silk direct -O3 |
 |---|---:|---:|---:|
 | Grayscale baseline | 5.998 | 1.484 | 2.155 |
 | Grayscale progressive | 6.642 | 2.337 | 3.225 |
@@ -42,11 +42,11 @@ pip install pillow
 python3 codec/compare.py --modules ../modules --cpu 3
 ```
 
-The older `jpeg_bench.vel` caller-buffer protocol is unchanged and still used by `vel task graphics jpeg`.
+The older `jpeg_bench.silk` caller-buffer protocol is unchanged and still used by `silk task graphics jpeg`.
 
 ## Package and grayscale measurements
 
-Compared the caller-buffer decoder to Vel modules `9de1be8` with compiler `28a5f68` on Linux x86-64. Both builds used the same generated images, `-O3` and logical CPU 2. As in the [CPU benchmark](../benchmarks/cpu.py), substitute `benchmarks.cpu` for `std.time` in the benchmark driver to time process CPU. Alternate the launch order for each pair. Every invocation used ten measured decodes after two warmups. All checksums agreed.
+Compared the caller-buffer decoder to Silk modules `9de1be8` with compiler `28a5f68` on Linux x86-64. Both builds used the same generated images, `-O3` and logical CPU 2. As in the [CPU benchmark](../benchmarks/cpu.py), substitute `benchmarks.cpu` for `std.time` in the benchmark driver to time process CPU. Alternate the launch order for each pair. Every invocation used ten measured decodes after two warmups. All checksums agreed.
 
 The first 19-pair run showed a possible 2.7% increase for LLVM grayscale baseline. A separate single-component output loop now reads packed samples without dividing by the chroma sampling factors. These are the 25-pair repeat measurements for that path. Times are independent medians in ms per decode. The percentage is the median within-pair change.
 

@@ -24,7 +24,7 @@ export async function runCanvas(wasmBytes, timeout = 30000) {
   document.body.append(canvas);
   const errors = [];
   const host = new WebGPUHost();
-  // Preserve the browser's scoped validation message before Vel turns the
+  // Preserve the browser's scoped validation message before Silk turns the
   // failed Result into the sample's status code. Always deliver the real callback.
   const scopeCallback = host.callbacks.get(4);
   host.registerCallback(4, (status, type, data, length, userdata1, userdata2) => {
@@ -35,7 +35,7 @@ export async function runCanvas(wasmBytes, timeout = 30000) {
   let token = 0;
   let instance;
   let closed = false;
-  const failure = () => [...errors, ...host.failures].join('\n') || 'compiled Vel canvas operation failed';
+  const failure = () => [...errors, ...host.failures].join('\n') || 'compiled Silk canvas operation failed';
   const cleanup = async () => {
     if (closed) return;
     closed = true;
@@ -100,7 +100,7 @@ export async function runCanvas(wasmBytes, timeout = 30000) {
       frames.push({ width, height });
     }
     // Let the browser compositor consume the final GPU presentation. No JS GPU
-    // render commands participate: all encoding/configuration lives in Vel.
+    // render commands participate: all encoding/configuration lives in Silk.
     const presented = Promise.withResolvers();
     requestAnimationFrame(() => requestAnimationFrame(presented.resolve));
     await presented.promise;

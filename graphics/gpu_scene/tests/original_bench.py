@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Build the original Silk counterpart of bench.vel next to a modules checkout.
+"""Build the original Silk counterpart of bench.silk next to a modules checkout.
 
 usage: python3 original_bench.py /path/to/modules [output-directory]
 
 The program reuses the scene builders of gpu_scene/tests/src/main.silk and
-replaces its entry point with the loops of bench.vel. Build and run it with
+replaces its entry point with the loops of bench.silk. Build and run it with
   silk build --optimization speed --ignore-warnings
   taskset -c 2 build/x86_64-unknown-linux-gnu/release/graphics-gpu-scene-bench
 It prints one "name nanoseconds" line per measurement on standard error.

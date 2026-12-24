@@ -1,7 +1,7 @@
 # Loom on X11 and WebGPU
 
 This optional package runs the [Gallery, Showcase, Todo and Counter](../README.md)
-models, the [Reader navigation demo](reader.vel) and [Pad](../../guide/README.md) in a native Linux window. The host translates window events with
+models, the [Reader navigation demo](reader.silk) and [Pad](../../guide/README.md) in a native Linux window. The host translates window events with
 SilkUI, uses its editor for the fields and builds a shared display list for
 the [WebGPU renderer](../../../graphics/ui_renderer/README.md) and CPU compositor.
 The browser examples and core Loom package do not require Dawn.
@@ -15,13 +15,13 @@ a Vulkan adapter or select Chromium SwiftShader as shown below. Pass
 `--cpu` to skip loading Dawn and render on the CPU.
 
 ```sh
-vel run --backend=llvm -O3
-vel run --backend=llvm -O3 -- --showcase
-vel run --backend=llvm -O3 -- --todo
-vel run --backend=llvm -O3 -- --counter
-vel run --backend=llvm -O3 -- --reader
-vel run --backend=direct -O3 -- --pad --cpu
-vel run --backend=direct -O3 -- --cpu
+silk run --backend=llvm -O3
+silk run --backend=llvm -O3 -- --showcase
+silk run --backend=llvm -O3 -- --todo
+silk run --backend=llvm -O3 -- --counter
+silk run --backend=llvm -O3 -- --reader
+silk run --backend=direct -O3 -- --pad --cpu
+silk run --backend=direct -O3 -- --cpu
 ```
 
 - In Gallery, use Tab and Shift+Tab between controls, arrow keys in menus,
@@ -58,10 +58,10 @@ The following targets open directly into the three upstream demos. The
 default executable and its flags remain available.
 
 ```sh
-vel run --target loom-demo --backend=llvm -O3 -- --check
-vel run --target loom-components-demo --backend=direct -O3 -- --check
-vel run --target loom-components-demo --backend=llvm -O3 -- --showcase
-vel run --target loom-navigation-demo --backend=llvm -O3
+silk run --target loom-demo --backend=llvm -O3 -- --check
+silk run --target loom-components-demo --backend=direct -O3 -- --check
+silk run --target loom-components-demo --backend=llvm -O3 -- --showcase
+silk run --target loom-navigation-demo --backend=llvm -O3
 ```
 
 The Todo check clicks Add and presses Tab. It requires Task 4 and focus on
@@ -75,18 +75,18 @@ their own display lists. A host can opt into semantic capture through
 
 ## Inspector scenes
 
-The [native inspector view](../../devtools_view/mod.vel) builds a display
+The [native inspector view](../../devtools_view/mod.silk) builds a display
 list from a captured semantic tree. It runs without a window or GPU. An
 embedding host can draw it alongside an application, pass hits to
 `activate` and forward edits to the target. Its local compact-button adapter
-supports padding, border radius and font weight. The [socket inspector](../../devtools_panel.vel)
+supports padding, border radius and font weight. The [socket inspector](../../devtools_panel.silk)
 handles the full editing protocol independently.
 
 ```sh
-vel build --target inspector --backend=direct -O3
-.vel-cache/out/inspector styles-edited /tmp/styles.txt /tmp/styles.png
-.vel-cache/out/inspector frames /tmp/live.txt /tmp/live.png
-.vel-cache/out/inspector frames /tmp/remote.txt /tmp/remote.png frames.jsonl
+silk build --target inspector --backend=direct -O3
+.silk-cache/out/inspector styles-edited /tmp/styles.txt /tmp/styles.png
+.silk-cache/out/inspector frames /tmp/live.txt /tmp/live.png
+.silk-cache/out/inspector frames /tmp/remote.txt /tmp/remote.png frames.jsonl
 python3 inspector_goldens.py --exact
 ```
 
@@ -97,7 +97,7 @@ Program scenarios supply the journal from the original Silk's `Inspected.reportP
 through a typed in-process interface. The socket and generic view-batch
 paths have separate tests.
 
-The Frames check first verifies counters taken from the live Vel display
+The Frames check first verifies counters taken from the live Silk display
 list. It then replays [two protocol replies](frames.jsonl) from the original Silk
 reference host to compare the same timeline and statistics. Internal
 counters such as style cache hits and layout probes depend on the host
@@ -120,8 +120,8 @@ Change the backend to `direct` to check the second code generator.
 ```sh
 export DISPLAY=:77
 export VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json
-vel build --backend=llvm -O3
-demo=.vel-cache/out/loom_examples_native
+silk build --backend=llvm -O3
+demo=.silk-cache/out/loom_examples_native
 for mode in '' --todo --counter --showcase --pad --reader
 do
   "$demo" --check $mode || exit 1
@@ -129,7 +129,7 @@ do
 done
 ```
 
-The [fixtures](fixtures.vel) exercise the upstream keyboard sequence, modal
+The [fixtures](fixtures.silk) exercise the upstream keyboard sequence, modal
 focus, dismissal, pointer selection and drag, virtual list limits, all
 exhibits, task saves, timer cancellation, Reader push and pop, article cancellation, clipboard sharing and Pad file operations.
 The Pad fixture uses a temporary note and the X11 clipboard. The host checks a repeated
@@ -144,15 +144,15 @@ at curved edges.
 
 ## Upstream image and tree comparisons
 
-Use Pillow and the original modules checkout alongside vel-modules.
+Use Pillow and the original modules checkout alongside silk-modules.
 `--snapshot` writes the CPU reference image. `--describe` records the
 example's semantic tree using unsnapped CSS geometry. The optional
 `--scene` flag applies the actions from the original Silk golden tests before
 the first presentation.
 
 ```sh
-vel build --target loom_examples_native --backend=llvm -O3
-demo=.vel-cache/out/loom_examples_native
+silk build --target loom_examples_native --backend=llvm -O3
+demo=.silk-cache/out/loom_examples_native
 "$demo" --cpu --scene menu --snapshot /tmp/gallery-menu.png --describe /tmp/gallery-menu.txt
 "$demo" --cpu --todo --scene highlight --snapshot /tmp/todo-highlight.png
 python3 goldens.py --exact
@@ -169,7 +169,7 @@ backends matched every text snapshot and all 11,734,400 channels at the original
 a heading in the local semantic tree. The socket round trip runs separately
 in the DevTools task.
 
-The [canvas](../../native_canvas.vel) uses font ascenders and quarter-pixel glyph
+The [canvas](../../native_canvas.silk) uses font ascenders and quarter-pixel glyph
 positions, snaps both edges of box decorations and stores coverage masks
 for the canvas marks using [vector_coverage](../../../vector_coverage).
 Buttons and tabs use measured label widths. The overall Gallery layout
@@ -181,7 +181,7 @@ tree, live inspection, automatic DPI scaling or non-X11 platform support.
 
 ## Performance
 
-`vel run --backend=llvm -O3 -- --bench` runs without a display. It times
+`silk run --backend=llvm -O3 -- --bench` runs without a display. It times
 500 scene builds after one warm-up and fails if a repeated scene queues
 new glyph uploads. This excludes presentation and GPU execution.
 
@@ -198,7 +198,7 @@ builds used `-O3 --cfg allocChecks` and the same compiler.
 | Todo | 66.79 | 29.77 | 21.85 | 13.88 |
 | Counter | 8.52 | 6.44 | 4.26 | 3.71 |
 
-The baseline used the native examples from Vel modules `4b25756`.
+The baseline used the native examples from Silk modules `4b25756`.
 The original Silk application performance remains unmeasured.
 
 Interactive GPU rendering keeps the atlas, shape plans, shaped label runs

@@ -1,12 +1,12 @@
 # UI text
 
-[TextSystem](text.vel) ports the layout and drawing path from [ui-text](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/text) using Vel's [font shaper](../fonts/), Unicode library and [layout engine](../layout/). Import `silkui.text` directly. The basic retained tree has no dependency on the dictionary bundle or rasterizer.
+[TextSystem](text.silk) ports the layout and drawing path from [ui-text](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/text) using Silk's [font shaper](../fonts/), Unicode library and [layout engine](../layout/). Import `silkui.text` directly. The basic retained tree has no dependency on the dictionary bundle or rasterizer.
 
 ## Shape and measure
 
 Run this example with the checkout root as both the import root and working directory.
 
-```vel
+```silk
 import fonts
 import silkui.text { TextSystem, TextStyle, Options }
 import std.fs
@@ -47,7 +47,7 @@ Use `system.font(key)` for the rounded ascent, descent, line gap, baseline and o
 
 ## Draw to a retained tree
 
-[MaskCache](text_mask.vel) converts monochrome glyph outlines into the masks consumed by [paint.render](paint.vel). The [paint test](text_tests.vel) measures a real paragraph, lays out a text node, publishes its masks and checks painted pixels.
+[MaskCache](text_mask.silk) converts monochrome glyph outlines into the masks consumed by [paint.render](paint.silk). The [paint test](text_tests.silk) measures a real paragraph, lays out a text node, publishes its masks and checks painted pixels.
 
 1. Make one `MaskCache` per text system. Call `beginFrame` to reset placements while keeping rasterized shapes.
 2. Call `append(&system, &paragraph, x, y)` for each text node. The origin is relative to that node's border box. Keep each returned range.
@@ -56,7 +56,7 @@ Use `system.font(key)` for the rounded ascent, descent, line gap, baseline and o
 For underlines, overlines and strikeouts, use `Paint.textRun(&parent.paint, masks)`
 to copy the element's text settings, including the resolved decoration. Set
 `paint.lines = paragraph.lines()` for a paragraph laid out at the node origin.
-The [decoration painter](decoration.vel) reads each baseline and width directly,
+The [decoration painter](decoration.silk) reads each baseline and width directly,
 so a final short line ends at the text edge. Keep the paragraph alive and
 unchanged through the draw. A single-line control can omit the line slice
 when its measurement already describes the run.
@@ -69,9 +69,9 @@ The system keeps shape plans by font, script and direction. Equal input with the
 
 The default dictionary bundle covers Thai, Lao, Khmer and Myanmar. Set `--cfg ui_text_no_dictionary` to disable dictionary segmentation. The core Unicode line, script and bidi algorithms remain available.
 
-The paragraph engine lays out runs along the inline axis. For vertical text, use [glyph paths](glyph_paths.vel) with `VerticalRl` or `VerticalLr`. CSS `text-orientation: upright` in a vertical writing mode requests top-to-bottom shaping. The path builder rotates sideways runs and keeps upright outlines unrotated. [Glyph checks](glyph_cases.vel) cover direction and clipped rendering for oversized glyphs.
+The paragraph engine lays out runs along the inline axis. For vertical text, use [glyph paths](glyph_paths.silk) with `VerticalRl` or `VerticalLr`. CSS `text-orientation: upright` in a vertical writing mode requests top-to-bottom shaping. The path builder rotates sideways runs and keeps upright outlines unrotated. [Glyph checks](glyph_cases.silk) cover direction and clipped rendering for oversized glyphs.
 
-`text-transform` uses the original's Unicode tables: simple uppercase for `uppercase` and `capitalize`, and simple case folding for `lowercase`. As in the original, a character whose mapping has another UTF-8 length stays as written, and there is no language-specific case mapping or synthetic bold or oblique. Unlike the original, `full-width` is applied. Tabs normalize to one space. Fragment edges are reshaped after fitting, and a discretionary hyphen or contextual substitution may change the final width. Carets inside ligatures and explicit bidi affinity remain approximate. Automatic measurement in `silkui.Tree` remains open. [The Chrome check](TASKS.md#visual-comparisons) compares fragment positions with Chromium, and `text_compare.py` compares the original Silk and Vel CLIs and benchmarks.
+`text-transform` uses the original's Unicode tables: simple uppercase for `uppercase` and `capitalize`, and simple case folding for `lowercase`. As in the original, a character whose mapping has another UTF-8 length stays as written, and there is no language-specific case mapping or synthetic bold or oblique. Unlike the original, `full-width` is applied. Tabs normalize to one space. Fragment edges are reshaped after fitting, and a discretionary hyphen or contextual substitution may change the final width. Carets inside ligatures and explicit bidi affinity remain approximate. Automatic measurement in `silkui.Tree` remains open. [The Chrome check](TASKS.md#visual-comparisons) compares fragment positions with Chromium, and `text_compare.py` compares the original Silk and Silk CLIs and benchmarks.
 
 ## Dynamic fonts and worker shaping
 
@@ -83,21 +83,21 @@ For independent layouts, `forkForWorker` copies the registered styles, face meta
 
 When `plainWords` is disabled, whole-run layout can reuse glyphs from existing lines and prefixes. Lookup analysis guards each split, including punctuation substitutions across spaces. `glyphs.taken` counts slices and `glyphs.continued` counts prefix reuses. Set `options.fullAnalysis` to run the full Unicode analysis even for simple Latin input.
 
-[Tests](text_tests.vel) adapt the original unit tests. The Amiri and M PLUS subsets and OFL notices in [fonts/fixtures](../fonts/fixtures/) come from [the upstream test fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/text/tests/fonts). Noto Sans and Roboto Flex use the shared [font fixtures](../fonts/fixtures/).
+[Tests](text_tests.silk) adapt the original unit tests. The Amiri and M PLUS subsets and OFL notices in [fonts/fixtures](../fonts/fixtures/) come from [the upstream test fonts](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7/silk-ui/modules/text/tests/fonts). Noto Sans and Roboto Flex use the shared [font fixtures](../fonts/fixtures/).
 
 ```sh
-vel --root . --backend=direct -O3 -o /tmp/ui-text-tests silkui/text_tests.vel
+silk --root . --backend=direct -O3 -o /tmp/ui-text-tests silkui/text_tests.silk
 /tmp/ui-text-tests
 ```
 
 ## Command line
 
-Build the [fixture tool](text_cli.vel) and [benchmark](text_bench.vel) from the checkout root. The root build also has `ui-text-cli`, `ui-text-bench` and `ui-text-tests` targets.
+Build the [fixture tool](text_cli.silk) and [benchmark](text_bench.silk) from the checkout root. The root build also has `ui-text-cli`, `ui-text-bench` and `ui-text-tests` targets.
 
 ```sh
 for backend in direct llvm; do
   for tool in cli bench; do
-    vel --root . --backend="$backend" -O3 -o "/tmp/ui-text-$tool-$backend" "silkui/text_$tool.vel"
+    silk --root . --backend="$backend" -O3 -o "/tmp/ui-text-$tool-$backend" "silkui/text_$tool.silk"
   done
 done
 /tmp/ui-text-cli-direct <<'INPUT'
@@ -125,9 +125,9 @@ font=fonts/fixtures/NotoSans-Regular.subset.ttf
 /tmp/ui-text-bench-llvm cold 'DejaVu Sans'
 ```
 
-The benchmark samples the upstream deterministic word sequence. Mount uses 40-word paragraphs and labels use two words. Stream appends one word at a time and folds every 32nd layout into the rolling checksum. Use multiples of 32 for full timing windows. The `fresh-` prefix disables shape reuse. The `verify-` prefix replays the paragraphs or final stream state with reuse disabled, checks geometry and glyph checksums outside the timed interval, and exits nonzero on disagreement. Cold measures native font discovery and first layout. [facesForLine](text_tools.vel) parses just the matching face when it covers the entire startup string, falling back to the full collection otherwise.
+The benchmark samples the upstream deterministic word sequence. Mount uses 40-word paragraphs and labels use two words. Stream appends one word at a time and folds every 32nd layout into the rolling checksum. Use multiples of 32 for full timing windows. The `fresh-` prefix disables shape reuse. The `verify-` prefix replays the paragraphs or final stream state with reuse disabled, checks geometry and glyph checksums outside the timed interval, and exits nonzero on disagreement. Cold measures native font discovery and first layout. [facesForLine](text_tools.silk) parses just the matching face when it covers the entire startup string, falling back to the full collection otherwise.
 
-Internal counters differ from the original Silk. `shapeCalls` counts nonempty lines, `plainLines` counts simple lines requiring no additional shaping after fitting, and `taken` or `continued` count cache hits. Verification reports simple versus other lines in the two cut columns and mismatching paragraphs in `wrong`. Vel times direct paragraph layout. The original Silk includes the CSS tree traversal. Both use the same column width and sum the positions of successive paragraphs in the geometry checksum.
+Internal counters differ from the original Silk. `shapeCalls` counts nonempty lines, `plainLines` counts simple lines requiring no additional shaping after fitting, and `taken` or `continued` count cache hits. Verification reports simple versus other lines in the two cut columns and mismatching paragraphs in `wrong`. Silk times direct paragraph layout. The original Silk includes the CSS tree traversal. Both use the same column width and sum the positions of successive paragraphs in the geometry checksum.
 
 ## Reproducing the comparison
 
@@ -143,9 +143,9 @@ python3 silkui/text_compare.py \
 
 Both optimized backends matched all 475 runs from the 21 upstream Chrome comparison inputs against the original Silk CLI. The comparison requires exact node, range, face, key, bidi and glyph-count fields and allows 0.001 CSS px for geometry. It excludes execution counters.
 
-The following medians came from seven rounds in rotating order on one pinned CPU in a shared Linux environment. The reference was the original Silk dev.122 with LLVM release optimization. Both Vel builds used `-O3`. Results are workload-specific and sensitive to other jobs on this host.
+The following medians came from seven rounds in rotating order on one pinned CPU in a shared Linux environment. The reference was the original Silk dev.122 with LLVM release optimization. Both Silk builds used `-O3`. Results are workload-specific and sensitive to other jobs on this host.
 
-| Workload | Original Silk | Vel direct | Vel LLVM | Shared checksum |
+| Workload | Original Silk | Silk direct | Silk LLVM | Shared checksum |
 | --- | ---: | ---: | ---: | ---: |
 | 512 paragraphs, ms | 361.1 | 131.1 | 155.5 | 4243727447175294721 |
 | 4096 labels, ms | 167.8 | 92.0 | 57.8 | 17722383361071952137 |
@@ -153,14 +153,14 @@ The following medians came from seven rounds in rotating order on one pinned CPU
 
 The stream's rolling checksum was 9335964031794851112 on all three builds. Startup timings were unstable. With 372 files and a warm filesystem cache, discovery plus first layout took 25.8, 23.1 and 35.1 ms respectively. A separate 31-round startup run gave 33.9, 29.1 and 25.1 ms. These measurements do not establish startup performance parity across machines or rule out regressions for other scripts or fonts.
 
-The benchmark hashes the engine's native fragments, while the CLI splits contextual shapes at text-token boundaries for comparison. With 16 messages from `arabic.txt` and the Amiri subset, all three binaries emitted 3,967 glyphs. The original Silk reported 1,236 token runs and Vel reported 85 larger fragments on both backends. Their benchmark checksums differ. The Arabic fixtures pass at the CLI boundary. The whole Arabic corpus now matches too (below).
+The benchmark hashes the engine's native fragments, while the CLI splits contextual shapes at text-token boundaries for comparison. With 16 messages from `arabic.txt` and the Amiri subset, all three binaries emitted 3,967 glyphs. The original Silk reported 1,236 token runs and Silk reported 85 larger fragments on both backends. Their benchmark checksums differ. The Arabic fixtures pass at the CLI boundary. The whole Arabic corpus now matches too (below).
 
 ### Whole shaping corpora
 
-`--corpora` lays out every line of nine upstream shaping corpora (`lib/fonts/modules/shape/bench/corpora`: latin-prose, arabic, mixed, cjk, devanagari, scripts, emoji, code, ui-labels) as one paragraph each, at 90, 220 and 600 px, with the Noto Sans, Amiri and M PLUS 1p subsets, and compares the original Silk's and Vel's CLI output line by line: glyph count, width and source range of every line, within 0.001 CSS px.
+`--corpora` lays out every line of nine upstream shaping corpora (`lib/fonts/modules/shape/bench/corpora`: latin-prose, arabic, mixed, cjk, devanagari, scripts, emoji, code, ui-labels) as one paragraph each, at 90, 220 and 600 px, with the Noto Sans, Amiri and M PLUS 1p subsets, and compares the original Silk's and Silk's CLI output line by line: glyph count, width and source range of every line, within 0.001 CSS px.
 
 ```sh
-python3 silkui/text_compare.py --corpora ../modules/build/x86_64-unknown-linux-gnu/dev/ui-text-cli .vel-cache/out/ui-text-cli
+python3 silkui/text_compare.py --corpora ../modules/build/x86_64-unknown-linux-gnu/dev/ui-text-cli .silk-cache/out/ui-text-cli
 ```
 
 All 978 paragraphs agree; 960 also split into the same runs. In the other 18, the original Silk itemizes a wrapped line's first token again from the line start, so leading punctuation joins the next word's run (for example `(धन्यवाद)!` as one run instead of three). Geometry is the same.
@@ -169,16 +169,16 @@ Two differences this comparison found are fixed: a character no face has draws a
 
 ## Agreement and speed against the original Silk
 
-Build the original `ui-text-cli` (dev) and `ui-text-bench` (release) in a sibling modules checkout with its pinned original Silk, then build the Vel targets with `--backend=llvm -O3`.
+Build the original `ui-text-cli` (dev) and `ui-text-bench` (release) in a sibling modules checkout with its pinned original Silk, then build the Silk targets with `--backend=llvm -O3`.
 
 ```sh
-python3 silkui/text_compare.py --cli ../modules/build/x86_64-unknown-linux-gnu/dev/ui-text-cli .vel-cache/out/ui-text-cli
-python3 silkui/text_compare.py --bench ../modules/build/x86_64-unknown-linux-gnu/release/ui-text-bench .vel-cache/out/ui-text-bench
+python3 silkui/text_compare.py --cli ../modules/build/x86_64-unknown-linux-gnu/dev/ui-text-cli .silk-cache/out/ui-text-cli
+python3 silkui/text_compare.py --bench ../modules/build/x86_64-unknown-linux-gnu/release/ui-text-bench .silk-cache/out/ui-text-bench
 ```
 
-On a shared Linux x86-64 host with the original Silk 0.1.0-dev.119 and Vel release 687, all 21 fixtures and 475 runs agreed within 0.001 CSS px. The benchmark checksums and the cold discovery counts (109 files) matched. Medians of seven rounds:
+On a shared Linux x86-64 host with the original Silk 0.1.0-dev.119 and Silk release 687, all 21 fixtures and 475 runs agreed within 0.001 CSS px. The benchmark checksums and the cold discovery counts (109 files) matched. Medians of seven rounds:
 
-| Mode | Original Silk | Vel |
+| Mode | Original Silk | Silk |
 | --- | --- | --- |
 | mount, 512 paragraphs | 57.6 ms | 18.7 ms |
 | labels, 4,096 | 23.1 ms | 9.5 ms |

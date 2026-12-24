@@ -16,7 +16,7 @@ from collections import defaultdict
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--check", action="store_true")
 args = parser.parse_args()
-out = Path(__file__).with_name("intrinsic_data.vel")
+out = Path(__file__).with_name("intrinsic_data.silk")
 modules = Path(__file__).resolve().parents[2] / "modules/silkjs/modules"
 with tempfile.TemporaryDirectory() as work:
     for name in ("benchkit", "engine"):

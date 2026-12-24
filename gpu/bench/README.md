@@ -1,10 +1,10 @@
 # Native WebGPU CPU benchmark
 
-This package implements [the upstream protocol](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/native/modules/gpu/webgpu/bench/protocol.json) with the Vel WebGPU wrapper. Build the [pinned Dawn shared library](../README.md) first. Use the same Vulkan driver for both executables. For Chromium SwiftShader on Linux, export `VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json`.
+This package implements [the upstream protocol](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/lib/native/modules/gpu/webgpu/bench/protocol.json) with the Silk WebGPU wrapper. Build the [pinned Dawn shared library](../README.md) first. Use the same Vulkan driver for both executables. For Chromium SwiftShader on Linux, export `VK_DRIVER_FILES=/usr/lib/chromium/vk_swiftshader_icd.json`.
 
 ```sh
 cd gpu/bench
-BENCH_CASE=0 BENCH_N=10000 BENCH_FRAMES=10 vel run --backend=llvm -O3
+BENCH_CASE=0 BENCH_N=10000 BENCH_FRAMES=10 silk run --backend=llvm -O3
 ```
 
 | BENCH_CASE | Name | Work per frame |
@@ -25,13 +25,13 @@ The following example assumes a sibling checkout of modules and its pinned origi
 
 ```sh
 (cd ../../../modules/lib/native/modules/gpu/webgpu/bench && $ORIGINAL_SILK build --release --backend llvm)
-vel build --backend=llvm -O3
+silk build --backend=llvm -O3
 python3 compare.py \
   --original ../../../modules/build/x86_64-unknown-linux-gnu/release/gpu-webgpu-bench \
   --frames 10 --repeats 3 > ../../build/gpu/comparison.jsonl
 ```
 
-[compare.py](compare.py) alternates which implementation runs first. It checks the workload identity, frame and operation counts and canonical checksum on every invocation, saves the original measurements on stdout, and prints median nanoseconds per frame, the observed range and the Vel/original ratio on stderr. A ratio above 1 means Vel took longer. Use `--vel` to override the default binary path and `--cases draws writes binds` to select workloads. Use a quiet host, especially for software Vulkan. The measurements do not separate driver, scheduling and wrapper costs.
+[compare.py](compare.py) alternates which implementation runs first. It checks the workload identity, frame and operation counts and canonical checksum on every invocation, saves the original measurements on stdout, and prints median nanoseconds per frame, the observed range and the Silk/original ratio on stderr. A ratio above 1 means Silk took longer. Use `--silk` to override the default binary path and `--cases draws writes binds` to select workloads. Use a quiet host, especially for software Vulkan. The measurements do not separate driver, scheduling and wrapper costs.
 
 ## Short repeat for software Vulkan
 
@@ -41,7 +41,7 @@ From the repository root with the original Silk release binary built as above, r
 
 ```sh
 sh gpu/prepare.sh
-(cd gpu/bench && vel build --backend=llvm -O3)
+(cd gpu/bench && silk build --backend=llvm -O3)
 export VK_DRIVER_FILES="$(sh gpu/bench/lavapipe.sh)"
 export LP_NUM_THREADS=2
 python3 gpu/bench/compare.py \
@@ -65,7 +65,7 @@ for unit in main support; do
 done
 c++ "$d/bench-main.o" "$d/bench-support.o" "$d/dawn/lib64/libwebgpu_dawn.a" \
   -pthread -ldl -lm -o "$d/c-static"
-c++ "$d/bench-main.o" "$d/bench-support.o" "$PWD/$d/libvel_dawn.so" \
+c++ "$d/bench-main.o" "$d/bench-support.o" "$PWD/$d/libsilk_dawn.so" \
   -pthread -ldl -lm -o "$d/c-shared"
 export BENCH_CASE=4 BENCH_FRAMES=5
 for mode in static shared shared static; do
@@ -76,7 +76,7 @@ done
 
 ## Compute command recording
 
-[The compute driver](compute/main.vel) checks the staging buffer after each batch of 256 single-workgroup increments. It prints the pass mode (0 for one pass per dispatch and 1 for a shared pass) and elapsed recording time in nanoseconds. Submission, readback and wait time are excluded. From `gpu/bench/compute`, run `vel run --backend=direct -O3` and repeat with LLVM.
+[The compute driver](compute/main.silk) checks the staging buffer after each batch of 256 single-workgroup increments. It prints the pass mode (0 for one pass per dispatch and 1 for a shared pass) and elapsed recording time in nanoseconds. Submission, readback and wait time are excluded. From `gpu/bench/compute`, run `silk run --backend=direct -O3` and repeat with LLVM.
 
 Linux SwiftShader and compiler `28a5f68`, two warmup pairs and 15 alternating measured pairs gave median recording times of 231.4 → 76.7 µs on Direct and 279.1 → 83.5 µs on LLVM. Median within-pair elapsed time fell by 66.6% and 67.0%. These measurements cover CPU command construction. GPU execution depends on the adapter and workload.
 
@@ -88,8 +88,8 @@ descheduling during queue submission can dominate the interval. Use
 measures CPU time consumed by the recording thread. The script reuses the
 the original Silk benchmark's compiled object. It recompiles only its C support and
 callback bridge, substitutes `CLOCK_THREAD_CPUTIME_ID` in the support timer
-and links against the same Dawn shared library used by Vel. It builds the
-Vel benchmark with `--cfg threadCpu` to select the same clock. Other driver
+and links against the same Dawn shared library used by Silk. It builds the
+Silk benchmark with `--cfg threadCpu` to select the same clock. Other driver
 threads and GPU work are excluded. Results from the two clocks are separate
 measurements.
 
@@ -97,7 +97,7 @@ On Linux x86-64, build the release original Silk benchmark and Dawn library as
 described above. Set `ORIGINAL_BENCH_OBJECT` to the absolute path of the original Silk
 object that defines `main` and references `bench_begin`. The original Silk build's
 `gpu-webgpu-bench.units/link` lists the object paths. The following
-example runs from the Vel modules repository root.
+example runs from the Silk modules repository root.
 
 ```sh
 export VK_DRIVER_FILES="$(sh gpu/bench/lavapipe.sh)"

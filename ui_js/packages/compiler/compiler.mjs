@@ -1,4 +1,4 @@
-// Synchronous Node adapter for the Vel VCS1 compiler. The guest borrows two
+// Synchronous Node adapter for the Silk VCS1 compiler. The guest borrows two
 // disjoint linear memory ranges. No guest pointers escape a compilation.
 import { readFileSync, existsSync } from 'node:fs'
 
@@ -14,7 +14,7 @@ const math = {
 }
 
 function defaultPath() {
-  if (process.env.VEL_CSS_WASM) return process.env.VEL_CSS_WASM
+  if (process.env.SILK_CSS_WASM) return process.env.SILK_CSS_WASM
   const adjacent = new URL('./css.wasm', import.meta.url)
   if (existsSync(adjacent)) return adjacent
   return new URL('../../../build/wasm/direct/css.wasm', import.meta.url)
@@ -112,7 +112,7 @@ export function createCompiler(source = defaultPath()) {
     if (extra > 0) memory.grow(Math.ceil(extra / PAGE))
   }
 
-  // The host sends only sorted edits. Vel rebuilds record sizes, counts
+  // The host sends only sorted edits. Silk rebuilds record sizes, counts
   // and nested ranges and rejects edits pointing into a removed subtree.
   function rewrite(start, length, changes, diagnostics) {
     let patchSize = 0

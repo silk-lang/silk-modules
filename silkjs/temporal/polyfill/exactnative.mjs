@@ -1,6 +1,6 @@
 // Engine methods for Temporal.Instant (ids 600-699), ZonedDateTime
 // (700-799) and Now (800-899); see ../NATIVE.md and temporalInstant,
-// temporalZonedDateTime and temporalNow in runtime.vel. This module runs
+// temporalZonedDateTime and temporalNow in runtime.silk. This module runs
 // after every Temporal class is defined, so it can name their prototypes.
 import { installNative } from '../native.mjs';
 import { Instant } from './instant.mjs';

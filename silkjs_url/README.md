@@ -29,9 +29,9 @@ setters, cache isolation, query strings, file URL I/O and ES module metadata.
 
 ```sh
 for backend in direct llvm; do
-  (cd ../silkjs_runtime && vel build --target silkjs --backend="$backend" -O3 --cfg allocChecks)
-  python3 check.py ../silkjs_runtime/.vel-cache/out/silkjs
-  python3 wpt.py ../silkjs_runtime/.vel-cache/out/silkjs
+  (cd ../silkjs_runtime && silk build --target silkjs --backend="$backend" -O3 --cfg allocChecks)
+  python3 check.py ../silkjs_runtime/.silk-cache/out/silkjs
+  python3 wpt.py ../silkjs_runtime/.silk-cache/out/silkjs
 done
 ```
 
@@ -41,7 +41,7 @@ Use `--resources PATH` to supply the same files offline. The comparison uses
 Node's actual behavior for each input. Both backends matched Node 24.22.3 for
 893 constructor and 278 setter cases, plus 72 local records.
 
-After editing `bootstrap.vel`, refresh and verify both
+After editing `bootstrap.silk`, refresh and verify both
 [runtime images](../silkjs_runtime/README.md#startup-and-measurements).
 
 ## Measurements
@@ -50,7 +50,7 @@ Run `python3 bench.py path/to/old/silkjs path/to/new/silkjs` to compare
 matching results across builds. The table reports median process CPU time
 in milliseconds over seven rounds of 8,000 iterations each, including startup,
 on one Linux x86-64 core. Both builds used `-O3 --cfg allocChecks`. The
-baseline is the initial Vel URL port using the generic URI resolver.
+baseline is the initial Silk URL port using the generic URI resolver.
 
 | Workload | Direct baseline | Direct | LLVM baseline | LLVM |
 | --- | ---: | ---: | ---: | ---: |

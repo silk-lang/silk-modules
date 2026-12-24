@@ -1,6 +1,6 @@
 # Offline motion export
 
-Add `offline = { path = "../vel-modules/motion_export" }` to the dependencies in `vel.toml`. [The example](../gfx/example/src/export_checks.vel) covers the upstream `exportShutterAndCodec` assertions and checks alpha, tolerance, invalid lengths and UTF-8 fallback. It runs without a graphics device.
+Add `offline = { path = "../silk-modules/motion_export" }` to the dependencies in `silk.toml`. [The example](../gfx/example/src/export_checks.silk) covers the upstream `exportShutterAndCodec` assertions and checks alpha, tolerance, invalid lengths and UTF-8 fallback. It runs without a graphics device.
 
 Use `ExportSpec.sharp` or `ExportSpec.shutter180`, then call `validate`. Pass the absolute frame number to `sampleTimeSec`. A multi-sample shutter takes evenly spaced midpoints in the exposure window after that instant. `formatFrameName` uses the last four digits of the frame number, so split long sequences before names wrap.
 

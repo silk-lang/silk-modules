@@ -9,8 +9,8 @@ ABOUT = ("The FerroUI-style scenarios of the original Silk's `ui-bench` against 
          "run one scenario per process with `--iterations N NAME`, which times only the operation "
          "bodies. The value is guest time per operation. Both sides validate each scenario's result "
          "internally (geometry, counts and tree state) and the harness checks that both ran the named "
-         "scenario the same number of times; the two do not print a shared checksum. The original Silk runs with `SILK_UI_SERIAL_ENGINE=1`, as its README asks for backend comparisons, because the Vel port is serial. Text rows run "
-         "Silk's `ui-text-bench` against [silkui/text_bench.vel](../../silkui/text_bench.vel) with Inter "
+         "scenario the same number of times; the two do not print a shared checksum. The original Silk runs with `SILK_UI_SERIAL_ENGINE=1`, as its README asks for backend comparisons, because the Silk port is serial. Text rows run "
+         "Silk's `ui-text-bench` against [silkui/text_bench.silk](../../silkui/text_bench.silk) with Inter "
          "and the lib-fonts corpora; they must lay out the same number of messages and glyphs.")
 
 # Operations per process, sized for about 40 ms of the original Silk guest time on the reference host.
@@ -121,7 +121,7 @@ LOOM = "declarative::"
 ORIGINAL_FAILS = ("showcase::",)
 ORIGINAL_FAIL_REASON = ("upstream's fixtures/showcase.sheet predates the compiled-sheet format and the "
                     "repository has no generator for it, so the original Silk's ui-bench cannot run it")
-# Silk UI runs style and layout on a work pool unless told not to. Vel is serial.
+# Silk UI runs style and layout on a work pool unless told not to. Silk is serial.
 SERIAL = {"SILK_UI_SERIAL_ENGINE": "1"}
 LINE = re.compile(r"^(\S.*?) operations (\d+) compute_ns (\d+)$", re.M)
 TEXT = re.compile(r"^(mount|labels) messages (\d+) fragments \d+ glyphs (\d+) ms ([0-9.]+) ", re.M)
@@ -174,12 +174,12 @@ def scenario_cases(ctx, names):
     if gap:
         yield gap
         return
-    vel = ctx.each_backend(lambda b: ctx.vel_target("silkui/bench", "ui-bench", b))
+    silk = ctx.each_backend(lambda b: ctx.silk_target("silkui/bench", "ui-bench", b))
     for name in names:
         count = str(SCENARIOS[name])
         programs = {"original": Program([original, "--iterations", count, name], cwd=cwd, env=SERIAL)}
         programs.update({b: Program([exe, "--iterations", count, name], cwd=cwd)
-                         for b, exe in vel.items()})
+                         for b, exe in silk.items()})
         yield Case(name, programs, scenario_parser(name), primary="op_us", unit="µs")
 
 
@@ -202,7 +202,7 @@ def cases(ctx):
         yield ("ui-text-bench", "needs Inter-Regular.ttf (run the fonts suite first, which downloads "
                                 "it to build/differential/font-downloads) and the lib-fonts corpora")
         return
-    vel = ctx.each_backend(lambda b: ctx.vel_file("silkui/text_bench.vel", b))
+    silk = ctx.each_backend(lambda b: ctx.silk_file("silkui/text_bench.silk", b))
     messages = "300" if ctx.quick else "1000"
     runs = [
         ("text: mount", ["mount", "Inter", corpora / "latin-prose.txt", messages, font], text_parse),
@@ -212,13 +212,13 @@ def cases(ctx):
     ]
     for name, args, parse in runs:
         programs = {"original": Program([text, *args])}
-        programs.update({b: Program([exe, *args]) for b, exe in vel.items()})
+        programs.update({b: Program([exe, *args]) for b, exe in silk.items()})
         yield Case(name, programs, parse, primary="layout_ms",
-                   note="Vel splits text into fewer fragments than the original Silk, so the fragment checksums "
+                   note="Silk splits text into fewer fragments than the original Silk, so the fragment checksums "
                         "differ; messages and glyph counts must match.")
     args = ["stream", "Inter", corpora / "latin-prose.txt", "2000", font]
     programs = {"original": Program([text, *args])}
-    programs.update({b: Program([exe, *args]) for b, exe in vel.items()})
+    programs.update({b: Program([exe, *args]) for b, exe in silk.items()})
     yield Case("text: stream", programs, stream_parse,
                rows=[("short paragraph", "short_us", "µs"), ("long paragraph", "long_us", "µs")],
                note="Microseconds per appended word near the start and the end of a paragraph "

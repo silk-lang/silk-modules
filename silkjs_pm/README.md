@@ -3,7 +3,7 @@
 The package manager of the SilkJS runtime, translated module by module from the Silk original in
 [silk-lang/modules `silkjs/modules/pm/src`](https://github.com/silk-lang/modules/tree/main/silkjs/modules/pm/src).
 It is part of the runtime executable: `silkjs install`, `add`, `remove`, `update`, `ci`, `run`,
-`exec` and `dlx` run [`cli.execute`](cli.vel) before the JavaScript engine starts. Each Vel file
+`exec` and `dlx` run [`cli.execute`](cli.silk) before the JavaScript engine starts. Each Silk file
 names the original Silk file it comes from, and keeps its functions, its messages and its tests.
 
 | Command | What it does |
@@ -164,18 +164,18 @@ list under `packages`. The packages are installed together:
   scripts and the commands.
 - `host/` gives what the original Silk passes in through effects and services: the HTTP interface, the thread
   pool, child processes, and the environment and clock.
-- `cli.vel` is the command line, and `lib.vel` what other packages use.
+- `cli.silk` is the command line, and `lib.silk` what other packages use.
 - `network/` is a separate package with the native HTTP client (std.http over TCP and TLS, with
   `HTTPS_PROXY`, `NO_PROXY` and 64 parallel requests) and the hashing that uses OpenSSL. It is
-  apart so that only the runtime executable links OpenSSL. `pkg/digest.vel` hashes in Vel
+  apart so that only the runtime executable links OpenSSL. `pkg/digest.silk` hashes in Silk
   until `network` installs the faster one with `accelerate`.
 
 ## Tests
 
 ```sh
-vel test --root . tests.vel                 # the unit tests, from the Silk *_tests.silk files
-(cd network && vel test)                    # the HTTP client against loopback servers
-vel task check silkjs_pm both               # from the repository root, both backends
+silk test --root . tests.silk                 # the unit tests, from the Silk *_tests.silk files
+(cd network && silk test)                    # the HTTP client against loopback servers
+silk task check silkjs_pm both               # from the repository root, both backends
 ```
 
 [parity/](parity/) plays the same scenarios on this port and on the Silk original against a

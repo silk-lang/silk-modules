@@ -1,4 +1,4 @@
-// Adapted from @silkui/core/src/image-bitmap.js for the Vel Node host.
+// Adapted from @silkui/core/src/image-bitmap.js for the Silk Node host.
 // The web's `createImageBitmap` and `ImageBitmap`: a picture decoded once, which a 2D context
 // draws (`drawImage`, `createPattern`) as it draws `ImageData`. PNG and JPEG files decode on the
 // host (`__ui.imageDecode`), with ICC profiles and EXIF orientation applied as a browser does.

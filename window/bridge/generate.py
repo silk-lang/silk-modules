@@ -1,4 +1,4 @@
-"""Generate Vel native and Wasm declarations from the checked-in platform-window headers."""
+"""Generate Silk native and Wasm declarations from the checked-in platform-window headers."""
 from pathlib import Path
 import re
 
@@ -67,7 +67,7 @@ def main():
         output.extend(['', 'pub unsafe ' + decl(name,ret,args) + ' {',
                        '  static if (Target.os == TargetOs.Darwin) { ' + keyword + mac_name + call + ' }',
                        '  else { ' + keyword + portable_name + call + ' }', '}'])
-    (ROOT/'raw.vel').write_text('\n'.join(output)+'\n')
+    (ROOT/'raw.silk').write_text('\n'.join(output)+'\n')
     print(f'{len(portable)} platform and {len(apple)} AppKit declarations')
 
 

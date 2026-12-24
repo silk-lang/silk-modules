@@ -4,8 +4,8 @@ Use the repository root as the `modules` dependency in the app manifest. The roo
 
 1. Create a plan with `uiBuildHost.Plan.make(title)`. Set `application` to the app's adapter module. The default opens a Node window. Loom can also target Canvas or DOM.
 2. Run `uiBuildStyles.emit(a,root,files,host,dom,extra)` on the ordered CSS inputs. Use an empty string for `extra` unless a precompiled app sheet follows the project sheets. Local font URLs in CSS resolve relative to the sheet or, for a leading slash, the app root. File contents participate in `fingerprint`. A successful native build publishes `styles.update` by atomic replacement.
-3. Set `plan.stylesheets` to the emitted count. For each native or Canvas `style-N.sheet`, write `uiBuildHost.assetModule(a,bytes,false)` to `style_N.vel`. Use the same helper for a release JS `app_bundle.vel` and optional engine bytecode `app_image.vel` and `core_image.vel`. In development, write `style_updates.vel` with `assetModule(a,path,true)` when sheets are present.
-4. Write `uiBuildHost.source(a,&plan)` to `main.vel`. For browser targets, `uiBuildHost.page(a,&plan)` produces HTML for a colocated `app.wasm` plus the target's JS loader. The DOM loader is in `loom/wasm/web/silk-ui-dom.js`. A Canvas app supplies its own `app-host.js` exporting `runApp`.
+3. Set `plan.stylesheets` to the emitted count. For each native or Canvas `style-N.sheet`, write `uiBuildHost.assetModule(a,bytes,false)` to `style_N.silk`. Use the same helper for a release JS `app_bundle.silk` and optional engine bytecode `app_image.silk` and `core_image.silk`. In development, write `style_updates.silk` with `assetModule(a,path,true)` when sheets are present.
+4. Write `uiBuildHost.source(a,&plan)` to `main.silk`. For browser targets, `uiBuildHost.page(a,&plan)` produces HTML for a colocated `app.wasm` plus the target's JS loader. The DOM loader is in `loom/wasm/web/silk-ui-dom.js`. A Canvas app supplies its own `app-host.js` exporting `runApp`.
 
 ## Migrating precompiled styles
 
@@ -16,7 +16,7 @@ update containing a mix of formats, `uiStyleLoader.decodeInto` places the
 converted trees in caller storage. `Watch.poll` stages and validates the
 whole candidate before replacing active roots. A capacity failure can be
 retried with larger storage. Use a separate arena for each live snapshot.
-[The benchmark](style_loader_bench.vel) measures conversion and reload
+[The benchmark](style_loader_bench.silk) measures conversion and reload
 separately on the original showcase asset.
 
 ## Application adapters
@@ -25,4 +25,4 @@ A native or Canvas entry point receives `&uiBuildHost.Launch`. The app exports `
 
 Call `launch.adopt(&mut sheets,roots,scratch)` to check and install the assets in order. Supply one scratch `css.CompiledSheet` per asset. Use `uiStyleLoader.Watch` on the update path for hot reload. The runtime keeps the asset bytes borrowed for the lifetime of the sheets.
 
-Run `vel run --target ui-build-tests --backend=direct` or replace `direct` with `llvm` to check the build tools.
+Run `silk run --target ui-build-tests --backend=direct` or replace `direct` with `llvm` to check the build tools.

@@ -11,7 +11,7 @@ root = Path(__file__).resolve().parent
 modules = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root.parents[2] / "modules"
 gfx = modules / "lib/gfx/modules"
 version = tomllib.loads((modules / "silk.toml").read_text())["workspace"]["silk-version"]
-work = root / ".vel-cache/original"
+work = root / ".silk-cache/original"
 src = work / "src"
 if src.exists():
     shutil.rmtree(src)

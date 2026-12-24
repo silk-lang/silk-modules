@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate zero-copy Vel layouts from pinned original Silk Fontations field ranges."""
+"""Generate zero-copy Silk layouts from pinned original Silk Fontations field ranges."""
 
 import argparse
 import hashlib
@@ -386,7 +386,7 @@ def generate(source):
                 header += "import fonts.tables.layout { Lookup }\n"
             if family == "gpos":
                 header += "pub import fonts.gpos_values { ValueRecord }\n"
-            families[family+".vel"] = header+"\n"+"\n\n".join(tables)+"\n"
+            families[family+".silk"] = header+"\n"+"\n\n".join(tables)+"\n"
     if (count,records,dispatches,custom) != (313,93,36,2):
         raise ValueError(f"Unexpected number of generated tables ({count}) or records ({records}), unions ({dispatches}), custom ({custom}). Review changed source grammars.")
     if digest.hexdigest() != DIGEST:
@@ -402,7 +402,7 @@ def verify(source, check):
             dest.write_text(data)
         elif not dest.exists() or dest.read_text() != data:
             sys.exit(f"Out of date: {dest}")
-    stale = set(path.name for path in HERE.glob("*.vel")) - outputs.keys() - {"fields.vel"}
+    stale = set(path.name for path in HERE.glob("*.silk")) - outputs.keys() - {"fields.silk"}
     if stale:
         sys.exit(f"Unexpected tables: {sorted(stale)}")
     return outputs

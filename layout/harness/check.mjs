@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Differential checks for the native schema-4 CLI. Keep this runner outside
-// the measured process so timing samples come from Vel layout itself.
+// the measured process so timing samples come from Silk layout itself.
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {fixtureFonts} from './fixture-font.mjs';
@@ -21,8 +21,8 @@ const option=(flag,fallback)=>args.includes(flag)?args[args.indexOf(flag)+1]:fal
 const engine=option('--engine','layout');
 if (engine!=='layout'&&engine!=='css_layout') throw Error('--engine must be layout or css_layout');
 const defaultCli=engine==='css_layout'
-  ?join(here,'../../css_layout/harness/.vel-cache/out/css-layout-harness')
-  :join(here,'.vel-cache/out/css-layout-test-harness');
+  ?join(here,'../../css_layout/harness/.silk-cache/out/css-layout-harness')
+  :join(here,'.silk-cache/out/css-layout-test-harness');
 const cli=resolve(option('--cli',defaultCli));
 const root=resolve(option('--fixtures',join(here,'../../../modules/lib/css/modules/layout/tests/fixtures')));
 const only=option('--only','');

@@ -59,7 +59,7 @@ export function nowNanoseconds() {
 }
 
 // Calendar services: hook('cal...', kind, ...) as documented beside
-// calendarNative in runtime.vel.
+// calendarNative in runtime.silk.
 export function calendar(op, a, b, c, d, e, f) {
   return hook(op, a, b, c, d, e, f);
 }
@@ -104,7 +104,7 @@ const defineProperty = Object.defineProperty;
 const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 
 // Replace methods and getters of target with engine functions. entries maps
-// a property name to a method id (see temporalMethod in runtime.vel), and
+// a property name to a method id (see temporalMethod in runtime.silk), and
 // prototype is the intrinsic prototype for objects the methods create. The
 // engine falls back to the replaced function when it declines a call.
 export function installNative(target, entries, prototype = undefined) {

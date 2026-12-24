@@ -1,13 +1,13 @@
 #!/bin/sh
-# Compare the Vel filter primitives with the original Silk's vector.filter, byte for byte,
+# Compare the Silk filter primitives with the original Silk's vector.filter, byte for byte,
 # and time both filter benches.
 #   sh graphics/filter_compare.sh MODULES_CHECKOUT [CPU] [RUNS]
-# MODULES_CHECKOUT is a silk-lang/modules checkout (f87d615 or later). vel must be
+# MODULES_CHECKOUT is a silk-lang/modules checkout (f87d615 or later). silk must be
 # on PATH, and the original Silk at ~/.silk-original/bin/silk or $ORIGINAL_SILK. The script copies the vector package into a temporary
 # directory, adds filter_cases_original.silk as a second program next to the original Silk's
 # filter-bench, builds every program with both backends, and checks that
-#  1. the nine bench outputs of each Vel build equal the original Silk's LLVM outputs, and
-#  2. the 157 outputs of filter_cases.vel equal those of filter_cases_original.silk.
+#  1. the nine bench outputs of each Silk build equal the original Silk's LLVM outputs, and
+#  2. the 157 outputs of filter_cases.silk equal those of filter_cases_original.silk.
 # Then it prints median milliseconds per frame over RUNS interleaved launches
 # pinned to CPU.
 set -eu
@@ -40,8 +40,8 @@ for backend in llvm direct; do
     exe=$(find "$work/vector/$program/build" -type f -perm -u+x -name "graphics-vector-$program*" | head -1)
     cp "$exe" "$work/original-$program-$backend"
   done
-  vel --root "$here" --backend="$backend" -O3 -o "$work/vel-bench-$backend" graphics/filter_bench.vel
-  vel --root "$here" --backend="$backend" -O3 -o "$work/vel-cases-$backend" graphics/filter_cases.vel
+  silk --root "$here" --backend="$backend" -O3 -o "$work/silk-bench-$backend" graphics/filter_bench.silk
+  silk --root "$here" --backend="$backend" -O3 -o "$work/silk-cases-$backend" graphics/filter_cases.silk
 done
 
 mkdir -p "$work/original" "$work/out"
@@ -50,14 +50,14 @@ mkdir -p "$work/original" "$work/out"
 status=0
 for backend in llvm direct; do
   mkdir -p "$work/out/$backend"
-  "$work/vel-bench-$backend" "$work/original/vector-source.rgba" "$work/out/$backend" 1 2> /dev/null
+  "$work/silk-bench-$backend" "$work/original/vector-source.rgba" "$work/out/$backend" 1 2> /dev/null
   for name in blur4 blur16 saturate dilate3 gamma sharpen turbulence lighting displace; do
-    if ! cmp -s "$work/original/vector-$name.rgba" "$work/out/$backend/vel-$name.rgba"; then
+    if ! cmp -s "$work/original/vector-$name.rgba" "$work/out/$backend/silk-$name.rgba"; then
       echo "bench $name differs from the original Silk on $backend"
       status=1
     fi
   done
-  "$work/vel-cases-$backend" "$work/original/vector-source.rgba" "$work/out/cases-$backend.bin"
+  "$work/silk-cases-$backend" "$work/original/vector-source.rgba" "$work/out/cases-$backend.bin"
   if ! cmp -s "$work/original/silk-cases.bin" "$work/out/cases-$backend.bin"; then
     echo "filter cases differ from the original Silk on $backend"
     status=1
@@ -70,9 +70,9 @@ import collections, statistics, subprocess, sys
 work, cpu, runs = sys.argv[1], sys.argv[2], int(sys.argv[3])
 programs = {
     'Original LLVM': ([f'{work}/original-filter-bench-llvm'], f'{work}/original'),
-    'Vel LLVM': ([f'{work}/vel-bench-llvm', f'{work}/original/vector-source.rgba', f'{work}/out/llvm'], work),
+    'Silk LLVM': ([f'{work}/silk-bench-llvm', f'{work}/original/vector-source.rgba', f'{work}/out/llvm'], work),
     'Original direct': ([f'{work}/original-filter-bench-direct'], f'{work}/original'),
-    'Vel direct': ([f'{work}/vel-bench-direct', f'{work}/original/vector-source.rgba', f'{work}/out/direct'], work),
+    'Silk direct': ([f'{work}/silk-bench-direct', f'{work}/original/vector-source.rgba', f'{work}/out/direct'], work),
 }
 times = collections.defaultdict(lambda: collections.defaultdict(list))
 for _ in range(runs):
