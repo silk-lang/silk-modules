@@ -116,10 +116,12 @@ struct Surface {
 struct Texel { color: vec4f, orm: vec3f, glow: vec3f, normal: vec3f }
 fn sampleAll(m: Material, uv: vec2f, dx: vec2f, dy: vec2f) -> Texel {
   var t = Texel(vec4f(1.0), vec3f(1.0), vec3f(1.0), vec3f(0.0, 0.0, 1.0));
-  t.color = textureSampleGrad(colorMap, tiled, uv, dx, dy);
-  t.orm = textureSampleGrad(ormMap, tiled, uv, dx, dy).rgb;
-  t.glow = textureSampleGrad(glowMap, tiled, uv, dx, dy).rgb;
-  let n = textureSampleGrad(normalMap, tiled, uv, dx, dy).xy * 2.0 - 1.0;
+  // Textures as sharp as the finished picture, whose missing pixels come from earlier frames.
+  let fine = frame.size.x * frame.whole.z;
+  t.color = textureSampleGrad(colorMap, tiled, uv, dx * fine, dy * fine);
+  t.orm = textureSampleGrad(ormMap, tiled, uv, dx * fine, dy * fine).rgb;
+  t.glow = textureSampleGrad(glowMap, tiled, uv, dx * fine, dy * fine).rgb;
+  let n = textureSampleGrad(normalMap, tiled, uv, dx * fine, dy * fine).xy * 2.0 - 1.0;
   t.normal = vec3f(n * m.normals, sqrt(max(1.0 - dot(n, n), 0.0)));
   return t;
 }

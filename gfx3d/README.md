@@ -82,7 +82,7 @@ fn custom(s: ptr<function, Surface>, params: vec4f) {
 }
 ```
 
-**Sky, air and lens**: `scene.sky = g.Sky.timeOfDay(17.5)`, or `.gradient(top, horizon, ground) .studio(color) .picture(hdrTexture)`. `scene.fog = g.Fog.height(0.02, 0.3).volumetric(1.0)` gives light shafts. `scene.effects` is a plain struct: `exposure autoExposure tone bloom occlusion reflections bounce motionBlur contrast saturation warmth vignette grain aberration sharpen quality`. `Effects.plain()` keeps colours exactly as given.
+**Sky, air and lens**: `scene.sky = g.Sky.timeOfDay(17.5)`, or `.gradient(top, horizon, ground) .studio(color) .picture(hdrTexture)`. `scene.fog = g.Fog.height(0.02, 0.3).volumetric(1.0)` gives light shafts. `scene.effects` is a plain struct: `exposure autoExposure tone bloom occlusion reflections bounce motionBlur contrast saturation warmth vignette grain aberration sharpen quality scale`. `Effects.plain()` keeps colours exactly as given.
 
 **Flat shapes made solid**: an `Outline` has curves and holes, and `extrude` gives it depth and round edges.
 
@@ -203,7 +203,7 @@ Windows open on macOS (Apple silicon) and on Linux, with X11 or with Wayland thr
 silk run --target gallery -O3 -- street neon speed 1920 1080 100
 ```
 
-What costs the most, and how to get it back: `scene.effects.quality` goes from `.Low` to `.Ultra`. Lamps with `.shadows(false)` are much cheaper than those with shadows. `scene.fog.shafts = 0.0` keeps fog but leaves out the light in the air.
+What costs the most, and how to get it back: `scene.effects.scale = 0.67` draws live frames with less than half of the pixels, and earlier frames fill in the rest. It looks nearly the same, and on a Retina or 4K screen it is the first thing to try. Still pictures and films always draw every pixel. `scene.effects.quality` goes from `.Low` to `.Ultra`. Lamps with `.shadows(false)` are much cheaper than those with shadows. `scene.fog.shafts = 0.0` keeps fog but leaves out the light in the air.
 
 ## Menus and scores
 
@@ -225,6 +225,7 @@ var renderer = try g.Renderer.open(a, 1280, 720, {})
 scene.advance(dt)
 try renderer.render(&mut scene, false)  // false for live frames, true to average a still picture
 var picture = try renderer.read()        // RGBA pixels, when you need them
+try picture.savePng(a, "frame.png")
 ```
 
 `renderer.cut()` forgets the frames before, after a jump of the camera. `renderer.stats` counts draws, copies, triangles, lights and views. A shadow is drawn again only when something in it changed, so lamps over things that stand still cost little. `scene.effects.quality` decides how many lamps can have shadows: 1, 2, 4 or 10 point lights, or six times as many spots.
