@@ -1,0 +1,503 @@
+// Convex hulls: quickhull, face merging and mass properties.
+import gfx_math { Vec3, Aabb }
+import math { vec, madd, len, len2, abs, max, min, min3, max3, unitOr, neg, component, Mat3, HUGE }
+import shape { Mass, Core, SKIN, boxCorner, BOX_FACES }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { testAlloc, expectOk, expectSome, expectTrue, expectEqual }
+
+/// Points p on the face satisfy normal . p = d.
+pub struct HullFace { pub normal: Vec3, pub d: f32, pub first: u32, pub count: u32, }
+/// `left` is the face whose loop runs from a to b, `right` the other one.
+pub struct HullEdge { pub a: u16, pub b: u16, pub left: u16, pub right: u16, }
+
+/// A borrowed polyhedron. Boxes and triangles build one on the stack.
+pub struct Poly {
+  pub points: *const Vec3, pub pointCount: u32,
+  pub faces: *const HullFace, pub faceCount: u32,
+  pub loops: *const u16,
+  pub edges: *const HullEdge, pub edgeCount: u32,
+  pub center: Vec3,
+}
+
+pub owned struct Hull {
+  pub points: Vec<Vec3>,
+  pub faces: Vec<HullFace>,
+  pub loops: Vec<u16>,
+  pub edges: Vec<HullEdge>,
+  /// At density one.
+  pub mass: Mass,
+  pub bounds: Aabb,
+  /// Radius of the largest ball around the centre of mass that fits inside.
+  pub inner: f32,
+}
+
+impl Hull {
+  pub fn view(self: &Self) -> Poly {
+    return Poly {
+      self.points.asSlice().ptr, @cast<u32>(self.points.len()), self.faces.asSlice().ptr, @cast<u32>(self.faces.len()),
+      self.loops.asSlice().ptr, self.edges.asSlice().ptr, @cast<u32>(self.edges.len()), self.mass.center,
+    }
+  }
+  pub fn core(self: &Self) -> Core {
+    return Core { .Points, 0.0f, vec(0.0f, 0.0f, 0.0f), self.points.asSlice().ptr, @cast<u32>(self.points.len()) }
+  }
+}
+
+/// Volume integrals over a closed triangle mesh.
+pub struct MassSum { volume: f64, x: f64, y: f64, z: f64, xx: f64, yy: f64, zz: f64, xy: f64, xz: f64, yz: f64, }
+
+impl MassSum {
+  pub fn new() -> MassSum {
+    var s: MassSum = {}
+    return s
+  }
+  /// Counterclockwise seen from outside.
+  pub fn triangle(self: &mut Self, a: Vec3, b: Vec3, c: Vec3) {
+    var det = @cast<f64>(a.dot(b.cross(c)))
+    var s = a.add(b).add(c)
+    self.volume += det / 6.0
+    self.x += det * s.x / 24.0
+    self.y += det * s.y / 24.0
+    self.z += det * s.z / 24.0
+    var k = det / 120.0
+    self.xx += k * (a.x * a.x + b.x * b.x + c.x * c.x + s.x * s.x)
+    self.yy += k * (a.y * a.y + b.y * b.y + c.y * c.y + s.y * s.y)
+    self.zz += k * (a.z * a.z + b.z * b.z + c.z * c.z + s.z * s.z)
+    self.xy += k * (a.x * a.y + b.x * b.y + c.x * c.y + s.x * s.y)
+    self.xz += k * (a.x * a.z + b.x * b.z + c.x * c.z + s.x * s.z)
+    self.yz += k * (a.y * a.z + b.y * b.z + c.y * c.z + s.y * s.z)
+  }
+  /// Mass at density one. `origin` is the point the triangles were relative to.
+  pub fn finish(self: &Self, origin: Vec3) -> Mass {
+    if (!(self.volume > 1e-12)) return Mass.zero()
+    var v = self.volume
+    var cx = self.x / v
+    var cy = self.y / v
+    var cz = self.z / v
+    var xx = self.xx - v * cx * cx
+    var yy = self.yy - v * cy * cy
+    var zz = self.zz - v * cz * cz
+    var xy = @cast<f32>(-(self.xy - v * cx * cy))
+    var xz = @cast<f32>(-(self.xz - v * cx * cz))
+    var yz = @cast<f32>(-(self.yz - v * cy * cz))
+    var center = origin.add(vec(@cast<f32>(cx), @cast<f32>(cy), @cast<f32>(cz)))
+    return Mass { @cast<f32>(v), center, Mat3 {
+      vec(@cast<f32>(yy + zz), xy, xz), vec(xy, @cast<f32>(xx + zz), yz), vec(xz, yz, @cast<f32>(xx + yy)),
+    } }
+  }
+}
+
+fn finishHull(hull: &mut Hull) -> Result<bool, AllocError> {
+  var pts = hull.points.asSlice()
+  var loops = hull.loops.asSlice()
+  var lo = pts[0]
+  var hi = pts[0]
+  for (var i: usize = 0; i < pts.len; i++) {
+    lo = min3(lo, pts[i])
+    hi = max3(hi, pts[i])
+  }
+  hull.bounds = Aabb.new(lo, hi)
+  var sum = MassSum.new()
+  for (var f: usize = 0; f < hull.faces.len(); f++) {
+    var face = &mut hull.faces.asMutSlice()[f]
+    var top: f32 = -HUGE
+    for (var i: usize = 0; i < pts.len; i++) top = max(top, face.normal.dot(pts[i]))
+    face.d = top
+    for (var k: u32 = 1; k + 1 < face.count; k++) {
+      sum.triangle(pts[loops[face.first]].sub(lo), pts[loops[face.first + k]].sub(lo), pts[loops[face.first + k + 1]].sub(lo))
+    }
+    for (var k: u32 = 0; k < face.count; k++) {
+      var a = loops[face.first + k]
+      var b = loops[face.first + (k + 1) % face.count]
+      // The second face to reach an edge completes it.
+      var edges = hull.edges.asMutSlice()
+      var found = false
+      for (var e: usize = 0; e < edges.len; e++) {
+        if (edges[e].a == b && edges[e].b == a) {
+          edges[e].right = @cast<u16>(f)
+          found = true
+          break
+        }
+      }
+      if (!found) try hull.edges.push(HullEdge { a, b, @cast<u16>(f), 0xffffu16 })
+    }
+  }
+  var edges = hull.edges.asSlice()
+  for (var e: usize = 0; e < edges.len; e++) if (edges[e].right == 0xffffu16) return .Ok(false)
+  hull.mass = sum.finish(lo)
+  if (hull.mass.mass <= 0.0f) return .Ok(false)
+  hull.inner = HUGE
+  var faces = hull.faces.asSlice()
+  for (var f: usize = 0; f < faces.len; f++) hull.inner = min(hull.inner, faces[f].d - faces[f].normal.dot(hull.mass.center))
+  return .Ok(hull.inner > 0.0f)
+}
+
+struct Tri { v: [3]u32, adj: [3]u32, normal: Vec3, d: f32, area: f32, alive: bool, seen: bool, group: u32, }
+
+const NONE: u32 = 0xffffffffu32
+
+struct Conflict { face: u32, distance: f32, }
+
+owned struct Builder<'a> {
+  input: &'a [Vec3],
+  tris: Vec<Tri>,
+  conflicts: Vec<Conflict>,
+  fresh: Vec<u32>,
+  stack: Vec<u32>,
+  link: Vec<u32>,
+  eps: f32,
+}
+
+impl<'a> Builder<'a> {
+  fn addTri(self: &mut Self, a: u32, b: u32, c: u32) -> Result<u32, AllocError> {
+    var p = self.input[a]
+    var n = self.input[b].sub(p).cross(self.input[c].sub(p))
+    var area = len(n)
+    var normal = unitOr(n, vec(0.0f, 1.0f, 0.0f))
+    var none: [3]u32 = { NONE, NONE, NONE }
+    try self.tris.push(Tri { { a, b, c }, none, normal, normal.dot(p), area, true, false, NONE })
+    return .Ok(@cast<u32>(self.tris.len() - 1))
+  }
+
+  fn claim(self: &mut Self, point: usize, faces: &[u32]) {
+    var best: Conflict = { NONE, self.eps }
+    var p = self.input[point]
+    var tris = self.tris.asSlice()
+    for (var i: usize = 0; i < faces.len; i++) {
+      var t = &tris[faces[i]]
+      var d = t.normal.dot(p) - t.d
+      if (d > best.distance) best = Conflict { faces[i], d }
+    }
+    self.conflicts.asMutSlice()[point] = best
+  }
+
+  /// The first four points, or false when the input is flat.
+  fn start(self: &mut Self) -> Result<bool, AllocError> {
+    var pts = self.input
+    var lo: [3]u32 = { 0, 0, 0 }
+    var hi: [3]u32 = { 0, 0, 0 }
+    var a = min3(pts[0], pts[0])
+    var b = a
+    for (var i: usize = 0; i < pts.len; i++) {
+      a = min3(a, pts[i])
+      b = max3(b, pts[i])
+      for (var k: usize = 0; k < 3; k++) {
+        if (component(pts[i], k) < component(pts[lo[k]], k)) lo[k] = @cast<u32>(i)
+        if (component(pts[i], k) > component(pts[hi[k]], k)) hi[k] = @cast<u32>(i)
+      }
+    }
+    var e = b.sub(a)
+    var far = max3(min3(a, neg(a)).scale(-1.0f), max3(b, neg(b)))
+    self.eps = max(1e-4f * max(e.x, max(e.y, e.z)), 2e-6f * (far.x + far.y + far.z))
+    var k: usize = e.x >= e.y && e.x >= e.z ? 0 : e.y >= e.z ? 1 : 2
+    var s0 = lo[k]
+    var s1 = hi[k]
+    var p0 = pts[s0]
+    var axis = unitOr(pts[s1].sub(p0), vec(1.0f, 0.0f, 0.0f))
+    var s2 = NONE
+    var best = self.eps * self.eps * 16.0f
+    for (var i: usize = 0; i < pts.len; i++) {
+      var r = pts[i].sub(p0)
+      var d = len2(madd(r, axis, -r.dot(axis)))
+      if (d > best) {
+        best = d
+        s2 = @cast<u32>(i)
+      }
+    }
+    if (s2 == NONE) return .Ok(false)
+    var n = unitOr(axis.cross(pts[s2].sub(p0)), vec(0.0f, 1.0f, 0.0f))
+    var s3 = NONE
+    var height = self.eps * 4.0f
+    for (var i: usize = 0; i < pts.len; i++) {
+      var d = abs(n.dot(pts[i].sub(p0)))
+      if (d > height) {
+        height = d
+        s3 = @cast<u32>(i)
+      }
+    }
+    if (s3 == NONE) return .Ok(false)
+    if (n.dot(pts[s3].sub(p0)) > 0.0f) {
+      var t = s1
+      s1 = s2
+      s2 = t
+    }
+    // The base faces away from s3.
+    try self.addTri(s0, s1, s2)
+    try self.addTri(s3, s1, s0)
+    try self.addTri(s3, s2, s1)
+    try self.addTri(s3, s0, s2)
+    var t = self.tris.asMutSlice()
+    t[0].adj = { 1, 2, 3 }
+    t[1].adj = { 2, 0, 3 }
+    t[2].adj = { 3, 0, 1 }
+    t[3].adj = { 1, 0, 2 }
+    var all: [4]u32 = { 0, 1, 2, 3 }
+    for (var i: usize = 0; i < pts.len; i++) self.claim(i, all[..])
+    return .Ok(true)
+  }
+
+  fn addPoint(self: &mut Self, index: usize) -> Result<bool, AllocError> {
+    var p = self.input[index]
+    self.fresh.clear()
+    self.stack.clear()
+    var seed = self.conflicts.asSlice()[index].face
+    try self.stack.push(seed)
+    self.tris.asMutSlice()[seed].seen = true
+    // Everything the point can see, found by walking across edges so that the
+    // hole has a single rim.
+    for (var i: usize = 0; i < self.stack.len(); i++) {
+      var f = self.stack.asSlice()[i]
+      for (var e: usize = 0; e < 3; e++) {
+        var g = self.tris.asSlice()[f].adj[e]
+        var t = &mut self.tris.asMutSlice()[g]
+        if (!t.seen && t.normal.dot(p) - t.d > self.eps * 0.25f) {
+          t.seen = true
+          try self.stack.push(g)
+        }
+      }
+    }
+    for (var i: usize = 0; i < self.stack.len(); i++) {
+      var f = self.stack.asSlice()[i]
+      for (var e: usize = 0; e < 3; e++) {
+        var g = self.tris.asSlice()[f].adj[e]
+        if (self.tris.asSlice()[g].seen) continue
+        var a = self.tris.asSlice()[f].v[e]
+        var b = self.tris.asSlice()[f].v[(e + 1) % 3]
+        var n = try self.addTri(a, b, @cast<u32>(index))
+        var tris = self.tris.asMutSlice()
+        tris[n].adj[0] = g
+        for (var k: usize = 0; k < 3; k++) {
+          if (tris[g].v[k] == b && tris[g].v[(k + 1) % 3] == a) tris[g].adj[k] = n
+        }
+        self.link.asMutSlice()[a] = n
+        try self.fresh.push(n)
+      }
+    }
+    var fresh = self.fresh.asSlice()
+    var tris = self.tris.asMutSlice()
+    for (var i: usize = 0; i < fresh.len; i++) {
+      var n = fresh[i]
+      var next = self.link.asSlice()[tris[n].v[1]]
+      tris[n].adj[1] = next
+      tris[next].adj[2] = n
+    }
+    for (var i: usize = 0; i < self.stack.len(); i++) tris[self.stack.asSlice()[i]].alive = false
+    for (var i: usize = 0; i < self.input.len; i++) {
+      var c = self.conflicts.asSlice()[i]
+      if (c.face == NONE || self.tris.asSlice()[c.face].alive) continue
+      self.claimFresh(i)
+    }
+    return .Ok(true)
+  }
+
+  fn claimFresh(self: &mut Self, point: usize) {
+    var best: Conflict = { NONE, self.eps }
+    var p = self.input[point]
+    var tris = self.tris.asSlice()
+    var faces = self.fresh.asSlice()
+    for (var i: usize = 0; i < faces.len; i++) {
+      var t = &tris[faces[i]]
+      var d = t.normal.dot(p) - t.d
+      if (d > best.distance) best = Conflict { faces[i], d }
+    }
+    self.conflicts.asMutSlice()[point] = best
+  }
+
+  /// Join triangles that lie in one plane, starting from the largest.
+  fn merge(self: &mut Self, flat: f32) -> Result<u32, AllocError> {
+    var groups: u32 = 0
+    while (true) {
+      var tris = self.tris.asMutSlice()
+      var seed = NONE
+      var area: f32 = -1.0f
+      for (var i: usize = 0; i < tris.len; i++) {
+        if (tris[i].alive && tris[i].group == NONE && tris[i].area > area) {
+          area = tris[i].area
+          seed = @cast<u32>(i)
+        }
+      }
+      if (seed == NONE) return .Ok(groups)
+      var n = tris[seed].normal
+      var d = tris[seed].d
+      tris[seed].group = groups
+      self.stack.clear()
+      try self.stack.push(seed)
+      while let .Some(f) = self.stack.pop() {
+        for (var e: usize = 0; e < 3; e++) {
+          var g = self.tris.asSlice()[f].adj[e]
+          var t = &mut self.tris.asMutSlice()[g]
+          if (t.group != NONE) continue
+          // Slivers have no reliable normal. Judge those by distance alone.
+          if (t.area > self.eps * self.eps * 4.0f && t.normal.dot(n) < 0.995f) continue
+          var ok = true
+          for (var k: usize = 0; k < 3; k++) {
+            if (abs(n.dot(self.input[t.v[k]]) - d) > flat) ok = false
+          }
+          if (!ok) continue
+          t.group = groups
+          try self.stack.push(g)
+        }
+      }
+      groups++
+    }
+  }
+
+  fn emit(self: &mut Self, a: AllocRef, groups: u32) -> Result<Option<Hull>, AllocError> {
+    var hull: Hull = {
+      Vec<Vec3>.new(a), Vec<HullFace>.new(a), Vec<u16>.new(a), Vec<HullEdge>.new(a), Mass.zero(), Aabb.empty(), 0.0f,
+    }
+    var tris = self.tris.asSlice()
+    // Corners shared by only two faces lie inside a straight edge.
+    var degree = try Vec<u32>.zeroed(a, self.input.len)
+    for (var i: usize = 0; i < tris.len; i++) {
+      if (!tris[i].alive) continue
+      for (var e: usize = 0; e < 3; e++) {
+        if (tris[tris[i].adj[e]].group != tris[i].group) degree.asMutSlice()[tris[i].v[e]]++
+      }
+    }
+    var slot = self.link.asMutSlice()
+    for (var i: usize = 0; i < slot.len; i++) slot[i] = NONE
+    var next = try Vec<u32>.zeroed(a, self.input.len)
+    for (var g: u32 = 0; g < groups; g++) {
+      var first = NONE
+      var rim: u32 = 0
+      for (var i: usize = 0; i < tris.len; i++) {
+        if (!tris[i].alive || tris[i].group != g) continue
+        for (var e: usize = 0; e < 3; e++) {
+          if (tris[tris[i].adj[e]].group == g) continue
+          next.asMutSlice()[tris[i].v[e]] = tris[i].v[(e + 1) % 3]
+          first = tris[i].v[e]
+          rim++
+        }
+      }
+      if (rim < 3) return .Ok(.None)
+      var start = @cast<u32>(hull.loops.len())
+      var v = first
+      var walked: u32 = 0
+      while (true) {
+        if (degree.asSlice()[v] > 2) {
+          if (slot[v] == NONE) {
+            slot[v] = @cast<u32>(hull.points.len())
+            try hull.points.push(self.input[v])
+          }
+          try hull.loops.push(@cast<u16>(slot[v]))
+        }
+        v = next.asSlice()[v]
+        walked++
+        if (v == first || walked > rim) break
+      }
+      var count = @cast<u32>(hull.loops.len()) - start
+      if (walked != rim || count < 3) return .Ok(.None)
+      // Newell's normal over the whole loop.
+      var n = vec(0.0f, 0.0f, 0.0f)
+      var loop = hull.loops.asSlice()[start..]
+      var pts = hull.points.asSlice()
+      var p0 = pts[loop[0]]
+      for (var i: usize = 1; i + 1 < count; i++) n = n.add(pts[loop[i]].sub(p0).cross(pts[loop[i + 1]].sub(p0)))
+      try hull.faces.push(HullFace { unitOr(n, vec(0.0f, 1.0f, 0.0f)), 0.0f, start, count })
+    }
+    if (hull.points.len() > 0xfff0) return .Ok(.None)
+    if (!(try finishHull(&mut hull))) return .Ok(.None)
+    return .Ok(.Some(hull))
+  }
+}
+
+/// Build the convex hull of `points`. Past `limit` corners the hull stays
+/// inside the exact one and keeps the corners that stick out most.
+/// `None` means the points lie in one plane.
+pub fn buildHull(a: AllocRef, points: &[Vec3], limit: usize) -> Result<Option<Hull>, AllocError> {
+  if (points.len < 4) return .Ok(.None)
+  // First with coplanar triangles joined, then as plain triangles if rounding
+  // left a face without a simple outline.
+  for (var pass: u32 = 0; pass < 2; pass++) {
+    var b: Builder = {
+      points, Vec<Tri>.new(a), Vec<Conflict>.new(a), Vec<u32>.new(a), Vec<u32>.new(a), try Vec<u32>.zeroed(a, points.len), 0.0f,
+    }
+    try b.conflicts.pushRepeated(Conflict { NONE, 0.0f }, points.len)
+    if (!(try b.start())) return .Ok(.None)
+    for (var corners: usize = 4; corners < limit; corners++) {
+      var far = b.eps
+      var pick = points.len
+      var c = b.conflicts.asSlice()
+      for (var i: usize = 0; i < c.len; i++) {
+        if (c[i].face != NONE && c[i].distance > far) {
+          far = c[i].distance
+          pick = i
+        }
+      }
+      if (pick == points.len) break
+      try b.addPoint(pick)
+    }
+    var flat: f32 = pass == 0 ? b.eps * 10.0f : -1.0f
+    var groups = try b.merge(flat)
+    match try b.emit(a, groups) {
+      .Some(h) => { return .Ok(.Some(h)) },
+      .None => {},
+    }
+  }
+  return .Ok(.None)
+}
+
+/// A box as a polyhedron. Keep the storage alive while the view is in use.
+pub struct BoxPoly { points: [8]Vec3, faces: [6]HullFace, }
+
+const BOX_EDGES: [12]HullEdge = {
+  { 0, 4, 0, 2 }, { 4, 6, 0, 5 }, { 6, 2, 0, 3 }, { 2, 0, 0, 4 }, { 1, 3, 1, 4 }, { 3, 7, 1, 3 }, { 7, 5, 1, 5 },
+  { 5, 1, 1, 2 }, { 0, 1, 2, 4 }, { 5, 4, 2, 5 }, { 3, 2, 3, 4 }, { 6, 7, 3, 5 },
+}
+
+impl BoxPoly {
+  pub fn new(h: Vec3) -> BoxPoly {
+    var b: BoxPoly = {}
+    for (var i: u32 = 0; i < 8; i++) b.points[i] = boxCorner(h, i)
+    b.faces[0] = HullFace { vec(-1.0f, 0.0f, 0.0f), h.x, 0, 4 }
+    b.faces[1] = HullFace { vec(1.0f, 0.0f, 0.0f), h.x, 4, 4 }
+    b.faces[2] = HullFace { vec(0.0f, -1.0f, 0.0f), h.y, 8, 4 }
+    b.faces[3] = HullFace { vec(0.0f, 1.0f, 0.0f), h.y, 12, 4 }
+    b.faces[4] = HullFace { vec(0.0f, 0.0f, -1.0f), h.z, 16, 4 }
+    b.faces[5] = HullFace { vec(0.0f, 0.0f, 1.0f), h.z, 20, 4 }
+    return b
+  }
+  pub fn view(self: &Self) -> Poly {
+    return Poly { &self.points[0], 8, &self.faces[0], 6, &BOX_FACES[0], &BOX_EDGES[0], 12, vec(0.0f, 0.0f, 0.0f) }
+  }
+}
+
+/// A triangle as a polyhedron with two faces and no thickness.
+pub struct TriPoly { pub points: [3]Vec3, pub faces: [2]HullFace, }
+
+const TRI_LOOPS: [6]u16 = { 0, 1, 2, 0, 2, 1 }
+const TRI_EDGES: [3]HullEdge = { { 0, 1, 0, 1 }, { 1, 2, 0, 1 }, { 2, 0, 0, 1 } }
+
+impl TriPoly {
+  pub fn new(a: Vec3, b: Vec3, c: Vec3, n: Vec3) -> TriPoly {
+    var t: TriPoly = {}
+    t.points[0] = a
+    t.points[1] = b
+    t.points[2] = c
+    var d = n.dot(a)
+    t.faces[0] = HullFace { n, d, 0, 3 }
+    t.faces[1] = HullFace { neg(n), -d, 3, 3 }
+    return t
+  }
+  pub fn view(self: &Self) -> Poly {
+    var c = self.points[0].add(self.points[1]).add(self.points[2]).scale(1.0f / 3.0f)
+    return Poly { &self.points[0], 3, &self.faces[0], 2, &TRI_LOOPS[0], &TRI_EDGES[0], 3, c }
+  }
+}
+
+test "a cube of points becomes six quads" {
+  var pts: [27]Vec3 = {}
+  for (var i: usize = 0; i < 27; i++) {
+    pts[i] = vec(@cast<f32>(i % 3) + 4.0f, @cast<f32>(i / 3 % 3), @cast<f32>(i / 9))
+  }
+  var h = expectSome(expectOk(buildHull(testAlloc(), pts[..], 64)))
+  expectEqual<usize>(h.points.len(), 8)
+  expectEqual<usize>(h.faces.len(), 6)
+  expectEqual<usize>(h.edges.len(), 12)
+  expectTrue(abs(h.mass.mass - 8.0f) < 1e-3f)
+  expectTrue(len(h.mass.center.sub(vec(5.0f, 1.0f, 1.0f))) < 1e-4f)
+  expectTrue(abs(h.mass.inertia.x.x - 8.0f * 8.0f / 12.0f) < 1e-2f)
+}

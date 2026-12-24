@@ -1,0 +1,778 @@
+// Contact points between pairs of shapes.
+import gfx_math { Vec3 }
+import math { vec, abs, abs3, min, max, clamp, len, len2, sqrt, madd, neg, unitOr, perpendicular, unrotate, component, Mat3, Pose, HUGE }
+import shape { Shape, ShapeKind, Core, CoreKind, Face, MAX_FACE, coreOf, primitiveFace, support, boxCorner, BOX_FACES }
+import hull { Hull, Poly, HullFace, HullEdge, BoxPoly, TriPoly }
+import mesh { Triangle }
+import gjk { gap }
+test import std.testing { expectTrue, expectEqual }
+
+/// `p` lies halfway between the two surfaces.
+pub struct Touch { pub p: Vec3, pub separation: f32, }
+
+/// Up to four points that share a normal, which points from A to B.
+pub struct Patch { pub normal: Vec3, pub count: usize, pub points: [4]Touch, }
+
+fn copyFace(poly: &Poly, f: u32, out: &mut Face) {
+  unsafe {
+    var face = &poly.faces[f]
+    var n: usize = face.count
+    // Very round faces keep every other corner.
+    var step: usize = 1
+    while (n / step > MAX_FACE) step++
+    out.count = 0
+    for (var i: usize = 0; i < n && out.count < MAX_FACE; i += step) {
+      out.points[out.count] = poly.points[poly.loops[face.first + i]]
+      out.count++
+    }
+  }
+}
+
+fn polyFace(poly: &Poly, d: Vec3, out: &mut Face) {
+  var best: f32 = -HUGE
+  var pick: u32 = 0
+  unsafe {
+    for (var i: u32 = 0; i < poly.faceCount; i++) {
+      var s = poly.faces[i].normal.dot(d)
+      if (s > best) {
+        best = s
+        pick = i
+      }
+    }
+  }
+  copyFace(poly, pick, out)
+}
+
+/// A shape with its hull data, if it has any.
+pub struct Solid { pub shape: Shape, pub hull: *const Hull, }
+
+impl Solid {
+  pub fn of(shape: Shape) -> Solid { return Solid { shape, nullptr } }
+  pub fn core(self: &Self) -> Core {
+    if (self.hull != nullptr) return unsafe { (*self.hull).core() }
+    return coreOf(self.shape)
+  }
+  pub fn face(self: &Self, d: Vec3, out: &mut Face) {
+    if (self.hull != nullptr) {
+      unsafe { polyFace(&(*self.hull).view(), d, out) }
+      return
+    }
+    primitiveFace(self.shape, d, out)
+  }
+  pub fn center(self: &Self) -> Vec3 {
+    if (self.hull != nullptr) return unsafe { (*self.hull).mass.center }
+    return vec(0.0f, 0.0f, 0.0f)
+  }
+}
+
+fn none() -> Patch {
+  var p: Patch = {}
+  p.normal = vec(0.0f, 1.0f, 0.0f)
+  return p
+}
+
+fn one(normal: Vec3, p: Vec3, separation: f32) -> Patch {
+  var r: Patch = {}
+  r.normal = normal
+  r.count = 1
+  r.points[0] = Touch { p, separation }
+  return r
+}
+
+fn place(face: &mut Face, pose: &Pose) {
+  var r = Mat3.fromQuat(pose.q)
+  for (var i: usize = 0; i < face.count; i++) face.points[i] = pose.p.add(r.mul(face.points[i]))
+}
+
+fn faceNormal(f: &Face) -> Vec3 {
+  if (f.count < 3) return vec(0.0f, 0.0f, 0.0f)
+  var n = f.points[1].sub(f.points[0]).cross(f.points[2].sub(f.points[0]))
+  if (f.count > 4) n = f.points[f.count / 3].sub(f.points[0]).cross(f.points[2 * f.count / 3].sub(f.points[0]))
+  return unitOr(n, vec(0.0f, 0.0f, 0.0f))
+}
+
+/// Keep four of many points: the outline that supports the most weight.
+pub fn reduce(points: &[Touch], n: Vec3, out: &mut Patch) {
+  out.normal = n
+  if (points.len <= 4) {
+    out.count = points.len
+    for (var i: usize = 0; i < points.len; i++) out.points[i] = points[i]
+    return
+  }
+  // Start from a corner that stays the same from frame to frame.
+  var dir = perpendicular(n)
+  dir = dir.add(n.cross(dir).scale(0.37f))
+  var a: usize = 0
+  var best: f32 = -HUGE
+  for (var i: usize = 0; i < points.len; i++) {
+    var s = points[i].p.dot(dir) - points[i].separation
+    if (s > best) {
+      best = s
+      a = i
+    }
+  }
+  var b = a
+  best = -1.0f
+  for (var i: usize = 0; i < points.len; i++) {
+    var s = len2(points[i].p.sub(points[a].p))
+    if (s > best) {
+      best = s
+      b = i
+    }
+  }
+  var ab = points[b].p.sub(points[a].p).cross(n)
+  var c = a
+  var d = a
+  var hi: f32 = 0.0f
+  var lo: f32 = 0.0f
+  for (var i: usize = 0; i < points.len; i++) {
+    var s = points[i].p.sub(points[a].p).dot(ab)
+    if (s > hi) {
+      hi = s
+      c = i
+    }
+    if (s < lo) {
+      lo = s
+      d = i
+    }
+  }
+  out.count = 0
+  var picks: [4]usize = { a, b, c, d }
+  for (var i: usize = 0; i < 4; i++) {
+    var again = false
+    for (var k: usize = 0; k < i; k++) if (picks[k] == picks[i]) again = true
+    if (again) continue
+    out.points[out.count] = points[picks[i]]
+    out.count++
+  }
+}
+
+/// Points of `other` over the reference face, measured along `n`, the
+/// normal that leaves the reference shape.
+fn clip(face: &Face, faceN: Vec3, other: &Face, n: Vec3, margin: f32, flip: bool, out: &mut Patch) {
+  var bufA: [72]Vec3 = {}
+  var bufB: [72]Vec3 = {}
+  var count = other.count
+  for (var i: usize = 0; i < count; i++) bufA[i] = other.points[i]
+  var useA = true
+  for (var e: usize = 0; e < face.count && count > 0; e++) {
+    var p = face.points[e]
+    var q = face.points[e + 1 == face.count ? 0 : e + 1]
+    var side = q.sub(p).cross(faceN)
+    var limit = side.dot(p)
+    var from = useA ? &bufA : &bufB
+    var to = useA ? &mut bufB : &mut bufA
+    var made: usize = 0
+    if (count == 1) {
+      if (from[0].dot(side) <= limit + 1e-6f) {
+        to[0] = from[0]
+        made = 1
+      }
+    } else if (count == 2) {
+      var u = from[0]
+      var v = from[1]
+      var du = u.dot(side) - limit
+      var dv = v.dot(side) - limit
+      if (du <= 0.0f || dv <= 0.0f) {
+        if (du > 0.0f) u = madd(u, v.sub(u), du / (du - dv))
+        else if (dv > 0.0f) v = madd(v, u.sub(v), dv / (dv - du))
+        to[0] = u
+        to[1] = v
+        made = 2
+      }
+    } else {
+      var u = from[count - 1]
+      var du = u.dot(side) - limit
+      for (var i: usize = 0; i < count; i++) {
+        var v = from[i]
+        var dv = v.dot(side) - limit
+        if ((du <= 0.0f) != (dv <= 0.0f)) {
+          to[made] = madd(u, v.sub(u), du / (du - dv))
+          made++
+        }
+        if (dv <= 0.0f) {
+          to[made] = v
+          made++
+        }
+        u = v
+        du = dv
+      }
+      if (made == 1) made = 0
+    }
+    count = made
+    useA = !useA
+  }
+  var final = useA ? &bufA : &bufB
+  var touches: [72]Touch = {}
+  var kept: usize = 0
+  var slope = 1.0f / n.dot(faceN)
+  var base = faceN.dot(face.points[0])
+  for (var i: usize = 0; i < count; i++) {
+    var p = final[i]
+    var s = (p.dot(faceN) - base) * slope
+    if (s > margin) continue
+    touches[kept] = Touch { madd(p, n, -0.5f * s), s }
+    kept++
+  }
+  if (kept == 0) {
+    out.count = 0
+    return
+  }
+  reduce(touches[..kept], flip ? neg(n) : n, out)
+}
+
+/// Contact patch from the two features that face each other along `n`.
+fn fromFaces(a: &Face, b: &Face, n: Vec3, margin: f32, p: Vec3, separation: f32) -> Patch {
+  var na = faceNormal(a)
+  var nb = faceNormal(b)
+  var alignA = na.dot(n)
+  var alignB = -nb.dot(n)
+  var r = none()
+  if (max(alignA, alignB) > 0.9f) {
+    // Snap to the face so that resting objects get a steady normal.
+    if (alignA > 0.9f && alignA + 0.001f >= alignB) {
+      clip(a, na, b, alignA > 0.9995f ? na : n, margin, false, &mut r)
+    } else {
+      clip(b, nb, a, alignB > 0.9995f ? nb : neg(n), margin, true, &mut r)
+    }
+    if (r.count > 0) return r
+  } else if (a.count == 2 && b.count == 2) {
+    // Two edges: side by side they touch along a line.
+    var u = a.points[1].sub(a.points[0])
+    var l = len(u)
+    u = u.scale(1.0f / max(l, 1e-12f))
+    var v = b.points[1].sub(b.points[0])
+    var vl = len(v)
+    if (abs(u.dot(v)) > 0.996f * vl) {
+      var s0 = b.points[0].sub(a.points[0]).dot(u)
+      var s1 = b.points[1].sub(a.points[0]).dot(u)
+      var lo = max(0.0f, min(s0, s1))
+      var hi = min(l, max(s0, s1))
+      if (hi - lo > 0.05f * min(l, vl)) {
+        r.normal = n
+        for (var i: usize = 0; i < 2; i++) {
+          var s = i == 0 ? lo : hi
+          var pa = madd(a.points[0], u, s)
+          var pb = madd(b.points[0], b.points[1].sub(b.points[0]), (s - s0) / (s1 - s0))
+          var d = pb.sub(pa).dot(n)
+          if (d > margin) continue
+          r.points[r.count] = Touch { madd(pa, n, 0.5f * d), d }
+          r.count++
+        }
+        if (r.count > 0) return r
+      }
+    }
+  }
+  if (separation > margin) return none()
+  return one(n, p, separation)
+}
+
+/// Any two convex solids, through the distance between their cores.
+fn collideCores(a: &Solid, b: &Solid, pose: &Pose, margin: f32, guess: &mut Vec3) -> Patch {
+  var ca = a.core()
+  var cb = b.core()
+  var g = gap(&ca, &cb, *pose, *guess)
+  *guess = g.normal
+  var s = g.distance - ca.round - cb.round
+  if (s > margin) return none()
+  var pa = madd(g.a, g.normal, ca.round)
+  var p = madd(pa, g.normal, 0.5f * s)
+  if (ca.kind == .Point || cb.kind == .Point) return one(g.normal, p, s)
+  var fa: Face = {}
+  var fb: Face = {}
+  a.face(g.normal, &mut fa)
+  b.face(unrotate(pose.q, neg(g.normal)), &mut fb)
+  place(&mut fb, pose)
+  return fromFaces(&fa, &fb, g.normal, margin, p, s)
+}
+
+fn collideSpheres(ra: f32, rb: f32, a: Vec3, b: Vec3, margin: f32) -> Patch {
+  var d = b.sub(a)
+  var l = len(d)
+  var s = l - ra - rb
+  if (s > margin) return none()
+  var n = l > 1e-6f ? d.scale(1.0f / l) : vec(0.0f, 1.0f, 0.0f)
+  return one(n, madd(a, n, ra + 0.5f * s), s)
+}
+
+fn sphereBox(h: Vec3, center: Vec3, r: f32, margin: f32) -> Patch {
+  var c = vec(clamp(center.x, -h.x, h.x), clamp(center.y, -h.y, h.y), clamp(center.z, -h.z, h.z))
+  var d = center.sub(c)
+  var dd = len2(d)
+  if (dd > (r + margin) * (r + margin)) return none()
+  if (dd > 1e-12f) {
+    var l = sqrt(dd)
+    var n = d.scale(1.0f / l)
+    var s = l - r
+    return one(n, madd(c, n, 0.5f * s), s)
+  }
+  // The centre is inside. Leave through the nearest side.
+  var gapX = h.x - abs(center.x)
+  var gapY = h.y - abs(center.y)
+  var gapZ = h.z - abs(center.z)
+  var n = vec(center.x >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f)
+  var depth = gapX
+  if (gapY < depth) {
+    depth = gapY
+    n = vec(0.0f, center.y >= 0.0f ? 1.0f : -1.0f, 0.0f)
+  }
+  if (gapZ < depth) {
+    depth = gapZ
+    n = vec(0.0f, 0.0f, center.z >= 0.0f ? 1.0f : -1.0f)
+  }
+  var s = -depth - r
+  return one(n, madd(center, n, 0.5f * (depth - r)), s)
+}
+
+/// Separating axes of two boxes. Edge axes have to win by a margin, which
+/// keeps stacked boxes on their faces.
+fn collideBoxes(ha: Vec3, hb: Vec3, pose: &Pose, margin: f32) -> Patch {
+  var r = Mat3.fromQuat(pose.q)
+  var p = pose.p
+  var ax = abs3(r.x)
+  var ay = abs3(r.y)
+  var az = abs3(r.z)
+  // Half extents of B along the axes of A.
+  var reachB = madd(madd(ax.scale(hb.x), ay, hb.y), az, hb.z)
+  var sepA = abs3(p).sub(ha).sub(reachB)
+  if (sepA.x > margin || sepA.y > margin || sepA.z > margin) return none()
+  var q = r.mulT(p)
+  var reachA = vec(ax.dot(ha), ay.dot(ha), az.dot(ha))
+  var sepB = abs3(q).sub(hb).sub(reachA)
+  if (sepB.x > margin || sepB.y > margin || sepB.z > margin) return none()
+  var bestA = max(sepA.x, max(sepA.y, sepA.z))
+  var bestB = max(sepB.x, max(sepB.y, sepB.z))
+  var edge: f32 = -HUGE
+  var edgeN = vec(0.0f, 0.0f, 0.0f)
+  var edgeA: usize = 0
+  var edgeB: usize = 0
+  for (var j: usize = 0; j < 3; j++) {
+    var v = j == 0 ? r.x : j == 1 ? r.y : r.z
+    for (var i: usize = 0; i < 3; i++) {
+      // Cross product of the unit axis i of A with v.
+      var n = i == 0 ? vec(0.0f, -v.z, v.y) : i == 1 ? vec(v.z, 0.0f, -v.x) : vec(-v.y, v.x, 0.0f)
+      var l = len2(n)
+      if (l < 1e-3f) continue
+      var k = 1.0f / sqrt(l)
+      var reach = abs(n.x) * ha.x + abs(n.y) * ha.y + abs(n.z) * ha.z
+        + abs(n.dot(r.x)) * hb.x + abs(n.dot(r.y)) * hb.y + abs(n.dot(r.z)) * hb.z
+      var d = n.dot(p)
+      var s = (abs(d) - reach) * k
+      if (s > margin) return none()
+      if (s > edge) {
+        edge = s
+        edgeN = n.scale(d >= 0.0f ? k : -k)
+        edgeA = i
+        edgeB = j
+      }
+    }
+  }
+  if (edge > max(bestA, bestB) + 0.003f) {
+    // Two edges cross. Find the edge of each box that sticks out along n.
+    var n = edgeN
+    var ca = vec(n.x > 0.0f ? ha.x : -ha.x, n.y > 0.0f ? ha.y : -ha.y, n.z > 0.0f ? ha.z : -ha.z)
+    var m = r.mulT(n)
+    var cb = vec(m.x > 0.0f ? -hb.x : hb.x, m.y > 0.0f ? -hb.y : hb.y, m.z > 0.0f ? -hb.z : hb.z)
+    if (edgeA == 0) ca.x = 0.0f
+    else if (edgeA == 1) ca.y = 0.0f
+    else ca.z = 0.0f
+    if (edgeB == 0) cb.x = 0.0f
+    else if (edgeB == 1) cb.y = 0.0f
+    else cb.z = 0.0f
+    cb = p.add(r.mul(cb))
+    var u = vec(edgeA == 0 ? 1.0f : 0.0f, edgeA == 1 ? 1.0f : 0.0f, edgeA == 2 ? 1.0f : 0.0f)
+    var v = edgeB == 0 ? r.x : edgeB == 1 ? r.y : r.z
+    // Closest points of the two lines.
+    var w = cb.sub(ca)
+    var uv = u.dot(v)
+    var det = max(1.0f - uv * uv, 1e-6f)
+    var su = (w.dot(u) - uv * w.dot(v)) / det
+    var sv = (uv * w.dot(u) - w.dot(v)) / det
+    var pa = madd(ca, u, su)
+    var pb = madd(cb, v, sv)
+    return one(n, pa.add(pb).scale(0.5f), edge)
+  }
+  var out = none()
+  var fa: Face = {}
+  var fb: Face = {}
+  if (bestA + 0.001f >= bestB) {
+    var n = vec(0.0f, 0.0f, 0.0f)
+    var f: usize = 0
+    if (sepA.x == bestA) {
+      n.x = p.x >= 0.0f ? 1.0f : -1.0f
+      f = p.x >= 0.0f ? 1 : 0
+    } else if (sepA.y == bestA) {
+      n.y = p.y >= 0.0f ? 1.0f : -1.0f
+      f = p.y >= 0.0f ? 3 : 2
+    } else {
+      n.z = p.z >= 0.0f ? 1.0f : -1.0f
+      f = p.z >= 0.0f ? 5 : 4
+    }
+    fa.count = 4
+    for (var i: usize = 0; i < 4; i++) fa.points[i] = boxCorner(ha, BOX_FACES[4 * f + i])
+    primitiveFace(Shape { .Box, 0.0f, hb, 0 }, r.mulT(neg(n)), &mut fb)
+    for (var i: usize = 0; i < 4; i++) fb.points[i] = p.add(r.mul(fb.points[i]))
+    clip(&fa, n, &fb, n, margin, false, &mut out)
+  } else {
+    // Mirror image: the reference face is on B, whose normal faces A.
+    var n = vec(0.0f, 0.0f, 0.0f)
+    var f: usize = 0
+    if (sepB.x == bestB) {
+      n.x = q.x >= 0.0f ? -1.0f : 1.0f
+      f = q.x >= 0.0f ? 0 : 1
+    } else if (sepB.y == bestB) {
+      n.y = q.y >= 0.0f ? -1.0f : 1.0f
+      f = q.y >= 0.0f ? 2 : 3
+    } else {
+      n.z = q.z >= 0.0f ? -1.0f : 1.0f
+      f = q.z >= 0.0f ? 4 : 5
+    }
+    var w = r.mul(n)
+    fb.count = 4
+    for (var i: usize = 0; i < 4; i++) fb.points[i] = p.add(r.mul(boxCorner(hb, BOX_FACES[4 * f + i])))
+    primitiveFace(Shape { .Box, 0.0f, ha, 0 }, neg(w), &mut fa)
+    clip(&fb, w, &fa, w, margin, true, &mut out)
+  }
+  return out
+}
+
+struct FaceHit { separation: f32, face: u32, }
+
+/// Deepest face of `a` against the points of `b`, both in one frame.
+fn faceQuery(a: &Poly, b: *const Vec3, count: u32, margin: f32) -> FaceHit {
+  var best: FaceHit = { -HUGE, 0 }
+  unsafe {
+    for (var f: u32 = 0; f < a.faceCount; f++) {
+      var n = a.faces[f].normal
+      var low = HUGE
+      for (var i: u32 = 0; i < count; i++) low = min(low, n.dot(b[i]))
+      var s = low - a.faces[f].d
+      if (s > best.separation) {
+        best = FaceHit { s, f }
+        if (s > margin) return best
+      }
+    }
+  }
+  return best
+}
+
+/// Two polyhedra. `b` must already be in the frame of `a`.
+fn collidePolys(a: &Poly, b: &Poly, margin: f32) -> Patch {
+  var fa = faceQuery(a, b.points, b.pointCount, margin)
+  if (fa.separation > margin) return none()
+  var fb = faceQuery(b, a.points, a.pointCount, margin)
+  if (fb.separation > margin) return none()
+  var bestEdge: f32 = -HUGE
+  var edgeN = vec(0.0f, 0.0f, 0.0f)
+  var pickA: u32 = 0
+  var pickB: u32 = 0
+  unsafe {
+    for (var i: u32 = 0; i < a.edgeCount; i++) {
+      var ea = a.edges[i]
+      var p = a.points[ea.a]
+      var u = a.points[ea.b].sub(p)
+      var na = a.faces[ea.left].normal
+      var ma = a.faces[ea.right].normal
+      for (var k: u32 = 0; k < b.edgeCount; k++) {
+        var eb = b.edges[k]
+        var q = b.points[eb.a]
+        var v = b.points[eb.b].sub(q)
+        // Only edge pairs whose arcs cross on the Gauss map can separate.
+        // The normals of B are negated, as in the Minkowski difference.
+        var nb = b.faces[eb.left].normal
+        var mb = b.faces[eb.right].normal
+        var cba = -nb.dot(u)
+        var dba = -mb.dot(u)
+        if (cba * dba >= 0.0f) continue
+        var adc = -na.dot(v)
+        var bdc = -ma.dot(v)
+        if (adc * bdc >= 0.0f || cba * bdc >= 0.0f) continue
+        var n = u.cross(v)
+        var l = len2(n)
+        if (l < 1e-6f * len2(u) * len2(v)) continue
+        n = n.scale(1.0f / sqrt(l))
+        if (n.dot(p.sub(a.center)) < 0.0f) n = neg(n)
+        var s = n.dot(q.sub(p))
+        if (s > bestEdge) {
+          bestEdge = s
+          edgeN = n
+          pickA = i
+          pickB = k
+        }
+      }
+    }
+    if (bestEdge > margin) return none()
+    if (bestEdge > max(fa.separation, fb.separation) + 0.003f) {
+      var p = a.points[a.edges[pickA].a]
+      var u = a.points[a.edges[pickA].b].sub(p)
+      var q = b.points[b.edges[pickB].a]
+      var v = b.points[b.edges[pickB].b].sub(q)
+      var w = q.sub(p)
+      var uu = len2(u)
+      var vv = len2(v)
+      var uv = u.dot(v)
+      var det = max(uu * vv - uv * uv, 1e-12f)
+      var s = clamp((w.dot(u) * vv - uv * w.dot(v)) / det, 0.0f, 1.0f)
+      var t = clamp((uv * w.dot(u) - uu * w.dot(v)) / det, 0.0f, 1.0f)
+      return one(edgeN, madd(p, u, s).add(madd(q, v, t)).scale(0.5f), bestEdge)
+    }
+  }
+  var out = none()
+  var refFace: Face = {}
+  var other: Face = {}
+  if (fa.separation + 0.001f >= fb.separation) {
+    var n = unsafe { a.faces[fa.face].normal }
+    copyFace(a, fa.face, &mut refFace)
+    polyFace(b, neg(n), &mut other)
+    clip(&refFace, n, &other, n, margin, false, &mut out)
+  } else {
+    var n = unsafe { b.faces[fb.face].normal }
+    copyFace(b, fb.face, &mut refFace)
+    polyFace(a, neg(n), &mut other)
+    clip(&refFace, n, &other, n, margin, true, &mut out)
+  }
+  return out
+}
+
+struct Moved { points: [64]Vec3, faces: [128]HullFace, }
+
+pub const MAX_HULL: usize = 64
+
+fn movePoly(p: &Poly, pose: &Pose, store: &mut Moved) -> Poly {
+  var r = Mat3.fromQuat(pose.q)
+  unsafe {
+    for (var i: usize = 0; i < p.pointCount; i++) store.points[i] = pose.p.add(r.mul(p.points[i]))
+    for (var i: usize = 0; i < p.faceCount; i++) {
+      var f = p.faces[i]
+      var n = r.mul(f.normal)
+      store.faces[i] = HullFace { n, f.d + n.dot(pose.p), f.first, f.count }
+    }
+  }
+  return Poly {
+    &store.points[0], p.pointCount, &store.faces[0], p.faceCount, p.loops, p.edges, p.edgeCount, pose.apply(p.center),
+  }
+}
+
+fn collideHulls(a: &Solid, b: &Solid, pose: &Pose, margin: f32) -> Patch {
+  var boxA = BoxPoly.new(a.shape.half)
+  var boxB = BoxPoly.new(b.shape.half)
+  var pa = a.hull != nullptr ? unsafe { (*a.hull).view() } : boxA.view()
+  var pb = b.hull != nullptr ? unsafe { (*b.hull).view() } : boxB.view()
+  var store: Moved = {}
+  var moved = movePoly(&pb, pose, &mut store)
+  return collidePolys(&pa, &moved, margin)
+}
+
+/// Contacts between convex solids. `pose` places B in the frame of A, which
+/// is also the frame of the result. `guess` carries the last normal along.
+pub fn collide(a: &Solid, b: &Solid, pose: &Pose, margin: f32, guess: &mut Vec3) -> Patch {
+  var ka = a.shape.kind
+  var kb = b.shape.kind
+  if (ka == .Box && kb == .Box && a.shape.radius == 0.0f && b.shape.radius == 0.0f) {
+    return collideBoxes(a.shape.half, b.shape.half, pose, margin)
+  }
+  if (ka == .Sphere && kb == .Sphere) {
+    return collideSpheres(a.shape.radius, b.shape.radius, vec(0.0f, 0.0f, 0.0f), pose.p, margin)
+  }
+  if (ka == .Box && kb == .Sphere && a.shape.radius == 0.0f) return sphereBox(a.shape.half, pose.p, b.shape.radius, margin)
+  if (ka == .Capsule && kb == .Sphere) {
+    var h = a.shape.half.y
+    return collideSpheres(a.shape.radius, b.shape.radius, vec(0.0f, clamp(pose.p.y, -h, h), 0.0f), pose.p, margin)
+  }
+  var flatA = ka == .Hull || (ka == .Box && a.shape.radius == 0.0f)
+  var flatB = kb == .Hull || (kb == .Box && b.shape.radius == 0.0f)
+  if (flatA && flatB) return collideHulls(a, b, pose, margin)
+  return collideCores(a, b, pose, margin, guess)
+}
+
+/// A solid against the half space below `d` along unit normal `n`, in the
+/// frame of the solid. The normal of the result points into the plane.
+pub fn collidePlane(s: &Solid, n: Vec3, d: f32, margin: f32) -> Patch {
+  var f: Face = {}
+  var down = neg(n)
+  if (s.shape.kind == .Box || s.shape.kind == .Hull) {
+    var core = s.core()
+    if (support(&core, down).dot(n) - core.round - d > margin) return none()
+  }
+  s.face(down, &mut f)
+  var touches: [32]Touch = {}
+  var kept: usize = 0
+  for (var i: usize = 0; i < f.count; i++) {
+    var gap = f.points[i].dot(n) - d
+    if (gap > margin) continue
+    touches[kept] = Touch { madd(f.points[i], n, -0.5f * gap), gap }
+    kept++
+  }
+  var out = none()
+  if (kept > 0) reduce(touches[..kept], down, &mut out)
+  return out
+}
+
+/// Closest point of a triangle to `p`, with a bit per edge it lies on.
+struct Near { p: Vec3, edges: u32, }
+
+fn nearest(t: &Triangle, p: Vec3) -> Near {
+  var ab = t.b.sub(t.a)
+  var ac = t.c.sub(t.a)
+  var ap = p.sub(t.a)
+  var d1 = ab.dot(ap)
+  var d2 = ac.dot(ap)
+  if (d1 <= 0.0f && d2 <= 0.0f) return Near { t.a, 5 }
+  var bp = p.sub(t.b)
+  var d3 = ab.dot(bp)
+  var d4 = ac.dot(bp)
+  if (d3 >= 0.0f && d4 <= d3) return Near { t.b, 3 }
+  var vc = d1 * d4 - d3 * d2
+  if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) return Near { madd(t.a, ab, d1 / (d1 - d3)), 1 }
+  var cp = p.sub(t.c)
+  var d5 = ab.dot(cp)
+  var d6 = ac.dot(cp)
+  if (d6 >= 0.0f && d5 <= d6) return Near { t.c, 6 }
+  var vb = d5 * d2 - d1 * d6
+  if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) return Near { madd(t.a, ac, d2 / (d2 - d6)), 4 }
+  var va = d3 * d6 - d5 * d4
+  if (va <= 0.0f && d4 - d3 >= 0.0f && d5 - d6 >= 0.0f) {
+    return Near { madd(t.b, t.c.sub(t.b), (d4 - d3) / ((d4 - d3) + (d5 - d6))), 2 }
+  }
+  var s = 1.0f / (va + vb + vc)
+  return Near { madd(madd(t.a, ab, vb * s), ac, vc * s), 0 }
+}
+
+/// Edges of the triangle within reach of `p`.
+fn edgesNear(t: &Triangle, p: Vec3) -> u32 {
+  var bits: u32 = 0
+  for (var e: u32 = 0; e < 3; e++) {
+    var u = e == 0 ? t.a : e == 1 ? t.b : t.c
+    var v = e == 0 ? t.b : e == 1 ? t.c : t.a
+    var d = v.sub(u)
+    var r = p.sub(u)
+    var l = len2(d)
+    if (len2(madd(r, d, -r.dot(d) / l)) < 1e-4f * l + 1e-6f) bits |= 1u32 << e
+  }
+  return bits
+}
+
+/// A solid against one mesh triangle given in the frame of the solid. The
+/// normal of the result points from the solid into the triangle. Triangles
+/// only push towards their front unless `twoSided`.
+pub fn collideTriangle(s: &Solid, input: &Triangle, twoSided: bool, margin: f32) -> Patch {
+  var t = *input
+  var center = s.center()
+  var height = center.sub(t.a).dot(t.normal)
+  if (height < 0.0f) {
+    if (!twoSided) return none()
+    var b = t.b
+    t.b = t.c
+    t.c = b
+    t.normal = neg(t.normal)
+    height = -height
+    t.edges = 7
+  }
+  var down = neg(t.normal)
+  if (s.shape.kind == .Sphere) {
+    var r = s.shape.radius
+    if (height > r + margin) return none()
+    var c = nearest(&t, center)
+    var d = center.sub(c.p)
+    var dd = len2(d)
+    if (dd > (r + margin) * (r + margin)) return none()
+    var l = sqrt(dd)
+    var up = l > 1e-6f ? d.scale(1.0f / l) : t.normal
+    if (up.dot(t.normal) < 0.996f && (c.edges & t.edges) == 0) {
+      // An inner edge. Its neighbour carries the ball, so only push straight up.
+      up = t.normal
+      l = height
+    }
+    return one(neg(up), madd(c.p, up, 0.5f * (l - r)), l - r)
+  }
+  var out = none()
+  var flat = s.shape.kind == .Hull || (s.shape.kind == .Box && s.shape.radius == 0.0f)
+  if (flat) {
+    var tri = TriPoly.new(t.a, t.b, t.c, t.normal)
+    var pt = tri.view()
+    var box = BoxPoly.new(s.shape.half)
+    var ps = s.hull != nullptr ? unsafe { (*s.hull).view() } : box.view()
+    // The back of the triangle must not win.
+    pt.faceCount = 1
+    var full = pt
+    full.faceCount = 2
+    var top = faceQuery(&pt, ps.points, ps.pointCount, margin)
+    if (top.separation > margin) return out
+    out = collidePolys(&ps, &full, margin)
+  } else {
+    var core = s.core()
+    var pts: [3]Vec3 = { t.a, t.b, t.c }
+    var tc: Core = { .Points, 0.0f, vec(0.0f, 0.0f, 0.0f), &pts[0], 3 }
+    var g = gap(&core, &tc, Pose.identity(), down)
+    var sep = g.distance - core.round
+    if (sep > margin) return out
+    var fa: Face = {}
+    var fb: Face = {}
+    s.face(g.normal, &mut fa)
+    fb.count = 3
+    for (var i: usize = 0; i < 3; i++) fb.points[i] = pts[i]
+    out = fromFaces(&fa, &fb, g.normal, margin, madd(madd(g.a, g.normal, core.round), g.normal, 0.5f * sep), sep)
+  }
+  if (out.count == 0) return out
+  var facing = out.normal.dot(down)
+  if (facing > 0.996f) return out
+  var touched: u32 = 0
+  for (var i: usize = 0; i < out.count; i++) touched |= edgesNear(&t, madd(out.points[i].p, out.normal, 0.5f * out.points[i].separation))
+  if (facing > 0.0f && (touched & t.edges) != 0) return out
+  // Pushed sideways by an inner edge, or from behind. Use the face instead.
+  var fa: Face = {}
+  var fb: Face = {}
+  s.face(down, &mut fa)
+  fb.count = 3
+  fb.points[0] = t.a
+  fb.points[1] = t.b
+  fb.points[2] = t.c
+  clip(&fb, t.normal, &fa, t.normal, margin, true, &mut out)
+  // A tall solid that is mostly past the edge would be thrown upwards.
+  for (var i: usize = 0; i < out.count; i++) if (out.points[i].separation < -height) return none()
+  return out
+}
+
+test "a box resting on a box touches at four corners" {
+  var a = Solid.of(Shape.box(4.0f, 1.0f, 4.0f))
+  var b = Solid.of(Shape.box(1.0f, 1.0f, 1.0f))
+  var guess = vec(0.0f, 1.0f, 0.0f)
+  var p = collide(&a, &b, &Pose { vec(0.3f, 0.99f, 0.2f), Pose.identity().q }, 0.02f, &mut guess)
+  expectEqual<usize>(p.count, 4)
+  expectTrue(p.normal.y > 0.999f)
+  for (var i: usize = 0; i < 4; i++) expectTrue(abs(p.points[i].separation + 0.01f) < 1e-4f)
+}
+
+test "every pair of standing shapes rests on its full base" {
+  var kinds: [5]Shape = {
+    Shape.box(1.0f, 1.0f, 1.0f), Shape.cylinder(0.5f, 1.0f), Shape.cone(0.5f, 1.0f), Shape.capsule(0.25f, 0.5f), Shape.sphere(0.5f),
+  }
+  var least: [5]usize = { 4, 4, 4, 1, 1 }
+  for (var i: usize = 0; i < 5; i++) {
+    for (var k: usize = 0; k < 2; k++) {
+      var floor = Solid.of(kinds[k])
+      var s = Solid.of(kinds[i])
+      var guess = vec(0.0f, 1.0f, 0.0f)
+      var p = collide(&floor, &s, &Pose { vec(0.02f, 0.995f, 0.01f), Pose.identity().q }, 0.02f, &mut guess)
+      expectTrue(p.count >= least[i])
+      expectTrue(p.normal.y > 0.999f)
+      expectTrue(abs(p.points[0].separation + 0.005f) < 2e-3f)
+    }
+  }
+}
+
+test "a triangle pushes along its face at inner edges" {
+  var up = vec(0.0f, 1.0f, 0.0f)
+  var t: Triangle = { vec(0.0f, 0.0f, 0.0f), vec(0.0f, 0.0f, 4.0f), vec(4.0f, 0.0f, 0.0f), up, 0, 0 }
+  var s = Solid.of(Shape.sphere(0.5f))
+  // The ball's centre is just past the edge at x = 0.
+  var moved = t
+  moved.a = t.a.sub(vec(-0.1f, 0.4f, 1.0f))
+  moved.b = t.b.sub(vec(-0.1f, 0.4f, 1.0f))
+  moved.c = t.c.sub(vec(-0.1f, 0.4f, 1.0f))
+  var p = collideTriangle(&s, &moved, false, 0.02f)
+  expectTrue(p.count == 1 && p.normal.y < -0.999f)
+  moved.edges = 7
+  var q = collideTriangle(&s, &moved, false, 0.02f)
+  expectTrue(q.count == 1 && q.normal.x > 0.05f)
+}

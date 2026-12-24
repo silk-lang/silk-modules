@@ -1,0 +1,561 @@
+// Soft contact solver with substeps, after Catto's "Solver2D" and Box2D v3:
+// each substep solves with a push-out bias, moves the bodies, then solves
+// again without the bias so that no energy is left behind.
+import gfx_math { Vec3, Quat }
+import math { vec, abs, min, max, clamp, madd, mul3, neg, len, len2, sqrt, perpendicular, rotate, unrotate, turn, Mat3, PI }
+import wide { F4, V4, State, Wide, splat, gather, scatter }
+import tree { NIL }
+import core { Core, BodyRow, Manifold, Contact, TOUCHING, SENSOR, TUMBLES, Settings }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+/// World inverse inertia and inverse mass per axis, for the current step.
+pub struct Inert { pub i: Mat3, pub m: Vec3, }
+
+/// Coefficients of a damped spring as a soft constraint.
+pub struct Soft { pub rate: f32, pub mass: f32, pub impulse: f32, }
+
+pub fn soften(hertz: f32, damping: f32, h: f32) -> Soft {
+  if (hertz <= 0.0f) return Soft { 0.0f, 1.0f, 0.0f }
+  var omega = 2.0f * PI * hertz
+  var x = 2.0f * damping + h * omega
+  var y = h * omega * x
+  var z = 1.0f / (1.0f + y)
+  return Soft { omega / x, y * z, z }
+}
+
+struct WidePoint {
+  ra: V4, rb: V4, ia: V4, ib: V4,
+  separation: F4, mass: F4, impulse: F4, peak: F4, approach: F4,
+}
+
+/// Four contact patches that share no moving body.
+pub struct Block {
+  a: [4]u32, b: [4]u32,
+  manifolds: [4]u32,
+  count: usize,
+  normal: V4,
+  /// Inverse mass times normal.
+  na: V4, nb: V4,
+  rate: F4, soft: F4, hold: F4,
+  points: [4]WidePoint,
+  t1: V4, t2: V4,
+  t1a: V4, t1b: V4, t2a: V4, t2b: V4,
+  r1a: V4, r1b: V4, r2a: V4, r2b: V4,
+  i1a: V4, i1b: V4, i2a: V4, i2b: V4,
+  mass1: F4, mass2: F4, impulse1: F4, impulse2: F4, belt1: F4, belt2: F4,
+  grip: F4, bounce: F4,
+  /// Friction against spinning in place.
+  twistA: V4, twistB: V4, twistMass: F4, twistImpulse: F4, arm: F4,
+}
+
+/// Rolling resistance, one row per contact that wants it.
+struct Roll { a: u32, b: u32, block: u32, lane: u32, limit: f32, k: Mat3, ia: Mat3, ib: Mat3, impulse: Vec3, }
+
+struct Ref { manifold: u32, contact: u32, }
+
+pub const COLORS: usize = 64
+/// First color tried for contacts with fixed things.
+const STATIC_FROM: u32 = 12
+
+pub owned struct Solver {
+  pub inerts: Vec<Inert>,
+  refs: Vec<Ref>,
+  colorOf: Vec<u8>,
+  used: Vec<u64>,
+  pub blocks: Vec<Block>,
+  rolls: Vec<Roll>,
+  /// Blocks of color c are starts[c] .. starts[c + 1].
+  pub starts: [65]u32,
+}
+
+impl Solver {
+  pub fn new(a: AllocRef) -> Solver {
+    return Solver { Vec<Inert>.new(a), Vec<Ref>.new(a), Vec<u8>.new(a), Vec<u64>.new(a), Vec<Block>.new(a), Vec<Roll>.new(a), {} }
+  }
+
+  /// Copy awake bodies into solver slots.
+  pub fn load(self: &mut Self, core: &mut Core) -> Result<bool, AllocError> {
+    var n = core.awake.len()
+    core.states.clear()
+    self.inerts.clear()
+    try core.states.reserve(n)
+    try self.inerts.reserve(n)
+    var o = vec(0.0f, 0.0f, 0.0f)
+    var zero = Mat3.zero()
+    try core.states.push(State { o, o, o, o, Quat { 0.0f, 0.0f, 0.0f, 1.0f } })
+    try self.inerts.push(Inert { zero, o })
+    for (var s: usize = 1; s < n; s++) {
+      var b = &core.bodies.asSlice()[core.awake.asSlice()[s]]
+      var v = b.v
+      var w = b.w
+      var m = vec(b.invMass, b.invMass, b.invMass)
+      var i = zero
+      if (b.invMass > 0.0f) i = Mat3.fromQuat(b.q.mul(b.axes)).rotatedDiagonal(b.invInertia)
+      if (b.locks != 0) {
+        var l = b.locks
+        var f = vec((l & 1) != 0 ? 0.0f : 1.0f, (l & 2) != 0 ? 0.0f : 1.0f, (l & 4) != 0 ? 0.0f : 1.0f)
+        var t = vec((l & 8) != 0 ? 0.0f : 1.0f, (l & 16) != 0 ? 0.0f : 1.0f, (l & 32) != 0 ? 0.0f : 1.0f)
+        m = mul3(m, f)
+        v = mul3(v, f)
+        w = mul3(w, t)
+        // Locked axes have infinite inertia. The free ones keep their own.
+        i = Mat3 { mul3(i.x, t).scale(t.x), mul3(i.y, t).scale(t.y), mul3(i.z, t).scale(t.z) }
+      }
+      try core.states.push(State { v, w, o, o, b.q })
+      try self.inerts.push(Inert { i, m })
+    }
+    return .Ok(true)
+  }
+
+  /// Sort touching patches into colors, so that a color never moves a body
+  /// twice, and lay out their blocks.
+  pub fn color(self: &mut Self, core: &Core) -> Result<bool, AllocError> {
+    self.refs.clear()
+    self.colorOf.clear()
+    self.rolls.clear()
+    self.used.clear()
+    try self.used.pushRepeated(0, core.awake.len())
+    var counts: [64]u32 = {}
+    var active = core.active.asSlice()
+    var bodies = core.bodies.asSlice()
+    var used = self.used.asMutSlice().ptr
+    for (var k: usize = 0; k < active.len; k++) {
+      var c = &core.contacts.asSlice()[active[k]]
+      if ((c.flags & (TOUCHING | SENSOR)) != TOUCHING) continue
+      var a = &bodies[c.bodyA]
+      var b = &bodies[c.bodyB]
+      var massA = a.awake != NIL && a.invMass > 0.0f
+      var massB = b.awake != NIL && b.invMass > 0.0f
+      if (!massA && !massB) continue
+      var m = c.first
+      for (var p: u32 = 0; p < c.patches; p++) {
+        unsafe {
+          var ua = massA ? used + a.awake : nullptr
+          var ub = massB ? used + b.awake : nullptr
+          var busy = (massA ? *ua : 0u64) | (massB ? *ub : 0u64)
+          // Contacts with fixed things come last, which settles piles faster.
+          if (!massA || !massB) busy |= (1u64 << STATIC_FROM) - 1
+          var color: u32 = busy == ~0u64 ? 63 : @cast<u32>(@ctz(~busy))
+          if (color < 63) {
+            if (massA) *ua |= 1u64 << color
+            if (massB) *ub |= 1u64 << color
+          }
+          counts[color]++
+          try self.refs.push(Ref { m, active[k] })
+          try self.colorOf.push(@cast<u8>(color))
+        }
+        m = core.manifolds.asSlice()[m].next
+      }
+    }
+    var total: u32 = 0
+    var next: [64]u32 = {}
+    for (var c: usize = 0; c < COLORS; c++) {
+      self.starts[c] = total
+      next[c] = 0
+      // The last color takes what is left over, one patch to a block.
+      total += c == 63 ? counts[c] : (counts[c] + 3) / 4
+    }
+    self.starts[COLORS] = total
+    self.blocks.clear()
+    if (total > 0) {
+      try self.blocks.reserve(total)
+      unsafe { try self.blocks.extendUninitialized(total) }
+    }
+    var blocks = self.blocks.asMutSlice()
+    for (var i: usize = 0; i < blocks.len; i++) {
+      blocks[i].a = { NIL, NIL, NIL, NIL }
+      blocks[i].manifolds = { NIL, NIL, NIL, NIL }
+    }
+    var refs = self.refs.asSlice()
+    var colors = self.colorOf.asSlice()
+    for (var i: usize = 0; i < refs.len; i++) {
+      var c = colors[i]
+      var at = next[c]
+      next[c]++
+      var block = c == 63 ? self.starts[c] + at : self.starts[c] + at / 4
+      var lane = c == 63 ? 0 : at % 4
+      blocks[block].manifolds[lane] = refs[i].manifold
+      // The contact travels in `a` until the block is prepared.
+      blocks[block].a[lane] = refs[i].contact
+      if (core.contacts.asSlice()[refs[i].contact].rolling > 0.0f) {
+        var roll: Roll = {}
+        roll.block = block
+        roll.lane = lane
+        roll.limit = core.contacts.asSlice()[refs[i].contact].rolling
+        try self.rolls.push(roll)
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+pub struct Timing { pub h: f32, pub invH: f32, pub contact: Soft, pub fixed: Soft, pub joint: Soft, pub pushOut: f32, }
+
+impl Timing {
+  pub fn of(s: &Settings, dt: f32) -> Timing {
+    var n = @cast<f32>(max(@cast<f32>(s.substeps), 1.0f))
+    var h = dt / n
+    var hertz = min(s.contactHertz, 0.25f / h)
+    return Timing {
+      h, 1.0f / h, soften(hertz, s.contactDamping, h), soften(2.0f * hertz, s.contactDamping, h),
+      soften(min(s.jointHertz, 0.25f / h), s.jointDamping, h), s.pushOut,
+    }
+  }
+}
+
+pub unsafe fn prepareBlocks(core: *Core, solver: *Solver, t: &Timing, from: usize, to: usize) {
+  var blocks = (*solver).blocks.asMutSlice().ptr
+  var inerts = (*solver).inerts.asSlice().ptr
+  var states = (*core).states.asSlice().ptr
+  var bodies = (*core).bodies.asSlice().ptr
+  var manifolds = (*core).manifolds.asSlice().ptr
+  var contacts = (*core).contacts.asSlice().ptr
+  var colliders = (*core).colliders.asSlice().ptr
+  for (var i = from; i < to; i++) {
+    var k = &mut *(blocks + i)
+    var refs = k.a
+    var ids = k.manifolds
+    *k = Block {}
+    k.manifolds = ids
+    for (var l: usize = 0; l < 4; l++) {
+      if (ids[l] == NIL) continue
+      var c = contacts + refs[l]
+      var m = &*(manifolds + ids[l])
+      var a = &*(bodies + (*c).bodyA)
+      var b = &*(bodies + (*c).bodyB)
+      var sa: u32 = a.awake == NIL ? 0 : a.awake
+      var sb: u32 = b.awake == NIL ? 0 : b.awake
+      k.a[l] = sa
+      k.b[l] = sb
+      var ia = *(inerts + sa)
+      var ib = *(inerts + sb)
+      var va = *(states + sa)
+      var vb = *(states + sb)
+      var n = m.normal
+      var na = mul3(ia.m, n)
+      var nb = mul3(ib.m, n)
+      k.normal.set(l, n)
+      k.na.set(l, na)
+      k.nb.set(l, nb)
+      var linear = n.dot(na) + n.dot(nb)
+      var soft = a.invMass > 0.0f && b.invMass > 0.0f ? t.contact : t.fixed
+      k.rate.v[l] = soft.rate
+      k.soft.v[l] = soft.mass
+      k.hold.v[l] = soft.impulse
+      var count: usize = m.count
+      if (count > k.count) k.count = count
+      var ca = vec(0.0f, 0.0f, 0.0f)
+      var cb = ca
+      for (var j: usize = 0; j < count; j++) {
+        var q = &m.points[j]
+        var p = &mut k.points[j]
+        var ra = q.a.cross(n)
+        var rb = q.b.cross(n)
+        var ja = ia.i.mul(ra)
+        var jb = ib.i.mul(rb)
+        p.ra.set(l, ra)
+        p.rb.set(l, rb)
+        p.ia.set(l, ja)
+        p.ib.set(l, jb)
+        p.separation.v[l] = q.separation
+        var e = linear + ra.dot(ja) + rb.dot(jb)
+        p.mass.v[l] = e > 0.0f ? 1.0f / e : 0.0f
+        p.impulse.v[l] = q.impulse
+        p.approach.v[l] = n.dot(vb.v.sub(va.v)) + rb.dot(vb.w) - ra.dot(va.w)
+        ca = ca.add(q.a)
+        cb = cb.add(q.b)
+      }
+      // Friction acts at the middle of the patch, plus a twist about it.
+      var share = 1.0f / @cast<f32>(count)
+      ca = ca.scale(share)
+      cb = cb.scale(share)
+      var arm: f32 = 0.0f
+      for (var j: usize = 0; j < count; j++) arm += len(m.points[j].a.sub(ca)) * share
+      var t1 = perpendicular(n)
+      var t2 = n.cross(t1)
+      k.t1.set(l, t1)
+      k.t2.set(l, t2)
+      k.t1a.set(l, mul3(ia.m, t1))
+      k.t1b.set(l, mul3(ib.m, t1))
+      k.t2a.set(l, mul3(ia.m, t2))
+      k.t2b.set(l, mul3(ib.m, t2))
+      var r1a = ca.cross(t1)
+      var r1b = cb.cross(t1)
+      var r2a = ca.cross(t2)
+      var r2b = cb.cross(t2)
+      k.r1a.set(l, r1a)
+      k.r1b.set(l, r1b)
+      k.r2a.set(l, r2a)
+      k.r2b.set(l, r2b)
+      k.i1a.set(l, ia.i.mul(r1a))
+      k.i1b.set(l, ib.i.mul(r1b))
+      k.i2a.set(l, ia.i.mul(r2a))
+      k.i2b.set(l, ib.i.mul(r2b))
+      var e1 = t1.dot(k.t1a.get(l)) + t1.dot(k.t1b.get(l)) + r1a.dot(k.i1a.get(l)) + r1b.dot(k.i1b.get(l))
+      var e2 = t2.dot(k.t2a.get(l)) + t2.dot(k.t2b.get(l)) + r2a.dot(k.i2a.get(l)) + r2b.dot(k.i2b.get(l))
+      k.mass1.v[l] = e1 > 0.0f ? 1.0f / e1 : 0.0f
+      k.mass2.v[l] = e2 > 0.0f ? 1.0f / e2 : 0.0f
+      k.impulse1.v[l] = m.friction.dot(t1)
+      k.impulse2.v[l] = m.friction.dot(t2)
+      k.grip.v[l] = (*c).friction
+      k.bounce.v[l] = (*c).bounce
+      var beltA = (*(colliders + (*c).a)).info.belt
+      var beltB = (*(colliders + (*c).b)).info.belt
+      if (len2(beltA) + len2(beltB) > 0.0f) {
+        var slide = rotate(b.q, beltB).sub(rotate(a.q, beltA))
+        k.belt1.v[l] = slide.dot(t1)
+        k.belt2.v[l] = slide.dot(t2)
+      }
+      var ta = ia.i.mul(n)
+      var tb = ib.i.mul(n)
+      k.twistA.set(l, ta)
+      k.twistB.set(l, tb)
+      var et = n.dot(ta) + n.dot(tb)
+      k.twistMass.v[l] = et > 0.0f ? 1.0f / et : 0.0f
+      k.twistImpulse.v[l] = m.twist
+      k.arm.v[l] = arm
+    }
+  }
+}
+
+pub unsafe fn prepareRolls(core: *Core, solver: *Solver) {
+  var rolls = (*solver).rolls.asMutSlice()
+  for (var i: usize = 0; i < rolls.len; i++) {
+    var r = &mut rolls[i]
+    var k = &(*solver).blocks.asSlice()[r.block]
+    r.a = k.a[r.lane]
+    r.b = k.b[r.lane]
+    r.ia = (*solver).inerts.asSlice()[r.a].i
+    r.ib = (*solver).inerts.asSlice()[r.b].i
+    r.k = r.ia.add(r.ib)
+    var m = &(*core).manifolds.asSlice()[k.manifolds[r.lane]]
+    r.impulse = m.rolling
+    // The lever is the distance to the lighter, usually round, body.
+    var lever = r.a == 0 ? len(m.points[0].b) : r.b == 0 ? len(m.points[0].a) : min(len(m.points[0].a), len(m.points[0].b))
+    r.limit *= lever
+  }
+}
+
+pub unsafe fn warmBlocks(states: *State, blocks: *Block, from: usize, to: usize) {
+  for (var i = from; i < to; i++) {
+    var k = &mut *(blocks + i)
+    var a = gather(states, &k.a)
+    var b = gather(states, &k.b)
+    for (var j: usize = 0; j < k.count; j++) {
+      var p = &k.points[j]
+      a.v = a.v.msub(k.na, p.impulse)
+      b.v = b.v.madd(k.nb, p.impulse)
+      a.w = a.w.msub(p.ia, p.impulse)
+      b.w = b.w.madd(p.ib, p.impulse)
+    }
+    a.v = a.v.msub(k.t1a, k.impulse1).msub(k.t2a, k.impulse2)
+    b.v = b.v.madd(k.t1b, k.impulse1).madd(k.t2b, k.impulse2)
+    a.w = a.w.msub(k.i1a, k.impulse1).msub(k.i2a, k.impulse2).msub(k.twistA, k.twistImpulse)
+    b.w = b.w.madd(k.i1b, k.impulse1).madd(k.i2b, k.impulse2).madd(k.twistB, k.twistImpulse)
+    scatter(states, &k.a, &a)
+    scatter(states, &k.b, &b)
+  }
+}
+
+/// One Gauss-Seidel pass over blocks of a single color.
+pub unsafe fn solveBlocks(states: *State, blocks: *Block, from: usize, to: usize, t: &Timing, biased: bool) {
+  var zero = splat(0.0f)
+  var one = splat(1.0f)
+  var invH = splat(t.invH)
+  var push = splat(-t.pushOut)
+  for (var i = from; i < to; i++) {
+    var k = &mut *(blocks + i)
+    var a = gather(states, &k.a)
+    var b = gather(states, &k.b)
+    var rate = biased ? k.rate : zero
+    var soft = biased ? k.soft : one
+    var hold = biased ? k.hold : zero
+
+    // Friction first: the normal pass matters more, so it has the last word.
+    var load = zero
+    for (var j: usize = 0; j < k.count; j++) load = load.add(k.points[j].impulse)
+    var limit = load.mul(k.grip)
+    {
+      var spin = b.w.sub(a.w).dot(k.normal)
+      var cap = limit.mul(k.arm)
+      var next = k.twistImpulse.msub(k.twistMass, spin).min(cap).max(zero.sub(cap))
+      var d = next.sub(k.twistImpulse)
+      k.twistImpulse = next
+      a.w = a.w.msub(k.twistA, d)
+      b.w = b.w.madd(k.twistB, d)
+    }
+    {
+      var dv = b.v.sub(a.v)
+      var s1 = dv.dot(k.t1).add(b.w.dot(k.r1b)).sub(a.w.dot(k.r1a)).add(k.belt1)
+      var s2 = dv.dot(k.t2).add(b.w.dot(k.r2b)).sub(a.w.dot(k.r2a)).add(k.belt2)
+      var x = k.impulse1.msub(k.mass1, s1)
+      var y = k.impulse2.msub(k.mass2, s2)
+      var scale = F4.shrink(limit, x.mul(x).madd(y, y))
+      x = x.mul(scale)
+      y = y.mul(scale)
+      var dx = x.sub(k.impulse1)
+      var dy = y.sub(k.impulse2)
+      k.impulse1 = x
+      k.impulse2 = y
+      a.v = a.v.msub(k.t1a, dx).msub(k.t2a, dy)
+      b.v = b.v.madd(k.t1b, dx).madd(k.t2b, dy)
+      a.w = a.w.msub(k.i1a, dx).msub(k.i2a, dy)
+      b.w = b.w.madd(k.i1b, dx).madd(k.i2b, dy)
+    }
+
+    var drift = b.move.sub(a.move).dot(k.normal)
+    for (var j: usize = 0; j < k.count; j++) {
+      var p = &mut k.points[j]
+      var s = p.separation.add(drift).add(b.turn.dot(p.rb)).sub(a.turn.dot(p.ra))
+      // Apart: allow just enough speed to close the gap. Overlapping: push.
+      var bias = F4.pick(s, s.mul(invH), s.mul(rate).max(push))
+      var mass = p.mass.mul(F4.pick(s, one, soft))
+      var keep = F4.pick(s, zero, hold)
+      var vn = b.v.sub(a.v).dot(k.normal).add(b.w.dot(p.rb)).sub(a.w.dot(p.ra))
+      var next = p.impulse.msub(mass, vn.add(bias)).msub(keep, p.impulse).max(zero)
+      var d = next.sub(p.impulse)
+      p.impulse = next
+      p.peak = p.peak.max(next)
+      a.v = a.v.msub(k.na, d)
+      b.v = b.v.madd(k.nb, d)
+      a.w = a.w.msub(p.ia, d)
+      b.w = b.w.madd(p.ib, d)
+    }
+    scatter(states, &k.a, &a)
+    scatter(states, &k.b, &b)
+  }
+}
+
+pub unsafe fn bounceBlocks(states: *State, blocks: *Block, from: usize, to: usize, threshold: f32) {
+  var zero = splat(0.0f)
+  for (var i = from; i < to; i++) {
+    var k = &mut *(blocks + i)
+    if (k.bounce.v[0] + k.bounce.v[1] + k.bounce.v[2] + k.bounce.v[3] == 0.0f) continue
+    var a = gather(states, &k.a)
+    var b = gather(states, &k.b)
+    for (var j: usize = 0; j < k.count; j++) {
+      var p = &mut k.points[j]
+      var mass = zero
+      for (var l: usize = 0; l < 4; l++) {
+        if (p.peak.v[l] > 0.0f && p.approach.v[l] < -threshold && k.bounce.v[l] > 0.0f) mass.v[l] = p.mass.v[l]
+      }
+      var vn = b.v.sub(a.v).dot(k.normal).add(b.w.dot(p.rb)).sub(a.w.dot(p.ra))
+      var next = p.impulse.msub(mass, vn.madd(k.bounce, p.approach)).max(zero)
+      var d = next.sub(p.impulse)
+      p.impulse = next
+      p.peak = p.peak.max(next)
+      a.v = a.v.msub(k.na, d)
+      b.v = b.v.madd(k.nb, d)
+      a.w = a.w.msub(p.ia, d)
+      b.w = b.w.madd(p.ib, d)
+    }
+    scatter(states, &k.a, &a)
+    scatter(states, &k.b, &b)
+  }
+}
+
+pub unsafe fn storeBlocks(core: *Core, blocks: *Block, from: usize, to: usize) {
+  var manifolds = (*core).manifolds.asMutSlice().ptr
+  for (var i = from; i < to; i++) {
+    var k = &*(blocks + i)
+    for (var l: usize = 0; l < 4; l++) {
+      if (k.manifolds[l] == NIL) continue
+      var m = &mut *(manifolds + k.manifolds[l])
+      for (var j: usize = 0; j < m.count; j++) {
+        m.points[j].impulse = k.points[j].impulse.v[l]
+        m.points[j].peak = k.points[j].peak.v[l]
+        m.points[j].approach = k.points[j].approach.v[l]
+      }
+      m.friction = k.t1.get(l).scale(k.impulse1.v[l]).add(k.t2.get(l).scale(k.impulse2.v[l]))
+      m.twist = k.twistImpulse.v[l]
+    }
+  }
+}
+
+pub unsafe fn solveRolls(core: *Core, solver: *Solver, warm: bool) {
+  var states = (*core).states.asMutSlice().ptr
+  var blocks = (*solver).blocks.asSlice().ptr
+  var rolls = (*solver).rolls.asMutSlice()
+  for (var i: usize = 0; i < rolls.len; i++) {
+    var r = &mut rolls[i]
+    var a = states + r.a
+    var b = states + r.b
+    var d = r.impulse
+    if (!warm) {
+      var k = &*(blocks + r.block)
+      var load: f32 = 0.0f
+      for (var j: usize = 0; j < k.count; j++) load += k.points[j].impulse.v[r.lane]
+      var next = r.impulse.sub(r.k.solve((*b).w.sub((*a).w)))
+      var cap = load * r.limit
+      var l = len(next)
+      if (l > cap) next = next.scale(cap / l)
+      d = next.sub(r.impulse)
+      r.impulse = next
+    }
+    (*a).w = (*a).w.sub(r.ia.mul(d))
+    (*b).w = (*b).w.add(r.ib.mul(d))
+  }
+}
+
+pub unsafe fn storeRolls(core: *Core, solver: *Solver) {
+  var rolls = (*solver).rolls.asSlice()
+  for (var i: usize = 0; i < rolls.len; i++) {
+    var m = (*solver).blocks.asSlice()[rolls[i].block].manifolds[rolls[i].lane]
+    (*core).manifolds.asMutSlice()[m].rolling = rolls[i].impulse
+  }
+}
+
+/// Gravity, forces, drag and gyroscopic motion for a range of slots.
+pub unsafe fn integrateVelocities(core: *Core, solver: *Solver, h: f32, from: usize, to: usize) {
+  var awake = (*core).awake.asSlice().ptr
+  var states = (*core).states.asMutSlice().ptr
+  var bodies = (*core).bodies.asSlice().ptr
+  var inerts = (*solver).inerts.asSlice().ptr
+  var g = (*core).settings.gravity
+  var top = (*core).settings.maxSpeed
+  for (var i = from; i < to; i++) {
+    var b = &*(bodies + awake[i])
+    if (b.invMass == 0.0f) continue
+    var s = &mut *(states + i)
+    var e = &*(inerts + i)
+    var free = e.m.scale(1.0f / b.invMass)
+    var v = madd(s.v, mul3(madd(g.scale(b.gravity), b.force, b.invMass), free), h).scale(1.0f / (1.0f + h * b.drag))
+    var w = madd(s.w, e.i.mul(b.torque), h).scale(1.0f / (1.0f + h * b.spinDrag))
+    if ((b.flags & TUMBLES) != 0 && b.locks < 8 && len2(w) > 0.01f) {
+      // Implicit step of the gyroscopic term in the principal frame. It never
+      // gains energy, whatever the spin.
+      var q = s.q.mul(b.axes)
+      var o = unrotate(q, w)
+      var inertia = vec(1.0f / b.invInertia.x, 1.0f / b.invInertia.y, 1.0f / b.invInertia.z)
+      var l = mul3(inertia, o)
+      var f = o.cross(l).scale(h)
+      // Jacobian: I + h * (skew(o) * I - skew(I * o)), by columns.
+      var jac: Mat3 = {
+        vec(inertia.x, h * (o.z * inertia.x - l.z), h * (l.y - o.y * inertia.x)),
+        vec(h * (l.z - o.z * inertia.y), inertia.y, h * (o.x * inertia.y - l.x)),
+        vec(h * (o.y * inertia.z - l.y), h * (l.x - o.x * inertia.z), inertia.z),
+      }
+      w = rotate(q, o.sub(jac.solve(f)))
+    }
+    var vv = len2(v)
+    if (vv > top * top) v = v.scale(top / sqrt(vv))
+    // More than half a turn per step would look like turning backwards.
+    var spin = len2(w)
+    var most = 0.4f * PI / h
+    if (spin > most * most) w = w.scale(most / sqrt(spin))
+    s.v = v
+    s.w = w
+  }
+}
+
+pub unsafe fn integratePositions(core: *Core, h: f32, from: usize, to: usize) {
+  var states = (*core).states.asMutSlice().ptr
+  for (var i = from; i < to; i++) {
+    var s = &mut *(states + i)
+    s.move = madd(s.move, s.v, h)
+    s.turn = madd(s.turn, s.w, h)
+    s.q = turn(s.q, s.w.scale(h))
+  }
+}

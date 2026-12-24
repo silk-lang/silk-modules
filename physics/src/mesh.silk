@@ -1,0 +1,496 @@
+// Static triangle meshes and height fields.
+import gfx_math { Vec3, Aabb }
+import math { vec, abs, min, max, min3, max3, unitOr, component, len2, HUGE }
+import hull { MassSum }
+import shape { Mass }
+import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.math.single as sf
+import std.num { f32ToBits }
+test import std.testing { testAlloc, expectOk, expectTrue, expectEqual }
+
+/// Edge bits: the edge from corner i to i + 1 sticks out and can push things
+/// sideways. Inner and concave edges only ever push along the triangle normal.
+pub struct Triangle { pub a: Vec3, pub b: Vec3, pub c: Vec3, pub normal: Vec3, pub edges: u32, pub material: u32, }
+
+struct MeshTri { a: u32, b: u32, c: u32, edges: u32, }
+pub struct BvhNode { pub min: Vec3, pub first: u32, pub max: Vec3, pub count: u32, }
+
+pub owned struct Mesh {
+  pub points: Vec<Vec3>,
+  tris: Vec<MeshTri>,
+  /// Original triangle numbers, for materials and hit results.
+  order: Vec<u32>,
+  materials: Vec<u32>,
+  pub nodes: Vec<BvhNode>,
+  pub mass: Mass,
+}
+
+struct Range { node: u32, first: u32, count: u32, }
+struct Bin { lo: Vec3, hi: Vec3, count: u32, }
+struct EdgeKey { a: u32, b: u32, }
+struct PointKey { x: u32, y: u32, z: u32, }
+
+[[gnu::always_inline]]
+pub fn overlaps(aMin: Vec3, aMax: Vec3, bMin: Vec3, bMax: Vec3) -> bool {
+  return aMin.x <= bMax.x && aMax.x >= bMin.x && aMin.y <= bMax.y && aMax.y >= bMin.y && aMin.z <= bMax.z && aMax.z >= bMin.z
+}
+
+[[gnu::always_inline]]
+fn halfArea(lo: Vec3, hi: Vec3) -> f32 {
+  var d = hi.sub(lo)
+  return d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+/// Entry distance of a ray into a box, or HUGE. `inv` holds reciprocals of
+/// the direction and `grow` widens the box for swept shapes.
+[[gnu::always_inline]]
+pub fn rayBox(lo: Vec3, hi: Vec3, grow: Vec3, from: Vec3, inv: Vec3, limit: f32) -> f32 {
+  var ax = (lo.x - grow.x - from.x) * inv.x
+  var bx = (hi.x + grow.x - from.x) * inv.x
+  var ay = (lo.y - grow.y - from.y) * inv.y
+  var by = (hi.y + grow.y - from.y) * inv.y
+  var az = (lo.z - grow.z - from.z) * inv.z
+  var bz = (hi.z + grow.z - from.z) * inv.z
+  var near = max(max(min(ax, bx), min(ay, by)), max(min(az, bz), 0.0f))
+  var far = min(min(max(ax, bx), max(ay, by)), min(max(az, bz), limit))
+  return near <= far ? near : HUGE
+}
+
+/// Reciprocal that never divides by zero, so slab tests stay free of NaN.
+[[gnu::always_inline]]
+pub fn reciprocal(d: Vec3) -> Vec3 {
+  const TINY: f32 = 1e-20f
+  return vec(1.0f / (abs(d.x) > TINY ? d.x : TINY), 1.0f / (abs(d.y) > TINY ? d.y : TINY), 1.0f / (abs(d.z) > TINY ? d.z : TINY))
+}
+
+/// Distance along a ray to a triangle, from either side, or HUGE.
+pub fn rayTriangle(from: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
+  var u = b.sub(a)
+  var v = c.sub(a)
+  var h = dir.cross(v)
+  var det = u.dot(h)
+  if (det == 0.0f) return HUGE
+  var f = 1.0f / det
+  var s = from.sub(a)
+  // A little slack closes the seam between neighbours.
+  const E: f32 = 1e-6f
+  var x = f * s.dot(h)
+  if (!(x >= -E && x <= 1.0f + E)) return HUGE
+  var q = s.cross(u)
+  var y = f * dir.dot(q)
+  if (!(y >= -E && x + y <= 1.0f + E)) return HUGE
+  var t = f * v.dot(q)
+  return t >= 0.0f ? t : HUGE
+}
+
+impl Mesh {
+  pub fn count(self: &Self) -> usize { return self.tris.len() }
+
+  /// Triangles are three indices each, counterclockwise seen from outside.
+  /// Broken triangles are skipped. `materials` is empty or has one id each.
+  pub fn build(a: AllocRef, points: &[Vec3], indices: &[u32], materials: &[u32]) -> Result<Self, AllocError> {
+    var mesh: Mesh = {
+      Vec<Vec3>.new(a), Vec<MeshTri>.new(a), Vec<u32>.new(a), Vec<u32>.new(a), Vec<BvhNode>.new(a), Mass.zero(),
+    }
+    // Exporters split corners by normal and UV. Join them by position again.
+    var ids = HashMap<PointKey, u32>.new(a)
+    var weld = Vec<u32>.new(a)
+    for (var i: usize = 0; i < points.len; i++) {
+      var p = points[i]
+      // Adding zero turns -0 into 0, which compares equal but hashes apart.
+      var key: PointKey = { f32ToBits(p.x + 0.0f), f32ToBits(p.y + 0.0f), f32ToBits(p.z + 0.0f) }
+      match ids.get(&key) {
+        .Some(id) => {
+          var same = *id
+          try weld.push(same)
+          continue
+        },
+        .None => {},
+      }
+      var id = @cast<u32>(mesh.points.len())
+      try mesh.points.push(p)
+      try ids.insert(key, id)
+      try weld.push(id)
+    }
+    var pts = mesh.points.asSlice()
+    for (var i: usize = 0; i + 2 < indices.len; i += 3) {
+      if (indices[i] >= points.len || indices[i + 1] >= points.len || indices[i + 2] >= points.len) continue
+      var t: MeshTri = { weld.asSlice()[indices[i]], weld.asSlice()[indices[i + 1]], weld.asSlice()[indices[i + 2]], 7 }
+      var n = pts[t.b].sub(pts[t.a]).cross(pts[t.c].sub(pts[t.a]))
+      if (!(len2(n) > 1e-24f)) continue
+      try mesh.tris.push(t)
+      try mesh.order.push(@cast<u32>(i / 3))
+    }
+    var sum = MassSum.new()
+    if (mesh.tris.len() > 0) {
+      var o = pts[mesh.tris.asSlice()[0].a]
+      for (var i: usize = 0; i < mesh.tris.len(); i++) {
+        var t = mesh.tris.asSlice()[i]
+        sum.triangle(pts[t.a].sub(o), pts[t.b].sub(o), pts[t.c].sub(o))
+      }
+      mesh.mass = sum.finish(o)
+    }
+    if (materials.len > 0) try mesh.materials.pushSlice(materials)
+    try mesh.findEdges(a)
+    try mesh.buildTree(a)
+    return .Ok(mesh)
+  }
+
+  fn corner(self: &Self, t: &MeshTri, i: u32) -> u32 { return i == 0 ? t.a : i == 1 ? t.b : t.c }
+
+  fn findEdges(self: &mut Self, a: AllocRef) -> Result<bool, AllocError> {
+    var open = HashMap<EdgeKey, u32>.new(a)
+    for (var i: u32 = 0; i < self.tris.len(); i++) {
+      for (var e: u32 = 0; e < 3; e++) {
+        var t = self.tris.asSlice()[i]
+        var from = self.corner(&t, e)
+        var to = self.corner(&t, (e + 1) % 3)
+        var twin = open.remove(&EdgeKey { to, from })
+        match twin {
+          .None => { _ = try open.insert(EdgeKey { from, to }, i * 3 + e) },
+          .Some(packed) => {
+            var o = self.tris.asSlice()[packed / 3]
+            var opposite = self.points.asSlice()[self.corner(&o, (packed % 3 + 2) % 3)]
+            var pts = self.points.asSlice()
+            var n = unitOr(pts[t.b].sub(pts[t.a]).cross(pts[t.c].sub(pts[t.a])), vec(0.0f, 1.0f, 0.0f))
+            var m = unitOr(pts[o.b].sub(pts[o.a]).cross(pts[o.c].sub(pts[o.a])), vec(0.0f, 1.0f, 0.0f))
+            var convex = n.dot(opposite.sub(pts[from])) < 0.0f
+            if (!convex || n.dot(m) > 0.996f) {
+              var tris = self.tris.asMutSlice()
+              tris[i].edges &= ~(1u32 << e)
+              tris[packed / 3].edges &= ~(1u32 << (packed % 3))
+            }
+          },
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn buildTree(self: &mut Self, a: AllocRef) -> Result<bool, AllocError> {
+    var n = self.tris.len()
+    if (n == 0) return .Ok(true)
+    var work = Vec<Range>.new(a)
+    try self.nodes.push(BvhNode {})
+    try work.push(Range { 0, 0, @cast<u32>(n) })
+    while let .Some(r) = work.pop() {
+      var tris = self.tris.asMutSlice()
+      var order = self.order.asMutSlice()
+      var pts = self.points.asSlice()
+      var lo = vec(HUGE, HUGE, HUGE)
+      var hi = vec(-HUGE, -HUGE, -HUGE)
+      var clo = lo
+      var chi = hi
+      for (var i = r.first; i < r.first + r.count; i++) {
+        var t = tris[i]
+        var tl = min3(pts[t.a], min3(pts[t.b], pts[t.c]))
+        var th = max3(pts[t.a], max3(pts[t.b], pts[t.c]))
+        lo = min3(lo, tl)
+        hi = max3(hi, th)
+        var c = tl.add(th)
+        clo = min3(clo, c)
+        chi = max3(chi, c)
+      }
+      var mid = r.first
+      if (r.count > 4) {
+        const BINS: usize = 16
+        var bestCost: f32 = HUGE
+        var bestAxis: usize = 0
+        var bestSplit: usize = 0
+        for (var axis: usize = 0; axis < 3; axis++) {
+          var base = component(clo, axis)
+          var extent = component(chi, axis) - base
+          if (!(extent > 0.0f)) continue
+          var k = 15.999f / extent
+          var bins: [16]Bin = {}
+          for (var i: usize = 0; i < BINS; i++) bins[i] = Bin { vec(HUGE, HUGE, HUGE), vec(-HUGE, -HUGE, -HUGE), 0 }
+          for (var i = r.first; i < r.first + r.count; i++) {
+            var t = tris[i]
+            var tl = min3(pts[t.a], min3(pts[t.b], pts[t.c]))
+            var th = max3(pts[t.a], max3(pts[t.b], pts[t.c]))
+            var b = &mut bins[@cast<usize>((component(tl.add(th), axis) - base) * k)]
+            b.lo = min3(b.lo, tl)
+            b.hi = max3(b.hi, th)
+            b.count++
+          }
+          var right: [16]f32 = {}
+          var acc: Bin = { vec(HUGE, HUGE, HUGE), vec(-HUGE, -HUGE, -HUGE), 0 }
+          for (var i: usize = BINS - 1; i > 0; i--) {
+            acc = Bin { min3(acc.lo, bins[i].lo), max3(acc.hi, bins[i].hi), acc.count + bins[i].count }
+            right[i] = acc.count > 0 ? halfArea(acc.lo, acc.hi) * @cast<f32>(acc.count) : HUGE
+          }
+          acc = Bin { vec(HUGE, HUGE, HUGE), vec(-HUGE, -HUGE, -HUGE), 0 }
+          for (var i: usize = 1; i < BINS; i++) {
+            acc = Bin { min3(acc.lo, bins[i - 1].lo), max3(acc.hi, bins[i - 1].hi), acc.count + bins[i - 1].count }
+            if (acc.count == 0) continue
+            var cost = right[i] == HUGE ? HUGE : halfArea(acc.lo, acc.hi) * @cast<f32>(acc.count) + right[i]
+            if (cost < bestCost) {
+              bestCost = cost
+              bestAxis = axis
+              bestSplit = i
+            }
+          }
+        }
+        if (bestCost < HUGE) {
+          var base = component(clo, bestAxis)
+          var k = 15.999f / (component(chi, bestAxis) - base)
+          for (var i = r.first; i < r.first + r.count; i++) {
+            var t = tris[i]
+            var tl = min3(pts[t.a], min3(pts[t.b], pts[t.c]))
+            var th = max3(pts[t.a], max3(pts[t.b], pts[t.c]))
+            if (@cast<usize>((component(tl.add(th), bestAxis) - base) * k) >= bestSplit) continue
+            var o = order[i]
+            tris[i] = tris[mid]
+            order[i] = order[mid]
+            tris[mid] = t
+            order[mid] = o
+            mid++
+          }
+        } else {
+          mid = r.first + r.count / 2
+        }
+      }
+      if (mid == r.first || mid == r.first + r.count) {
+        self.nodes.asMutSlice()[r.node] = BvhNode { lo, r.first, hi, r.count }
+        continue
+      }
+      var child = @cast<u32>(self.nodes.len())
+      self.nodes.asMutSlice()[r.node] = BvhNode { lo, child, hi, 0 }
+      try self.nodes.push(BvhNode {})
+      try self.nodes.push(BvhNode {})
+      try work.push(Range { child, r.first, mid - r.first })
+      try work.push(Range { child + 1, mid, r.first + r.count - mid })
+    }
+    return .Ok(true)
+  }
+
+  pub fn bounds(self: &Self) -> Aabb {
+    if (self.nodes.len() == 0) return Aabb.new(vec(0.0f, 0.0f, 0.0f), vec(0.0f, 0.0f, 0.0f))
+    var n = self.nodes.asSlice()[0]
+    return Aabb.new(n.min, n.max)
+  }
+
+  pub fn triangle(self: &Self, i: u32) -> Triangle {
+    var t = self.tris.asSlice()[i]
+    var pts = self.points.asSlice()
+    var a = pts[t.a]
+    var b = pts[t.b]
+    var c = pts[t.c]
+    var o = self.order.asSlice()[i]
+    var m = self.materials.asSlice()
+    return Triangle { a, b, c, unitOr(b.sub(a).cross(c.sub(a)), vec(0.0f, 1.0f, 0.0f)), t.edges, o < m.len ? m[o] : 0 }
+  }
+
+  /// The number this triangle had in the index list it was built from.
+  pub fn original(self: &Self, i: u32) -> u32 { return self.order.asSlice()[i] }
+
+  pub fn query(self: &Self, box: Aabb, out: &mut Vec<u32>) -> Result<bool, AllocError> {
+    if (self.nodes.len() == 0) return .Ok(true)
+    var nodes = self.nodes.asSlice()
+    var tris = self.tris.asSlice()
+    var pts = self.points.asSlice()
+    var stack: [64]u32 = {}
+    var top: usize = 1
+    while (top > 0) {
+      top--
+      var n = &nodes[stack[top]]
+      if (!overlaps(n.min, n.max, box.min, box.max)) continue
+      if (n.count == 0) {
+        if (top + 2 > 64) continue
+        stack[top] = n.first
+        stack[top + 1] = n.first + 1
+        top += 2
+        continue
+      }
+      for (var i = n.first; i < n.first + n.count; i++) {
+        var a = pts[tris[i].a]
+        var b = pts[tris[i].b]
+        var c = pts[tris[i].c]
+        if (overlaps(min3(a, min3(b, c)), max3(a, max3(b, c)), box.min, box.max)) try out.push(i)
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+/// Terrain: a grid of heights. Column 0, row 0 is the corner at minimum X and
+/// Z, and the grid is centred on the body in X and Z. A NaN height is a hole.
+/// Each cell splits along the diagonal from its +X corner to its +Z corner.
+pub owned struct Heights {
+  pub columns: u32, pub rows: u32,
+  pub cellX: f32, pub cellZ: f32,
+  heights: Vec<f32>,
+  materials: Vec<u32>,
+  pub low: f32, pub high: f32,
+}
+
+impl Heights {
+  pub fn build(a: AllocRef, heights: &[f32], columns: u32, width: f32, depth: f32, materials: &[u32]) -> Result<Self, AllocError> {
+    var rows: u32 = columns > 0 ? @cast<u32>(heights.len / columns) : 0
+    var h: Heights = {
+      columns, rows, width / @cast<f32>(columns > 1 ? columns - 1 : 1), depth / @cast<f32>(rows > 1 ? rows - 1 : 1),
+      try Vec<f32>.fromSlice(a, heights), try Vec<u32>.fromSlice(a, materials), HUGE, -HUGE,
+    }
+    for (var i: usize = 0; i < heights.len; i++) {
+      // Comparisons with NaN are false, so holes don't count.
+      if (heights[i] < h.low) h.low = heights[i]
+      if (heights[i] > h.high) h.high = heights[i]
+    }
+    if (h.low > h.high) {
+      h.low = 0.0f
+      h.high = 0.0f
+    }
+    return .Ok(h)
+  }
+
+  fn point(self: &Self, x: u32, z: u32) -> Vec3 {
+    return vec((@cast<f32>(x) - @cast<f32>(self.columns - 1) * 0.5f) * self.cellX, self.heights.asSlice()[z * self.columns + x],
+      (@cast<f32>(z) - @cast<f32>(self.rows - 1) * 0.5f) * self.cellZ)
+  }
+
+  pub fn bounds(self: &Self) -> Aabb {
+    var x = @cast<f32>(self.columns > 0 ? self.columns - 1 : 0) * 0.5f * self.cellX
+    var z = @cast<f32>(self.rows > 0 ? self.rows - 1 : 0) * 0.5f * self.cellZ
+    return Aabb.new(vec(-x, self.low, -z), vec(x, self.high, z))
+  }
+
+  pub fn cellCount(self: &Self) -> u32 { return self.columns < 2 || self.rows < 2 ? 0 : (self.columns - 1) * (self.rows - 1) }
+
+  /// True when the edge from p to q folds outward between the triangle with
+  /// normal n and the neighbour whose third corner is `far`.
+  fn folds(n: Vec3, m: Vec3, p: Vec3, far: Vec3) -> bool {
+    return n.dot(far.sub(p)) < 0.0f && n.dot(m) < 0.996f
+  }
+
+  pub fn triangle(self: &Self, i: u32) -> Triangle {
+    var cell = i >> 1
+    var x = cell % (self.columns - 1)
+    var z = cell / (self.columns - 1)
+    var p00 = self.point(x, z)
+    var p10 = self.point(x + 1, z)
+    var p01 = self.point(x, z + 1)
+    var p11 = self.point(x + 1, z + 1)
+    var m = self.materials.asSlice()
+    var up = vec(0.0f, 1.0f, 0.0f)
+    var lower = unitOr(p01.sub(p00).cross(p10.sub(p00)), up)
+    var upper = unitOr(p10.sub(p11).cross(p01.sub(p11)), up)
+    var t: Triangle = {}
+    var bits: u32 = 0
+    var diagonal: u32 = Heights.folds(lower, upper, p10, p11) ? 1 : 0
+    if ((i & 1) == 0) {
+      // Edges: 00 to 01 (minimum X side), the diagonal, 10 to 00 (minimum Z side).
+      bits = diagonal << 1
+      if (x == 0) bits |= 1
+      else {
+        var far = self.point(x - 1, z + 1)
+        if (Heights.folds(lower, unitOr(p00.sub(p01).cross(far.sub(p01)), up), p00, far)) bits |= 1
+      }
+      if (z == 0) bits |= 4
+      else {
+        var far = self.point(x + 1, z - 1)
+        if (Heights.folds(lower, unitOr(far.sub(p10).cross(p00.sub(p10)), up), p00, far)) bits |= 4
+      }
+      t = Triangle { p00, p01, p10, lower, bits, 0 }
+    } else {
+      // Edges: 11 to 10 (maximum X side), the diagonal, 01 to 11 (maximum Z side).
+      bits = diagonal << 1
+      if (x + 2 >= self.columns) bits |= 1
+      else {
+        var far = self.point(x + 2, z)
+        if (Heights.folds(upper, unitOr(p11.sub(p10).cross(far.sub(p10)), up), p11, far)) bits |= 1
+      }
+      if (z + 2 >= self.rows) bits |= 4
+      else {
+        var far = self.point(x, z + 2)
+        if (Heights.folds(upper, unitOr(far.sub(p01).cross(p11.sub(p01)), up), p11, far)) bits |= 4
+      }
+      t = Triangle { p11, p10, p01, upper, bits, 0 }
+    }
+    if (cell < m.len) t.material = m[cell]
+    return t
+  }
+
+  /// Whether the triangle has three real corners.
+  pub fn solid(self: &Self, i: u32) -> bool {
+    var cell = i >> 1
+    var at = cell / (self.columns - 1) * self.columns + cell % (self.columns - 1)
+    var h = self.heights.asSlice()
+    var own = (i & 1) == 0 ? h[at] : h[at + self.columns + 1]
+    var s = own + h[at + 1] + h[at + self.columns]
+    return s - s == 0.0f
+  }
+
+  fn cellAt(v: f32, size: f32, cells: u32) -> i64 {
+    var c = sf.floor(v / size + @cast<f32>(cells) * 0.5f)
+    if (!(c > -1.0f)) return -1
+    if (c >= @cast<f32>(cells)) return @cast<i64>(cells)
+    return @cast<i64>(c)
+  }
+
+  pub fn query(self: &Self, box: Aabb, out: &mut Vec<u32>) -> Result<bool, AllocError> {
+    if (self.cellCount() == 0 || box.max.y < self.low || box.min.y > self.high) return .Ok(true)
+    var cx = self.columns - 1
+    var cz = self.rows - 1
+    var fromX = Heights.cellAt(box.min.x, self.cellX, cx)
+    var toX = Heights.cellAt(box.max.x, self.cellX, cx)
+    var fromZ = Heights.cellAt(box.min.z, self.cellZ, cz)
+    var toZ = Heights.cellAt(box.max.z, self.cellZ, cz)
+    var h = self.heights.asSlice()
+    for (var z = fromZ < 0 ? 0 : fromZ; z <= toZ && z < cz; z++) {
+      for (var x = fromX < 0 ? 0 : fromX; x <= toX && x < cx; x++) {
+        var at = @cast<usize>(z) * self.columns + @cast<usize>(x)
+        var a = h[at]
+        var b = h[at + 1]
+        var c = h[at + self.columns]
+        var d = h[at + self.columns + 1]
+        // Skips cells above or below the box. NaN corners fail `solid`.
+        if (max(max(a, b), max(c, d)) < box.min.y || min(min(a, b), min(c, d)) > box.max.y) continue
+        var id = (@cast<u32>(z) * cx + @cast<u32>(x)) * 2
+        if (self.solid(id)) try out.push(id)
+        if (self.solid(id + 1)) try out.push(id + 1)
+      }
+    }
+    return .Ok(true)
+  }
+}
+
+test "mesh tree finds the triangles a box touches and marks inner edges" {
+  var pts: [121]Vec3 = {}
+  var idx = Vec<u32>.new(testAlloc())
+  for (var i: u32 = 0; i < 121; i++) pts[i] = vec(@cast<f32>(i % 11), 0.0f, @cast<f32>(i / 11))
+  for (var z: u32 = 0; z < 10; z++) {
+    for (var x: u32 = 0; x < 10; x++) {
+      var q = z * 11 + x
+      var six: [6]u32 = { q, q + 11, q + 1, q + 12, q + 1, q + 11 }
+      expectOk(idx.pushSlice(six[..]))
+    }
+  }
+  var none: [1]u32 = { 0 }
+  var mesh = expectOk(Mesh.build(testAlloc(), pts[..], idx.asSlice(), none[..0]))
+  var hits = Vec<u32>.new(testAlloc())
+  expectOk(mesh.query(Aabb.new(vec(5.2f, -1.0f, 5.2f), vec(5.3f, 1.0f, 5.3f)), &mut hits))
+  expectTrue(hits.len() >= 1 && hits.len() <= 2)
+  expectEqual<u32>(mesh.triangle(hits.asSlice()[0]).edges, 0)
+  expectTrue(mesh.triangle(0).normal.y > 0.99f)
+  hits.clear()
+  expectOk(mesh.query(Aabb.new(vec(-1.0f, -1.0f, -1.0f), vec(11.0f, 1.0f, 11.0f)), &mut hits))
+  expectEqual<usize>(hits.len(), 200)
+}
+
+test "height field cells, holes and folds" {
+  var h: [16]f32 = {}
+  h[5] = 1.0f
+  h[15] = sf.sqrt(-1.0f)
+  var none: [1]u32 = { 0 }
+  var field = expectOk(Heights.build(testAlloc(), h[..], 4, 3.0f, 3.0f, none[..0]))
+  var hits = Vec<u32>.new(testAlloc())
+  expectOk(field.query(Aabb.new(vec(-9.0f, -1.0f, -9.0f), vec(9.0f, 2.0f, 9.0f)), &mut hits))
+  expectEqual<usize>(hits.len(), 17)
+  expectTrue(field.triangle(0).normal.y > 0.0f && field.triangle(1).normal.y > 0.0f)
+  // The peak at column 1, row 1 makes ridges, the flat far side has none.
+  expectTrue((field.triangle(1).edges & 2) == 0)
+  expectEqual<u32>(field.triangle(11).edges & 2, 0)
+}
