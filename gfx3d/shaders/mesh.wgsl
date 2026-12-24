@@ -41,14 +41,13 @@ fn swayed(p: vec3f, height: f32, amount: f32, time: f32) -> vec3f {
   var position = in.position;
   var normal = in.normal;
   if (o.morphs != 0u) {
-    // First entry: target count, vertex count. Then the weights, then the deltas.
-    let head = morphs[o.weights];
-    let count = u32(head.x);
-    let vertices = u32(head.y);
+    // Both lists start with a row for their length: weights here, vertices there.
+    let count = u32(joints[o.weights].x);
+    let vertices = u32(morphs[o.morphs - 1u].x);
     for (var i = 0u; i < count; i++) {
-      let w = morphs[o.weights + 1u + i / 4u][i % 4u];
+      let w = joints[o.weights + 1u + i / 4u][i % 4u];
       if (w == 0.0) { continue; }
-      let at = o.morphs - 1u + (i * vertices + vertex) * 2u;
+      let at = o.morphs + (i * vertices + vertex) * 2u;
       position += morphs[at].xyz * w;
       normal += morphs[at + 1u].xyz * w;
     }

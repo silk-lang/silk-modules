@@ -23,6 +23,7 @@ cd gfx3d/examples
 silk run --target hello                # writes hello.png
 silk run --target film -- preview      # writes film00000.png and so on, small and quick
 silk run --target gallery -- street neon street.png 1280 720 24
+silk run --target model -- fox.glb fox.png Run 0.3
 ```
 
 No window or screen is needed. On a machine without a GPU, point `VK_DRIVER_FILES` at a software Vulkan driver such as lavapipe or SwiftShader.
@@ -94,7 +95,32 @@ film.camera().through(points, false).follow(logo).lasts(4.0)
 try g.saveFrames(a, &mut scene, &mut film, "out/film", { .width = 1920, .height = 1080, .fps = 30 })
 ```
 
-`move turn scale tint material light show camera target fov focus exposure hour call` all work this way, with `.at(seconds) .lasts(seconds) .ease(kind) .times(n) .forever() .andBack()`. A movement without `start` goes on from where the one before it ended. `saveFrames` averages several moments per frame while the shutter is open, which gives real motion blur.
+`move turn scale tint material light show camera target fov focus exposure hour clip call` all work this way, with `.at(seconds) .lasts(seconds) .ease(kind) .times(n) .forever() .andBack()`. A movement without `start` goes on from where the one before it ended. `saveFrames` averages several moments per frame while the shutter is open, which gives real motion blur.
+
+## Models and characters
+
+`scene.load` reads glTF and GLB files with meshes, materials, lights, skeletons, face shapes and animations. Most tools export GLB: Blender, Maya, Mixamo through Blender.
+
+```silk
+var fox = try scene.load("fox.glb")
+var one = scene.spawn(fox).at(0.0, 0.0, 0.0).node     // as often as you like
+scene.play(one, "Run")                                // blends over from what played before
+scene.play(one, "Wave").layer(1).from("Spine").once() // only the upper body, on top
+```
+
+| Call | What it does |
+| --- | --- |
+| `scene.play(node, "Run")` | Asking again for what already plays changes nothing, so it may run every frame. Goes on with `.fade(seconds) .speed(times) .once() .then("Idle") .layer(n) .from("Spine") .weight(share) .additive() .startAt(seconds) .rootMotion()` |
+| `scene.stop(node, fade)`, `scene.isPlaying(node, "Run")`, `scene.finished(node, "Jump")` | `finished` is true in the frame in which an animation with `.once()` ends |
+| `scene.cue(fox, "Run", 0.35, "step")`, `scene.happened(node, "step")` | Sounds and effects at a moment of an animation |
+| `scene.takeMotion(node)` | How far an animation with `.rootMotion()` walked since the last call |
+| `scene.findIn(node, "Hand_R")` | Any part or bone, as an ordinary node. Things with `.parent(hand)` follow it. `setPoses` on bones makes a ragdoll |
+| `scene.reach(hand, point, bend)`, `scene.aim(head, point, forward, share)` | Hands on handles, feet on stairs, heads that look at you. Call them after `advance` |
+| `scene.morph(node, "smile", 0.8)` | Face shapes by name |
+| `scene.setClip(node, "Run", seconds)`, `film.clip(node, "Run")` | An exact moment, for pictures and films |
+| `scene.clipCount(fox)`, `scene.clipName(fox, i)`, `scene.clipLength(fox, "Run")` | What the file has |
+
+Names of animations match without regard to upper and lower case, and `"Run"` finds `"Armature|Run"`. Files with Draco or meshopt compression, or with WebP or KTX2 pictures, give an error that says so.
 
 ## In a loop
 
@@ -117,7 +143,7 @@ Clustered lights without a fixed limit, sun shadows in four cascades, soft shado
 
 ## Not there yet
 
-glTF models, skeletons, particles, decals, text and SVG shapes, and a window with camera controls are being added. Until then use [gfx](../gfx/) for those. The pictures above were drawn by a software GPU, and frame times on real graphics cards have not been measured.
+Particles, decals, text and SVG shapes, and a window with camera controls are being added. Until then use [gfx](../gfx/) for those. The pictures above were drawn by a software GPU, and frame times on real graphics cards have not been measured.
 
 ## Checks
 
