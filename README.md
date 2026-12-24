@@ -4,10 +4,10 @@ Ports of [the original Silk modules at f87d615](https://github.com/silk-lang/mod
 
 ## Quick start
 
-Use Silk release [11668-5e403891cd5b](https://releases.silklang.org/releases.json) or newer. Silk statements end at line breaks. Keep both semicolons in classic `for` headers. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use Silk release [11707-89fe9cefcced](https://releases.silklang.org/releases.json) or newer. Silk statements end at line breaks. Keep both semicolons in classic `for` headers. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh -s -- --release 11668-5e403891cd5b
+curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh -s -- --release 11707-89fe9cefcced
 export PATH="$HOME/.silk/bin:$PATH"
 silk task example > build-example.html
 silk task render svg
