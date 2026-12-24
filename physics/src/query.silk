@@ -1,0 +1,233 @@
+// Questions about the world: rays, moving shapes, overlaps, closest points.
+import gfx_math { Vec3, Quat, Aabb }
+import math { vec, abs, min, max, madd, neg, len, unitOr, rotate, unrotate, Pose, HUGE }
+import shape { Shape }
+import shape as shapes
+import tree { NIL }
+import body { BodyId, ColliderId, Motion, ALL_LAYERS }
+import collide { Solid }
+import gjk { gap }
+import cast { castAt }
+import core { Core, ColliderRow }
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+
+/// What a query looks at.
+pub struct Filter {
+  /// Layers to consider.
+  pub mask: u32,
+  /// A body to look through, usually the one asking.
+  pub skip: BodyId,
+  pub sensors: bool,
+  /// Bodies that never move, and all others.
+  pub still: bool, pub moving: bool,
+}
+
+impl Filter {
+  pub fn all() -> Filter { return Filter { ALL_LAYERS, BodyId.none(), false, true, true } }
+  /// Only colliders on these layers.
+  pub fn on(mask: u32) -> Filter {
+    var f = Filter.all()
+    f.mask = mask
+    return f
+  }
+  pub fn except(self: Self, body: BodyId) -> Filter {
+    var f = self
+    f.skip = body
+    return f
+  }
+  /// Report sensors as well.
+  pub fn withSensors(self: Self) -> Filter {
+    var f = self
+    f.sensors = true
+    return f
+  }
+  /// Leave out everything that can move.
+  pub fn fixedOnly(self: Self) -> Filter {
+    var f = self
+    f.moving = false
+    return f
+  }
+  pub fn movingOnly(self: Self) -> Filter {
+    var f = self
+    f.still = false
+    return f
+  }
+}
+
+pub struct Hit {
+  pub body: BodyId,
+  pub collider: ColliderId,
+  pub tag: u64,
+  pub point: Vec3,
+  /// Points out of the surface that was hit.
+  pub normal: Vec3,
+  /// How far the ray or shape travelled. For closest points and overlaps the
+  /// distance to the surface, negative inside.
+  pub distance: f32,
+  pub material: u32,
+  /// Triangle of the mesh or terrain, 0 for other shapes.
+  pub triangle: u32,
+}
+
+fn passes(core: &Core, f: &Filter, i: u32) -> bool {
+  var c = &core.colliders.asSlice()[i]
+  if ((c.info.layer & f.mask) == 0) return false
+  if (c.info.sensor && !f.sensors) return false
+  if (c.body == f.skip.index && f.skip.valid()) return false
+  return true
+}
+
+fn fill(core: &Core, i: u32) -> Hit {
+  var c = &core.colliders.asSlice()[i]
+  var h: Hit = {}
+  h.body = core.bodyId(c.body)
+  h.collider = core.colliderId(i)
+  h.tag = core.bodies.asSlice()[c.body].tag
+  h.material = c.info.material
+  return h
+}
+
+fn half(box: Aabb) -> Vec3 { return box.max.sub(box.min).scale(0.5f) }
+
+/// Cast a ray (null `solid`) or a shape along `dir`, a unit vector. With
+/// `all`, every collider on the way lands in `out`, otherwise the nearest.
+pub fn cast(core: &Core, solid: *const Solid, start: Pose, dir: Vec3, distance: f32, f: &Filter, all: bool, out: &mut Vec<Hit>) -> Result<bool, AllocError> {
+  var motion = dir.scale(distance)
+  var grow = vec(0.0f, 0.0f, 0.0f)
+  var mid = start.p
+  if (solid != nullptr) {
+    var box = core.boundsOf(unsafe { (*solid).shape }, start)
+    grow = half(box)
+    mid = box.min.add(grow)
+  }
+  var ids = Vec<u32>.new(core.alloc)
+  var found: Hit = {}
+  var any = false
+  var failed: Option<AllocError> = .None
+  for (var side: u32 = 0; side < 2; side++) {
+    if (side == 0 ? !f.still : !f.moving) continue
+    var tree = side == 0 ? &core.fixed : &core.movers
+    tree.cast(mid, motion, any && !all ? found.distance / distance : 1.0f, grow, ALL_LAYERS, |i: u32, far: f32| {
+      if (!passes(core, f, i)) return far
+      match castAt(core, i, solid, start, motion, 0.0f, &mut ids) {
+        .Ok(s) => {
+          if (!s.hit || (!all && s.t > far)) return far
+          var h = fill(core, i)
+          h.point = s.point
+          h.normal = s.normal
+          h.distance = s.t * distance
+          h.triangle = s.triangle
+          h.material = s.material
+          if (all) {
+            match out.push(h) {
+              .Ok(_) => {},
+              .Err(e) => { failed = .Some(e) },
+            }
+            return far
+          }
+          found = h
+          any = true
+          return max(s.t, 1e-12f)
+        },
+        .Err(e) => {
+          failed = .Some(e)
+          return 0.0f
+        },
+      }
+    })
+  }
+  match failed {
+    .Some(e) => { return .Err(e) },
+    .None => {},
+  }
+  if (any) try out.push(found)
+  if (all) {
+    // Nearest first. Lists are short, so insertion does.
+    var s = out.asMutSlice()
+    for (var i: usize = 1; i < s.len; i++) {
+      var h = s[i]
+      var j = i
+      while (j > 0 && s[j - 1].distance > h.distance) {
+        s[j] = s[j - 1]
+        j--
+      }
+      s[j] = h
+    }
+  }
+  return .Ok(true)
+}
+
+pub struct Near { pub distance: f32, pub normal: Vec3, pub point: Vec3, pub triangle: u32, pub material: u32, }
+
+/// Distance from collider `i` to a solid in world space, up to `reach`. The
+/// normal points from the collider to the solid.
+pub fn distanceTo(core: &Core, i: u32, solid: &Solid, pose: Pose, reach: f32, ids: &mut Vec<u32>) -> Result<Near, AllocError> {
+  var c = &core.colliders.asSlice()[i]
+  var own = core.bodies.asSlice()[c.body].pose().mul(c.local)
+  var at = own.relative(pose)
+  var body = solid.core()
+  var shape = c.info.shape
+  var out: Near = { HUGE, vec(0.0f, 1.0f, 0.0f), at.p, 0, c.info.material }
+  match shape.kind {
+    .Plane => {
+      var low = at.p.add(rotate(at.q, shapes.support(&body, unrotate(at.q, vec(0.0f, -1.0f, 0.0f)))))
+      out.distance = low.y - body.round
+      out.point = vec(low.x, 0.0f, low.z)
+    },
+    .Mesh | .Heights => {
+      var box = core.boundsOf(solid.shape, at)
+      var grow = vec(reach, reach, reach)
+      box = Aabb.new(box.min.sub(grow), box.max.add(grow))
+      ids.clear()
+      var terrain = shape.kind == .Heights
+      if (terrain) try core.heights.asSlice()[shape.asset].query(box, ids)
+      else try core.meshes.asSlice()[shape.asset].query(box, ids)
+      for (var k: usize = 0; k < ids.len(); k++) {
+        var id = ids.asSlice()[k]
+        var t = terrain ? core.heights.asSlice()[shape.asset].triangle(id) : core.meshes.asSlice()[shape.asset].triangle(id)
+        var pts: [3]Vec3 = { t.a, t.b, t.c }
+        var tri: shapes.Core = { .Points, 0.0f, vec(0.0f, 0.0f, 0.0f), &pts[0], 3 }
+        var g = gap(&tri, &body, at, at.p.sub(t.a))
+        var d = g.distance - body.round
+        if (d >= out.distance) continue
+        out = Near { d, g.normal, g.a, terrain ? id : core.meshes.asSlice()[shape.asset].original(id), t.material != 0 ? t.material : c.info.material }
+      }
+    },
+    _ => {
+      var core2 = core.solid(shape).core()
+      var g = gap(&core2, &body, at, at.p)
+      out.distance = g.distance - core2.round - body.round
+      out.normal = g.normal
+      out.point = madd(g.a, g.normal, core2.round)
+    },
+  }
+  out.point = own.apply(out.point)
+  out.normal = rotate(own.q, out.normal)
+  return .Ok(out)
+}
+
+/// Everything within `reach` of a solid.
+pub fn around(core: &Core, solid: &Solid, pose: Pose, reach: f32, f: &Filter, out: &mut Vec<Hit>) -> Result<bool, AllocError> {
+  var box = core.boundsOf(solid.shape, pose)
+  var grow = vec(reach, reach, reach)
+  box = Aabb.new(box.min.sub(grow), box.max.add(grow))
+  var near = Vec<u32>.new(core.alloc)
+  var ids = Vec<u32>.new(core.alloc)
+  if (f.still) try core.fixed.query(box, ALL_LAYERS, &mut near)
+  if (f.moving) try core.movers.query(box, ALL_LAYERS, &mut near)
+  for (var k: usize = 0; k < near.len(); k++) {
+    var i = near.asSlice()[k]
+    if (!passes(core, f, i)) continue
+    var n = try distanceTo(core, i, solid, pose, reach, &mut ids)
+    if (n.distance > reach) continue
+    var h = fill(core, i)
+    h.point = n.point
+    h.normal = n.normal
+    h.distance = n.distance
+    h.material = n.material
+    h.triangle = n.triangle
+    try out.push(h)
+  }
+  return .Ok(true)
+}

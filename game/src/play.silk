@@ -1,0 +1,365 @@
+// Runs a game, for a person or for a script.
+import audio { Audio, RATE, writeWav }
+import game { Game }
+import gamepad { Gamepads }
+import gfx3d { Renderer, Window }
+import input { Input, keyNamed }
+import script { Order, Script }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.env
+import std.fs
+import std.io
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import text { Text }
+
+/// What a game is made of. Only `start` and `update` are needed.
+pub struct Options {
+  pub title: str<'static>,
+  /// Called once, to build the world.
+  pub start: *fn(&mut Game),
+  /// Called 60 times a second.
+  pub update: *fn(&mut Game),
+  /// The size of the picture. 1280 by 720 when left out.
+  pub width: u32,
+  pub height: u32,
+  /// Another number, another game of chance.
+  pub seed: u64,
+}
+
+const HELP: str = "Without options it opens a window. F11 fills the screen.\nOptions after --:\n  --do \"hold up, wait 1.5, shot walk.png, tap jump, dump\"\n     plays by a script, without a window. Its orders are:\n     wait SECONDS, hold NAME, release NAME, tap NAME, walk RIGHT AHEAD, look RIGHT UP, mouse X Y,\n     shot FILE.png, film PREFIX SECONDS, dump\n     where NAME is an action such as jump, or a key such as q\n  --size 960x540   the size of the pictures\n  --sound FILE.wav   writes what a script made the game sound like\n  --draft   quick, rough pictures, for machines without a graphics card\n  --seed NUMBER   for other random numbers\n"
+
+const FILM_STEPS: u32 = 2
+
+fn same(a: str, b: str) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) {
+    if (a[i] != b[i]) return false
+  }
+  return true
+}
+
+struct Wish {
+  script: str<'static>,
+  sound: str<'static>,
+  width: u32,
+  height: u32,
+  seed: u64,
+  wrong: str<'static>,
+  help: bool,
+  draft: bool,
+}
+
+fn whole(s: str) -> Option<u32> {
+  if (s.len == 0 || s.len > 6) return .None
+  var n: u32 = 0
+  for (var i: usize = 0; i < s.len; i++) {
+    if (s[i] < '0' || s[i] > '9') return .None
+    n = n * 10 + @cast<u32>(s[i] - '0')
+  }
+  return .Some(n)
+}
+
+fn readArgs(args: &[str<'static>], options: &Options) -> Wish {
+  var wish: Wish = {
+    .script = "", .sound = "", .width = options.width == 0 ? 1280 : options.width, .height = options.height == 0 ? 720 : options.height,
+    .seed = options.seed, .wrong = "", .help = false, .draft = false
+  }
+  for (var i: usize = 1; i < args.len; i++) {
+    const arg = args[i]
+    if (same(arg, "--help")) {
+      wish.help = true
+      continue
+    }
+    if (same(arg, "--draft")) {
+      wish.draft = true
+      continue
+    }
+    const value = i + 1 < args.len ? args[i + 1] : ""
+    var known = value.len > 0
+    if (same(arg, "--do")) { wish.script = value } else if (same(arg, "--sound")) { wish.sound = value } else if (same(arg, "--seed")) {
+      if let .Some(n) = whole(value) { wish.seed = @cast<u64>(n) } else { known = false }
+    } else if (same(arg, "--size")) {
+      known = false
+      for (var k: usize = 0; k < value.len; k++) {
+        if (value[k] != 'x') continue
+        if let .Some(w) = whole(value[0..k]) {
+          if let .Some(h) = whole(value[k + 1..value.len]) {
+            if (w >= 16 && h >= 16 && w <= 8192 && h <= 8192) {
+              wish.width = w
+              wish.height = h
+              known = true
+            }
+          }
+        }
+      }
+    } else { known = false }
+    if (!known) {
+      wish.wrong = arg
+      return wish
+    }
+    i++
+  }
+  return wish
+}
+
+// Plays by a script. Every step takes the time it takes, so the same script always gives the same game.
+owned struct Stage {
+  alloc: AllocRef,
+  renderer: Option<Renderer>,
+  opened: bool,
+  draft: bool,
+  sound: Vec<f32>,
+  hears: bool,
+  // Released after a step: what was tapped.
+  tapped: Vec<str<'static>>,
+}
+
+fn say(what: str, about: str) {
+  io.print(what)
+  io.print(about)
+  io.print("\n")
+}
+
+fn press(input: &mut Input, name: str, on: bool) -> bool {
+  if (input.setAction(name, on)) return true
+  if let .Some(key) = keyNamed(name) {
+    input.setKey(key, on)
+    return true
+  }
+  say("Neither an action nor a key: ", name)
+  return false
+}
+
+impl Stage {
+  fn step(self: &mut Self, g: &mut Game, update: *fn(&mut Game)) {
+    g.step(update)
+    for (var i: usize = 0; i < self.tapped.len(); i++) _ = press(&mut g.input, self.tapped.asSlice()[i], false)
+    self.tapped.truncate(0)
+    if (self.hears) {
+      var out: [1600]f32 = { 0.0 }
+      g.audio.render(out[..])
+      if let .Err(_) = self.sound.pushSlice(out[..]) { self.hears = false }
+    }
+  }
+
+  // Draws the game as it is now and writes a file. `best` takes longer and is for single pictures.
+  fn shot(self: &mut Self, g: &mut Game, path: str, best: bool) -> bool {
+    if (!self.opened) {
+      match Renderer.open(self.alloc, g.width, g.height, {}) {
+        .Ok(r) => {
+          self.renderer = .Some(r)
+          self.opened = true
+        },
+        .Err(e) => {
+          say("No picture: ", e.message())
+          return false
+        },
+      }
+    }
+    const r = match &mut self.renderer { .Some(r) => r, .None => { return false } }
+    g.show(1.0)
+    const quality = g.scene.effects.quality
+    if (self.draft) g.scene.effects.quality = .Low
+    const drawn = best ? r.still(&mut g.scene, self.draft ? 3 : 24) : r.render(&mut g.scene, false)
+    g.settle()
+    g.scene.effects.quality = quality
+    if let .Err(e) = drawn {
+      say("No picture: ", e.message())
+      say("  ", r.message())
+      return false
+    }
+    const picture = match r.read() {
+      .Ok(p) => p, .Err(e) => {
+        say("No picture: ", e.message())
+        return false
+      }
+    }
+    const bytes = match picture.encodePng(self.alloc) { .Ok(b) => b, .Err(_) => { return false } }
+    if let .Err(_) = fs.writeFile(self.alloc, path, bytes.asSlice()) {
+      say("Cannot write ", path)
+      return false
+    }
+    return true
+  }
+
+  fn film(self: &mut Self, g: &mut Game, update: *fn(&mut Game), prefix: str, seconds: f32) -> bool {
+    const count = @cast<u32>(seconds * 30.0f32 + 0.5f32)
+    for (var i: u32 = 0; i < count; i++) {
+      for (var k: u32 = 0; k < FILM_STEPS; k++) self.step(g, update)
+      var path = Text.new(self.alloc)
+      path.str(prefix)
+      // Five digits, as ffmpeg reads them with %05d.
+      for (var ten: u32 = 10000; ten > 1; ten /= 10) {
+        if (i < ten) path.str("0")
+      }
+      path.count(@cast<u64>(i))
+      path.str(".png")
+      if (!self.shot(g, path.asStr(), false)) return false
+    }
+    return true
+  }
+
+  fn obey(self: &mut Self, g: &mut Game, update: *fn(&mut Game), order: Order) -> bool {
+    match order {
+      .Wait(seconds) => {
+        const steps = @cast<u32>(seconds / g.dt + 0.5f32)
+        for (var i: u32 = 0; i < steps && !g.over; i++) self.step(g, update)
+      },
+      .Hold(name) => { return press(&mut g.input, name, true) },
+      .Release(name) => { return press(&mut g.input, name, false) },
+      .Tap(name) => {
+        if (!press(&mut g.input, name, true)) return false
+        if let .Err(_) = self.tapped.push(name) { return false }
+        self.step(g, update)
+      },
+      .Walk(x, y) => { g.input.setWalk(x, y) },
+      .Look(x, y) => {
+        const pixels = 0.017453292f32 / g.input.mouseSpeed
+        g.input.moveMouse(x * pixels, -y * pixels)
+        self.step(g, update)
+      },
+      .Mouse(x, y) => { g.input.mouse = { x, y } },
+      .Shot(path) => {
+        if (!self.shot(g, path, true)) return false
+        say("Wrote ", path)
+      },
+      .Film(prefix, seconds) => {
+        if (!self.film(g, update, prefix, seconds)) return false
+        say("Wrote pictures for 30 a second: ", prefix)
+      },
+      .Dump => {
+        var text = Text.new(self.alloc)
+        g.describe(&mut text)
+        io.print(text.asStr())
+      },
+    }
+    return true
+  }
+}
+
+fn perform(a: AllocRef, options: &Options, wish: &Wish) -> i32 {
+  const script = Script.read(a, wish.script)
+  if (script.wrong.len > 0) {
+    say("The script has something that is not an order: ", script.wrong)
+    io.print(HELP)
+    return 2
+  }
+  var g = Game.new(a, Audio.silent(a), wish.seed)
+  g.width = wish.width
+  g.height = wish.height
+  options.start(&mut g)
+  var stage: Stage = {
+    .alloc = a, .renderer = .None, .opened = false, .draft = wish.draft, .sound = Vec<f32>.new(a), .hears = wish.sound.len > 0, .tapped = Vec<str<'static>>.new(a)
+  }
+  // One step, so that everything is in its place for the first picture.
+  stage.step(&mut g, options.update)
+  var good = true
+  for (var i: usize = 0; i < script.orders.len() && good; i++) good = stage.obey(&mut g, options.update, script.orders.asSlice()[i])
+  if (wish.sound.len > 0) {
+    var file = ByteBuf.new(a)
+    if (!writeWav(stage.sound.asSlice(), 2, RATE, &mut file)) good = false
+    if let .Err(_) = fs.writeFile(a, wish.sound, file.asBytes()) { good = false }
+    if (good) { say("Wrote ", wish.sound) } else { say("Cannot write ", wish.sound) }
+  }
+  if (g.problem().len > 0) {
+    say("Problem: ", g.problem())
+    return 1
+  }
+  return good ? 0 : 1
+}
+
+// Hands on what the player did since the last picture.
+fn listen(w: &Window, input: &mut Input) {
+  const list = w.events()
+  for (var i: usize = 0; i < list.len; i++) {
+    match list[i] {
+      .KeyDown { key, modifiers, repeat } => { if (!repeat) input.setKey(key, true) },
+      .KeyUp { key, modifiers } => { input.setKey(key, false) },
+      .MouseDown { button, x, y, clicks } => {
+        input.mouse = { x, y }
+        input.setButton(button, true)
+      },
+      .MouseUp { button, x, y } => { input.setButton(button, false) },
+      .MouseMove { x, y, dx, dy } => {
+        input.mouse = { x, y }
+        input.moveMouse(dx, dy)
+      },
+      .Wheel { x, y } => { input.wheel += y },
+      .Focus(on) => { if (!on) input.letGo() },
+      _ => {},
+    }
+  }
+}
+
+// The steps of the game are all equally long, and pictures come whenever the screen wants one. Each
+// picture shows a moment between two steps.
+fn live(a: AllocRef, options: &Options, wish: &Wish) -> i32 {
+  var w = match Window.open(a, options.title, wish.width, wish.height) {
+    .Ok(w) => w,
+    .Err(e) => {
+      say("No window: ", e.message())
+      io.print("It can still be played by a script:\n")
+      io.print(HELP)
+      return 1
+    },
+  }
+  var g = Game.new(a, Audio.open(a), wish.seed)
+  g.width = w.width
+  g.height = w.height
+  options.start(&mut g)
+  if (wish.draft) g.scene.effects.quality = .Low
+  g.step(options.update)
+  var pads = Gamepads.new(a)
+  var padded = false
+  var left: f32 = 0.0
+  while (!g.over && w.next()) {
+    g.width = w.width
+    g.height = w.height
+    listen(&w, &mut g.input)
+    pads.update()
+    // Also once after it was pulled out, so that nothing stays pressed.
+    if (w.focused && (padded || pads.count() > 0)) g.input.setDevice(pads.first())
+    padded = pads.count() > 0
+    if (w.pressed(.F11)) w.fullScreen(!w.isFullScreen())
+    // After a long pause, such as a window being moved, the game goes on where it was.
+    left += (w.dt < 0.1 ? w.dt : 0.1f32) * g.speed
+    while (left >= g.dt && !g.over) {
+      g.step(options.update)
+      left -= g.dt
+    }
+    w.grabMouse(w.focused && g.wantsMouse())
+    g.show(left / g.dt)
+    const drawn = w.draw(&mut g.scene)
+    g.settle()
+    if let .Err(e) = drawn {
+      say("The picture stopped: ", e.message())
+      return 1
+    }
+  }
+  if (g.problem().len > 0) {
+    say("Problem: ", g.problem())
+    return 1
+  }
+  return 0
+}
+
+/// Runs a game until it is over. The whole `main` of most games:
+///
+///   fn main(argc: i32, argv: **u8) -> i32 {
+///     return play(argc, argv, { .title = "My game", .start = start, .update = update })
+///   }
+pub fn play(argc: i32, argv: **u8, options: Options) -> i32 {
+  var system = SystemAllocator.new()
+  const a = AllocRef.from(&mut system)
+  const args = match env.argsFromMain(a, argc, argv) { .Ok(v) => v, .Err(_) => { return 1 } }
+  const wish = readArgs(unsafe { @cast<&[str<'static>]>(args.asSlice()) }, &options)
+  if (wish.wrong.len > 0 || wish.help) {
+    if (wish.wrong.len > 0) say("Not understood: ", wish.wrong)
+    io.print(HELP)
+    return wish.wrong.len > 0 ? 2 : 0
+  }
+  if (wish.script.len > 0) return perform(a, &options, &wish)
+  return live(a, &options, &wish)
+}

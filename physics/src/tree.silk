@@ -1,0 +1,318 @@
+// Dynamic bounding volume tree for the broad phase. Leaves hold padded boxes,
+// so a body only touches the tree after it has moved a little way.
+import gfx_math { Vec3, Aabb }
+import math { vec, min3, max3, HUGE }
+import mesh { overlaps, rayBox, reciprocal }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+test import std.testing { testAlloc, expectOk, expectTrue, expectEqual }
+
+pub const NIL: u32 = 0xffffffffu32
+
+pub struct Node {
+  lo: Vec3,
+  parent: u32,
+  hi: Vec3,
+  height: i32,
+  left: u32,
+  right: u32,
+  user: u32,
+  mask: u32,
+}
+
+pub owned struct Tree {
+  pub nodes: Vec<Node>,
+  pub root: u32,
+  pub free: u32,
+  pub count: u32,
+}
+
+[[gnu::always_inline]]
+fn cost(lo: Vec3, hi: Vec3) -> f32 {
+  var d = hi.sub(lo)
+  return d.x * d.y + d.y * d.z + d.z * d.x
+}
+
+[[gnu::always_inline]]
+fn join(a: &Node, b: &Node) -> f32 { return cost(min3(a.lo, b.lo), max3(a.hi, b.hi)) }
+
+fn taller(a: i32, b: i32) -> i32 { return a > b ? a : b }
+
+impl Tree {
+  pub fn new(a: AllocRef) -> Tree { return Tree { Vec<Node>.new(a), NIL, NIL, 0 } }
+
+  fn take(self: &mut Self) -> Result<u32, AllocError> {
+    if (self.free == NIL) {
+      try self.nodes.push(Node {})
+      return .Ok(@cast<u32>(self.nodes.len() - 1))
+    }
+    var i = self.free
+    self.free = self.nodes.asSlice()[i].parent
+    return .Ok(i)
+  }
+
+  fn release(self: &mut Self, i: u32) {
+    var n = &mut self.nodes.asMutSlice()[i]
+    n.parent = self.free
+    n.height = -1
+    self.free = i
+  }
+
+  /// `user` comes back from queries. `mask` holds category bits to filter by.
+  pub fn insert(self: &mut Self, box: Aabb, user: u32, mask: u32) -> Result<u32, AllocError> {
+    try self.nodes.reserve(2)
+    var leaf = try self.take()
+    self.nodes.asMutSlice()[leaf] = Node { box.min, NIL, box.max, 0, NIL, NIL, user, mask }
+    try self.link(leaf)
+    self.count++
+    return .Ok(leaf)
+  }
+
+  pub fn remove(self: &mut Self, leaf: u32) {
+    self.unlink(leaf)
+    self.release(leaf)
+    self.count--
+  }
+
+  /// Give a leaf a new box. Never allocates.
+  pub fn move(self: &mut Self, leaf: u32, box: Aabb) {
+    self.unlink(leaf)
+    var n = &mut self.nodes.asMutSlice()[leaf]
+    n.lo = box.min
+    n.hi = box.max
+    // Unlinking just freed the parent node that linking needs.
+    match self.link(leaf) { .Ok(_) => {}, .Err(_) => {}, }
+  }
+
+  pub fn setMask(self: &mut Self, leaf: u32, mask: u32) {
+    var nodes = self.nodes.asMutSlice()
+    nodes[leaf].mask = mask
+    for (var i = nodes[leaf].parent; i != NIL; i = nodes[i].parent) {
+      nodes[i].mask = nodes[nodes[i].left].mask | nodes[nodes[i].right].mask
+    }
+  }
+
+  pub fn box(self: &Self, leaf: u32) -> Aabb {
+    var n = &self.nodes.asSlice()[leaf]
+    return Aabb.new(n.lo, n.hi)
+  }
+
+  fn link(self: &mut Self, leaf: u32) -> Result<bool, AllocError> {
+    if (self.root == NIL) {
+      self.root = leaf
+      self.nodes.asMutSlice()[leaf].parent = NIL
+      return .Ok(true)
+    }
+    // Greedy descent on the surface area cost, as in Box2D.
+    var sibling = self.root
+    {
+      var nodes = self.nodes.asSlice()
+      var me = &nodes[leaf]
+      while (nodes[sibling].height > 0) {
+        var n = &nodes[sibling]
+        var area = cost(n.lo, n.hi)
+        var joined = join(n, me)
+        var here = 2.0f * joined
+        var inherit = 2.0f * (joined - area)
+        var l = &nodes[n.left]
+        var r = &nodes[n.right]
+        var cl = join(l, me) + inherit
+        var cr = join(r, me) + inherit
+        if (l.height > 0) cl -= cost(l.lo, l.hi)
+        if (r.height > 0) cr -= cost(r.lo, r.hi)
+        if (here < cl && here < cr) break
+        sibling = cl < cr ? n.left : n.right
+      }
+    }
+    var parent = try self.take()
+    var nodes = self.nodes.asMutSlice()
+    var above = nodes[sibling].parent
+    var s = nodes[sibling]
+    var l = nodes[leaf]
+    nodes[parent] = Node { min3(s.lo, l.lo), above, max3(s.hi, l.hi), s.height + 1, sibling, leaf, 0, s.mask | l.mask }
+    if (above == NIL) self.root = parent
+    else if (nodes[above].left == sibling) nodes[above].left = parent
+    else nodes[above].right = parent
+    nodes[sibling].parent = parent
+    nodes[leaf].parent = parent
+    for (var i = above; i != NIL; i = self.nodes.asSlice()[i].parent) {
+      self.refit(i)
+      self.rotate(i)
+    }
+    return .Ok(true)
+  }
+
+  fn unlink(self: &mut Self, leaf: u32) {
+    if (leaf == self.root) {
+      self.root = NIL
+      return
+    }
+    var nodes = self.nodes.asMutSlice()
+    var parent = nodes[leaf].parent
+    var above = nodes[parent].parent
+    var sibling = nodes[parent].left == leaf ? nodes[parent].right : nodes[parent].left
+    nodes[sibling].parent = above
+    if (above == NIL) self.root = sibling
+    else if (nodes[above].left == parent) nodes[above].left = sibling
+    else nodes[above].right = sibling
+    self.release(parent)
+    for (var i = above; i != NIL; i = self.nodes.asSlice()[i].parent) self.refit(i)
+  }
+
+  [[gnu::always_inline]]
+  fn refit(self: &mut Self, i: u32) {
+    var nodes = self.nodes.asMutSlice()
+    var l = nodes[nodes[i].left]
+    var r = nodes[nodes[i].right]
+    var n = &mut nodes[i]
+    n.lo = min3(l.lo, r.lo)
+    n.hi = max3(l.hi, r.hi)
+    n.height = 1 + taller(l.height, r.height)
+    n.mask = l.mask | r.mask
+  }
+
+  /// Swap a child of node `a` with a grandchild when that shrinks the tree.
+  fn rotate(self: &mut Self, a: u32) {
+    var nodes = self.nodes.asMutSlice()
+    if (nodes[a].height < 2) return
+    var best: f32 = 0.0f
+    var pick: u32 = 0
+    for (var side: u32 = 0; side < 2; side++) {
+      var low = side == 0 ? nodes[a].left : nodes[a].right
+      var high = side == 0 ? nodes[a].right : nodes[a].left
+      if (nodes[high].height == 0) continue
+      var before = cost(nodes[high].lo, nodes[high].hi)
+      // Trade `low` for the left or right child of `high`.
+      var keepRight = join(&nodes[low], &nodes[nodes[high].right]) - before
+      var keepLeft = join(&nodes[low], &nodes[nodes[high].left]) - before
+      if (keepRight < best) {
+        best = keepRight
+        pick = side * 2 + 1
+      }
+      if (keepLeft < best) {
+        best = keepLeft
+        pick = side * 2 + 2
+      }
+    }
+    if (pick == 0) return
+    var side = (pick - 1) >> 1
+    var low = side == 0 ? nodes[a].left : nodes[a].right
+    var high = side == 0 ? nodes[a].right : nodes[a].left
+    var up = pick - side * 2 == 1 ? nodes[high].left : nodes[high].right
+    if (pick - side * 2 == 1) nodes[high].left = low
+    else nodes[high].right = low
+    if (side == 0) nodes[a].left = up
+    else nodes[a].right = up
+    nodes[low].parent = high
+    nodes[up].parent = a
+    self.refit(high)
+    self.refit(a)
+  }
+
+  /// Append the users of all leaves that overlap `box` and share a bit with `mask`.
+  pub fn query(self: &Self, box: Aabb, mask: u32, out: &mut Vec<u32>) -> Result<bool, AllocError> {
+    if (self.root == NIL) return .Ok(true)
+    var nodes = self.nodes.asSlice().ptr
+    var stack: [256]u32 = {}
+    stack[0] = self.root
+    var top: usize = 1
+    unsafe {
+      while (top > 0) {
+        top--
+        var n = nodes + stack[top]
+        if (((*n).mask & mask) == 0 || !overlaps((*n).lo, (*n).hi, box.min, box.max)) continue
+        if ((*n).height == 0) {
+          try out.push((*n).user)
+        } else if (top + 2 <= 256) {
+          stack[top] = (*n).left
+          stack[top + 1] = (*n).right
+          top += 2
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  /// Walk leaves along a ray (or a box of half size `grow` swept along it),
+  /// roughly near to far. `visit` gets the user and the current limit and
+  /// returns the new limit. Return 0 to stop.
+  pub fn cast(self: &Self, from: Vec3, dir: Vec3, limit: f32, grow: Vec3, mask: u32, visit: mut fn(u32, f32) -> f32) {
+    if (self.root == NIL) return
+    var nodes = self.nodes.asSlice()
+    var inv = reciprocal(dir)
+    var far = limit
+    var stack: [256]u32 = {}
+    var near: [256]f32 = {}
+    stack[0] = self.root
+    var top: usize = 1
+    while (top > 0) {
+      top--
+      if (near[top] > far) continue
+      var n = &nodes[stack[top]]
+      if ((n.mask & mask) == 0) continue
+      if (n.height == 0) {
+        if (rayBox(n.lo, n.hi, grow, from, inv, far) == HUGE) continue
+        far = visit(n.user, far)
+        if (far <= 0.0f) return
+        continue
+      }
+      var l = &nodes[n.left]
+      var r = &nodes[n.right]
+      var a = rayBox(l.lo, l.hi, grow, from, inv, far)
+      var b = rayBox(r.lo, r.hi, grow, from, inv, far)
+      var first = n.left
+      var second = n.right
+      if (a > b) {
+        var t = a
+        a = b
+        b = t
+        first = n.right
+        second = n.left
+      }
+      if (b < HUGE && top < 256) {
+        stack[top] = second
+        near[top] = b
+        top++
+      }
+      if (a < HUGE && top < 256) {
+        stack[top] = first
+        near[top] = a
+        top++
+      }
+    }
+  }
+
+  pub fn height(self: &Self) -> i32 { return self.root == NIL ? 0 : self.nodes.asSlice()[self.root].height }
+}
+
+test "tree queries match a full scan while leaves move" {
+  var tree = Tree.new(testAlloc())
+  var leaves: [300]u32 = {}
+  var at: [300]Vec3 = {}
+  var seed: u32 = 7
+  for (var round: usize = 0; round < 5; round++) {
+    for (var i: usize = 0; i < 300; i++) {
+      seed = seed * 1664525u32 + 1013904223u32
+      at[i] = vec(@cast<f32>(seed >> 24), @cast<f32>((seed >> 16) & 255), @cast<f32>((seed >> 8) & 63))
+      var box = Aabb.new(at[i], at[i].add(vec(4.0f, 4.0f, 4.0f)))
+      if (round == 0) leaves[i] = expectOk(tree.insert(box, @cast<u32>(i), 1))
+      else tree.move(leaves[i], box)
+    }
+    var out = Vec<u32>.new(testAlloc())
+    var q = Aabb.new(vec(50.0f, 50.0f, 0.0f), vec(150.0f, 130.0f, 40.0f))
+    expectOk(tree.query(q, 1, &mut out))
+    var want: usize = 0
+    for (var i: usize = 0; i < 300; i++) if (overlaps(at[i], at[i].add(vec(4.0f, 4.0f, 4.0f)), q.min, q.max)) want++
+    expectEqual<usize>(out.len(), want)
+  }
+  expectTrue(tree.height() < 20)
+  var hits: u32 = 0
+  tree.cast(at[9].sub(vec(100.0f, 0.0f, 0.0f)), vec(1.0f, 0.0f, 0.0f), 500.0f, vec(0.0f, 0.0f, 0.0f), 1, |u: u32, far: f32| {
+    if (u == 9) hits++
+    return far
+  })
+  expectEqual<u32>(hits, 1)
+  for (var i: usize = 0; i < 300; i++) tree.remove(leaves[i])
+  expectEqual<u32>(tree.count, 0)
+}

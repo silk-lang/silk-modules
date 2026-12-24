@@ -55,6 +55,8 @@ pub struct Item {
   // Node to write as an object, or 0 for copies that are already there.
   node: u32,
   distance: f32,
+  // Changes when its shadow could.
+  stamp: u64,
 }
 
 pub struct Batch { pub mesh: u32, pub material: u32, pub look: u32, pub first: u32, pub count: u32 }
@@ -62,6 +64,8 @@ pub struct Batch { pub mesh: u32, pub material: u32, pub look: u32, pub first: u
 pub struct Range { pub first: usize, pub count: usize }
 
 // A stretch of an instance group with its bounds, so far parts are skipped.
+// A lamp that wants shadows: its node, its place in `lights`, how many layers, and how much it matters.
+struct Wish { node: u32, light: u32, need: f32, worth: f32 }
 struct Target { version: u32, first: u32 }
 struct Clump { first: u32, count: u32, center: Vec3, extent: Vec3 }
 struct GroupState { node: u32, item: u32, version: u32, mesh: u32, material: u32, tint: u32, world: Mat4, clumps: Range, wind: f32, flags: u32 }
@@ -88,6 +92,12 @@ pub owned struct Frame {
   // Batches of each view: solid for all views, clear for the main one.
   pub solid: [VIEWS]Range,
   pub clear: Range,
+  // Shadow views whose picture from an earlier frame is out of date, and what that picture was made of:
+  // the four of the sun first, then one per layer of the lamps.
+  pub stale: [VIEWS]bool,
+  marks: [VIEWS]u64,
+  // Which light node a lamp layer belongs to, or 0.
+  owners: [LAMP_LAYERS]u32,
   pub hasGlass: bool,
   pub lights: Vec<GpuLight>,
   pub lampViews: Vec<Mat4>,
@@ -102,6 +112,8 @@ pub owned struct Frame {
   clumps: Vec<Clump>,
   groups: Vec<GroupState>,
   pairs: Vec<u64>,
+  wishes: Vec<Wish>,
+  copiesVersion: u32,
   alloc: AllocRef,
 }
 
@@ -114,6 +126,8 @@ pub struct FrameInput {
   pub past: Mat4,
   pub shadowSize: u32,
   pub lampSize: u32,
+  // How many shadow pictures lamps may use. A point light needs six, a spot light one.
+  pub lampLayers: u32,
   pub cascades: u32,
   pub reflections: bool,
 }
@@ -142,6 +156,7 @@ fn sameMatrix(a: &Mat4, b: &Mat4) -> bool {
   for (var i: usize = 0; i < 16; i++) if (a.v[i] != b.v[i]) return false
   return true
 }
+fn mix(h: u64, v: u32) -> u64 { return ((h ^ @cast<u64>(v)) * 0x100000001b3u64) ^ (h >> 29) }
 fn log2(x: f32) -> f32 { return math.log(x) * 1.44269504f }
 
 impl Frame {
@@ -149,7 +164,7 @@ impl Frame {
     return { .uniform = Vec<f32>.new(a), .copies = Vec<GpuObject>.new(a), .objects = Vec<GpuObject>.new(a), .ids = Vec<u32>.new(a),
       .batches = Vec<Batch>.new(a), .lights = Vec<GpuLight>.new(a), .lampViews = Vec<Mat4>.new(a), .clusters = Vec<u32>.new(a),
       .items = Vec<Item>.new(a), .joints = Vec<f32>.new(a), .morphs = Vec<f32>.new(a), .bonesAt = Vec<u32>.new(a),
-      .facesAt = Vec<u32>.new(a), .targetsAt = Vec<Target>.new(a), .clumps = Vec<Clump>.new(a), .groups = Vec<GroupState>.new(a), .pairs = Vec<u64>.new(a),
+      .facesAt = Vec<u32>.new(a), .targetsAt = Vec<Target>.new(a), .clumps = Vec<Clump>.new(a), .groups = Vec<GroupState>.new(a), .pairs = Vec<u64>.new(a), .wishes = Vec<Wish>.new(a),
       .bounds = Aabb.empty(), .alloc = a }
   }
 
@@ -292,7 +307,19 @@ impl Frame {
     return first
   }
 
-  fn gather(self: &mut Self, s: &Scene) {
+  // Everything about an item that its shadow depends on, apart from where it is.
+  fn stampOf(self: &Self, s: &Scene, it: &Item, number: u32, moves: bool) -> u64 {
+    var h = mix(mix(mix(0xcbf29ce484222325u64, it.mesh), s.meshes.at(it.mesh).version), it.count)
+    h = mix(h, it.look & (CUTOUT | TWO_SIDED | MIRRORED | SKINNED))
+    if ((it.look & CUTOUT) != 0) {
+      var m = s.materials.at(it.material)
+      h = mix(mix(h, @cast<u32>(m.hash)), @cast<u32>(m.hash >> 32))
+      if (@cast<usize>(m.words[44]) < s.textures.len()) h = mix(h, s.textures.at(m.words[44]).version)
+    }
+    return moves ? mix(h, number) : h
+  }
+
+  fn gather(self: &mut Self, s: &Scene, number: u32) {
     self.joints.clear()
     self.bonesAt.clear()
     self.facesAt.clear()
@@ -340,9 +367,13 @@ impl Frame {
         o.weights = self.face(s, d.face - 1)
       }
       self.items.asMutSlice()[i].first = base + @cast<u32>(i)
+      var stamp = self.stampOf(s, self.items.at(i), number, d.skin != 0 || d.face != 0)
+      for (var k: usize = 0; k < 12; k++) stamp = mix(stamp, @bitcast<u32>(o.now[k]))
+      self.items.asMutSlice()[i].stamp = stamp
       var fine = ok(self.objects.push(o))
       self.keep(fine)
     }
+    if (self.copiesChanged) self.copiesVersion++
     for (var i: usize = 0; i < self.groups.len(); i++) {
       var g = *self.groups.at(i)
       var d = s.nodes.at(g.node)
@@ -352,6 +383,7 @@ impl Frame {
         var item: Item = { .key = self.keyOf(s, look, g.material, g.mesh), .mesh = g.mesh, .material = g.material, .look = look,
           .first = c.first, .count = c.count, .flags = d.flags, .layers = d.layers, .center = c.center, .extent = c.extent,
           .distance = c.center.distance(eye) }
+        item.stamp = mix(mix(self.stampOf(s, &item, number, g.wind != 0.0), c.first), self.copiesVersion)
         var fine = ok(self.items.push(item))
         self.keep(fine)
       }
@@ -367,13 +399,14 @@ impl Frame {
   }
 
   // Adds what one view sees, joining neighbours into instanced draws.
-  fn collect(self: &mut Self, view: &Mat4, need: u32, mask: u32, clear: bool) -> Range {
+  fn collect(self: &mut Self, view: &Mat4, need: u32, mask: u32, clear: bool, stamp: &mut u64) -> Range {
     var f = Frustum.fromViewProjRhZo(*view)
     var from = self.batches.len()
     for (var i: usize = 0; i < self.items.len(); i++) {
       var it = self.items.at(i)
       if ((it.flags & need) != need || (it.layers & mask) == 0 || ((it.look & CLEAR) != 0) != clear) continue
       if (!f.intersectsAabb(Aabb.new(it.center.sub(it.extent), it.center.add(it.extent)))) continue
+      *stamp = mix(mix(*stamp, @cast<u32>(it.stamp)), @cast<u32>(it.stamp >> 32))
       var start = @cast<u32>(self.ids.len())
       var fine = true
       for (var k: u32 = 0; fine && k < it.count; k++) fine = ok(self.ids.push(it.first + k))
@@ -392,7 +425,78 @@ impl Frame {
     return { from, self.batches.len() - from }
   }
 
-  fn addLights(self: &mut Self, s: &Scene, input: &FrameInput) {
+  // Finds free layers next to each other. LAMP_LAYERS when there are none.
+  fn room(self: &Self, need: usize) -> usize {
+    for (var i: usize = 0; i + need <= LAMP_LAYERS; i++) {
+      var n: usize = 0
+      while (n < need && self.owners[i + n] == 0) n++
+      if (n == need) return i
+    }
+    return LAMP_LAYERS
+  }
+
+  // Gives layers to the lamps that light most of the picture. A lamp keeps its layers while it can, so
+  // that its shadows need no new drawing.
+  fn shareLayers(self: &mut Self, input: &FrameInput) {
+    var chosen: [LAMP_LAYERS]u32 = {}
+    var count: usize = 0
+    var left = math.min(@cast<f32>(input.lampLayers), @cast<f32>(LAMP_LAYERS))
+    while (left >= 1.0 && count < LAMP_LAYERS) {
+      var best = NOTHING
+      var most: f32 = 0.0
+      for (var i: usize = 0; i < self.wishes.len(); i++) {
+        var w = self.wishes.at(i)
+        if (w.need > 0.0 && w.need <= left && w.worth > most) {
+          most = w.worth
+          best = @cast<u32>(i)
+        }
+      }
+      if (best == NOTHING) break
+      // Negative marks it as chosen.
+      var need = self.wishes.at(best).need
+      left -= need
+      self.wishes.asMutSlice()[best].need = -need
+      chosen[count] = best
+      count++
+    }
+    for (var i: usize = 0; i < LAMP_LAYERS; i++) {
+      var stays = false
+      for (var k: usize = 0; k < count; k++) if (self.wishes.at(chosen[k]).node == self.owners[i]) stays = true
+      if (!stays) self.owners[i] = 0
+    }
+    var again = false
+    for (var turn: i32 = 0; turn < 2; turn++) {
+      if (turn == 1) {
+        if (!again) break
+        // The free layers are scattered: start over.
+        for (var i: usize = 0; i < LAMP_LAYERS; i++) self.owners[i] = 0
+        again = false
+      }
+      for (var k: usize = 0; k < count; k++) {
+        var w = *self.wishes.at(chosen[k])
+        var need = @cast<usize>(-w.need)
+        var at: usize = 0
+        while (at < LAMP_LAYERS && self.owners[at] != w.node) at++
+        // A light that became another kind needs another number of layers.
+        var has: usize = 0
+        while (at + has < LAMP_LAYERS && self.owners[at + has] == w.node) has++
+        if (has != need) {
+          for (var i: usize = 0; i < has; i++) self.owners[at + i] = 0
+          at = self.room(need)
+          if (at == LAMP_LAYERS) {
+            again = true
+            break
+          }
+          for (var i: usize = 0; i < need; i++) self.owners[at + i] = w.node
+        }
+        self.lights.asMutSlice()[w.light].layer = @cast<f32>(at)
+      }
+    }
+  }
+
+  fn addLights(self: &mut Self, s: &Scene, input: &FrameInput, seen: &Mat4) {
+    var frustum = Frustum.fromViewProjRhZo(*seen)
+    self.wishes.clear()
     self.lights.clear()
     self.lampViews.clear()
     for (var i: usize = 1; i < s.nodes.len(); i++) {
@@ -410,9 +514,37 @@ impl Frame {
       g.kind = match l.kind { .Sun => 0.0, .Point => 1.0, .Spot => 2.0, .Area => 3.0 }
       g.cosOuter = math.cos(l.outer)
       g.cosScale = 1.0f / math.max(math.cos(l.inner) - g.cosOuter, 0.0001f)
+      // What it cannot reach, nobody sees.
+      if (!frustum.intersectsAabb(Aabb.new(at.sub(Vec3.splat(reach)), at.add(Vec3.splat(reach))))) continue
+      var fine = true
+      if (l.shadow && l.kind != .Area) {
+        var away = s.camera.orthoHeight > 0.0 ? reach : math.max(s.camera.position.distance(at), reach * 0.3f)
+        var worth = (c.r + c.g + c.b) * reach * reach / (away * away)
+        for (var k: usize = 0; k < LAMP_LAYERS; k++) {
+          if (self.owners[k] != i) continue
+          // Keeps lamps from taking turns.
+          worth *= 1.3f
+          break
+        }
+        fine = ok(self.wishes.push({ @cast<u32>(i), @cast<u32>(self.lights.len()), l.kind == .Point ? 6.0f : 1.0f, worth }))
+      }
+      fine = fine && ok(self.lights.push(g))
+      self.keep(fine)
+    }
+    self.shareLayers(input)
+    var used: usize = LAMP_LAYERS
+    while (used > 0 && self.owners[used - 1] == 0) used--
+    var room = ok(self.lampViews.pushRepeated(mat4Identity(), used))
+    self.keep(room)
+    for (var i: usize = 0; room && i < self.wishes.len(); i++) {
+      var g = *self.lights.at(self.wishes.at(i).light)
+      if (g.layer < 0.0) continue
+      var l = s.lights.at(s.nodes.at(self.wishes.at(i).node).item)
+      var reach = g.reach
+      var forward = g.direction
+      var at = g.position
       var need: usize = l.kind == .Point ? 6 : 1
-      if (l.shadow && l.kind != .Area && self.lampViews.len() + need <= LAMP_LAYERS) {
-        g.layer = @cast<f32>(self.lampViews.len())
+      {
         var near = math.max(reach * 0.002f, 0.02f)
         for (var k: usize = 0; k < need; k++) {
           var way = forward
@@ -425,13 +557,9 @@ impl Frame {
             // A little more than a quarter turn, so soft edges find their neighbours.
             angle = PI * 0.5f + 0.03f
           }
-          var m = mat4Mul(perspectiveReverseZRhZo(angle, 1.0, near, reach), lookAtRh(at, at.add(way), up))
-          var fine = ok(self.lampViews.push(m))
-          self.keep(fine)
+          self.lampViews.asMutSlice()[@cast<usize>(g.layer) + k] = mat4Mul(perspectiveReverseZRhZo(angle, 1.0, near, reach), lookAtRh(at, at.add(way), up))
         }
       }
-      var fine = ok(self.lights.push(g))
-      self.keep(fine)
     }
   }
 
@@ -502,7 +630,6 @@ impl Frame {
   pub fn build(self: &mut Self, s: &mut Scene, input: &FrameInput) {
     s.update()
     self.failed = false
-    self.copiesChanged = false
     self.uniform.clear()
     self.ids.clear()
     self.batches.clear()
@@ -511,7 +638,7 @@ impl Frame {
     var h = @cast<f32>(input.height)
     var aspect = w / h
     self.gatherGroups(s)
-    self.gather(s)
+    self.gather(s, input.number)
 
     // Nothing beyond the scene needs precision or shadows.
     var reach: f32 = 1.0
@@ -602,7 +729,7 @@ impl Frame {
     }
     self.cascades = count
 
-    self.addLights(s, input)
+    self.addLights(s, input, &steadyViewProj)
     for (var i: usize = 0; i < self.lampViews.len(); i++) self.views[1 + count + i] = *self.lampViews.at(i)
     self.viewCount = 1 + count + self.lampViews.len()
 
@@ -611,14 +738,28 @@ impl Frame {
     var sliceBias = 1.0f - log2(sliceNear) * sliceScale
     self.cluster(&view, &steady, ortho, sliceScale, sliceBias)
 
-    self.solid[0] = self.collect(&viewProj, 0, cam.layers, false)
+    var any: u64 = 0
+    self.solid[0] = self.collect(&viewProj, 0, cam.layers, false, &mut any)
     for (var i: usize = 1; i < self.viewCount; i++) {
       var m = self.views[i]
-      self.solid[i] = self.collect(&m, CASTS, 0xffffffff, false)
+      var slot = i <= count ? i - 1 : 4 + i - 1 - count
+      var ids = self.ids.len()
+      var batches = self.batches.len()
+      var stamp: u64 = 0xcbf29ce484222325u64
+      for (var k: usize = 0; k < 16; k++) stamp = mix(stamp, @bitcast<u32>(m.v[k]))
+      var unused = slot >= 4 && self.owners[slot - 4] == 0
+      if (!unused) self.solid[i] = self.collect(&m, CASTS, 0xffffffff, false, &mut stamp)
+      self.stale[i] = !unused && stamp != self.marks[slot]
+      if (!unused) self.marks[slot] = stamp
+      if (self.stale[i]) continue
+      // The picture from an earlier frame still fits.
+      self.ids.truncate(ids)
+      self.batches.truncate(batches)
+      self.solid[i] = { batches, 0 }
     }
     // Far to near, so blending comes out right.
     slices.sortBy(self.items.asMutSlice(), byDistance)
-    self.clear = self.collect(&viewProj, 0, cam.layers, true)
+    self.clear = self.collect(&viewProj, 0, cam.layers, true, &mut any)
     self.hasGlass = false
     for (var i: usize = 0; i < self.clear.count; i++) {
       if ((s.materials.at(self.batches.at(self.clear.first + i).material).words[41] & GLASS) != 0) self.hasGlass = true
@@ -655,6 +796,8 @@ impl Frame {
     var e = s.effects
     self.put4(math.min(e.occlusion, 1.0f), input.reflections && input.hasPast ? e.reflections : 0.0, input.hasPast ? e.bounce : 0.0, input.hasPast ? 1.0 : 0.0)
   }
+  // Call this when the shadow pictures are gone, before build().
+  pub fn forgetShadows(self: &mut Self) { for (var i: usize = 0; i < VIEWS; i++) self.marks[i] = 0 }
   pub fn steadyView(self: &Self) -> Mat4 {
     var m: Mat4 = {}
     for (var i: usize = 0; i < 16; i++) m.v[i] = *self.uniform.at(80 + i)

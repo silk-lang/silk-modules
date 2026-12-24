@@ -1,0 +1,344 @@
+// A walking character: a capsule that slides along walls, climbs steps, rides
+// platforms and never gets stuck on small things.
+import gfx_math { Vec3, Quat }
+import math { vec, abs, min, max, madd, neg, len, len2, sqrt, clamp, rotate, between, unitOr, finite3, Pose }
+import std.math.single as sf
+import shape { Shape }
+import body { Body, BodyId, Motion }
+import query { Filter, Hit }
+import world { World }
+import std.collections.vec { Vec }
+
+/// Distance kept from everything, so that sliding never starts in contact.
+const SKIN: f32 = 0.02f
+
+/// A character you steer. It owns a kinematic capsule in the world, so other
+/// bodies bump into it and rays can hit it.
+///
+///     var hero = Character.spawn(&mut world, vec(0.0, 0.0, 0.0))
+///     // every step, before world.step
+///     if (jumpPressed) hero.jump(5.0)
+///     hero.walk(&mut world, vec(4.0, 0.0, 0.0), dt)
+///     camera.follow(hero.feet)
+pub struct Character {
+  pub body: BodyId,
+  /// The lowest point of the capsule.
+  pub feet: Vec3,
+  /// What the character really did in the last `walk`, platforms included.
+  pub velocity: Vec3,
+  pub radius: f32,
+  pub height: f32,
+  /// Steepest walkable slope in radians.
+  pub maxSlope: f32,
+  /// Highest step climbed without jumping.
+  pub stepHeight: f32,
+  /// Multiplies the world's gravity.
+  pub gravity: f32,
+  /// Kilograms that press on the ground and push things aside.
+  pub mass: f32,
+  /// The most force used to push loose bodies.
+  pub strength: f32,
+  /// What it collides with.
+  pub mask: u32,
+
+  /// Standing on something walkable.
+  pub grounded: bool,
+  pub groundNormal: Vec3,
+  pub ground: BodyId,
+  pub groundMaterial: u32,
+  /// Speed of the ground under the feet.
+  pub groundVelocity: Vec3,
+  /// Seconds since it last stood, for forgiving jumps just after an edge.
+  pub airTime: f32,
+
+  /// Speed along `up`, from falling and jumping.
+  pub rise: f32,
+  jumped: bool,
+  carry: Vec3,
+}
+
+impl Character {
+  /// A person of 1.8 metres standing with the feet at `feet`.
+  pub fn spawn(world: &mut World, feet: Vec3) -> Character { return Character.sized(world, feet, 0.3f, 1.8f) }
+
+  pub fn sized(world: &mut World, feet: Vec3, radius: f32, height: f32) -> Character {
+    var r = max(radius, 0.02f)
+    var h = max(height, 2.0f * r)
+    var o = vec(0.0f, 0.0f, 0.0f)
+    var c: Character = {
+      BodyId.none(), feet, o, r, h, 0.87f, 0.35f, 1.0f, 80.0f, 800.0f, 0xffffffffu32, false, vec(0.0f, 1.0f, 0.0f), BodyId.none(), 0, o, 0.0f,
+      0.0f, false, o,
+    }
+    var up = Character.upOf(world)
+    var middle = madd(feet, up, h * 0.5f)
+    c.body = world.add(Body.kinematic(c.shape()).placed(middle, between(vec(0.0f, 1.0f, 0.0f), up)).alwaysAwake())
+    return c
+  }
+
+  fn shape(self: &Self) -> Shape { return Shape.capsule(self.radius, self.height - 2.0f * self.radius) }
+  /// Away from gravity.
+  fn upOf(world: &World) -> Vec3 { return unitOr(neg(world.settings().gravity), vec(0.0f, 1.0f, 0.0f)) }
+  fn filter(self: &Self) -> Filter { return Filter.on(self.mask).except(self.body) }
+
+  /// Leave the ground at this speed with the next `walk`. Works in the air
+  /// too, so check `grounded` or `airTime` first if you don't want that.
+  pub fn jump(self: &mut Self, speed: f32) {
+    self.rise = speed
+    self.jumped = true
+  }
+
+  /// Move there at once.
+  pub fn teleport(self: &mut Self, world: &mut World, feet: Vec3) {
+    if (!finite3(feet)) return
+    self.feet = feet
+    self.velocity = vec(0.0f, 0.0f, 0.0f)
+    self.rise = 0.0f
+    self.grounded = false
+    var up = Character.upOf(world)
+    var q = between(vec(0.0f, 1.0f, 0.0f), up)
+    world.teleport(self.body, madd(feet, up, self.height * 0.5f), q)
+  }
+
+  /// Change height, for crouching and crawling. Growing fails and returns
+  /// false when there is no room above.
+  pub fn resize(self: &mut Self, world: &mut World, height: f32) -> bool {
+    var h = max(height, 2.0f * self.radius)
+    if (h == self.height) return true
+    var up = Character.upOf(world)
+    if (h > self.height) {
+      var start = madd(self.feet, up, self.height * 0.5f)
+      if (self.sweep(world, start, up, h - self.height + SKIN) < h - self.height) return false
+    }
+    self.height = h
+    var shape = self.shape()
+    world.setShape(self.body, shape)
+    var q = between(vec(0.0f, 1.0f, 0.0f), up)
+    world.teleport(self.body, madd(self.feet, up, h * 0.5f), q)
+    return true
+  }
+
+  fn cast(self: &Self, world: &World, at: Vec3, dir: Vec3, distance: f32) -> Option<Hit> {
+    var up = Character.upOf(world)
+    return world.shapecast(self.shape(), at, between(vec(0.0f, 1.0f, 0.0f), up), dir, distance, self.filter())
+  }
+  /// How far the capsule can go from `at`, at most `distance`.
+  fn sweep(self: &Self, world: &World, at: Vec3, dir: Vec3, distance: f32) -> f32 {
+    return match self.cast(world, at, dir, distance + SKIN) { .Some(h) => max(0.0f, h.distance - SKIN), .None => distance }
+  }
+
+  fn walkable(self: &Self, normal: Vec3, up: Vec3) -> bool { return normal.dot(up) > sf.cos(self.maxSlope) }
+
+  /// Get out of anything that moved into the capsule.
+  fn free(self: &Self, world: &World, at: Vec3, up: Vec3) -> Vec3 {
+    var p = at
+    var hits = Vec<Hit>.new(world.core.alloc)
+    var fat = Shape.capsule(self.radius + 0.5f * SKIN, self.height - 2.0f * self.radius)
+    for (var n: u32 = 0; n < 4; n++) {
+      hits.clear()
+      world.touching(fat, p, between(vec(0.0f, 1.0f, 0.0f), up), self.filter(), &mut hits)
+      var push = vec(0.0f, 0.0f, 0.0f)
+      for (var i: usize = 0; i < hits.len(); i++) {
+        var h = hits.asSlice()[i]
+        // Only what the others haven't already given.
+        var need = -h.distance - push.dot(h.normal)
+        if (need > 0.0f) push = madd(push, h.normal, need)
+      }
+      if (len2(push) < 1e-10f) break
+      p = p.add(push)
+    }
+    return p
+  }
+
+  /// Slide along whatever is in the way.
+  fn slide(self: &Self, world: &mut World, start: Vec3, move: Vec3, up: Vec3, dt: f32) -> Vec3 {
+    var at = start
+    var left = move
+    var planes: [5]Vec3 = {}
+    var count: usize = 0
+    for (var n: u32 = 0; n < 5; n++) {
+      var l = len(left)
+      if (l < 1e-5f) break
+      var dir = left.scale(1.0f / l)
+      match self.cast(world, at, dir, l + SKIN) {
+        .None => {
+          at = at.add(left)
+          break
+        },
+        .Some(h) => {
+          // Stay a skin away, measured straight off the surface.
+          var facing = max(-dir.dot(h.normal), 0.05f)
+          var go = clamp(h.distance - SKIN / facing, 0.0f, l)
+          at = madd(at, dir, go)
+          left = dir.scale(l - go)
+          self.shove(world, &h, dir, l / dt, dt)
+          var normal = h.normal
+          // Too steep to walk on: treat it as a wall, so nobody creeps up.
+          var climb = normal.dot(up)
+          if (self.grounded && climb > 0.0f && !self.walkable(normal, up)) normal = unitOr(normal.sub(up.scale(climb)), normal)
+          planes[count] = normal
+          count++
+          // Follow the surface. Between two surfaces, follow the crease.
+          var next = left.sub(normal.scale(left.dot(normal)))
+          for (var i: usize = 0; i + 1 < count; i++) {
+            if (next.dot(planes[i]) >= -1e-6f) continue
+            var crease = unitOr(planes[i].cross(normal), vec(0.0f, 0.0f, 0.0f))
+            next = crease.scale(left.dot(crease))
+            for (var k: usize = 0; k + 1 < count; k++) if (next.dot(planes[k]) < -1e-5f) next = vec(0.0f, 0.0f, 0.0f)
+          }
+          // Never turn back.
+          if (next.dot(move) <= 0.0f) break
+          left = next
+        },
+      }
+    }
+    return at
+  }
+
+  fn shove(self: &Self, world: &mut World, h: &Hit, dir: Vec3, speed: f32, dt: f32) {
+    var mass = world.mass(h.body)
+    if (mass == 0.0f) return
+    var n = neg(h.normal)
+    var gap = speed * dir.dot(n) - world.velocityAt(h.body, h.point).dot(n)
+    if (gap <= 0.0f) return
+    world.kickAt(h.body, n.scale(min(gap * mass * 0.5f, self.strength * dt)), h.point)
+  }
+
+  /// Move for one step. `velocity` is where the character wants to go in
+  /// metres per second. Its part along gravity is ignored while walking, use
+  /// `jump` or set `rise` for that. Call it before stepping the world.
+  pub fn walk(self: &mut Self, world: &mut World, velocity: Vec3, dt: f32) {
+    if (!(dt > 0.0f) || !finite3(velocity)) return
+    var up = Character.upOf(world)
+    var half = self.height * 0.5f
+    var before = self.feet
+    var at = madd(self.feet, up, half)
+
+    // Go where the ground goes.
+    var ride = self.carry
+    if (self.grounded) {
+      ride = world.exists(self.ground) ? world.nextVelocityAt(self.ground, self.feet, dt) : vec(0.0f, 0.0f, 0.0f)
+      self.groundVelocity = ride
+    }
+    if (len2(ride) > 0.0f) at = self.slide(world, at, ride.scale(dt), up, dt)
+    at = self.free(world, at, up)
+
+    var want = velocity.sub(up.scale(velocity.dot(up)))
+    var fall = world.settings().gravity.dot(up) * self.gravity
+    var stood = self.grounded && !self.jumped
+    if (self.jumped) {
+      // Jumps keep the speed of a moving platform, except downwards.
+      self.carry = ride.sub(up.scale(ride.dot(up)))
+      self.rise += max(ride.dot(up), 0.0f)
+      self.grounded = false
+      self.jumped = false
+    } else if (stood) self.rise = 0.0f
+    else self.rise += fall * dt
+
+    var flat = want.scale(dt)
+    if (stood) {
+      // Follow the slope, at the same speed over ground.
+      var n = self.groundNormal
+      if (n.dot(up) > 0.01f) flat = flat.sub(up.scale(flat.dot(n) / n.dot(up)))
+    }
+    var from = at
+    at = self.slide(world, from, flat, up, dt)
+    if (stood && len2(flat) > 1e-10f) at = self.climb(world, from, at, want.scale(dt), up)
+
+    // Down to the ground, or up and down through the air.
+    var landed = false
+    if (stood) {
+      match self.cast(world, at, neg(up), self.stepHeight + SKIN * 2.0f) {
+        .Some(h) => {
+          if (self.walkable(h.normal, up) || self.edge(world, &h, up)) {
+            at = madd(at, up, -max(h.distance - SKIN / max(h.normal.dot(up), 0.3f), 0.0f))
+            self.land(&h)
+            landed = true
+          }
+        },
+        .None => {},
+      }
+      if (!landed) self.carry = ride.sub(up.scale(ride.dot(up)))
+    } else {
+      var drop = self.rise * dt
+      var dir = drop < 0.0f ? neg(up) : up
+      match self.cast(world, at, dir, abs(drop) + SKIN * 1.5f) {
+        .Some(h) => {
+          if (drop > 0.0f) {
+            at = madd(at, up, min(max(h.distance - SKIN, 0.0f), drop))
+            // Bumped the head. Slide off slanted ceilings.
+            if (h.distance - SKIN < drop) self.rise = 0.0f
+          } else if (self.walkable(h.normal, up) || self.edge(world, &h, up)) {
+            at = madd(at, up, -clamp(h.distance - SKIN, 0.0f, abs(drop)))
+            if (h.distance - SKIN <= abs(drop)) {
+              self.land(&h)
+              landed = true
+            }
+          } else {
+            // Slide down steep ground.
+            self.grounded = false
+            at = self.slide(world, at, up.scale(drop), up, dt)
+          }
+        },
+        .None => { at = madd(at, up, drop) },
+      }
+    }
+    if (landed) {
+      if (self.rise < 0.0f) self.rise = 0.0f
+      self.carry = vec(0.0f, 0.0f, 0.0f)
+      self.airTime = 0.0f
+      // The weight of the character tips seesaws and boats.
+      if (world.mass(self.ground) > 0.0f) world.pushAt(self.ground, up.scale(fall * self.mass), madd(at, up, -half))
+    } else {
+      self.grounded = false
+      self.ground = BodyId.none()
+      self.airTime += dt
+    }
+    self.feet = madd(at, up, -half)
+    self.velocity = self.feet.sub(before).scale(1.0f / dt)
+    var q = between(vec(0.0f, 1.0f, 0.0f), up)
+    world.moveTo(self.body, at, q)
+  }
+
+  fn land(self: &mut Self, h: &Hit) {
+    self.grounded = true
+    self.groundNormal = h.normal
+    self.ground = h.body
+    self.groundMaterial = h.material
+  }
+
+  /// The round bottom touches edges at a slant. What counts is the surface
+  /// just behind the edge.
+  fn edge(self: &Self, world: &World, h: &Hit, up: Vec3) -> bool {
+    var inward = h.normal.sub(up.scale(h.normal.dot(up)))
+    if (h.normal.dot(up) < 0.1f || len2(inward) < 1e-8f) return false
+    var probe = madd(madd(h.point, up, 0.05f), unitOr(inward, up), -0.01f)
+    return match world.raycast(probe, neg(up), 0.1f, self.filter()) { .Some(r) => self.walkable(r.normal, up), .None => false }
+  }
+
+  /// Blocked on the way: try again from a step higher.
+  fn climb(self: &Self, world: &World, from: Vec3, slid: Vec3, want: Vec3, up: Vec3) -> Vec3 {
+    var l = len(want)
+    var dir = want.scale(1.0f / l)
+    var got = slid.sub(from).dot(dir)
+    if (self.stepHeight <= 0.0f || got > 0.95f * l) return slid
+    var rise = self.sweep(world, from, up, self.stepHeight)
+    if (rise < 0.01f) return slid
+    var high = madd(from, up, rise)
+    // Look a little further than one step, or slow walkers never get their
+    // middle over the edge.
+    var reach = max(l, 0.5f * self.radius)
+    var ahead = self.sweep(world, high, dir, reach)
+    if (ahead <= max(got, 0.0f) + 1e-3f) return slid
+    var over = madd(high, dir, ahead)
+    return match self.cast(world, over, neg(up), rise + SKIN) {
+      .Some(h) => {
+        if (!self.walkable(h.normal, up) && !self.edge(world, &h, up)) return slid
+        var gained = rise - h.distance + SKIN
+        if (gained < 0.005f) return slid
+        // Rise at once and go forward by what this step allows.
+        return madd(madd(from, up, gained), dir, min(l, ahead))
+      },
+      .None => slid,
+    }
+  }
+}

@@ -1,0 +1,178 @@
+// A small thread pool for the world's stages. A step has dozens of short
+// stages, so workers watch for the next one for a moment before they sleep.
+import jobs { Jobs }
+import std.thread { JoinHandle, spawnWith, yieldNow, availableParallelism }
+import std.sync.atomic { AtomicU64, AtomicU32, Ordering, compilerFence }
+import std.sync.locks { Condvar, Mutex }
+import std.collections.vec { Vec }
+import std.mem.allocator { SyncAllocRef, AllocRef }
+import std.mem.layout { of }
+
+const CLOSED: u64 = 0xffffffffu64
+const SPINS: u32 = 3000
+
+owned struct Shared {
+  /// Round number in the high half, next free item in the low half.
+  ticket: AtomicU64,
+  body: *fn(*void, usize, usize, u32),
+  arg: *void,
+  count: u64,
+  grain: u64,
+  done: AtomicU64,
+  asleep: AtomicU32,
+  quit: AtomicU32,
+  lock: Mutex<u32>,
+  bell: Condvar,
+}
+
+struct Seat { shared: *Shared, lane: u32, }
+unsafe impl Send for Seat {}
+
+/// Take pieces of the current round until none are left.
+unsafe fn help(s: *Shared, lane: u32) {
+  while (true) {
+    var t = (*s).ticket.load(.Acquire)
+    var next = t & CLOSED
+    if (next == CLOSED) return
+    // These may belong to a newer round. Then the exchange below fails.
+    var body = (*s).body
+    var arg = (*s).arg
+    var count = (*s).count
+    var grain = (*s).grain
+    if (next >= count) return
+    var end = next + grain < count ? next + grain : count
+    match (*s).ticket.compareExchangeWeak(t, (t & ~CLOSED) | end, .AcqRel, .Relaxed) {
+      .Ok(_) => {
+        body(arg, next, end, lane)
+        _ = (*s).done.fetchAdd(end - next, .AcqRel)
+      },
+      .Err(_) => {},
+    }
+  }
+}
+
+fn work(seat: Seat) -> i32 {
+  unsafe {
+    var s = seat.shared
+    var seen: u64 = 0
+    var idle: u32 = 0
+    while ((*s).quit.load(.Acquire) == 0) {
+      var t = (*s).ticket.load(.Acquire)
+      if ((t >> 32) != seen && (t & CLOSED) != CLOSED) {
+        seen = t >> 32
+        idle = 0
+        help(s, seat.lane)
+        continue
+      }
+      idle++
+      if (idle < SPINS) continue
+      if (idle < SPINS + 50) {
+        yieldNow()
+        continue
+      }
+      var guard = (*s).lock.lock()
+      _ = (*s).asleep.fetchAdd(1, .SeqCst)
+      var now = (*s).ticket.load(.SeqCst)
+      if ((now >> 32) == seen && (*s).quit.load(.SeqCst) == 0) (*s).bell.wait(&mut guard)
+      _ = (*s).asleep.fetchSub(1, .SeqCst)
+      idle = 0
+    }
+  }
+  return 0
+}
+
+unsafe fn ring(s: *Shared) {
+  if ((*s).asleep.load(.SeqCst) == 0) return
+  var guard = (*s).lock.lock()
+  _ = guard.get()
+  (*s).bell.notifyAll()
+}
+
+unsafe fn runShared(data: *void, body: *fn(*void, usize, usize, u32), arg: *void, count: usize, grain: usize) {
+  var s = @cast<*Shared>(data)
+  var round = ((*s).ticket.load(.Relaxed) >> 32) + 1
+  // Closed while the fields change, so that latecomers can't take a piece.
+  (*s).ticket.store((round << 32) | CLOSED, .SeqCst)
+  (*s).body = body
+  (*s).arg = arg
+  (*s).count = count
+  (*s).grain = grain > 0 ? grain : 1
+  (*s).done.store(0, .Relaxed)
+  (*s).ticket.store((round + 1) << 32, .SeqCst)
+  ring(s)
+  help(s, 0)
+  var spins: u32 = 0
+  while ((*s).done.load(.Acquire) < count) {
+    spins++
+    if (spins > SPINS) yieldNow()
+  }
+}
+
+/// Worker threads for one or more worlds, as long as they step one after the
+/// other. Must outlive every world that uses it.
+///
+///     var threads = Threads.start(alloc, 0)
+///     world.setJobs(threads.jobs())
+pub owned struct Threads {
+  shared: *Shared,
+  alloc: SyncAllocRef,
+  handles: Vec<JoinHandle<i32>>,
+}
+
+impl Threads {
+  /// Use `lanes` threads including the caller, or 0 for one per core up to 8.
+  /// With fewer threads than asked for it still works, only slower.
+  pub fn start(a: SyncAllocRef, lanes: u32) -> Threads {
+    var want = lanes
+    if (want == 0) want = @cast<u32>(availableParallelism())
+    if (want > 32) want = 32
+    if (lanes == 0 && want > 8) want = 8
+    var t = Threads { nullptr, a, Vec<JoinHandle<i32>>.new(a.asAllocRef()) }
+    if (want <= 1) return t
+    var raw = match a.alloc(of<Shared>()) { .Ok(p) => @cast<*Shared>(p), .Err(_) => { return t }, }
+    unsafe {
+      (*raw).ticket = AtomicU64.new(CLOSED)
+      (*raw).body = nullptr
+      (*raw).arg = nullptr
+      (*raw).count = 0
+      (*raw).grain = 1
+      (*raw).done = AtomicU64.new(0)
+      (*raw).asleep = AtomicU32.new(0)
+      (*raw).quit = AtomicU32.new(0)
+      (*raw).lock = Mutex<u32>.new(0)
+      (*raw).bell = Condvar.new()
+    }
+    t.shared = raw
+    for (var i: u32 = 1; i < want; i++) {
+      match spawnWith<Seat, i32>(a, Seat { raw, i }, work) {
+        .Ok(h) => { match t.handles.push(h) { .Ok(_) => {}, .Err(_) => { break }, } },
+        .Err(_) => { break },
+      }
+    }
+    return t
+  }
+  pub fn lanes(self: &Self) -> u32 { return @cast<u32>(self.handles.len()) + 1 }
+  pub fn jobs(self: &Self) -> Jobs {
+    if (self.handles.len() == 0) return Jobs.here()
+    return Jobs { @cast<*void>(self.shared), self.lanes(), runShared }
+  }
+}
+
+impl Drop for Threads {
+  fn drop(self: &mut Self) {
+    if (self.shared == nullptr) return
+    unsafe {
+      (*self.shared).quit.store(1, .SeqCst)
+      ring(self.shared)
+      while (true) {
+        match self.handles.pop() {
+          .Some(h) => { _ = h.join() },
+          .None => { break },
+        }
+      }
+      @dropInPlace<Shared>(self.shared)
+      self.alloc.free(@cast<*void>(self.shared), of<Shared>())
+      self.shared = nullptr
+    }
+  }
+}

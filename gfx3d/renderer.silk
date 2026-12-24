@@ -1,10 +1,11 @@
 // Draws a Scene with WebGPU. See README.md for the order of the passes.
 import gfx_math { Vec2, Vec3, Mat4 }
 import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.math.single as math
 import std.env as env
-import webgpu { Device, GpuError, Handle, ColorTarget, ColorAttachment, RenderPassOptions, RenderPipelineOptions, VertexBufferLayout,
+import webgpu { Device, DeviceRequest, AdapterOptions, NativeSurface, GpuError, Handle, ColorTarget, ColorAttachment, RenderPassOptions, RenderPipelineOptions, VertexBufferLayout,
   BindingRange, TextureRegion, BufferImage }
 import webgpu_sys as sys
 import errors { Error }
@@ -17,7 +18,7 @@ import scene { Scene }
 import timeline { Timeline }
 import gpu
 import gpu { Pool, Target, Mixing, HDR, RGBA8, MOTION, DEPTH, FLAT, ARRAY, CUBE, BOTH, FRAGMENT, whole }
-import shaders { ENVIRONMENT, MESH, LIGHT, SCREEN, LINES }
+import shaders { ENVIRONMENT, MESH, LIGHT, SCREEN, LINES, OVERLAY }
 
 struct GpuMesh { vertices: Handle, indices: Handle, influences: Handle, version: u32, count: u32 }
 struct GpuTexture { texture: Handle, plain: Handle, color: Handle, version: u32 }
@@ -61,10 +62,10 @@ pub owned struct Renderer {
   pub stats: Stats,
   frame: Frame,
   geoLayout: Handle, texLayout: Handle, lightLayout: Handle, screenLayout: Handle, skyLayout: Handle, lineLayout: Handle,
-  meshPipes: Handle, depthPipes: Handle, screenPipes: Handle, skyPipes: Handle, linePipes: Handle,
+  meshPipes: Handle, depthPipes: Handle, screenPipes: Handle, skyPipes: Handle, linePipes: Handle, pictureLayout: Handle,
   frameBuffer: Handle, viewBuffer: Handle, knobBuffer: Handle,
-  objects: Pool, ids: Pool, materials: Pool, joints: Pool, morphs: Pool, lights: Pool, clusters: Pool, lampViews: Pool, lines: Pool,
-  geoGroup: Handle, lightGroup: Handle, lineGroup: Handle,
+  objects: Pool, ids: Pool, materials: Pool, joints: Pool, morphs: Pool, lights: Pool, clusters: Pool, lampViews: Pool, lines: Pool, quads: Pool,
+  geoGroup: Handle, lightGroup: Handle, lineGroup: Handle, quadGroup: Handle,
   smooth_: Handle, tiled: Handle, compare: Handle,
   white: Target, flat: Target, dark: Target, darkDepth: Target,
   sunMap: Handle, sunAll: Handle, sunLayers: [4]Handle, sunSize: u32,
@@ -74,7 +75,7 @@ pub owned struct Renderer {
   skyShaders: [4]Handle,
   skyMark: u64,
   screenShaders: [14]Handle,
-  linePipe: Handle, fogPipe: Handle,
+  linePipe: Handle, fogPipe: Handle, quadPipe: Handle, showPipe: Handle, showFormat: u32,
   modules: Vec<Pipe>,
   pipes: Vec<Pipe>,
   screenGroups: Vec<Group>,
@@ -126,24 +127,43 @@ fn addSource(out: &mut Vec<u8>, text: str, skin: bool, custom: bool) -> bool {
   return ok(out.pushSlice(@cast<&[u8]>(text[start..])))
 }
 
-fn tryDevice(a: AllocRef, path: str) -> Result<Device, Error> {
-  return match Device.open(a, path, sys.WGPUBackendType_Undefined) {
-    .Ok(v) => .Ok(v),
-    .Err(e) => match e { .MissingLibrary => .Err(.NoGpu), _ => .Err(.Gpu(e)) },
+// Opens a device for pictures, or for the window of `target`.
+fn tryDevice(a: AllocRef, path: str, target: Option<NativeSurface>) -> Result<Device, GpuError> {
+  var selection: AdapterOptions = { .powerPreference = sys.WGPUPowerPreference_HighPerformance }
+  var none: [1]u32 = {}
+  // The window lives as long as the caller says it does.
+  var request = match target {
+    .Some(t) => try unsafe { DeviceRequest.startForSurface(a, path, selection, t) },
+    .None => try DeviceRequest.start(a, path, selection),
   }
+  try request.wait()
+  try request.startDevice(none[..0], "")
+  try request.wait()
+  return request.finish()
 }
-fn openDevice(a: AllocRef, path: str) -> Result<Device, Error> {
-  if (path.len != 0) return tryDevice(a, path)
-  if let .Ok(found) = env.get(a, "SILK_DAWN") {
-    if let .Some(value) = found { return tryDevice(a, value.asStr()) }
+fn openDevice(a: AllocRef, path: str, target: Option<NativeSurface>) -> Result<Device, Error> {
+  var chosen = ByteBuf.new(a)
+  if (path.len == 0) {
+    if let .Ok(found) = env.get(a, "SILK_DAWN") {
+      if let .Some(value) = found { chosen = value }
+    }
   }
   // Programs usually run inside of the repository, some folders deep.
-  var places: [5]str = { "build/gpu/libsilk_dawn.so", "../build/gpu/libsilk_dawn.so", "../../build/gpu/libsilk_dawn.so",
-    "../../../build/gpu/libsilk_dawn.so", "libsilk_dawn.so" }
-  for (var i: usize = 0; i < 5; i++) {
-    match tryDevice(a, places[i]) {
-      .Ok(v) => { return .Ok(v) },
-      .Err(e) => { if (!e.isMissing()) return .Err(e) },
+  var places: [6]str = { path.len != 0 ? path : chosen.asStr(), "build/gpu/libsilk_dawn.so", "../build/gpu/libsilk_dawn.so",
+    "../../build/gpu/libsilk_dawn.so", "../../../build/gpu/libsilk_dawn.so", "libsilk_dawn.so" }
+  var given = places[0].len != 0
+  for (var i: usize = given ? 0 : 1; i < (given ? 1 : 6); i++) {
+    match tryDevice(a, places[i], target) {
+      .Ok(d) => {
+        // Without a driver, WebGPU offers an adapter that draws nothing at all.
+        if (d.backend == sys.WGPUBackendType_Null) return .Err(.NoDriver)
+        return .Ok(d)
+      },
+      .Err(e) => match e {
+        .MissingLibrary => {},
+        .NoAdapter => { return .Err(.NoDriver) },
+        _ => { return .Err(.Gpu(e)) },
+      },
     }
   }
   return .Err(.NoGpu)
@@ -151,7 +171,7 @@ fn openDevice(a: AllocRef, path: str) -> Result<Device, Error> {
 
 impl Renderer {
   pub fn open(a: AllocRef, width: u32, height: u32, options: RendererOptions) -> Result<Self, Error> {
-    var device = try openDevice(a, options.library)
+    var device = try openDevice(a, options.library, .None)
     return match Renderer.with(a, device, width, height) { .Ok(v) => .Ok(v), .Err(e) => .Err(.Gpu(e)) }
   }
 
@@ -169,7 +189,7 @@ impl Renderer {
       gpu.textureAt(3, FLAT), gpu.textureAt(4, FLAT), gpu.textureAt(5, FLAT), gpu.textureAt(6, FLAT), gpu.depthAt(7, FLAT) }
     var cubes: [5]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, FRAGMENT, false), gpu.uniformAt(1, FRAGMENT, true), gpu.samplerAt(2, false),
       gpu.textureAt(3, CUBE), gpu.textureAt(4, FLAT) }
-    var ends: [2]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, BOTH, false), gpu.storageAt(1, sys.WGPUShaderStage_Vertex) }
+    var ends: [2]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, BOTH, false), gpu.storageAt(1, BOTH) }
     var geoLayout = try g.bindGroupLayout(geo, "geometry")
     var texLayout = try g.bindGroupLayout(tex, "textures")
     var lightLayout = try g.bindGroupLayout(lit, "light")
@@ -185,6 +205,9 @@ impl Renderer {
     var skyPipes = try g.pipelineLayout(one, 0, "sky")
     one[0] = lineLayout
     var linePipes = try g.pipelineLayout(one, 0, "lines")
+    var pictureLayout = try g.bindGroupLayout(tex[..1], "picture")
+    var both: [2]Handle = { lineLayout, pictureLayout }
+    var quadPipes = try g.pipelineLayout(both, 0, "overlay")
 
     var uniform = sys.WGPUBufferUsage_Uniform | sys.WGPUBufferUsage_CopyDst
     var frameBuffer = try g.buffer(1024, uniform)
@@ -246,6 +269,12 @@ impl Renderer {
       .depthStencil = gpu.depthState(sys.WGPUCompareFunction_GreaterEqual, false) }
     stroke.primitive.topology = sys.WGPUPrimitiveTopology_TriangleStrip
     var linePipe = try g.createRenderPipeline(&stroke)
+    var quadCode = try g.createShader("overlay", OVERLAY)
+    targets[0] = gpu.colorTarget(RGBA8, .Over)
+    var flatQuad: RenderPipelineOptions = { .label = "overlay", .layout = quadPipes, .vertex = { .shader = quadCode, .entry = "overlayVertex" },
+      .fragment = { .shader = quadCode, .entry = "overlayFragment" }, .targets = &targets }
+    flatQuad.primitive.topology = sys.WGPUPrimitiveTopology_TriangleStrip
+    var quadPipe = try g.createRenderPipeline(&flatQuad)
 
     var exposure: [2]Target = { try gpu.target(&mut g, 1, 1, HDR), try gpu.target(&mut g, 1, 1, HDR) }
     var none = Handle.none()
@@ -253,14 +282,15 @@ impl Renderer {
       .device = g, .width = 0, .height = 0, .frame = Frame.new(a),
       .geoLayout = geoLayout, .texLayout = texLayout, .lightLayout = lightLayout, .screenLayout = screenLayout, .skyLayout = skyLayout,
       .lineLayout = lineLayout, .meshPipes = meshPipes, .depthPipes = depthPipes, .screenPipes = screenPipes, .skyPipes = skyPipes, .linePipes = linePipes,
+      .pictureLayout = pictureLayout,
       .frameBuffer = frameBuffer, .viewBuffer = viewBuffer, .knobBuffer = knobBuffer,
       .objects = Pool.storage(), .ids = Pool.storage(), .materials = Pool.storage(), .joints = Pool.storage(), .morphs = Pool.storage(),
-      .lights = Pool.storage(), .clusters = Pool.storage(), .lampViews = Pool.storage(), .lines = Pool.storage(),
-      .geoGroup = none, .lightGroup = none, .lineGroup = none, .smooth_ = smooth_, .tiled = tiled, .compare = compare,
+      .lights = Pool.storage(), .clusters = Pool.storage(), .lampViews = Pool.storage(), .lines = Pool.storage(), .quads = Pool.storage(),
+      .geoGroup = none, .lightGroup = none, .lineGroup = none, .quadGroup = none, .smooth_ = smooth_, .tiled = tiled, .compare = compare,
       .white = white, .flat = flatNormal, .dark = dark, .darkDepth = darkDepth,
       .lampLayers = Vec<Handle>.new(a), .skyCube = skyCube, .skyAll = skyAll, .glossyCube = glossyCube, .glossyAll = glossyAll,
       .diffuseCube = diffuseCube, .diffuseAll = diffuseAll, .skyMips = skyMips, .skyShaders = skyShaders, .screenShaders = screens,
-      .linePipe = linePipe, .modules = Vec<Pipe>.new(a), .pipes = Vec<Pipe>.new(a), .screenGroups = Vec<Group>.new(a),
+      .linePipe = linePipe, .quadPipe = quadPipe, .modules = Vec<Pipe>.new(a), .pipes = Vec<Pipe>.new(a), .screenGroups = Vec<Group>.new(a),
       .texGroups = Vec<Group>.new(a), .meshes = Vec<GpuMesh>.new(a), .textures = Vec<GpuTexture>.new(a),
       .behindMips = Vec<Handle>.new(a), .glowMips = Vec<Handle>.new(a), .exposure = exposure, .knobs = Vec<f32>.new(a), .alloc = a,
     }
@@ -721,6 +751,7 @@ impl Renderer {
     var count = f.copies.len() + f.objects.len()
     var fresh = try self.objects.ensure(g, count * OBJECT_BYTES)
     if (f.copies.len() != 0 && (fresh || f.copiesChanged)) try g.writeBuffer(self.objects.buffer, 0, gpu.bytesOf(f.copies.asSlice(), OBJECT_BYTES))
+    f.copiesChanged = false
     if (f.objects.len() != 0) try g.writeBuffer(self.objects.buffer, f.copies.len() * OBJECT_BYTES, gpu.bytesOf(f.objects.asSlice(), OBJECT_BYTES))
     if (try self.ids.ensure(g, f.ids.len() * 4)) fresh = true
     if (f.ids.len() != 0) try g.writeBuffer(self.ids.buffer, 0, gpu.bytesOf(f.ids.asSlice(), 4))
@@ -773,6 +804,23 @@ impl Renderer {
       }
       try g.writeBuffer(self.lines.buffer, 0, gpu.bytesOf(ends.asSlice(), 4))
     }
+    var quads = s.quads.asSlice()
+    if (quads.len != 0) {
+      var words = Vec<f32>.new(self.alloc)
+      if (!ok(words.reserveExact(quads.len * 12))) return .Err(.Allocation)
+      for (var i: usize = 0; i < quads.len; i++) {
+        var q = &quads[i]
+        var all = q.uMin == 0.0 && q.vMin == 0.0 && q.uMax == 0.0 && q.vMax == 0.0
+        var one: [12]f32 = { q.x, q.y, q.width, q.height, q.uMin, q.vMin, all ? 1.0 : q.uMax, all ? 1.0 : q.vMax, @bitcast<f32>(q.rgba), q.radius, 0.0, 0.0 }
+        if (!ok(words.pushSlice(one))) return .Err(.Allocation)
+      }
+      if (try self.quads.ensure(g, words.len() * 4)) {
+        g.release(self.quadGroup)
+        var list: [2]BindingRange = { whole(0, frameBuffer), whole(1, self.quads.buffer) }
+        self.quadGroup = try g.bindGroupRanges(self.lineLayout, list)
+      }
+      try g.writeBuffer(self.quads.buffer, 0, gpu.bytesOf(words.asSlice(), 4))
+    }
     return .Ok(true)
   }
 
@@ -810,9 +858,43 @@ impl Renderer {
     return .Ok(true)
   }
 
+  fn overlayPass(self: &mut Self, s: &Scene, to: Handle) -> Result<bool, GpuError> {
+    var groups = Vec<Handle>.new(self.alloc)
+    for (var i: usize = 0; i < s.quadRuns.len(); i++) {
+      var t = s.quadRuns.at(i).texture
+      var list: [1]BindingRange = { whole(0, self.textureView(t.index, t.exists(), false, self.white.view)) }
+      if (!ok(groups.push(try self.device.bindGroupRanges(self.pictureLayout, list)))) return .Err(.Allocation)
+    }
+    {
+      var colors: [1]ColorAttachment = { { .view = to, .loadOp = sys.WGPULoadOp_Load } }
+      var o: RenderPassOptions = { .colors = &colors }
+      var zero: [1]u32 = {}
+      var pipe = self.quadPipe
+      var quadGroup = self.quadGroup
+      var p = try self.device.beginRenderPassWith(&o)
+      try p.setPipeline(pipe)
+      try p.setBindGroup(0, quadGroup, zero[..0])
+      var first: u32 = 0
+      for (var i: usize = 0; i < groups.len(); i++) {
+        var n = s.quadRuns.at(i).count
+        try p.setBindGroup(1, *groups.at(i), zero[..0])
+        p.draw(4, n, 0, first)
+        first += n
+      }
+    }
+    for (var i: usize = 0; i < groups.len(); i++) self.device.release(*groups.at(i))
+    return .Ok(true)
+  }
+
   // Draws one frame into the renderer's own picture. `still` averages all
   // frames since the last cut(), for pictures of things that do not move.
   pub fn render(self: &mut Self, s: &mut Scene, still: bool) -> Result<bool, Error> {
+    try self.moment(s, still)
+    s.finishPicture()
+    return .Ok(true)
+  }
+  // One of the frames that make up a picture. Keeps lines and overlays for the next one.
+  fn moment(self: &mut Self, s: &mut Scene, still: bool) -> Result<bool, Error> {
     var done = self.draw(s, still)
     self.device.discard()
     match done { .Ok(_) => {}, .Err(e) => { return .Err(.Gpu(e)) } }
@@ -833,6 +915,7 @@ impl Renderer {
     }
     var input: FrameInput = { .width = self.width, .height = self.height, .number = self.number, .jitter = jitter, .hasPast = self.settled > 0,
       .past = self.pastView, .shadowSize = level == 0 ? 1024 : level == 3 ? 4096 : 2048, .lampSize = level < 2 ? 512 : 1024,
+      .lampLayers = level == 0 ? 6 : level == 1 ? 12 : level == 2 ? 24 : 64,
       .cascades = level == 0 ? 2 : level == 1 ? 3 : 4, .reflections = level > 0 && e.reflections > 0.0 }
     self.stats = {}
     self.knobs.clear()
@@ -841,6 +924,9 @@ impl Renderer {
     _ = self.knob(zeros)
     self.frame.build(s, &input)
     if (try self.ensureShadows(input.shadowSize, input.lampSize, self.frame.lampViews.len())) {
+      // New textures are empty, so everything has to be drawn into them.
+      self.frame.forgetShadows()
+      self.frame.build(s, &input)
       self.device.release(self.lightGroup)
       self.lightGroup = Handle.none()
     }
@@ -848,7 +934,7 @@ impl Renderer {
     try self.upload(s)
     try self.makeLightGroup()
     self.stats.lights = @cast<u32>(self.frame.lights.len())
-    self.stats.views = @cast<u32>(self.frame.viewCount)
+    self.stats.views = 1
 
     var normalView = self.normal.view
     var motionView = self.motion.view
@@ -880,6 +966,8 @@ impl Renderer {
 
     // Shadows.
     for (var i: usize = 1; i < self.frame.viewCount; i++) {
+      if (!self.frame.stale[i]) continue
+      self.stats.views++
       var to = i <= self.frame.cascades ? self.sunLayers[i - 1] : *self.lampLayers.at(i - 1 - self.frame.cascades)
       var list = self.frame.solid[i]
       var o: RenderPassOptions = { .depth = to, .depthStencil = clearDepth }
@@ -980,6 +1068,7 @@ impl Renderer {
       e.highlightTint.r, e.highlightTint.g, e.highlightTint.b, 0.0,
     }
     try self.pass(P_FINISH, picture, glowMips[0], lightNow, none, outputView, false, last)
+    if (s.quadRuns.len() != 0) try self.overlayPass(s, outputView)
 
     try self.device.writeBuffer(self.knobBuffer, 0, gpu.bytesOf(self.knobs.asSlice(), 4))
     try self.device.submit()
@@ -993,9 +1082,10 @@ impl Renderer {
   pub fn still(self: &mut Self, s: &mut Scene, frames: u32) -> Result<bool, Error> {
     self.cut()
     // Reflections and bounced light need earlier frames to settle first.
-    for (var i: u32 = 0; i < 4 && frames > 1; i++) try self.render(s, false)
+    for (var i: u32 = 0; i < 4 && frames > 1; i++) try self.moment(s, false)
     self.settled = 1
-    for (var i: u32 = 0; i < frames; i++) try self.render(s, true)
+    for (var i: u32 = 0; i < frames; i++) try self.moment(s, true)
+    s.finishPicture()
     return .Ok(true)
   }
 
@@ -1005,12 +1095,43 @@ impl Renderer {
     var n = samples == 0 ? 1 : samples
     self.cut()
     film.seek(s, time)
-    if (n > 1) try self.render(s, false)
+    if (n > 1) try self.moment(s, false)
     for (var i: u32 = 0; i < n; i++) {
       film.seek(s, time + open * @cast<f32>(i) / @cast<f32>(n))
-      try self.render(s, true)
+      try self.moment(s, true)
     }
+    s.finishPicture()
     return .Ok(true)
+  }
+
+  // Puts the last frame into a texture of yours, such as the one that a window shows next.
+  pub fn copyTo(self: &mut Self, texture: Handle, format: u32) -> Result<bool, GpuError> {
+    if (self.showFormat != format) {
+      self.device.release(self.showPipe)
+      self.showPipe = Handle.none()
+      var code = try self.device.createShader("screen", SCREEN)
+      self.showPipe = try gpu.screenPipeline(&mut self.device, self.screenPipes, code, "copyMain", format, .Replace)
+      self.device.release(code)
+      self.showFormat = format
+    }
+    var picture = self.output.view
+    var none = Handle.none()
+    var group = try self.screenGroup(picture, none, none, none, none)
+    var to = try self.device.textureView(texture)
+    var pipe = self.showPipe
+    try self.device.begin()
+    {
+      var colors: [1]ColorAttachment = { { .view = to } }
+      var o: RenderPassOptions = { .colors = &colors }
+      var zero: [1]u32 = { 0 }
+      var p = try self.device.beginRenderPassWith(&o)
+      try p.setPipeline(pipe)
+      try p.setBindGroup(0, group, zero)
+      p.draw(3, 1, 0, 0)
+    }
+    var done = self.device.submit()
+    self.device.release(to)
+    return done
   }
 
   // The last frame as an image. Waits for the GPU.
@@ -1039,4 +1160,10 @@ impl Renderer {
     }
     return .Ok(img)
   }
+}
+
+// For windows. The window must stay open until the renderer is gone.
+pub fn openForSurface(a: AllocRef, width: u32, height: u32, library: str, target: NativeSurface) -> Result<Renderer, Error> {
+  var device = try openDevice(a, library, .Some(target))
+  return match Renderer.with(a, device, width, height) { .Ok(v) => .Ok(v), .Err(e) => .Err(.Gpu(e)) }
 }
