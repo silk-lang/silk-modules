@@ -174,11 +174,11 @@ Milliseconds per step on a cloud machine with 4 cores, LLVM `-O3`, next to Rapie
 
 | Scene | 1 thread | Rapier | 4 threads | Rapier |
 | --- | --- | --- | --- | --- |
-| Pyramid of 1,830 boxes | @P1 | 9.3 | @P4 | 8.5 |
-| Heap of 2,000 mixed shapes | @H1 | 8.9 | @H4 | 6.4 |
-| 100 chains of 20 links | @C1 | not measured | @C4 | not measured |
+| Pyramid of 1,830 boxes | 8.5 | 9.8 | 4.4 | 8.5 |
+| Heap of 2,000 mixed shapes | 8.9 | 9.5 | 5.4 | 6.7 |
+| 100 chains of 20 links | 10.6 | not measured | 5.1 | not measured |
 
-The two engines solve in different ways, so this compares time and not quality. Measure your own scenes: `silk build --target bench --backend=llvm`, then `.silk-cache/out/bench [scene] [threads]`. `world.stats()` says where the time went.
+These are medians of a few runs on a shared machine where single runs differ by up to 30%, so on one thread the two are about level. The engines also solve in different ways: this compares time and not quality. Measure your own scenes: `silk build --target bench --backend=llvm`, then `.silk-cache/out/bench [scene] [threads]`. `world.stats()` says where the time went.
 
 ## Checks
 
