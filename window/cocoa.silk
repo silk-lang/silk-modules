@@ -1,0 +1,578 @@
+// The macOS host, written against the Objective-C runtime, so it needs no native code and no frameworks at link
+// time. It opens windows with a Metal layer and tells what the keyboard and the mouse do. For menus, dialogs,
+// input methods and drag and drop, use the bridge package.
+// Use it on the main thread. Positions and sizes are points: multiply by the scale factor for pixels.
+import events { Event, Key, Point, ScrollDelta, Size, WindowOptions }
+import input { Cursor, KeyCode, Modifiers, MouseButton, Phase }
+import objc { Objc, Object, Rect, load }
+import x11 { Error }
+import xkeys { named }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+
+// Virtual key codes, from bridge/native/macos/keys.h.
+const PHYSICAL: [128]u8 = {
+  1, 19, 4, 6, 8, 7, 26, 24, 3, 22, 98, 2, 17, 23, 5, 18,
+  25, 20, 28, 29, 30, 31, 33, 32, 88, 36, 34, 87, 35, 27, 90, 15,
+  21, 89, 9, 16, 62, 12, 10, 93, 11, 92, 91, 95, 97, 14, 13, 96,
+  63, 64, 94, 65, 0, 61, 83, 82, 76, 84, 80, 78, 77, 81, 79, 85,
+  53, 117, 0, 115, 0, 113, 0, 121, 122, 123, 124, 116, 118, 0, 114, 54,
+  55, 119, 103, 104, 105, 106, 107, 108, 109, 110, 56, 111, 112, 100, 99, 120,
+  41, 42, 43, 39, 44, 45, 102, 47, 101, 49, 52, 50, 0, 46, 86, 48,
+  0, 51, 125, 68, 70, 66, 40, 69, 38, 71, 37, 72, 73, 75, 74, 0,
+}
+
+fn physical(code: usize) -> KeyCode { return code < 128 ? @cast<KeyCode>(PHYSICAL[code]) : KeyCode.Unidentified }
+
+// The bit of NSEventModifierFlags that belongs to one modifier key. Left and right have their own.
+fn flagOf(code: KeyCode) -> usize {
+  return match code {
+    .ControlLeft => 0x1, .ShiftLeft => 0x2, .ShiftRight => 0x4, .MetaLeft => 0x8, .MetaRight => 0x10,
+    .AltLeft => 0x20, .AltRight => 0x40, .ControlRight => 0x2000, .Fn => 0x800000,
+    _ => 0,
+  }
+}
+fn modifiers(flags: usize) -> Modifiers {
+  var bits: u32 = 0
+  if ((flags & (1 << 17)) != 0) bits |= 1
+  if ((flags & (1 << 18)) != 0) bits |= 2
+  if ((flags & (1 << 19)) != 0) bits |= 4
+  if ((flags & (1 << 20)) != 0) bits |= 8
+  if ((flags & (1 << 16)) != 0) bits |= 16
+  if ((flags & (1 << 23)) != 0) bits |= 32
+  return Modifiers.fromBits(bits)
+}
+fn button(number: usize) -> MouseButton {
+  return match number { 0 => .Left, 1 => .Right, 2 => .Middle, 3 => .Back, 4 => .Forward, _ => .Other }
+}
+fn shape(cursor: Cursor) -> str<'static> {
+  return match cursor {
+    .IBeam | .IBeamVertical => "IBeamCursor\0",
+    .PointingHand => "pointingHandCursor\0",
+    .Crosshair | .Cell => "crosshairCursor\0",
+    .ClosedHand => "closedHandCursor\0",
+    .OpenHand | .Move | .AllScroll => "openHandCursor\0",
+    .NotAllowed | .NoDrop => "operationNotAllowedCursor\0",
+    .ResizeLeftRight | .ResizeLeft | .ResizeRight | .ResizeColumn => "resizeLeftRightCursor\0",
+    .ResizeUpDown | .ResizeUp | .ResizeDown | .ResizeRow => "resizeUpDownCursor\0",
+    .DragCopy => "dragCopyCursor\0",
+    .DragLink => "dragLinkCursor\0",
+    .ContextualMenu => "contextualMenuCursor\0",
+    _ => "arrowCursor\0",
+  }
+}
+
+// What the close buttons and Quit ask for, until nextEvent tells. AppKit only calls these on the main thread.
+var closing: [16]*void
+var closings: usize
+var quitting: bool
+
+fn shouldClose(self_: *void, selector: *void, window: *void) -> usize {
+  unsafe {
+    if (closings < 16) {
+      closing[closings] = window
+      closings++
+    }
+  }
+  return 0
+}
+fn shouldQuit(self_: *void, selector: *void, app: *void) -> usize {
+  unsafe { quitting = true }
+  return 0
+}
+
+pub struct Window {
+  pub id: u32,
+  // The NSWindow, its view and the CAMetalLayer in it. Null when it is closed.
+  pub native: Object,
+  pub view: Object,
+  pub layer: Object,
+  pub size: Size,
+  pub scale: f64,
+  pub focused: bool,
+  pub fullScreen: bool,
+  // Buttons that went down in this window, and where the mouse was last.
+  buttons: usize,
+  mouse: Point,
+}
+
+struct Capture { window: u32, held: bool, at: Point, skip: bool }
+
+pub owned struct CocoaPlatform {
+  a: AllocRef,
+  objc: Objc,
+  app: Object,
+  delegate: Object,
+  // NSDate.distantPast and the name of the mode of the run loop.
+  past: Object,
+  mode: Object,
+  windows: Vec<Window>,
+  waiting: Vec<Event>,
+  capture: Capture,
+  cursor: Cursor,
+}
+
+impl Drop for CocoaPlatform {
+  fn drop(self: &mut Self) {
+    self.letPointerGo()
+    for (var i: u32 = 1; i <= @cast<u32>(self.windows.len()); i++) self.closeWindow(i)
+    unsafe {
+      _ = self.objc.give(self.app, "setDelegate:\0", nullptr)
+      self.objc.release(self.delegate)
+      self.objc.release(self.past)
+      self.objc.release(self.mode)
+    }
+  }
+}
+
+// The menu has only what everyone's hands expect: Command and H, M, W and Q.
+unsafe fn menuItem(o: &Objc, menu: Object, title: str, action: str, key: str) {
+  unsafe {
+    var words = o.string(title)
+    var letter = o.string(key)
+    _ = o.send3(menu, "addItemWithTitle:action:keyEquivalent:\0", @cast<usize>(words), @cast<usize>(o.sel(action)), @cast<usize>(letter))
+    o.release(words)
+    o.release(letter)
+  }
+}
+unsafe fn addMenu(o: &Objc, app: Object) {
+  unsafe {
+    if (o.send(app, "mainMenu\0") != nullptr) return
+    var bar = o.make("NSMenu\0", "new\0")
+    var item = o.make("NSMenuItem\0", "new\0")
+    var menu = o.make("NSMenu\0", "new\0")
+    menuItem(o, menu, "Hide", "hide:\0", "h")
+    menuItem(o, menu, "Minimize", "performMiniaturize:\0", "m")
+    menuItem(o, menu, "Close", "performClose:\0", "w")
+    menuItem(o, menu, "Quit", "terminate:\0", "q")
+    _ = o.give(item, "setSubmenu:\0", menu)
+    _ = o.give(bar, "addItem:\0", item)
+    _ = o.give(app, "setMainMenu:\0", bar)
+    o.release(menu)
+    o.release(item)
+    o.release(bar)
+  }
+}
+
+impl CocoaPlatform {
+  pub fn connect(a: AllocRef) -> Result<Self, Error> {
+    static if (Target.os != TargetOs.Darwin) { return .Err(.Unsupported) }
+    var o = match load(a) { .Some(v) => v, .None => { return .Err(.MissingLibrary) } }
+    unsafe {
+      var pool = o.openPool()
+      if (!o.yes(o.class("NSThread\0"), "isMainThread\0")) {
+        o.closePool(pool)
+        return .Err(.Unsupported)
+      }
+      var app = o.make("NSApplication\0", "sharedApplication\0")
+      var names: [2]str = { "windowShouldClose:\0", "applicationShouldTerminate:\0" }
+      var types: [2]str = { "c@:@\0", "Q@:@\0" }
+      var functions: [2]*void = { @cast<*void>(shouldClose), @cast<*void>(shouldQuit) }
+      var kind = o.define("SilkWindowDelegate\0", "NSObject\0", &names, &types, &functions)
+      if (app == nullptr || kind == nullptr) {
+        o.closePool(pool)
+        return .Err(.DisplayUnavailable)
+      }
+      var delegate = o.send(kind, "new\0")
+      _ = o.give(app, "setDelegate:\0", delegate)
+      // A program without a bundle shows up in the Dock like any other.
+      _ = o.send1(app, "setActivationPolicy:\0", 0)
+      addMenu(&o, app)
+      _ = o.send(app, "finishLaunching\0")
+      var past = o.send(o.make("NSDate\0", "distantPast\0"), "retain\0")
+      var mode = o.string("kCFRunLoopDefaultMode")
+      o.closePool(pool)
+      var p: CocoaPlatform = { .a = a, .objc = o, .app = app, .delegate = delegate, .past = past, .mode = mode,
+        .windows = Vec<Window>.new(a), .waiting = Vec<Event>.new(a) }
+      return .Ok(p)
+    }
+  }
+
+  // For messages that the platform does not send itself.
+  pub fn runtime(self: &Self) -> &Objc { return &self.objc }
+
+  pub fn window(self: &Self, id: u32) -> Option<&Window> {
+    if (id == 0) return .None
+    return match self.windows.get(id - 1) { .Some(w) => w.native == nullptr ? .None : .Some(w), .None => .None }
+  }
+  fn native(self: &Self, id: u32) -> Object { return match self.window(id) { .Some(w) => w.native, .None => nullptr } }
+
+  pub fn contentSize(self: &Self, id: u32) -> Size {
+    var none: Size = {}
+    return match self.window(id) { .Some(w) => w.size, .None => none }
+  }
+  pub fn scaleFactor(self: &Self, id: u32) -> f64 { return match self.window(id) { .Some(w) => w.scale, .None => 1.0 } }
+  // The CAMetalLayer that the GPU draws into.
+  pub fn metalLayer(self: &Self, id: u32) -> *void { return match self.window(id) { .Some(w) => w.layer, .None => nullptr } }
+
+  pub fn openWindow(self: &mut Self, options: WindowOptions) -> Result<u32, Error> {
+    var width = options.size.width
+    var height = options.size.height
+    if (!(width >= 1 && width <= 32767 && height >= 1 && height <= 32767)) return .Err(.InvalidSize)
+    if let .Err(_) = self.windows.reserve(1) { return .Err(.Allocation) }
+    var o = &self.objc
+    var made: Window = { .id = @cast<u32>(self.windows.len()) + 1, .size = { width, height } }
+    unsafe {
+      var pool = o.openPool()
+      // Titled, closable, miniaturizable, and resizable when asked.
+      var style: usize = options.resizable ? 15 : 7
+      if (options.titleBar != .Standard) style |= 1 << 15
+      var w = @cast<*fn(*void, *void, f64, f64, f64, f64, usize, usize, usize) -> *void>(o.messenger())(
+        o.make("NSWindow\0", "alloc\0"), o.sel("initWithContentRect:styleMask:backing:defer:\0"),
+        0.0, 0.0, width, height, style, 2, 0)
+      if (w == nullptr) {
+        o.closePool(pool)
+        return .Err(.CreateFailed)
+      }
+      _ = o.send1(w, "setReleasedWhenClosed:\0", 0)
+      _ = o.give(w, "setDelegate:\0", self.delegate)
+      _ = o.send1(w, "setAcceptsMouseMovedEvents:\0", 1)
+      // Its own space for full screen.
+      _ = o.send1(w, "setCollectionBehavior:\0", 1 << 7)
+      if (options.titleBar != .Standard) {
+        _ = o.send1(w, "setTitlebarAppearsTransparent:\0", 1)
+        _ = o.send1(w, "setTitleVisibility:\0", 1)
+      }
+      if (options.minSize.width > 0 && options.minSize.height > 0) {
+        o.setPair(w, "setContentMinSize:\0", options.minSize.width, options.minSize.height)
+      }
+      var layer = o.make("CAMetalLayer\0", "new\0")
+      made.scale = o.real(w, "backingScaleFactor\0")
+      o.setReal(layer, "setContentsScale:\0", made.scale)
+      _ = o.send1(layer, "setOpaque:\0", options.transparent ? 0 : 1)
+      // Without a color space, wide screens show sRGB colors far too strong.
+      var space = o.graphicsSymbol("CGColorSpaceCreateWithName\0")
+      var release = o.graphicsSymbol("CGColorSpaceRelease\0")
+      var srgb = o.graphicsSymbol("kCGColorSpaceSRGB\0")
+      if (space != nullptr && release != nullptr && srgb != nullptr) {
+        var colors = @cast<*fn(*void) -> *void>(space)(*@cast<**void>(srgb))
+        _ = o.give(layer, "setColorspace:\0", colors)
+        @cast<*fn(*void)>(release)(colors)
+      }
+      var view = o.send(w, "contentView\0")
+      _ = o.give(view, "setLayer:\0", layer)
+      _ = o.send1(view, "setWantsLayer:\0", 1)
+      if (options.transparent) {
+        _ = o.send1(w, "setOpaque:\0", 0)
+        _ = o.give(w, "setBackgroundColor:\0", o.make("NSColor\0", "clearColor\0"))
+      }
+      made.native = w
+      made.view = view
+      made.layer = layer
+      _ = o.send(w, "center\0")
+      if (options.visible) {
+        _ = o.give(w, "makeKeyAndOrderFront:\0", nullptr)
+        _ = o.send1(self.app, "activateIgnoringOtherApps:\0", 1)
+      }
+      o.closePool(pool)
+    }
+    var id = made.id
+    _ = self.windows.push(made)
+    _ = self.setTitle(id, options.title)
+    return .Ok(id)
+  }
+
+  pub fn closeWindow(self: &mut Self, id: u32) {
+    var w = self.native(id)
+    if (w == nullptr) return
+    if (self.capture.window == id) _ = self.capturePointer(id, false)
+    var layer = self.windows.asSlice()[id - 1].layer
+    unsafe {
+      var pool = self.objc.openPool()
+      _ = self.objc.give(w, "setDelegate:\0", nullptr)
+      _ = self.objc.send(w, "close\0")
+      self.objc.release(layer)
+      self.objc.release(w)
+      self.objc.closePool(pool)
+    }
+    self.windows.asMutSlice()[id - 1].native = nullptr
+  }
+
+  pub fn setTitle(self: &Self, id: u32, title: str) -> bool {
+    var w = self.native(id)
+    if (w == nullptr) return false
+    unsafe {
+      var words = self.objc.string(title)
+      if (words == nullptr) return false
+      _ = self.objc.give(w, "setTitle:\0", words)
+      self.objc.release(words)
+    }
+    return true
+  }
+  pub fn setContentSize(self: &Self, id: u32, size: Size) -> bool {
+    var w = self.native(id)
+    if (w == nullptr || !(size.width >= 1 && size.width <= 32767 && size.height >= 1 && size.height <= 32767)) return false
+    unsafe { self.objc.setPair(w, "setContentSize:\0", size.width, size.height) }
+    return true
+  }
+  pub fn setVisible(self: &Self, id: u32, visible: bool) {
+    var w = self.native(id)
+    if (w == nullptr) return
+    unsafe { _ = self.objc.give(w, visible ? "makeKeyAndOrderFront:\0" : "orderOut:\0", nullptr) }
+  }
+  pub fn setMinimized(self: &Self, id: u32, minimized: bool) {
+    var w = self.native(id)
+    if (w == nullptr) return
+    unsafe { _ = self.objc.give(w, minimized ? "miniaturize:\0" : "deminiaturize:\0", nullptr) }
+  }
+  pub fn focus(self: &Self, id: u32) {
+    self.setVisible(id, true)
+    unsafe { _ = self.objc.send1(self.app, "activateIgnoringOtherApps:\0", 1) }
+  }
+  pub fn toggleFullScreen(self: &Self, id: u32) -> bool {
+    var w = self.native(id)
+    if (w == nullptr) return false
+    unsafe { _ = self.objc.give(w, "toggleFullScreen:\0", nullptr) }
+    return true
+  }
+
+  fn showCursor(self: &Self) {
+    unsafe { _ = self.objc.send(self.objc.make("NSCursor\0", shape(self.cursor)), "set\0") }
+  }
+  pub fn setCursor(self: &mut Self, id: u32, cursor: Cursor) {
+    if (self.native(id) == nullptr) return
+    unsafe {
+      if ((cursor == .None) != (self.cursor == .None)) _ = self.objc.make("NSCursor\0", cursor == .None ? "hide\0" : "unhide\0")
+    }
+    self.cursor = cursor
+    self.showCursor()
+  }
+
+  // Hides the pointer and holds it still. Until it is released, MouseMoved tells a position that goes on without
+  // limits, so the difference between two of them is how far the mouse was moved. The capture pauses while the
+  // window has no focus. False when there is no such window.
+  pub fn capturePointer(self: &mut Self, id: u32, on: bool) -> bool {
+    if (self.native(id) == nullptr) return false
+    if (on == (self.capture.window == id)) return true
+    self.letPointerGo()
+    var at = self.pointerPosition(id)
+    self.setCursor(id, on ? .None : .Arrow)
+    self.capture = { .window = on ? id : 0, .at = at }
+    if (on) self.holdPointer()
+    return true
+  }
+  unsafe fn attachPointer(self: &Self, on: bool) {
+    unsafe {
+      var f = self.objc.graphicsSymbol("CGAssociateMouseAndMouseCursorPosition\0")
+      if (f != nullptr) _ = @cast<*fn(u32) -> i32>(f)(on ? 1 : 0)
+    }
+  }
+  fn letPointerGo(self: &mut Self) {
+    if (!self.capture.held) return
+    self.capture.held = false
+    unsafe { self.attachPointer(true) }
+  }
+  fn holdPointer(self: &mut Self) {
+    var w = self.native(self.capture.window)
+    if (w == nullptr || self.capture.held) return
+    unsafe {
+      if (!self.objc.yes(w, "isKeyWindow\0")) return
+      // Clicks go to whatever is below the pointer, so it has to be over the window.
+      var at = self.objc.spot(w, "mouseLocationOutsideOfEventStream\0")
+      var size = self.windows.asSlice()[self.capture.window - 1].size
+      if (!(at.x > 4.0 && at.y > 4.0 && at.x < size.width - 4.0 && at.y < size.height - 4.0)) {
+        var pool = self.objc.openPool()
+        var frame = self.objc.rect(w, "frame\0")
+        var main = self.objc.rect(self.objc.send(self.objc.make("NSScreen\0", "screens\0"), "firstObject\0"), "frame\0")
+        var warp = self.objc.graphicsSymbol("CGWarpMouseCursorPosition\0")
+        if (warp != nullptr) {
+          _ = @cast<*fn(f64, f64) -> i32>(warp)(frame.x + size.width / 2.0, main.height - frame.y - size.height / 2.0)
+          self.capture.skip = true
+        }
+        self.objc.closePool(pool)
+      }
+      self.attachPointer(false)
+    }
+    self.capture.held = true
+  }
+
+  // Where the pointer is, from the top left of the content. It can be outside. While it is captured, this is the
+  // position without limits.
+  pub fn pointerPosition(self: &Self, id: u32) -> Point {
+    var p: Point = {}
+    var w = self.native(id)
+    if (w == nullptr) return p
+    if (self.capture.window == id) return self.capture.at
+    var at = unsafe { self.objc.spot(w, "mouseLocationOutsideOfEventStream\0") }
+    p = { at.x, self.contentSize(id).height - at.y }
+    return p
+  }
+
+  fn tell(self: &mut Self, e: Event) { _ = self.waiting.push(e) }
+
+  // The text of an event, without the private characters that stand for arrows and function keys.
+  unsafe fn textOf(self: &Self, event: Object, name: str) -> ByteBuf {
+    unsafe {
+      var out = ByteBuf.new(self.a)
+      var words = self.objc.send(event, name)
+      if (words == nullptr || self.objc.number(words, "length\0") == 0) return out
+      var first = self.objc.send1(words, "characterAtIndex:\0", 0)
+      var c = @cast<usize>(first) & 0xffff
+      if (c < 32 || c == 127 || (c >= 0xf700 && c <= 0xf8ff)) return out
+      var bytes = @cast<*const u8>(self.objc.send(words, "UTF8String\0"))
+      if (bytes == nullptr) return out
+      var len: usize = 0
+      while (bytes[len] != 0) len++
+      var text: str = { .ptr = bytes, .len = len }
+      return match ByteBuf.fromStr(self.a, text) { .Ok(v) => v, .Err(_) => out }
+    }
+  }
+  unsafe fn keyOf(self: &Self, event: Object, code: KeyCode) -> Key {
+    var name = named(0, code)
+    if (name != .Unidentified) return .Named(name)
+    return .Character(unsafe { self.textOf(event, "charactersIgnoringModifiers\0") })
+  }
+
+  // Turns one NSEvent into events of ours. False keeps it from AppKit.
+  unsafe fn take(self: &mut Self, event: Object) -> bool {
+    unsafe {
+      var kind = self.objc.number(event, "type\0")
+      var from = self.objc.send(event, "window\0")
+      var id: u32 = 0
+      for (var i: usize = 0; i < self.windows.len(); i++) {
+        if (from != nullptr && self.windows.asSlice()[i].native == from) id = @cast<u32>(i) + 1
+      }
+      if (id == 0) return true
+      var flags = self.objc.number(event, "modifierFlags\0")
+      var mods = modifiers(flags)
+      if (kind >= 10 && kind <= 12) {
+        var code = physical(self.objc.number(event, "keyCode\0") & 0xffff)
+        if (kind == 12) {
+          if (code == .CapsLock) {
+            self.tell(.KeyDown { .window = id, .key = .Named(.CapsLock), .code = code, .modifiers = mods, .repeat = false, .imeHandled = false })
+            self.tell(.KeyUp(id, .Named(.CapsLock), code, mods))
+            return true
+          }
+          var bit = flagOf(code)
+          if (bit == 0) return true
+          if ((flags & bit) != 0) {
+            self.tell(.KeyDown { .window = id, .key = .Named(named(0, code)), .code = code, .modifiers = mods, .repeat = false, .imeHandled = false })
+          } else self.tell(.KeyUp(id, .Named(named(0, code)), code, mods))
+          return true
+        }
+        var key = self.keyOf(event, code)
+        if (kind == 11) {
+          self.tell(.KeyUp(id, key, code, mods))
+          return true
+        }
+        self.tell(.KeyDown { .window = id, .key = key, .code = code, .modifiers = mods, .repeat = self.objc.yes(event, "isARepeat\0"), .imeHandled = false })
+        // Menus need the keys with Command. For all others AppKit would only beep.
+        if (mods.meta()) return true
+        if (!mods.control()) {
+          var text = self.textOf(event, "characters\0")
+          if (text.len() != 0) self.tell(.TextInput(id, text))
+        }
+        return false
+      }
+      var size = self.contentSize(id)
+      var spot = self.objc.spot(event, "locationInWindow\0")
+      var at: Point = { spot.x, size.height - spot.y }
+      var inside = at.x >= 0.0 && at.y >= 0.0 && at.x < size.width && at.y < size.height
+      if (kind >= 5 && kind <= 7 || kind == 27) {
+        if (self.capture.window == id) {
+          if (!self.capture.held) return true
+          if (self.capture.skip) {
+            self.capture.skip = false
+            return true
+          }
+          self.capture.at.x += self.objc.real(event, "deltaX\0")
+          self.capture.at.y += self.objc.real(event, "deltaY\0")
+          at = self.capture.at
+        } else if (inside && self.cursor != .Arrow) self.showCursor()
+        self.windows.asMutSlice()[id - 1].mouse = at
+        if (inside || kind != 5) self.tell(.MouseMoved(id, at, mods))
+        return true
+      }
+      if (self.capture.window == id) at = self.capture.at
+      self.windows.asMutSlice()[id - 1].mouse = at
+      var number = self.objc.number(event, "buttonNumber\0")
+      if (kind == 1 || kind == 3 || kind == 25) {
+        // The title bar belongs to AppKit.
+        if (!inside) return true
+        self.windows.asMutSlice()[id - 1].buttons |= 1usize << (number & 31)
+        self.tell(.MouseDown(id, button(number), at, mods, @cast<u32>(self.objc.number(event, "clickCount\0"))))
+      } else if (kind == 2 || kind == 4 || kind == 26) {
+        var bit = 1usize << (number & 31)
+        if ((self.windows.asSlice()[id - 1].buttons & bit) == 0) return true
+        self.windows.asMutSlice()[id - 1].buttons &= ~bit
+        self.tell(.MouseUp(id, button(number), at, mods))
+      } else if (kind == 22) {
+        var way: Point = { self.objc.real(event, "scrollingDeltaX\0"), self.objc.real(event, "scrollingDeltaY\0") }
+        if (way.x == 0.0 && way.y == 0.0) return true
+        var momentum = self.objc.number(event, "momentumPhase\0") != 0
+        var delta: ScrollDelta = self.objc.yes(event, "hasPreciseScrollingDeltas\0") ? ScrollDelta.Points(way) : ScrollDelta.Lines(way)
+        self.tell(.Scroll(id, at, delta, momentum ? Phase.Momentum : Phase.None, mods))
+      }
+      return true
+    }
+  }
+
+  // Looks for what changed without an event: size, scale, focus and full screen.
+  unsafe fn look(self: &mut Self) {
+    unsafe {
+      var held = self.objc.number(self.objc.class("NSEvent\0"), "pressedMouseButtons\0")
+      for (var i: usize = 0; i < self.windows.len(); i++) {
+        var w = self.windows.asSlice()[i]
+        if (w.native == nullptr) continue
+        var frame = self.objc.rect(w.view, "frame\0")
+        var scale = self.objc.real(w.native, "backingScaleFactor\0")
+        if (frame.width >= 1.0 && frame.height >= 1.0 && (frame.width != w.size.width || frame.height != w.size.height || scale != w.scale)) {
+          if (scale != w.scale) {
+            self.objc.setReal(w.layer, "setContentsScale:\0", scale)
+            self.tell(.ScaleFactorChanged(w.id, scale))
+          }
+          var size: Size = { frame.width, frame.height }
+          self.windows.asMutSlice()[i].size = size
+          self.windows.asMutSlice()[i].scale = scale
+          self.tell(.Resized(w.id, size, scale))
+        }
+        var full = (self.objc.number(w.native, "styleMask\0") & (1 << 14)) != 0
+        if (full != w.fullScreen) {
+          self.windows.asMutSlice()[i].fullScreen = full
+          self.tell(.FullScreenChanged(w.id, full))
+        }
+        // AppKit keeps the end of a click that turned into a resize for itself.
+        var lost = w.buttons & ~held
+        if (lost != 0) {
+          for (var b: usize = 0; b < 32; b++) {
+            if ((lost & (1usize << b)) != 0) self.tell(.MouseUp(w.id, button(b), w.mouse, Modifiers.fromBits(0)))
+          }
+          self.windows.asMutSlice()[i].buttons = w.buttons & held
+        }
+        var focused = self.objc.yes(w.native, "isKeyWindow\0")
+        if (focused != w.focused) {
+          self.windows.asMutSlice()[i].focused = focused
+          self.tell(.Focused(w.id, focused))
+          if (self.capture.window == w.id) {
+            if (focused) self.holdPointer()
+            else self.letPointerGo()
+          }
+        }
+        var asked = quitting
+        for (var k: usize = 0; k < closings; k++) { if (closing[k] == w.native) asked = true }
+        if (asked) self.tell(.CloseRequested(w.id))
+      }
+      closings = 0
+      quitting = false
+    }
+  }
+
+  // Never waits. None when nothing else happened.
+  pub fn nextEvent(self: &mut Self) -> Option<Event> {
+    if (self.waiting.len() != 0) return self.waiting.remove(0)
+    unsafe {
+      var pool = self.objc.openPool()
+      while (self.waiting.len() == 0) {
+        var event = @cast<*fn(*void, *void, usize, *void, *void, usize) -> *void>(self.objc.messenger())(
+          self.app, self.objc.sel("nextEventMatchingMask:untilDate:inMode:dequeue:\0"), ~0usize, self.past, self.mode, 1)
+        if (event == nullptr) break
+        if (self.take(event)) _ = self.objc.give(self.app, "sendEvent:\0", event)
+      }
+      if (self.waiting.len() == 0) self.look()
+      self.objc.closePool(pool)
+    }
+    if (self.waiting.len() != 0) return self.waiting.remove(0)
+    return .None
+  }
+}

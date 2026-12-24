@@ -112,6 +112,9 @@ are separate from the offline suite.
 | [motion](motion/) | Keyframe tracks, easing, analytic springs, FLIP, path trimming and OKLCH interpolation |
 | [markdown](markdown/) | Block iterator, highlighted code, excerpts and rendering through Loom |
 | [ecs](ecs/) | Entities made of components: queries, a tree, states, messages, waiting changes and saving as JSON |
+| [game](game/) | A game engine over gfx3d, physics, audio, nav, scenery and hud: walkers, cars, guards who find their way, cameras, input, saving, and games that agents can play by a script |
+| [hud](hud/) | Text, bars, panels and buttons on top of any picture, as plain rectangles and a texture of letters |
+| [gamepad](gamepad/) | Buttons, sticks and triggers of gamepads on Linux |
 | [audio](audio/) | Mixer with 3D sound and rooms, sounds made from a description, tunes written as text, WAV files and sound cards |
 | [physics](physics/) | Rigid bodies, joints, queries, characters, cars, ragdolls, cloth, ropes, jelly, water and wind, on several threads with exact replays |
 | [nav](nav/) | Ways over ground with storeys, stairs and obstacles, flows to a shared goal, and crowds |

@@ -53,6 +53,7 @@ fn swayed(p: vec3f, height: f32, amount: f32, time: f32) -> vec3f {
     }
   }
   var before = position;
+  if ((o.flags & 1024u) != 0u) { before = joints[o.oldJoints + vertex].xyz; }
   var tangent = in.tangent.xyz;
   //SKIN {
   //SKIN   var a = vec4f(0.0); var b = vec4f(0.0); var c = vec4f(0.0);
