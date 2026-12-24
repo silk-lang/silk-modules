@@ -97,6 +97,7 @@ silk run --target valley -- --do "hold up, wait 2, shot valley.png, dump"   # pl
 | `.fixed()`, `.driven()` | A wall, or a lift and a door that only the game moves |
 | `.sensor()` | Not solid, but tells who comes in |
 | `.walker()`, `.car().wheels(shape, material)` | Someone who walks, and something to drive |
+| `.effect(g3.fire())`, `.holds(node)` | Fire, smoke and the like that go along, and any node of the scene: `.holds(g.scene.campfire().node)` |
 | `.with(Health { 3 })` | Any struct of yours |
 
 Give a thing its size and place before you make it solid. It gets the shape it looks like.
@@ -106,6 +107,8 @@ Give a thing its size and place before you make it solid. It gets the shape it l
 | `g.the<Health>(it)`, `g.is<Enemy>(it)`, `g.each<Enemy>()` | A struct of an entity, whether it has one, and all entities with one |
 | `g.state<Score>()` | The one value of a type, for what belongs to the whole game |
 | `g.touches(it)` | What it touched in the last step: `kind` is `Began Ended Hit Entered Left`, with `other(it) point normal speed` |
+| `g.hits(3.0)` | Every hard meeting of two things in the last step, at 3 metres per second or faster, with `point` and `speed`. For sounds, dirt and damage |
+| `g.puff(g3.dirt().atOnce(16), at)` | An effect that happens once at a place and is gone. All of them are in [gfx3d](../gfx3d/) |
 | `g.remove(it)`, `g.teleport(it, to)`, `g.position(it)`, `g.distance(a, b)`, `g.find("door")` | |
 | `g.kick(it, velocity)`, `g.explode(at, radius, strength)`, `g.setVelocity`, `g.velocity`, `g.isGrounded` | Forces |
 | `g.look(from, way, far, except)`, `g.under(x, y)` | What a line meets, and what is under a pixel |
@@ -149,6 +152,6 @@ Give a thing its size and place before you make it solid. It gets the shape it l
 
 ## What is missing
 
-- Games open a window on Linux only, and have been tried with a software GPU on a virtual screen. Nobody has measured pictures per second on a graphics card yet, tried a real gamepad, or listened to the sound of the examples.
+- Games open a window on Linux and macOS, not on Windows yet. They have been played on Linux only, with a software GPU on a virtual screen. Nobody has measured pictures per second on a graphics card yet, tried a real gamepad, or listened to the sound of the examples.
 - There is no editor and no playing together over a network.
 - Several players on one screen need a split picture, which is not there.
