@@ -1,0 +1,403 @@
+// Many walkers that go their own ways without running into each other.
+import gfx_math { Vec3 }
+import ground { Ground, NOWHERE, Spot }
+import path { Path, Search }
+import std.collections.vec { Vec }
+import std.math.single as math
+import std.mem.allocator { AllocRef }
+
+/// How many neighbours a walker pays attention to.
+const NOTICED: usize = 8
+/// Seconds that a walker looks ahead.
+const FORESIGHT: f32 = 1.6
+
+/// The number of a walker. It is safe to keep after the walker has left.
+pub struct Walking { index: u32, generation: u32 }
+
+struct Member {
+  used: bool,
+  generation: u32,
+  at: Spot,
+  velocity: Vec3,
+  speed: f32,
+  radius: f32,
+  // Where it wants to go: a path with the corner it walks to, or nothing.
+  corner: usize,
+  going: bool,
+  complete: bool,
+  // Steps until it may look for another way.
+  patience: u32,
+  // How often in a row the next corner was out of reach.
+  lost: u32,
+}
+
+pub owned struct Crowd {
+  alloc: AllocRef,
+  members: Vec<Member>,
+  paths: Vec<Path>,
+  search: Search,
+  // Walkers by square of ground, rebuilt every step: the first of each square and the next of each walker.
+  heads: Vec<u32>,
+  next: Vec<u32>,
+  wishes: Vec<Vec3>,
+  pub trouble: str<'static>,
+}
+
+fn square(x: i64, z: i64, size: usize) -> usize {
+  const h = @cast<u64>(x) * 73856093u64 ^ @cast<u64>(z) * 19349663u64
+  return @cast<usize>(h % @cast<u64>(size))
+}
+fn squareOf(x: f32) -> i64 {
+  const whole = @cast<i64>(x * 0.5f32)
+  return x < 0.0 ? whole - 1 : whole
+}
+fn flat(v: Vec3) -> Vec3 { return { v.x, 0.0, v.z } }
+
+// Seconds until two discs touch, or a negative number when they never do.
+fn meeting(way: Vec3, speed: Vec3, reach: f32) -> f32 {
+  const c = way.dot(way) - reach * reach
+  if (c < 0.0) return 0.0
+  const a = speed.dot(speed)
+  if (a < 0.000001) return -1.0
+  const b = way.dot(speed)
+  if (b <= 0.0) return -1.0
+  const inside = b * b - a * c
+  if (inside < 0.0) return -1.0
+  return (b - math.sqrt(inside)) / a
+}
+
+// Whether a walker can go straight to a corner of its path, give or take a hair.
+fn reaches(ground: &Ground, from: Spot, corner: Vec3) -> bool {
+  const end = ground.walk(from, corner)
+  return flat(end.at.sub(corner)).length() < ground.walker.cell * 1.5f32
+}
+
+/// Moves over the ground, along walls instead of into them.
+pub fn slide(ground: &Ground, from: Spot, by: Vec3) -> Spot {
+  const goal = from.at.add(by)
+  const end = ground.walk(from, goal)
+  if (end.at.x == goal.x && end.at.z == goal.z) return end
+  // What is left of the way, one axis at a time.
+  const alongX = ground.walk(end, { goal.x, goal.y, end.at.z })
+  return ground.walk(alongX, { alongX.at.x, goal.y, goal.z })
+}
+
+impl Crowd {
+  pub fn new(a: AllocRef) -> Self {
+    return {
+      .alloc = a, .members = Vec<Member>.new(a), .paths = Vec<Path>.new(a), .search = Search.new(a),
+      .heads = Vec<u32>.new(a), .next = Vec<u32>.new(a), .wishes = Vec<Vec3>.new(a), .trouble = ""
+    }
+  }
+
+  fn lack(self: &mut Self) { self.trouble = "not enough memory for the crowd" }
+
+  /// Puts a walker on the ground. `speed` is in metres a second.
+  pub fn add(self: &mut Self, ground: &Ground, at: Vec3, speed: f32) -> Walking {
+    const spot = match ground.nearest(at, 5.0) {
+      .Some(s) => s,
+      .None => {
+        self.trouble = "a walker was put where it cannot stand"
+        return { NOWHERE, 0 }
+      },
+    }
+    var index = NOWHERE
+    var generation: u32 = 1
+    for (var i: usize = 0; i < self.members.len(); i++) {
+      if (!self.members.asSlice()[i].used) {
+        index = @cast<u32>(i)
+        generation = self.members.asSlice()[i].generation + 1
+        break
+      }
+    }
+    const member: Member = {
+      .used = true, .generation = generation, .at = spot, .velocity = Vec3.zero(), .speed = speed,
+      .radius = ground.walker.radius, .corner = 0, .going = false, .complete = false, .patience = @cast<u32>(self.members.len() % 15), .lost = 0
+    }
+    if (index != NOWHERE) {
+      self.members.asMutSlice()[index] = member
+      return { index, generation }
+    }
+    var ok = true
+    if let .Err(_) = self.members.push(member) { ok = false }
+    if let .Err(_) = self.paths.push({ .points = Vec<Vec3>.new(self.alloc), .complete = false }) { ok = false }
+    if let .Err(_) = self.next.push(NOWHERE) { ok = false }
+    if let .Err(_) = self.wishes.push(Vec3.zero()) { ok = false }
+    if (!ok) {
+      self.lack()
+      return { NOWHERE, 0 }
+    }
+    return { @cast<u32>(self.members.len() - 1), generation }
+  }
+
+  pub fn has(self: &Self, who: Walking) -> bool {
+    return who.index < self.members.len() && self.members.asSlice()[who.index].used &&
+      self.members.asSlice()[who.index].generation == who.generation
+  }
+  pub fn remove(self: &mut Self, who: Walking) {
+    if (self.has(who)) self.members.asMutSlice()[who.index].used = false
+  }
+
+  /// Sends a walker somewhere. False when it can only get close.
+  pub fn go(self: &mut Self, ground: &Ground, who: Walking, to: Vec3) -> bool {
+    if (!self.has(who)) return false
+    const m = &mut self.members.asMutSlice()[who.index]
+    const path = self.search.path(ground, m.at.at, to)
+    m.going = path.points.len() > 0
+    m.complete = path.complete
+    m.corner = 0
+    m.lost = 0
+    self.paths.asMutSlice()[who.index] = path
+    return m.complete
+  }
+
+  pub fn halt(self: &mut Self, who: Walking) {
+    if (self.has(who)) self.members.asMutSlice()[who.index].going = false
+  }
+  /// Puts a walker somewhere else at once.
+  pub fn teleport(self: &mut Self, ground: &Ground, who: Walking, to: Vec3) {
+    if (!self.has(who)) return
+    if let .Some(spot) = ground.nearest(to, 5.0) {
+      const m = &mut self.members.asMutSlice()[who.index]
+      m.at = spot
+      m.velocity = Vec3.zero()
+      m.going = false
+    }
+  }
+
+  pub fn at(self: &Self, who: Walking) -> Vec3 {
+    return self.has(who) ? self.members.asSlice()[who.index].at.at : Vec3.zero()
+  }
+  pub fn velocity(self: &Self, who: Walking) -> Vec3 {
+    return self.has(who) ? self.members.asSlice()[who.index].velocity : Vec3.zero()
+  }
+  /// Whether a walker is still on its way.
+  pub fn isGoing(self: &Self, who: Walking) -> bool { return self.has(who) && self.members.asSlice()[who.index].going }
+  pub fn setSpeed(self: &mut Self, who: Walking, speed: f32) {
+    if (self.has(who)) self.members.asMutSlice()[who.index].speed = speed
+  }
+
+  // The velocity that a walker would have if it were alone.
+  fn wish(self: &mut Self, ground: &Ground, i: usize) -> Vec3 {
+    const m = &mut self.members.asMutSlice()[i]
+    if (!m.going) return Vec3.zero()
+    // Pushed around a corner by others, or something was put in the way: look for a new path.
+    if (m.patience > 0) { m.patience-- } else {
+      m.patience = 15
+      const old = self.paths.asSlice()[i].points.asSlice()
+      if (reaches(ground, m.at, old[m.corner])) {
+        m.lost = 0
+      } else if (m.corner > 0 && reaches(ground, m.at, old[m.corner - 1])) {
+        m.corner--
+      } else { m.lost++ }
+      // Being pushed for a moment is no reason to think again.
+      if (m.lost >= 3) {
+        m.lost = 0
+        const fresh = self.search.path(ground, m.at.at, old[old.len - 1])
+        if (fresh.points.len() > 0) {
+          self.paths.asMutSlice()[i] = fresh
+          m.corner = 0
+        }
+      }
+    }
+    const points = self.paths.asSlice()[i].points.asSlice()
+    // Cut a corner as soon as the next one can be seen. Looking far takes time, so not every step.
+    const look = m.patience % 5 == 0
+    while (m.corner + 1 < points.len) {
+      const close = flat(points[m.corner].sub(m.at.at)).length() < m.radius * 0.5f32
+      var visible = false
+      if (!close && look) {
+        visible = reaches(ground, m.at, points[m.corner + 1])
+      }
+      if (!close && !visible) break
+      m.corner++
+    }
+    const way = flat(points[m.corner].sub(m.at.at))
+    const left = way.length()
+    if (m.corner + 1 >= points.len && left < m.radius * 0.6f32) {
+      m.going = false
+      return Vec3.zero()
+    }
+    if (left < 0.0001) return Vec3.zero()
+    // Slow down over the last steps.
+    const last = m.corner + 1 >= points.len
+    const speed = last && left < m.speed * 0.4f32 ? left / 0.4f32 + 0.1f32 : m.speed
+    return way.scale((speed < m.speed ? speed : m.speed) / left)
+  }
+
+  fn sort(self: &mut Self) -> bool {
+    const count = self.members.len()
+    if (self.heads.len() < count * 2) {
+      if let .Err(_) = self.heads.pushRepeated(NOWHERE, count * 2 + 16 - self.heads.len()) { return false }
+    }
+    const heads = self.heads.asMutSlice()
+    const next = self.next.asMutSlice()
+    const members = self.members.asSlice()
+    for (var i: usize = 0; i < heads.len; i++) heads[i] = NOWHERE
+    for (var i: usize = 0; i < count; i++) {
+      if (!members[i].used) continue
+      const at = members[i].at.at
+      const h = square(squareOf(at.x), squareOf(at.z), heads.len)
+      next[i] = heads[h]
+      heads[h] = @cast<u32>(i)
+    }
+    return true
+  }
+
+  // Up to eight walkers close by, the nearest ones.
+  fn notice(self: &Self, i: usize, who: &mut [8]u32) -> usize {
+    const members = self.members.asSlice()
+    const me = members[i].at.at
+    var gaps: [8]f32 = { 0.0 }
+    var count: usize = 0
+    const cx = squareOf(me.x)
+    const cz = squareOf(me.z)
+    const heads = self.heads.asSlice()
+    for (var z = cz - 2; z <= cz + 2; z++) {
+      for (var x = cx - 2; x <= cx + 2; x++) {
+        var j = heads[square(x, z, heads.len)]
+        while (j != NOWHERE) {
+          const other = members[j].at.at
+          const here = j
+          j = self.next.asSlice()[j]
+          // Squares share lists, so make sure that this one belongs here.
+          if (here == @cast<u32>(i) || squareOf(other.x) != x || squareOf(other.z) != z) continue
+          if (other.y - me.y > 1.8 || me.y - other.y > 1.8) continue
+          const way = flat(other.sub(me))
+          const gap = way.dot(way)
+          if (count == NOTICED && gap >= gaps[NOTICED - 1]) continue
+          var at = count < NOTICED ? count : NOTICED - 1
+          while (at > 0 && gaps[at - 1] > gap) {
+            gaps[at] = gaps[at - 1]
+            who[at] = who[at - 1]
+            at--
+          }
+          gaps[at] = gap
+          who[at] = here
+          if (count < NOTICED) count++
+        }
+      }
+    }
+    return count
+  }
+
+  // The velocity closest to the wish that does not end in someone else.
+  fn choose(self: &Self, ground: &Ground, i: usize) -> Vec3 {
+    const members = self.members.asSlice()
+    const m = &members[i]
+    const wish = self.wishes.asSlice()[i]
+    var near: [8]u32 = { 0 }
+    const count = self.notice(i, &mut near)
+    if (count == 0) return wish
+    var best = wish
+    var least: f32 = 1000000.0
+    const most = m.speed
+    if (most <= 0.0) return Vec3.zero()
+    const ahead = wish.length()
+    const base = ahead > 0.01 ? math.atan2(wish.z, wish.x) : math.atan2(m.velocity.z, m.velocity.x)
+    // Who is in the way at all.
+    var facing: [8]bool = { false }
+    for (var n: usize = 0; n < count; n++) {
+      const o = &members[near[n]]
+      facing[n] = meeting(flat(o.at.at.sub(m.at.at)), wish.sub(o.velocity), (m.radius + o.radius) * 1.3f32) >= 0.0
+    }
+    var alone = true
+    for (var n: usize = 0; n < count; n++) alone = alone && !facing[n]
+    if (alone) return wish
+    // The wish itself, standing still, and sixteen directions at three speeds.
+    for (var k: u32 = 0; k < 50; k++) {
+      var v = wish
+      if (k == 1) v = Vec3.zero()
+      if (k >= 2) {
+        const ring = (k - 2) / 16
+        const angle = base + @cast<f32>((k - 2) % 16) * 0.39269908f32
+        const speed = most * (1.0f32 - @cast<f32>(ring) * 0.35f32)
+        v = { math.cos(angle) * speed, 0.0, math.sin(angle) * speed }
+      }
+      var cost = v.sub(wish).length() / most * 2.0f32 + v.sub(m.velocity).length() / most * 0.4f32
+      if (cost >= least) continue
+      var soonest: f32 = FORESIGHT
+      for (var n: usize = 0; n < count; n++) {
+        const o = &members[near[n]]
+        const way = flat(o.at.at.sub(m.at.at))
+        const reach = (m.radius + o.radius) * 1.05f32
+        // Both make room, so assume the other does half of it. Someone standing does nothing.
+        const moving = o.going
+        const meet = moving ? v.scale(2.0).sub(m.velocity).sub(o.velocity) : v.sub(o.velocity)
+        const when = meeting(way, meet, reach)
+        if (when == 0.0) {
+          // Already touching: anything that leads apart is good.
+          const apart = way.dot(meet)
+          if (apart > 0.0) cost += 4.0f32 * apart / (most * reach)
+        } else if (when > 0.0 && when < soonest) { soonest = when }
+        // Everyone passes on the same side, or two people dance in front of each other.
+        const side = way.x * v.z - way.z * v.x
+        if (facing[n] && side < 0.0 && way.dot(v) > 0.0) cost += 0.6f32
+      }
+      cost += 3.0f32 * (FORESIGHT - soonest) / (soonest + 0.15f32) * 0.35f32
+      if (cost < least) {
+        // Walls count too.
+        const end = ground.walk(m.at, m.at.at.add(v.scale(0.3)))
+        const lost = m.at.at.add(v.scale(0.3)).sub(end.at)
+        cost += flat(lost).length() / most * 6.0f32
+        if (cost < least) {
+          least = cost
+          best = v
+        }
+      }
+    }
+    return best
+  }
+
+  /// Moves everyone. Call it at a steady rate, 20 to 60 times a second.
+  pub fn step(self: &mut Self, ground: &Ground, dt: f32) {
+    if (!(dt > 0.0) || !self.sort()) return
+    const count = self.members.len()
+    for (var i: usize = 0; i < count; i++) {
+      if (self.members.asSlice()[i].used) {
+        const wish = self.wish(ground, i)
+        self.wishes.asMutSlice()[i] = wish
+      }
+    }
+    // Everybody decides from the same moment, so the order does not matter.
+    for (var i: usize = 0; i < count; i++) {
+      if (!self.members.asSlice()[i].used) continue
+      const chosen = self.choose(ground, i)
+      self.wishes.asMutSlice()[i] = chosen
+    }
+    for (var i: usize = 0; i < count; i++) {
+      const m = &mut self.members.asMutSlice()[i]
+      if (!m.used) continue
+      const change = self.wishes.asSlice()[i].sub(m.velocity)
+      const size = change.length()
+      const most = m.speed * 6.0f32 * dt
+      m.velocity = size <= most || size == 0.0 ? self.wishes.asSlice()[i] : m.velocity.add(change.scale(most / size))
+      m.at = slide(ground, m.at, m.velocity.scale(dt))
+    }
+    // Whoever still overlaps is moved apart.
+    if (!self.sort()) return
+    for (var i: usize = 0; i < count; i++) {
+      if (!self.members.asSlice()[i].used) continue
+      var near: [8]u32 = { 0 }
+      const others = self.notice(i, &mut near)
+      const me = self.members.asSlice()[i]
+      var push = Vec3.zero()
+      for (var n: usize = 0; n < others; n++) {
+        const o = self.members.asSlice()[near[n]]
+        const way = flat(me.at.at.sub(o.at.at))
+        const gap = way.length()
+        const deep = me.radius + o.radius - gap
+        if (deep <= 0.0) continue
+        // Two on the same point still need a direction, and not the same one.
+        const direction: Vec3 = gap > 0.0001 ? way.scale(1.0 / gap) : { @cast<u32>(i) < near[n] ? 1.0 : -1.0, 0.0, 0.0 }
+        push = push.add(direction.scale(deep * 0.35f32))
+      }
+      self.wishes.asMutSlice()[i] = push
+    }
+    for (var i: usize = 0; i < count; i++) {
+      const m = &mut self.members.asMutSlice()[i]
+      const push = self.wishes.asSlice()[i]
+      if (m.used && (push.x != 0.0 || push.z != 0.0)) m.at = slide(ground, m.at, push)
+    }
+  }
+}

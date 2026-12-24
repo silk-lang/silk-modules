@@ -1,0 +1,552 @@
+// Where something can stand. The world is cut into small square columns, and every column has one
+// place for each floor in it, so bridges and storeys work like open ground.
+import gfx_math { Vec3 }
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { AllocRef }
+
+pub const NOWHERE: u32 = 0xffffffff
+const SOLID_TOP: f32 = 1000000000.0
+/// How many cells the world may have.
+const MOST_CELLS: usize = 64000000
+
+/// The shape of whoever walks, in metres.
+pub struct Walker {
+  pub radius: f32,
+  pub height: f32,
+  /// The highest step it takes without a stair.
+  pub step: f32,
+  /// The steepest ground it stands on, in degrees.
+  pub slope: f32,
+  /// The size of a column. A third of the radius is precise, the whole radius is quick.
+  pub cell: f32,
+}
+
+impl Walker {
+  /// A grown person.
+  pub fn person() -> Self { return { .radius = 0.35, .height = 1.8, .step = 0.4, .slope = 45.0, .cell = 0.2 } }
+}
+
+/// One floor in one column.
+pub struct Place {
+  pub y: f32,
+  /// The underside of what is above.
+  pub ceiling: f32,
+  /// The places one step to -X, +Z, +X and -Z.
+  pub near: [4]u32,
+  /// Steps to the nearest edge, times two.
+  pub room: u16,
+  /// How many obstacles stand on it.
+  pub blocked: u16,
+  /// The column, z * width + x.
+  pub column: u32,
+}
+
+// Something solid in a column while the world is measured.
+struct Span { low: f32, high: f32, flat: bool, next: u32 }
+
+pub struct Obstacle { pub at: Vec3, pub radius: f32, pub height: f32, pub used: bool }
+
+/// A point on the ground, and the place it is on.
+pub struct Spot { pub place: u32, pub at: Vec3 }
+
+pub owned struct Ground {
+  pub alloc: AllocRef,
+  pub walker: Walker,
+  pub low: Vec3,
+  pub width: usize,
+  pub depth: usize,
+  corners: Vec<Vec3>,
+  /// The first place of every column, and one more.
+  pub first: Vec<u32>,
+  pub places: Vec<Place>,
+  obstacles: Vec<Obstacle>,
+  pub trouble: str<'static>,
+}
+
+pub const STEP_X: [4]i32 = { -1, 0, 1, 0 }
+pub const STEP_Z: [4]i32 = { 0, 1, 0, -1 }
+
+pub fn floorTo(x: f32) -> i64 {
+  const whole = @cast<i64>(x)
+  return x < @cast<f32>(whole) ? whole - 1 : whole
+}
+
+struct Outline { at: [12]Vec3, count: usize }
+
+// Keeps the part of an outline where `sign * axis <= limit`.
+fn cut(shape: &Outline, alongX: bool, sign: f32, limit: f32) -> Outline {
+  var out: Outline = { .at = { { 0.0, 0.0, 0.0 } }, .count = 0 }
+  for (var i: usize = 0; i < shape.count; i++) {
+    const a = shape.at[i]
+    const b = shape.at[i + 1 == shape.count ? 0 : i + 1]
+    const da: f32 = limit - sign * (alongX ? a.x : a.z)
+    const db: f32 = limit - sign * (alongX ? b.x : b.z)
+    if (da >= 0.0 && out.count < 12) {
+      out.at[out.count] = a
+      out.count++
+    }
+    if ((da >= 0.0) != (db >= 0.0) && out.count < 12) {
+      const t: f32 = da / (da - db)
+      out.at[out.count] = { a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t }
+      out.count++
+    }
+  }
+  return out
+}
+
+// A place is at most a step further from the edge than its neighbours, and a slanted step is
+// half as long again.
+fn relax(places: &mut [Place], i: usize, d: usize, slanted: usize) {
+  const a = places[i].near[d]
+  if (a == NOWHERE) return
+  var least = @cast<u32>(places[i].room)
+  if (@cast<u32>(places[a].room) + 2 < least) least = @cast<u32>(places[a].room) + 2
+  const b = places[a].near[slanted]
+  if (b != NOWHERE && @cast<u32>(places[b].room) + 3 < least) least = @cast<u32>(places[b].room) + 3
+  places[i].room = @cast<u16>(least)
+}
+
+// Adds a solid piece to a column, joined with those it touches. The pieces are sorted by height.
+fn fill(column: usize, low: f32, high: f32, flat: bool, heads: &mut Vec<u32>, spans: &mut Vec<Span>) -> bool {
+  var before = NOWHERE
+  var at = heads.asSlice()[column]
+  while (at != NOWHERE && spans.asSlice()[at].high < low) {
+    before = at
+    at = spans.asSlice()[at].next
+  }
+  var piece: Span = { .low = low, .high = high, .flat = flat, .next = NOWHERE }
+  while (at != NOWHERE && spans.asSlice()[at].low <= piece.high) {
+    const other = spans.asSlice()[at]
+    if (other.low < piece.low) piece.low = other.low
+    // The higher top decides whether one can stand on it. Tops that are nearly level count
+    // together, so that the side of a stair does not spoil the stair.
+    const apart = other.high - piece.high
+    if (apart < 0.01 && apart > -0.01) {
+      piece.flat = piece.flat || other.flat
+      if (apart > 0.0) piece.high = other.high
+    } else if (apart > 0.0) {
+      piece.flat = other.flat
+      piece.high = other.high
+    }
+    at = other.next
+  }
+  piece.next = at
+  if let .Err(_) = spans.push(piece) { return false }
+  const number = @cast<u32>(spans.len() - 1)
+  if (before == NOWHERE) { heads.asMutSlice()[column] = number } else { spans.asMutSlice()[before].next = number }
+  return true
+}
+
+// Puts a triangle into all the columns it touches.
+fn pour(a: Vec3, b: Vec3, c: Vec3, low: Vec3, cell: f32, width: usize, depth: usize, flat: f32,
+  heads: &mut Vec<u32>, spans: &mut Vec<Span>) -> bool {
+  const normal = b.sub(a).cross(c.sub(a))
+  const size = normal.length()
+  if (size == 0.0) return true
+  const level = (normal.y < 0.0 ? -normal.y : normal.y) / size >= flat
+  const whole: Outline = {
+    .at = {
+      { a.x - low.x, a.y, a.z - low.z }, { b.x - low.x, b.y, b.z - low.z }, { c.x - low.x, c.y, c.z - low.z }, a, a, a, a, a,
+      a, a, a, a
+    },
+    .count = 3
+  }
+  var x0 = whole.at[0].x
+  var x1 = x0
+  var z0 = whole.at[0].z
+  var z1 = z0
+  for (var i: usize = 1; i < 3; i++) {
+    if (whole.at[i].x < x0) x0 = whole.at[i].x
+    if (whole.at[i].x > x1) x1 = whole.at[i].x
+    if (whole.at[i].z < z0) z0 = whole.at[i].z
+    if (whole.at[i].z > z1) z1 = whole.at[i].z
+  }
+  const lastX = @cast<i64>(width) - 1
+  const lastZ = @cast<i64>(depth) - 1
+  const toX = floorTo(x1 / cell) < lastX ? floorTo(x1 / cell) : lastX
+  const toZ = floorTo(z1 / cell) < lastZ ? floorTo(z1 / cell) : lastZ
+  for (var z = floorTo(z0 / cell); z <= toZ; z++) {
+    if (z < 0) continue
+    const row = cut(&cut(&whole, false, -1.0, -@cast<f32>(z) * cell), false, 1.0, @cast<f32>(z + 1) * cell)
+    if (row.count == 0) continue
+    for (var x = floorTo(x0 / cell); x <= toX; x++) {
+      if (x < 0) continue
+      const part = cut(&cut(&row, true, -1.0, -@cast<f32>(x) * cell), true, 1.0, @cast<f32>(x + 1) * cell)
+      if (part.count == 0) continue
+      var bottom = part.at[0].y
+      var top = bottom
+      for (var i: usize = 1; i < part.count; i++) {
+        if (part.at[i].y < bottom) bottom = part.at[i].y
+        if (part.at[i].y > top) top = part.at[i].y
+      }
+      if (!fill(@cast<usize>(z) * width + @cast<usize>(x), bottom, top, level, heads, spans)) return false
+    }
+  }
+  return true
+}
+
+impl Ground {
+  pub fn new(a: AllocRef, walker: Walker) -> Self {
+    var g: Ground = {
+      .alloc = a, .walker = walker, .low = { 0.0, 0.0, 0.0 }, .width = 0, .depth = 0, .corners = Vec<Vec3>.new(a),
+      .first = Vec<u32>.new(a), .places = Vec<Place>.new(a), .obstacles = Vec<Obstacle>.new(a), .trouble = ""
+    }
+    if (!(walker.cell > 0.001) || !(walker.height > 0.0) || walker.radius < 0.0) g.trouble = "the walker has no sensible size"
+    return g
+  }
+
+  fn lack(self: &mut Self) { self.trouble = "not enough memory for the ground" }
+
+  /// Adds a triangle of the world. Its front does not matter.
+  pub fn triangle(self: &mut Self, a: Vec3, b: Vec3, c: Vec3) {
+    const all: [3]Vec3 = { a, b, c }
+    if let .Err(_) = self.corners.pushSlice(all[..]) { self.lack() }
+  }
+
+  /// Adds triangles by the numbers of their corners.
+  pub fn mesh(self: &mut Self, corners: &[Vec3], indices: &[u32]) {
+    for (var i: usize = 0; i + 2 < indices.len; i += 3) {
+      if (indices[i] >= corners.len || indices[i + 1] >= corners.len || indices[i + 2] >= corners.len) {
+        self.trouble = "a triangle of the ground has a corner that does not exist"
+        return
+      }
+      self.triangle(corners[indices[i]], corners[indices[i + 1]], corners[indices[i + 2]])
+    }
+  }
+
+  /// Adds a box.
+  pub fn block(self: &mut Self, center: Vec3, size: Vec3) {
+    const h = size.scale(0.5)
+    var c: [8]Vec3 = { { 0.0, 0.0, 0.0 } }
+    for (var i: u32 = 0; i < 8; i++) {
+      c[i] = {
+        center.x + ((i & 1) != 0 ? h.x : -h.x), center.y + ((i & 2) != 0 ? h.y : -h.y), center.z + ((i & 4) != 0 ? h.z : -h.z)
+      }
+    }
+    const faces: [36]u32 = {
+      0, 1, 3, 0, 3, 2, 4, 5, 7, 4, 7, 6, 0, 1, 5, 0, 5, 4, 2, 3, 7, 2, 7, 6, 0, 2, 6, 0, 6, 4, 1, 3, 7, 1, 7, 5
+    }
+    self.mesh(c[..], faces[..])
+  }
+
+  /// Adds ground from heights on a grid, `columns` for every row, `spacing` apart, starting at `corner`.
+  pub fn heights(self: &mut Self, corner: Vec3, spacing: f32, columns: usize, values: &[f32]) {
+    if (columns < 2) return
+    const rows = values.len / columns
+    for (var z: usize = 0; z + 1 < rows; z++) {
+      for (var x: usize = 0; x + 1 < columns; x++) {
+        var p: [4]Vec3 = { { 0.0, 0.0, 0.0 } }
+        for (var k: usize = 0; k < 4; k++) {
+          const cx = x + (k & 1)
+          const cz = z + (k >> 1)
+          p[k] = {
+            corner.x + @cast<f32>(cx) * spacing, corner.y + values[cz * columns + cx], corner.z + @cast<f32>(cz) * spacing
+          }
+        }
+        self.triangle(p[0], p[2], p[1])
+        self.triangle(p[1], p[2], p[3])
+      }
+    }
+  }
+
+  /// Measures everything that was added. Call it once, before the ground is used.
+  pub fn build(self: &mut Self) {
+    if (self.trouble.len > 0) return
+    if (self.corners.isEmpty()) {
+      self.trouble = "the ground has no triangles"
+      return
+    }
+    const w = self.walker
+    const corners = self.corners.asSlice()
+    var low = corners[0]
+    var high = corners[0]
+    for (var i: usize = 0; i < corners.len; i++) {
+      const p = corners[i]
+      if (!(p.x > -1000000.0 && p.x < 1000000.0 && p.y > -1000000.0 && p.y < 1000000.0 && p.z > -1000000.0 && p.z < 1000000.0)) {
+        self.trouble = "the ground reaches too far"
+        return
+      }
+      low = {
+        p.x < low.x ? p.x : low.x, p.y < low.y ? p.y : low.y, p.z < low.z ? p.z : low.z
+      }
+      high = {
+        p.x > high.x ? p.x : high.x, p.y > high.y ? p.y : high.y, p.z > high.z ? p.z : high.z
+      }
+    }
+    self.low = low
+    self.width = @cast<usize>(@cast<f64>(high.x - low.x) / @cast<f64>(w.cell)) + 1
+    self.depth = @cast<usize>(@cast<f64>(high.z - low.z) / @cast<f64>(w.cell)) + 1
+    if (self.width * self.depth > MOST_CELLS) {
+      self.trouble = "the cells are too small for so much ground"
+      return
+    }
+    var heads = Vec<u32>.new(self.alloc)
+    var spans = Vec<Span>.new(self.alloc)
+    if let .Err(_) = heads.pushRepeated(NOWHERE, self.width * self.depth) {
+      self.lack()
+      return
+    }
+    const flat = @cast<f32>(math.cos(@cast<f64>(w.slope) * 0.017453292519943295))
+    for (var i: usize = 0; i + 2 < corners.len; i += 3) {
+      if (!pour(corners[i], corners[i + 1], corners[i + 2], low, w.cell, self.width, self.depth, flat, &mut heads, &mut spans)) {
+        self.trouble = "not enough memory for the ground"
+        return
+      }
+    }
+    self.collect(heads.asSlice(), spans.asSlice())
+    self.corners.clear()
+  }
+
+  // Makes places of the tops that have enough room above them.
+  fn collect(self: &mut Self, heads: &[u32], spans: &[Span]) {
+    const w = self.walker
+    for (var column: usize = 0; column < heads.len; column++) {
+      if let .Err(_) = self.first.push(@cast<u32>(self.places.len())) {
+        self.lack()
+        return
+      }
+      var at = heads[column]
+      while (at != NOWHERE) {
+        const span = spans[at]
+        const ceiling = span.next == NOWHERE ? SOLID_TOP : spans[span.next].low
+        if (span.flat && ceiling - span.high >= w.height) {
+          const place: Place = {
+            .y = span.high, .ceiling = ceiling, .near = { NOWHERE, NOWHERE, NOWHERE, NOWHERE }, .room = 0, .blocked = 0,
+            .column = @cast<u32>(column)
+          }
+          if let .Err(_) = self.places.push(place) {
+            self.lack()
+            return
+          }
+        }
+        at = span.next
+      }
+    }
+    if let .Err(_) = self.first.push(@cast<u32>(self.places.len())) {
+      self.lack()
+      return
+    }
+    // Neighbours are close enough in height with room to walk through between.
+    const places = self.places.asMutSlice()
+    const first = self.first.asSlice()
+    for (var i: usize = 0; i < places.len; i++) {
+      const x = @cast<i32>(places[i].column % self.width)
+      const z = @cast<i32>(places[i].column / self.width)
+      for (var d: usize = 0; d < 4; d++) {
+        const nx = x + STEP_X[d]
+        const nz = z + STEP_Z[d]
+        if (nx < 0 || nz < 0 || nx >= @cast<i32>(self.width) || nz >= @cast<i32>(self.depth)) continue
+        const column = @cast<usize>(nz) * self.width + @cast<usize>(nx)
+        for (var j = first[column]; j < first[column + 1]; j++) {
+          const rise = places[j].y - places[i].y
+          const top = places[j].ceiling < places[i].ceiling ? places[j].ceiling : places[i].ceiling
+          const floor = places[j].y > places[i].y ? places[j].y : places[i].y
+          if (rise <= w.step && rise >= -w.step && top - floor >= w.height) {
+            places[i].near[d] = j
+            break
+          }
+        }
+      }
+    }
+    // How far every place is from the nearest edge: once forwards and once back.
+    for (var i: usize = 0; i < places.len; i++) {
+      var inside = true
+      for (var d: usize = 0; d < 4; d++) {
+        const n = places[i].near[d]
+        if (n == NOWHERE || places[n].near[(d + 1) & 3] == NOWHERE) inside = false
+      }
+      places[i].room = inside ? 60000 : 0
+    }
+    for (var i: usize = 0; i < places.len; i++) {
+      relax(places, i, 0, 3)
+      relax(places, i, 3, 2)
+    }
+    for (var i = places.len; i > 0; i--) {
+      relax(places, i - 1, 2, 1)
+      relax(places, i - 1, 1, 0)
+    }
+  }
+
+  /// Whether a walker can stand on a place, without touching a wall, an edge or an obstacle.
+  pub inline fn open(self: &Self, place: u32) -> bool {
+    const p = &self.places.asSlice()[place]
+    return p.blocked == 0 && @cast<f32>(p.room) * self.walker.cell >= self.walker.radius * 2.0f32
+  }
+
+  pub fn columnX(self: &Self, x: f32) -> i64 { return floorTo((x - self.low.x) / self.walker.cell) }
+  pub fn columnZ(self: &Self, z: f32) -> i64 { return floorTo((z - self.low.z) / self.walker.cell) }
+
+  /// The middle of a place.
+  pub fn middle(self: &Self, place: u32) -> Vec3 {
+    const p = &self.places.asSlice()[place]
+    return {
+      self.low.x + (@cast<f32>(p.column % self.width) + 0.5) * self.walker.cell, p.y,
+      self.low.z + (@cast<f32>(p.column / self.width) + 0.5) * self.walker.cell
+    }
+  }
+
+  // The open place of a column whose floor is closest to a height, with the distance.
+  fn inColumn(self: &Self, x: i64, z: i64, y: f32, reach: f32) -> u32 {
+    if (x < 0 || z < 0 || x >= @cast<i64>(self.width) || z >= @cast<i64>(self.depth)) return NOWHERE
+    const column = @cast<usize>(z) * self.width + @cast<usize>(x)
+    var best = NOWHERE
+    var closest = reach
+    for (var i = self.first.asSlice()[column]; i < self.first.asSlice()[column + 1]; i++) {
+      const apart = self.places.asSlice()[i].y - y
+      const size = apart < 0.0 ? -apart : apart
+      if (size <= closest && self.open(i)) {
+        closest = size
+        best = i
+      }
+    }
+    return best
+  }
+
+  /// The closest point to `at` where a walker can stand, within `reach` metres.
+  pub fn nearest(self: &Self, at: Vec3, reach: f32) -> Option<Spot> {
+    if (self.first.isEmpty()) return .None
+    const cx = self.columnX(at.x)
+    const cz = self.columnZ(at.z)
+    const here = self.inColumn(cx, cz, at.y, reach)
+    if (here != NOWHERE) {
+      const y = self.places.asSlice()[here].y
+      // Right below or above the point is close enough unless it is another storey.
+      if (y - at.y < self.walker.height && at.y - y < self.walker.height) return .Some({ here, { at.x, y, at.z } })
+    }
+    const rings = @cast<i64>(reach / self.walker.cell) + 1
+    var best: Option<Spot> = .None
+    var closest: f32 = reach * reach
+    for (var ring: i64 = 0; ring <= rings; ring++) {
+      const gap = @cast<f32>(ring - 1) * self.walker.cell
+      if (ring > 1 && gap * gap > closest) break
+      for (var dz = -ring; dz <= ring; dz++) {
+        const edge = dz == -ring || dz == ring
+        for (var dx = -ring; dx <= ring; dx += edge || ring == 0 ? 1 : ring * 2) {
+          const found = self.inColumn(cx + dx, cz + dz, at.y, reach)
+          if (found == NOWHERE) continue
+          const middle = self.middle(found)
+          const way = middle.sub(at)
+          const size = way.dot(way)
+          if (size < closest) {
+            closest = size
+            best = .Some({ found, middle })
+          }
+        }
+      }
+    }
+    return best
+  }
+
+  /// Goes straight from one spot towards a point and stops where it cannot go on.
+  pub fn walk(self: &Self, from: Spot, to: Vec3) -> Spot {
+    const cell = self.walker.cell
+    const dx: f32 = to.x - from.at.x
+    const dz: f32 = to.z - from.at.z
+    var x = self.columnX(from.at.x)
+    var z = self.columnZ(from.at.z)
+    const endX = self.columnX(to.x)
+    const endZ = self.columnZ(to.z)
+    const sideX: usize = dx > 0.0 ? 2 : 0
+    const sideZ: usize = dz > 0.0 ? 1 : 3
+    const never: f32 = 1000000.0
+    // When the line crosses into the next column, as a part of its length.
+    const edgeX: f32 = self.low.x + @cast<f32>(dx > 0.0 ? x + 1 : x) * cell
+    const edgeZ: f32 = self.low.z + @cast<f32>(dz > 0.0 ? z + 1 : z) * cell
+    var nextX: f32 = dx == 0.0 ? never : (edgeX - from.at.x) / dx
+    var nextZ: f32 = dz == 0.0 ? never : (edgeZ - from.at.z) / dz
+    const stepX: f32 = dx == 0.0 ? never : cell / (dx < 0.0 ? -dx : dx)
+    const stepZ: f32 = dz == 0.0 ? never : cell / (dz < 0.0 ? -dz : dz)
+    var place = from.place
+    var t: f32 = 0.0
+    const places = self.places.asSlice()
+    while (x != endX || z != endZ) {
+      const alongX = nextX < nextZ
+      const next = alongX ? nextX : nextZ
+      if (next > 1.0) break
+      const into = places[place].near[alongX ? sideX : sideZ]
+      if (into == NOWHERE || !self.open(into)) {
+        // Stay a hair inside, so that the point belongs to the place.
+        const back: f32 = 0.001f32 / (stepX < stepZ ? cell / stepX : cell / stepZ)
+        t = next - back > t ? next - back : t
+        return { place, { from.at.x + dx * t, places[place].y, from.at.z + dz * t } }
+      }
+      place = into
+      t = next
+      if (alongX) {
+        x += dx > 0.0 ? 1 : -1
+        nextX += stepX
+      } else {
+        z += dz > 0.0 ? 1 : -1
+        nextZ += stepZ
+      }
+    }
+    return { place, { to.x, places[place].y, to.z } }
+  }
+
+  /// Whether a walker can go straight from one spot to the other.
+  pub fn sees(self: &Self, from: Spot, to: Spot) -> bool {
+    const end = self.walk(from, to.at)
+    if (end.at.x != to.at.x || end.at.z != to.at.z) return false
+    // The same place, or the one beside it when the point is on the line between two. Another
+    // storey is much further.
+    const apart = end.at.y - to.at.y
+    return end.place == to.place || (apart <= self.walker.step && apart >= -self.walker.step)
+  }
+
+  fn mark(self: &mut Self, o: Obstacle, more: bool) {
+    const reach = o.radius + self.walker.radius
+    const x0 = self.columnX(o.at.x - reach)
+    const x1 = self.columnX(o.at.x + reach)
+    const z0 = self.columnZ(o.at.z - reach)
+    const z1 = self.columnZ(o.at.z + reach)
+    for (var z = z0 < 0 ? 0 : z0; z <= z1 && z < @cast<i64>(self.depth); z++) {
+      for (var x = x0 < 0 ? 0 : x0; x <= x1 && x < @cast<i64>(self.width); x++) {
+        const column = @cast<usize>(z) * self.width + @cast<usize>(x)
+        const from = self.first.asSlice()[column]
+        const end = self.first.asSlice()[column + 1]
+        for (var i = from; i < end; i++) {
+          const m = self.middle(i)
+          const px = m.x - o.at.x
+          const pz = m.z - o.at.z
+          if (px * px + pz * pz > reach * reach) continue
+          if (m.y > o.at.y + o.height || m.y + self.walker.height < o.at.y) continue
+          const p = &mut self.places.asMutSlice()[i]
+          if (more) { p.blocked++ } else { p.blocked-- }
+        }
+      }
+    }
+  }
+
+  /// Puts a round obstacle on the ground, such as a parked car or a closed door, and returns its
+  /// number. New paths go around it.
+  pub fn addObstacle(self: &mut Self, at: Vec3, radius: f32, height: f32) -> u32 {
+    if (self.first.isEmpty()) return NOWHERE
+    const o: Obstacle = { .at = at, .radius = radius, .height = height, .used = true }
+    var number = NOWHERE
+    for (var i: usize = 0; i < self.obstacles.len(); i++) {
+      if (!self.obstacles.asSlice()[i].used) {
+        number = @cast<u32>(i)
+        break
+      }
+    }
+    if (number == NOWHERE) {
+      if let .Err(_) = self.obstacles.push(o) {
+        self.lack()
+        return NOWHERE
+      }
+      number = @cast<u32>(self.obstacles.len() - 1)
+    } else {
+      self.obstacles.asMutSlice()[number] = o
+    }
+    self.mark(o, true)
+    return number
+  }
+
+  pub fn removeObstacle(self: &mut Self, number: u32) {
+    if (number >= self.obstacles.len() || !self.obstacles.asSlice()[number].used) return
+    const o = self.obstacles.asSlice()[number]
+    self.obstacles.asMutSlice()[number].used = false
+    self.mark(o, false)
+  }
+}
