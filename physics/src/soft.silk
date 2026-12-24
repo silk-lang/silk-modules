@@ -1,0 +1,662 @@
+// Cloth, ropes and squashy things: points held together by links. They run
+// next to the world, collide with its bodies and push back on them.
+import gfx_math { Vec3, Quat, Transform }
+import math { vec, abs, min, max, clamp, madd, neg, len, len2, sqrt, unitOr, rotate, normQ, finite3, PI }
+import std.math.single as sf
+import body { BodyId }
+import query { Filter, Hit }
+import world { World }
+import std.collections.vec { Vec }
+import std.collections.hashmap { HashMap }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub struct SoftLink { pub a: u32, pub b: u32, pub rest: f32, pub bend: bool, pub torn: bool, triA: u32, triB: u32, }
+
+struct Pin { i: u32, body: BodyId, at: Vec3, give: f32, start: Vec3, }
+struct Touch { i: u32, body: BodyId, point: Vec3, normal: Vec3, speed: Vec3, push: Vec3, }
+struct Couple { a: u32, b: u32, }
+
+const NONE: u32 = 0xffffffffu32
+
+/// A deforming object. Draw `points` with `triangles`, or a rope along its
+/// points.
+///
+///     var flag = Soft.cloth(alloc, Transform.identity(), 3.0, 2.0, 30, 20)
+///     flag.pinWhere(|i: u32, p: Vec3| p.x < -1.49)
+///     flag.wind = vec(8.0, 0.0, 2.0)
+///     // every step, before world.step
+///     flag.step(&mut world, dt)
+pub struct Soft {
+  pub points: Vec<Vec3>,
+  pub speeds: Vec<Vec3>,
+  /// One over the mass of each point, 0 for points that hold still.
+  pub weights: Vec<f32>,
+  pub triangles: Vec<u32>,
+  pub links: Vec<SoftLink>,
+
+  /// How easily links give, from 0 (not at all) to 1.
+  pub stretch: f32,
+  /// Resistance to folding, from 0 (silk) to 1 (cardboard).
+  pub stiff: f32,
+  /// Pull back to the original shape, from 0 to 1 (nearly solid). Jelly is
+  /// around 0.1.
+  pub firm: f32,
+  /// Volume to keep, as a share of the original. 0 turns it off, more than 1
+  /// inflates. For closed surfaces.
+  pub pressure: f32,
+  /// Links break when stretched to this many times their length. 0 is never.
+  pub tearAt: f32,
+  /// Distance kept from surfaces.
+  pub thickness: f32,
+  pub friction: f32,
+  /// Speed lost per second, roughly.
+  pub drag: f32,
+  pub gravity: f32,
+  /// Metres per second, and how much it varies (0 to 1).
+  pub wind: Vec3,
+  pub gusts: f32,
+  /// Keep the thing from passing through itself. Costs about as much again.
+  pub selfCollide: bool,
+  /// More is stiffer and slower.
+  pub substeps: u32,
+  /// What it collides with, 0 for nothing.
+  pub mask: u32,
+
+  rest: Vec<Vec3>,
+  volume: f32,
+  spin: Quat,
+  clock: f32,
+  before: Vec<Vec3>,
+  scratch: Vec<Vec3>,
+  pins: Vec<Pin>,
+  touches: Vec<Touch>,
+  couples: Vec<Couple>,
+  cells: Vec<u32>,
+  order: Vec<u32>,
+  hits: Vec<Hit>,
+  broken: bool,
+}
+
+fn edgeKey(a: u32, b: u32) -> u64 { return a < b ? (@cast<u64>(a) << 32) | b : (@cast<u64>(b) << 32) | a }
+
+fn cellOf(p: Vec3, size: f32) -> [3]i32 {
+  return { @cast<i32>(sf.floor(p.x / size)), @cast<i32>(sf.floor(p.y / size)), @cast<i32>(sf.floor(p.z / size)) }
+}
+fn hashCell(x: i32, y: i32, z: i32, size: u32) -> u32 {
+  var h = (@cast<u32>(x) * 92837111u32) ^ (@cast<u32>(y) * 689287499u32) ^ (@cast<u32>(z) * 283923481u32)
+  return h % size
+}
+
+/// Drop a triangle by folding it into a point.
+fn cut(tri: &mut [u32], t: u32) {
+  if (t == NONE) return
+  tri[t * 3 + 1] = tri[t * 3]
+  tri[t * 3 + 2] = tri[t * 3]
+}
+
+/// A factor that acts the same however many substeps share it.
+fn paced(k: f32, h: f32) -> f32 {
+  if (k >= 1.0f) return 1.0f
+  if (k <= 0.0f) return 0.0f
+  return 1.0f - sf.pow(1.0f - k, h * 60.0f)
+}
+
+impl Soft {
+  fn empty(alloc: AllocRef) -> Soft {
+    var o = vec(0.0f, 0.0f, 0.0f)
+    return Soft {
+      Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<f32>.new(alloc), Vec<u32>.new(alloc), Vec<SoftLink>.new(alloc), 0.0f, 0.1f, 0.0f, 0.0f,
+      0.0f, 0.02f, 0.5f, 0.3f, 1.0f, o, 0.4f, false, 8, 0xffffffffu32, Vec<Vec3>.new(alloc), 0.0f, Quat { 0.0f, 0.0f, 0.0f, 1.0f }, 0.0f,
+      Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Pin>.new(alloc), Vec<Touch>.new(alloc), Vec<Couple>.new(alloc), Vec<u32>.new(alloc),
+      Vec<u32>.new(alloc), Vec<Hit>.new(alloc), false,
+    }
+  }
+
+  fn fill(self: &mut Self, points: &[Vec3], mass: f32) -> Result<bool, AllocError> {
+    try self.points.pushSlice(points)
+    try self.before.pushSlice(points)
+    try self.scratch.pushSlice(points)
+    var middle = vec(0.0f, 0.0f, 0.0f)
+    for (var i: usize = 0; i < points.len; i++) middle = middle.add(points[i])
+    middle = middle.scale(1.0f / @cast<f32>(max(@cast<f32>(points.len), 1.0f)))
+    for (var i: usize = 0; i < points.len; i++) {
+      try self.rest.push(points[i].sub(middle))
+      try self.speeds.push(vec(0.0f, 0.0f, 0.0f))
+      try self.weights.push(@cast<f32>(points.len) / max(mass, 1e-6f))
+    }
+    return .Ok(true)
+  }
+
+  fn link(self: &mut Self, a: u32, b: u32, bend: bool, triA: u32, triB: u32) -> Result<bool, AllocError> {
+    var rest = len(self.points.asSlice()[a].sub(self.points.asSlice()[b]))
+    return self.links.push(SoftLink { a, b, rest, bend, false, triA, triB })
+  }
+
+  fn weave(self: &mut Self, alloc: AllocRef, triangles: &[u32]) -> Result<bool, AllocError> {
+    try self.triangles.pushSlice(triangles)
+    // Links along the edges, and across each edge to resist folding.
+    var edges = HashMap<u64, u32>.new(alloc)
+    for (var t: u32 = 0; t < triangles.len / 3; t++) {
+      for (var k: u32 = 0; k < 3; k++) {
+        var a = triangles[t * 3 + k]
+        var b = triangles[t * 3 + (k + 1) % 3]
+        var c = triangles[t * 3 + (k + 2) % 3]
+        var known = NONE
+        var key = edgeKey(a, b)
+        match edges.get(&key) {
+          .Some(e) => { known = *e },
+          .None => {},
+        }
+        if (known == NONE) {
+          try edges.insert(key, @cast<u32>(self.links.len()))
+          try self.link(a, b, false, t, NONE)
+          continue
+        }
+        var other = self.links.asSlice()[known].triA
+        self.links.asMutSlice()[known].triB = t
+        var d = c
+        for (var n: u32 = 0; n < 3; n++) {
+          var v = triangles[other * 3 + n]
+          if (v != a && v != b) d = v
+        }
+        if (d != c) try self.link(c, d, true, t, other)
+      }
+    }
+    // Volume, for closed surfaces.
+    var six: f32 = 0.0f
+    var p = self.rest.asSlice()
+    for (var t: usize = 0; t + 2 < triangles.len; t += 3) six += p[triangles[t]].dot(p[triangles[t + 1]].cross(p[triangles[t + 2]]))
+    self.volume = six / 6.0f
+    return .Ok(true)
+  }
+
+  /// Any triangle surface of `mass` kilograms. Points that are shared must have
+  /// the same index.
+  pub fn mesh(alloc: AllocRef, points: &[Vec3], triangles: &[u32], mass: f32) -> Soft {
+    var s = Soft.empty(alloc)
+    for (var i: usize = 0; i < triangles.len; i++) if (triangles[i] >= points.len) s.broken = true
+    for (var i: usize = 0; i < points.len; i++) if (!finite3(points[i])) s.broken = true
+    if (s.broken) return s
+    var r = s.fill(points, mass)
+    s.note(r)
+    if (!s.broken) {
+      var w = s.weave(alloc, triangles)
+      s.note(w)
+    }
+    return s
+  }
+
+  fn note(self: &mut Self, r: Result<bool, AllocError>) {
+    match r {
+      .Ok(_) => {},
+      .Err(_) => { self.broken = true },
+    }
+  }
+  /// Memory ran out or the input was broken. It then does nothing.
+  pub fn failed(self: &Self) -> bool { return self.broken }
+
+  /// A sheet with its middle at `at`, upright and facing +Z. 200 grams per
+  /// square metre. Turn `at` to lay it flat. Point `row * (columns + 1) +
+  /// column` counts from the top left.
+  pub fn cloth(alloc: AllocRef, at: Transform, width: f32, height: f32, columns: u32, rows: u32) -> Soft {
+    var points = Vec<Vec3>.new(alloc)
+    var triangles = Vec<u32>.new(alloc)
+    var nx = max(@cast<f32>(columns), 1.0f)
+    var ny = max(@cast<f32>(rows), 1.0f)
+    var across = @cast<u32>(nx)
+    var down = @cast<u32>(ny)
+    var ok = true
+    for (var r: u32 = 0; r <= down; r++) {
+      for (var c: u32 = 0; c <= across; c++) {
+        var p = vec((@cast<f32>(c) / nx - 0.5f) * width, (0.5f - @cast<f32>(r) / ny) * height, 0.0f)
+        match points.push(at.apply(p)) { .Ok(_) => {}, .Err(_) => { ok = false } }
+        if (r == down || c == across) continue
+        var a = r * (across + 1) + c
+        var b = a + across + 1
+        // Turn every other diagonal, so that folds have no favourite side.
+        var quad: [6]u32 = { a, b, a + 1, a + 1, b, b + 1 }
+        if (((r + c) & 1) != 0) quad = { a, b, b + 1, a, b + 1, a + 1 }
+        match triangles.pushSlice(quad[..]) { .Ok(_) => {}, .Err(_) => { ok = false } }
+      }
+    }
+    var s = Soft.mesh(alloc, points.asSlice(), triangles.asSlice(), max(0.2f * width * height, 1e-4f))
+    s.thickness = min(0.02f, 0.5f * min(width / nx, height / ny))
+    if (!ok) s.broken = true
+    return s
+  }
+
+  /// A closed ball that keeps its volume: tyres, balloons, blobs.
+  pub fn ball(alloc: AllocRef, center: Vec3, radius: f32, rings: u32, mass: f32) -> Soft {
+    var points = Vec<Vec3>.new(alloc)
+    var triangles = Vec<u32>.new(alloc)
+    var n: u32 = rings < 3 ? 3 : rings
+    var around: u32 = n * 2
+    var ok = true
+    match points.push(madd(center, vec(0.0f, 1.0f, 0.0f), radius)) { .Ok(_) => {}, .Err(_) => { ok = false } }
+    for (var r: u32 = 1; r < n; r++) {
+      for (var k: u32 = 0; k < around; k++) {
+        var a = PI * @cast<f32>(r) / @cast<f32>(n)
+        var b = 2.0f * PI * @cast<f32>(k) / @cast<f32>(around)
+        var d = vec(sf.sin(a) * sf.cos(b), sf.cos(a), -sf.sin(a) * sf.sin(b))
+        match points.push(madd(center, d, radius)) { .Ok(_) => {}, .Err(_) => { ok = false } }
+      }
+    }
+    match points.push(madd(center, vec(0.0f, 1.0f, 0.0f), -radius)) { .Ok(_) => {}, .Err(_) => { ok = false } }
+    var last = (n - 1) * around + 1
+    for (var k: u32 = 0; k < around; k++) {
+      var e = (k + 1) % around
+      var caps: [6]u32 = { 0, 1 + k, 1 + e, last, last - around + e, last - around + k }
+      match triangles.pushSlice(caps[..]) { .Ok(_) => {}, .Err(_) => { ok = false } }
+      for (var r: u32 = 0; r + 2 < n; r++) {
+        var a = 1 + r * around
+        var b = a + around
+        var quad: [6]u32 = { a + k, b + k, a + e, a + e, b + k, b + e }
+        match triangles.pushSlice(quad[..]) { .Ok(_) => {}, .Err(_) => { ok = false } }
+      }
+    }
+    var s = Soft.mesh(alloc, points.asSlice(), triangles.asSlice(), mass)
+    s.pressure = 1.0f
+    s.stretch = 0.2f
+    if (!ok) s.broken = true
+    return s
+  }
+
+  /// A rope from one point to another. For ropes that carry heavy things, a
+  /// chain of capsules with ball joints is stronger.
+  pub fn rope(alloc: AllocRef, from: Vec3, to: Vec3, pieces: u32, mass: f32) -> Soft {
+    var points = Vec<Vec3>.new(alloc)
+    var n: u32 = pieces < 1 ? 1 : pieces
+    var s = Soft.empty(alloc)
+    for (var i: u32 = 0; i <= n; i++) {
+      var p = madd(from, to.sub(from), @cast<f32>(i) / @cast<f32>(n))
+      match points.push(p) { .Ok(_) => {}, .Err(_) => { s.broken = true } }
+    }
+    if (s.broken || !finite3(from) || !finite3(to)) {
+      s.broken = true
+      return s
+    }
+    var r = s.fill(points.asSlice(), mass)
+    s.note(r)
+    for (var i: u32 = 0; i < n && !s.broken; i++) {
+      var l = s.link(i, i + 1, false, NONE, NONE)
+      s.note(l)
+      if (i + 2 <= n) {
+        var b = s.link(i, i + 2, true, NONE, NONE)
+        s.note(b)
+      }
+    }
+    s.substeps = 16
+    return s
+  }
+
+  // -- Holding points -------------------------------------------------------
+
+  /// Hold a point where it is. Move it with `place`.
+  pub fn pin(self: &mut Self, i: u32) {
+    if (i >= self.points.len()) return
+    self.weights.asMutSlice()[i] = 0.0f
+    self.speeds.asMutSlice()[i] = vec(0.0f, 0.0f, 0.0f)
+  }
+  /// Hold every point for which `chosen` says yes.
+  pub fn pinWhere(self: &mut Self, chosen: fn(u32, Vec3) -> bool) {
+    for (var i: u32 = 0; i < self.points.len(); i++) if (chosen(i, self.points.asSlice()[i])) self.pin(i)
+  }
+  /// Move a point, held or not.
+  pub fn place(self: &mut Self, i: u32, at: Vec3) { if (i < self.points.len() && finite3(at)) self.points.asMutSlice()[i] = at }
+  /// Tie a point to a body where it is now. The body feels the pull.
+  pub fn tie(self: &mut Self, world: &World, i: u32, body: BodyId) {
+    if (i >= self.points.len() || !world.exists(body)) return
+    var p = self.points.asSlice()[i]
+    var local = rotate(world.rotation(body).conjugate(), p.sub(world.position(body)))
+    var r = self.pins.push(Pin { i, body, local, 0.0f, vec(0.0f, 0.0f, 0.0f) })
+    self.note(r)
+  }
+  /// Let a pinned or tied point go. It weighs `mass` kilograms from then on.
+  pub fn free(self: &mut Self, i: u32, mass: f32) {
+    if (i >= self.points.len()) return
+    self.weights.asMutSlice()[i] = 1.0f / max(mass, 1e-6f)
+    for (var k = self.pins.len(); k > 0; k--) if (self.pins.asSlice()[k - 1].i == i) _ = self.pins.swapRemove(k - 1)
+  }
+
+  /// Smooth normals, one per point, for drawing.
+  pub fn normals(self: &Self, out: &mut Vec<Vec3>) -> bool {
+    out.clear()
+    var p = self.points.asSlice()
+    for (var i: usize = 0; i < p.len; i++) match out.push(vec(0.0f, 0.0f, 0.0f)) { .Ok(_) => {}, .Err(_) => { return false } }
+    var n = out.asMutSlice()
+    var t = self.triangles.asSlice()
+    for (var i: usize = 0; i + 2 < t.len; i += 3) {
+      var a = p[t[i]]
+      var c = p[t[i + 1]].sub(a).cross(p[t[i + 2]].sub(a))
+      for (var k: usize = 0; k < 3; k++) n[t[i + k]] = n[t[i + k]].add(c)
+    }
+    for (var i: usize = 0; i < p.len; i++) n[i] = unitOr(n[i], vec(0.0f, 1.0f, 0.0f))
+    return true
+  }
+  pub fn center(self: &Self) -> Vec3 {
+    var c = vec(0.0f, 0.0f, 0.0f)
+    var p = self.points.asSlice()
+    for (var i: usize = 0; i < p.len; i++) c = c.add(p[i])
+    return p.len == 0 ? c : c.scale(1.0f / @cast<f32>(p.len))
+  }
+
+  // -- Moving ---------------------------------------------------------------
+
+  /// Move for one step. Call it before stepping the world.
+  pub fn step(self: &mut Self, world: &mut World, dt: f32) {
+    if (self.broken || !(dt > 0.0f) || world.failed()) return
+    self.clock += dt
+    var r = self.prepare(world, dt)
+    self.note(r)
+    if (self.broken) return
+    var n = self.substeps < 1 ? 1 : self.substeps
+    var h = dt / @cast<f32>(n)
+    var g = world.settings().gravity.scale(self.gravity * h)
+    var keepSpeed = 1.0f / (1.0f + self.drag * h)
+    for (var s: u32 = 0; s < n; s++) {
+      self.drift(g, keepSpeed, h)
+      self.solveLinks(h)
+      if (self.firm > 0.0f) self.solveShape(h)
+      if (self.pressure > 0.0f && self.volume != 0.0f) self.solveVolume()
+      if (self.selfCollide) self.solveCouples()
+      self.solveTouches(h, @cast<f32>(s + 1) * h)
+      var p = self.points.asSlice()
+      var b = self.before.asSlice()
+      var v = self.speeds.asMutSlice()
+      for (var i: usize = 0; i < p.len; i++) v[i] = p[i].sub(b[i]).scale(1.0f / h)
+    }
+    self.answer(world, dt)
+  }
+
+  fn prepare(self: &mut Self, world: &World, dt: f32) -> Result<bool, AllocError> {
+    self.blow(dt)
+    // Tied points share the mass of what they are tied to.
+    for (var k = self.pins.len(); k > 0; k--) {
+      var pin = self.pins.asSlice()[k - 1]
+      if (!world.exists(pin.body)) {
+        self.free(pin.i, 0.01f)
+        continue
+      }
+      var at = world.position(pin.body).add(rotate(world.rotation(pin.body), pin.at))
+      var give = world.yielding(pin.body, at)
+      var speed = world.nextVelocityAt(pin.body, at, dt)
+      self.points.asMutSlice()[pin.i] = at
+      self.speeds.asMutSlice()[pin.i] = speed
+      self.weights.asMutSlice()[pin.i] = give
+      self.pins.asMutSlice()[k - 1].give = give
+      self.pins.asMutSlice()[k - 1].start = speed
+    }
+    self.touches.clear()
+    if (self.mask != 0) {
+      var filter = Filter.on(self.mask)
+      var fall = len(world.settings().gravity) * abs(self.gravity) * dt
+      for (var i: u32 = 0; i < self.points.len(); i++) {
+        if (self.weights.asSlice()[i] == 0.0f) continue
+        var p = self.points.asSlice()[i]
+        var v = self.speeds.asSlice()[i]
+        var speed = len(v) + fall
+        self.hits.clear()
+        world.nearby(p, self.thickness + min(speed * dt, 0.5f) + 0.01f, filter, &mut self.hits)
+        // Fast points could be behind a thin wall by the next step.
+        if (speed * dt > self.thickness) {
+          match world.raycast(p, v, speed * dt * 1.5f, filter) {
+            .Some(h) => { _ = try self.hits.push(h) },
+            .None => {},
+          }
+        }
+        for (var k: usize = 0; k < self.hits.len(); k++) {
+          var h = self.hits.asSlice()[k]
+          if (self.isTied(i, h.body)) continue
+          try self.touches.push(Touch { i, h.body, h.point, h.normal, world.nextVelocityAt(h.body, h.point, dt), vec(0.0f, 0.0f, 0.0f) })
+        }
+      }
+    }
+    if (self.selfCollide) try self.findCouples()
+    return .Ok(true)
+  }
+
+  fn isTied(self: &Self, i: u32, body: BodyId) -> bool {
+    var pins = self.pins.asSlice()
+    for (var k: usize = 0; k < pins.len; k++) if (pins[k].i == i && pins[k].body.same(body)) return true
+    return false
+  }
+
+  fn blow(self: &mut Self, dt: f32) {
+    if (len2(self.wind) == 0.0f) return
+    var p = self.points.asSlice()
+    var t = self.triangles.asSlice()
+    var w = self.weights.asSlice()
+    var v = self.speeds.asMutSlice()
+    var time = self.clock
+    for (var i: usize = 0; i + 2 < t.len; i += 3) {
+      var a = t[i]
+      var b = t[i + 1]
+      var c = t[i + 2]
+      if (a == b) continue
+      var cross = p[b].sub(p[a]).cross(p[c].sub(p[a]))
+      var twice = len(cross)
+      if (twice < 1e-12f) continue
+      var n = cross.scale(1.0f / twice)
+      // Waves of stronger and weaker air that travel over the surface.
+      var q = p[a]
+      var wave = sf.sin(q.x * 1.7f + q.y * 0.9f - time * 5.1f) + sf.sin(q.z * 2.3f - q.y * 1.3f - time * 7.7f) + sf.sin(time * 1.9f + q.x * 0.6f)
+      var air = self.wind.scale(1.0f + self.gusts * wave * 0.4f)
+      var mean = v[a].add(v[b]).add(v[c]).scale(1.0f / 3.0f)
+      var rel = air.sub(mean)
+      var facing = rel.dot(n)
+      // Half of the pressure times area, shared by three corners.
+      var kick = 0.6f * twice * 0.5f * len(rel) * facing * dt / 3.0f
+      for (var k: usize = 0; k < 3; k++) {
+        var j = t[i + k]
+        var most = abs(facing) * 0.3f
+        v[j] = madd(v[j], n, clamp(kick * w[j], -most, most))
+      }
+    }
+  }
+
+  fn drift(self: &mut Self, g: Vec3, keepSpeed: f32, h: f32) {
+    var p = self.points.asMutSlice()
+    var b = self.before.asMutSlice()
+    var v = self.speeds.asSlice()
+    var w = self.weights.asSlice()
+    for (var i: usize = 0; i < p.len; i++) {
+      b[i] = p[i]
+      if (w[i] == 0.0f) {
+        // Held, or tied to something that moves by itself.
+        p[i] = madd(p[i], v[i], h)
+        continue
+      }
+      p[i] = madd(p[i], v[i].add(g).scale(keepSpeed), h)
+    }
+  }
+
+  fn solveLinks(self: &mut Self, h: f32) {
+    var hold = paced(1.0f - self.stretch * 0.98f, h)
+    var bend = paced(self.stiff, h)
+    var tear = self.tearAt
+    var p = self.points.asMutSlice()
+    var w = self.weights.asSlice()
+    var links = self.links.asMutSlice()
+    var tri = self.triangles.asMutSlice()
+    for (var i: usize = 0; i < links.len; i++) {
+      var l = &mut links[i]
+      var k = l.bend ? bend : hold
+      if (l.torn || k == 0.0f) continue
+      var sum = w[l.a] + w[l.b]
+      if (sum == 0.0f) continue
+      var d = p[l.b].sub(p[l.a])
+      var length = len(d)
+      if (length < 1e-9f) continue
+      if (tear > 0.0f && !l.bend && length > tear * l.rest) {
+        l.torn = true
+        cut(tri, l.triA)
+        cut(tri, l.triB)
+        continue
+      }
+      var s = k * (length - l.rest) / (length * sum)
+      p[l.a] = madd(p[l.a], d, s * w[l.a])
+      p[l.b] = madd(p[l.b], d, -s * w[l.b])
+    }
+  }
+
+  /// Pull towards the original shape, moved and turned to fit best.
+  fn solveShape(self: &mut Self, h: f32) {
+    var k = paced(self.firm, h)
+    var p = self.points.asMutSlice()
+    var w = self.weights.asSlice()
+    var rest = self.rest.asSlice()
+    var c = vec(0.0f, 0.0f, 0.0f)
+    for (var i: usize = 0; i < p.len; i++) c = c.add(p[i])
+    c = c.scale(1.0f / @cast<f32>(p.len))
+    var ax = vec(0.0f, 0.0f, 0.0f)
+    var ay = ax
+    var az = ax
+    for (var i: usize = 0; i < p.len; i++) {
+      var d = p[i].sub(c)
+      ax = madd(ax, d, rest[i].x)
+      ay = madd(ay, d, rest[i].y)
+      az = madd(az, d, rest[i].z)
+    }
+    // Turn the last answer until its axes line up with the columns.
+    for (var n: u32 = 0; n < 4; n++) {
+      var x = rotate(self.spin, vec(1.0f, 0.0f, 0.0f))
+      var y = rotate(self.spin, vec(0.0f, 1.0f, 0.0f))
+      var z = rotate(self.spin, vec(0.0f, 0.0f, 1.0f))
+      var num = x.cross(ax).add(y.cross(ay)).add(z.cross(az))
+      var den = max(x.dot(ax) + y.dot(ay) + z.dot(az), 1e-12f)
+      var omega = num.scale(1.0f / den)
+      var angle = len(omega)
+      if (angle < 1e-6f) break
+      self.spin = normQ(Quat.fromAxisAngle(omega, min(angle, 1.0f)).mul(self.spin))
+    }
+    for (var i: usize = 0; i < p.len; i++) if (w[i] > 0.0f) p[i] = madd(p[i], c.add(rotate(self.spin, rest[i])).sub(p[i]), k)
+  }
+
+  fn solveVolume(self: &mut Self) {
+    var p = self.points.asMutSlice()
+    var w = self.weights.asSlice()
+    var t = self.triangles.asSlice()
+    var grads = self.scratch.asMutSlice()
+    var o = vec(0.0f, 0.0f, 0.0f)
+    for (var i: usize = 0; i < p.len; i++) grads[i] = o
+    // Measure from a point nearby to keep the digits.
+    var from = p[0]
+    var six: f32 = 0.0f
+    for (var i: usize = 0; i + 2 < t.len; i += 3) {
+      var a = p[t[i]].sub(from)
+      var b = p[t[i + 1]].sub(from)
+      var c = p[t[i + 2]].sub(from)
+      var bc = b.cross(c)
+      six += a.dot(bc)
+      grads[t[i]] = grads[t[i]].add(bc)
+      grads[t[i + 1]] = grads[t[i + 1]].add(c.cross(a))
+      grads[t[i + 2]] = grads[t[i + 2]].add(a.cross(b))
+    }
+    var sum: f32 = 0.0f
+    for (var i: usize = 0; i < p.len; i++) sum += w[i] * len2(grads[i])
+    if (sum < 1e-20f) return
+    var s = -(six - 6.0f * self.volume * self.pressure) / sum
+    for (var i: usize = 0; i < p.len; i++) p[i] = madd(p[i], grads[i], s * w[i])
+  }
+
+  fn findCouples(self: &mut Self) -> Result<bool, AllocError> {
+    self.couples.clear()
+    var n = @cast<u32>(self.points.len())
+    var size = n * 2 + 1
+    var cell = max(self.thickness * 3.0f, 1e-4f)
+    self.cells.clear()
+    for (var i: u32 = 0; i <= size; i++) try self.cells.push(0)
+    self.order.clear()
+    for (var i: u32 = 0; i < n; i++) try self.order.push(0)
+    var p = self.points.asSlice()
+    var starts = self.cells.asMutSlice()
+    var order = self.order.asMutSlice()
+    for (var i: u32 = 0; i < n; i++) {
+      var c = cellOf(p[i], cell)
+      starts[hashCell(c[0], c[1], c[2], size)]++
+    }
+    for (var i: u32 = 1; i <= size; i++) starts[i] += starts[i - 1]
+    for (var i: u32 = 0; i < n; i++) {
+      var c = cellOf(p[i], cell)
+      var h = hashCell(c[0], c[1], c[2], size)
+      starts[h]--
+      order[starts[h]] = i
+    }
+    var rest = self.rest.asSlice()
+    for (var i: u32 = 0; i < n; i++) {
+      var c = cellOf(p[i], cell)
+      for (var k: i32 = 0; k < 27; k++) {
+        var h = hashCell(c[0] + k % 3 - 1, c[1] + k / 3 % 3 - 1, c[2] + k / 9 - 1, size)
+        for (var s = starts[h]; s < starts[h + 1]; s++) {
+          var j = order[s]
+          if (j <= i || len2(p[i].sub(p[j])) > cell * cell) continue
+          if (len2(rest[i].sub(rest[j])) < cell * cell) continue
+          try self.couples.push(Couple { i, j })
+        }
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn solveCouples(self: &mut Self) {
+    var gap = self.thickness * 2.0f
+    var p = self.points.asMutSlice()
+    var b = self.before.asMutSlice()
+    var w = self.weights.asSlice()
+    var c = self.couples.asSlice()
+    for (var i: usize = 0; i < c.len; i++) {
+      var x = c[i].a
+      var y = c[i].b
+      var sum = w[x] + w[y]
+      if (sum == 0.0f) continue
+      var d = p[y].sub(p[x])
+      var l = len(d)
+      if (l >= gap || l < 1e-9f) continue
+      var s = (l - gap) / (l * sum)
+      p[x] = madd(p[x], d, s * w[x])
+      p[y] = madd(p[y], d, -s * w[y])
+      // Rub: share a little of the sliding.
+      var slide = p[y].sub(b[y]).sub(p[x].sub(b[x])).scale(0.2f / sum)
+      p[x] = madd(p[x], slide, w[x])
+      p[y] = madd(p[y], slide, -w[y])
+    }
+  }
+
+  fn solveTouches(self: &mut Self, h: f32, time: f32) {
+    var p = self.points.asMutSlice()
+    var b = self.before.asSlice()
+    var w = self.weights.asSlice()
+    var t = self.touches.asMutSlice()
+    for (var i: usize = 0; i < t.len; i++) {
+      var c = &mut t[i]
+      var at = p[c.i]
+      var depth = self.thickness - at.sub(madd(c.point, c.speed, time)).dot(c.normal)
+      if (depth <= 0.0f || w[c.i] == 0.0f) continue
+      var fixed = madd(at, c.normal, depth)
+      var slide = fixed.sub(b[c.i]).sub(c.speed.scale(h))
+      slide = madd(slide, c.normal, -slide.dot(c.normal))
+      var l = len(slide)
+      if (l > 1e-12f) fixed = madd(fixed, slide, -min(1.0f, self.friction * depth / l))
+      p[c.i] = fixed
+      c.push = c.push.add(fixed.sub(at).scale(1.0f / (h * w[c.i])))
+    }
+  }
+
+  /// Hand the pushes back to the bodies.
+  fn answer(self: &mut Self, world: &mut World, dt: f32) {
+    var t = self.touches.asSlice()
+    for (var i: usize = 0; i < t.len; i++) {
+      if (len2(t[i].push) == 0.0f || world.mass(t[i].body) == 0.0f) continue
+      world.kickAt(t[i].body, neg(t[i].push), t[i].point)
+    }
+    var g = world.settings().gravity.scale(self.gravity * dt)
+    var pins = self.pins.asSlice()
+    for (var k: usize = 0; k < pins.len; k++) {
+      var pin = pins[k]
+      if (pin.give == 0.0f) continue
+      var change = self.speeds.asSlice()[pin.i].sub(pin.start).sub(g)
+      world.kickAt(pin.body, change.scale(1.0f / pin.give), self.points.asSlice()[pin.i])
+    }
+  }
+}
