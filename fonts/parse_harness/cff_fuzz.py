@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Differential fuzzing of the CFF charstring evaluator against the Silk original.
 
-Builds the probe in cff_probe_original from the given the original Silk sources and cff_probe.silk,
+Builds the probe in cff_probe_original from the given original Silk sources and cff_probe.silk,
 then compares (1) fonts whose charstrings, subroutines and optionally Private
 DICTs are mutated in place, including the production renderer, and (2) random
 standalone Type 1 and Type 2 programs.
