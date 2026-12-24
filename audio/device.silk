@@ -1,0 +1,243 @@
+// The sound card. The system's own library is opened while the program runs, so nothing has to be
+// linked, and a machine without sound still runs the program.
+import std.os.dl { DynamicLib, RTLD_NOW }
+import std.mem.allocator { AllocRef }
+import std.sync.atomic { AtomicU32 }
+import std.thread { sleepMs }
+
+/// Frames that are asked for at once.
+pub const CHUNK: usize = 512
+
+/// Fills interleaved stereo samples. Runs on the thread of the sound card.
+pub type Fill = *fn(*void, *f32, usize)
+
+fn find(lib: &DynamicLib, name: str) -> *void {
+  return match lib.symbolCStr(name.ptr) { .Some(p) => p, .None => nullptr }
+}
+
+static if (Target.os == TargetOs.Linux) {
+  type OpenFn = *fn(**void, *const u8, i32, i32) -> i32
+  type ParamsFn = *fn(*void, i32, i32, u32, u32, i32, u32) -> i32
+  type WriteFn = *fn(*void, *const f32, usize) -> isize
+  type RecoverFn = *fn(*void, i32, i32) -> i32
+  type CloseFn = *fn(*void) -> i32
+
+  // Takes the place of the function that prints errors.
+  fn hush() {}
+
+  pub owned struct Device { lib: DynamicLib, pcm: *void, write: *void, recover: *void, close: *void }
+
+  impl Device {
+    pub fn open(a: AllocRef, rate: u32) -> Option<Self> {
+      var lib = match DynamicLib.open(a, "libasound.so.2", RTLD_NOW) { .Ok(l) => l, .Err(_) => { return .None } }
+      const open = find(&lib, "snd_pcm_open\0")
+      const params = find(&lib, "snd_pcm_set_params\0")
+      const write = find(&lib, "snd_pcm_writei\0")
+      const recover = find(&lib, "snd_pcm_recover\0")
+      const close = find(&lib, "snd_pcm_close\0")
+      const quiet = find(&lib, "snd_lib_error_set_handler\0")
+      if (open == nullptr || params == nullptr || write == nullptr || recover == nullptr || close == nullptr) return .None
+      var pcm: *void = nullptr
+      const usual: str = "default\0"
+      unsafe {
+        // The library prints to the terminal when there is no sound card. Say it ourselves instead.
+        if (quiet != nullptr) {
+          const handler: *fn() = hush
+          _ = @cast<*fn(*fn()) -> i32>(quiet)(handler)
+        }
+        if (@cast<OpenFn>(open)(&mut pcm, usual.ptr, 0, 0) < 0) return .None
+        // 32-bit float, both channels together, converted if the card wants something else, 40 ms.
+        if (@cast<ParamsFn>(params)(pcm, 14, 3, 2, rate, 1, 40000) < 0) {
+          _ = @cast<CloseFn>(close)(pcm)
+          return .None
+        }
+      }
+      return .Some({ .lib = lib, .pcm = pcm, .write = write, .recover = recover, .close = close })
+    }
+
+    /// Plays samples and waits until there is room for more. False when the card is gone.
+    pub fn play(self: &mut Self, samples: &[f32]) -> bool {
+      var done: usize = 0
+      while (done < samples.len / 2) {
+        const wrote = unsafe {
+          @cast<WriteFn>(self.write)(self.pcm, samples.ptr + done * 2, samples.len / 2 - done)
+        }
+        if (wrote < 0) {
+          if (unsafe { @cast<RecoverFn>(self.recover)(self.pcm, @cast<i32>(wrote), 1) } < 0) return false
+        } else {
+          done += @cast<usize>(wrote)
+        }
+      }
+      return true
+    }
+
+    pub fn finish(self: &mut Self) { _ = unsafe { @cast<CloseFn>(self.close)(self.pcm) } }
+  }
+} else static if (Target.os == TargetOs.Darwin) {
+  struct Format {
+    rate: f64, id: u32, flags: u32, packetBytes: u32, packetFrames: u32, frameBytes: u32, channels: u32, bits: u32,
+    reserved: u32,
+  }
+  // The beginning of AudioQueueBuffer.
+  struct Buffer { capacity: u32, data: *void, size: u32 }
+  const BUFFERS: usize = 3
+  type NewFn = *fn(*const Format, *void, *void, *void, *void, u32, **void) -> i32
+  type AllocateFn = *fn(*void, u32, **Buffer) -> i32
+  type EnqueueFn = *fn(*void, *Buffer, u32, *const void) -> i32
+  type StartFn = *fn(*void, *const void) -> i32
+  type DisposeFn = *fn(*void, u8) -> i32
+
+  // What the callback needs. It lives as long as the queue.
+  pub struct Feed { fill: Fill, user: *void, enqueue: *void }
+
+  fn more(raw: *void, queue: *void, buffer: *Buffer) {
+    unsafe {
+      const feed = @cast<*Feed>(raw)
+      (*feed).fill((*feed).user, @cast<*f32>((*buffer).data), CHUNK)
+      (*buffer).size = @cast<u32>(CHUNK * 8)
+      _ = @cast<EnqueueFn>((*feed).enqueue)(queue, buffer, 0, nullptr)
+    }
+  }
+
+  pub owned struct Device {
+    lib: DynamicLib, queue: *void, start: *void, dispose: *void, allocate: *void, enqueue: *void
+  }
+
+  impl Device {
+    /// The system calls `fill` from a thread of its own. `feed` has to stay where it is until `finish`.
+    pub fn start(a: AllocRef, rate: u32, fill: Fill, user: *void, feed: *Feed) -> Option<Self> {
+      var lib = match DynamicLib.open(a, "/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW) {
+        .Ok(l) => l, .Err(_) => { return .None }
+      }
+      const make = find(&lib, "AudioQueueNewOutput\0")
+      const allocate = find(&lib, "AudioQueueAllocateBuffer\0")
+      const enqueue = find(&lib, "AudioQueueEnqueueBuffer\0")
+      const start = find(&lib, "AudioQueueStart\0")
+      const dispose = find(&lib, "AudioQueueDispose\0")
+      if (make == nullptr || allocate == nullptr || enqueue == nullptr || start == nullptr || dispose == nullptr) return .None
+      // Linear PCM, packed 32-bit floats.
+      const format: Format = {
+        .rate = @cast<f64>(rate), .id = 0x6c70636d, .flags = 1 | 8, .packetBytes = 8, .packetFrames = 1, .frameBytes = 8,
+        .channels = 2, .bits = 32, .reserved = 0
+      }
+      var queue: *void = nullptr
+      unsafe {
+        *feed = { .fill = fill, .user = user, .enqueue = enqueue }
+        if (@cast<NewFn>(make)(&format, @cast<*void>(more), @cast<*void>(feed), nullptr, nullptr, 0, &mut queue) != 0) return .None
+        for (var i: usize = 0; i < BUFFERS; i++) {
+          var buffer: *Buffer = nullptr
+          if (@cast<AllocateFn>(allocate)(queue, @cast<u32>(CHUNK * 8), &mut buffer) != 0) {
+            _ = @cast<DisposeFn>(dispose)(queue, 1)
+            return .None
+          }
+          more(@cast<*void>(feed), queue, buffer)
+        }
+        if (@cast<StartFn>(start)(queue, nullptr) != 0) {
+          _ = @cast<DisposeFn>(dispose)(queue, 1)
+          return .None
+        }
+      }
+      return .Some({
+        .lib = lib, .queue = queue, .start = start, .dispose = dispose, .allocate = allocate, .enqueue = enqueue
+      })
+    }
+
+    /// Returns once the callback can no longer run.
+    pub fn finish(self: &mut Self) { _ = unsafe { @cast<DisposeFn>(self.dispose)(self.queue, 1) } }
+  }
+} else static if (Target.os == TargetOs.Windows) {
+  struct WaveFormat {
+    tag: u16, channels: u16, rate: u32, bytesPerSecond: u32, frameBytes: u16, bits: u16, extra: u16
+  }
+  struct WaveHeader {
+    data: *void, size: u32, recorded: u32, user: usize, flags: AtomicU32, loops: u32, next: *void, reserved: usize,
+  }
+  const BUFFERS: usize = 4
+  const DONE: u32 = 1
+  fn blank() -> WaveHeader {
+    return {
+      .data = nullptr, .size = 0, .recorded = 0, .user = 0, .flags = AtomicU32.new(DONE), .loops = 0, .next = nullptr,
+      .reserved = 0
+    }
+  }
+  type OpenFn = *fn(**void, u32, *const WaveFormat, usize, usize, u32) -> u32
+  type HeaderFn = *fn(*void, *WaveHeader, u32) -> u32
+  type HandleFn = *fn(*void) -> u32
+
+  pub owned struct Device {
+    lib: DynamicLib, wave: *void, prepare: *void, unprepare: *void, write: *void, reset: *void, close: *void,
+    headers: [4]WaveHeader, data: [4096]f32, next: usize, prepared: bool,
+  }
+
+  impl Device {
+    pub fn open(a: AllocRef, rate: u32) -> Option<Self> {
+      var lib = match DynamicLib.open(a, "winmm.dll", RTLD_NOW) { .Ok(l) => l, .Err(_) => { return .None } }
+      const open = find(&lib, "waveOutOpen\0")
+      const prepare = find(&lib, "waveOutPrepareHeader\0")
+      const unprepare = find(&lib, "waveOutUnprepareHeader\0")
+      const write = find(&lib, "waveOutWrite\0")
+      const reset = find(&lib, "waveOutReset\0")
+      const close = find(&lib, "waveOutClose\0")
+      if (open == nullptr || prepare == nullptr || unprepare == nullptr || write == nullptr || reset == nullptr ||
+        close == nullptr) return .None
+      const format: WaveFormat = {
+        .tag = 3, .channels = 2, .rate = rate, .bytesPerSecond = rate * 8, .frameBytes = 8, .bits = 32, .extra = 0
+      }
+      var wave: *void = nullptr
+      // 0xffffffff is whatever card the user has chosen.
+      if (unsafe { @cast<OpenFn>(open)(&mut wave, 0xffffffff, &format, 0, 0, 0) } != 0) return .None
+      return .Some({
+        .lib = lib, .wave = wave, .prepare = prepare, .unprepare = unprepare, .write = write, .reset = reset, .close = close,
+        .headers = { blank(), blank(), blank(), blank() }, .data = { 0.0 }, .next = 0, .prepared = false
+      })
+    }
+
+    /// Plays one chunk and waits until there is room for more. The device must not move any more.
+    pub fn play(self: &mut Self, samples: &[f32]) -> bool {
+      const size = @cast<u32>(Type.sizeOf<WaveHeader>())
+      unsafe {
+        if (!self.prepared) {
+          for (var i: usize = 0; i < BUFFERS; i++) {
+            self.headers[i].data = @cast<*void>(&mut self.data[i * CHUNK * 2])
+            self.headers[i].size = @cast<u32>(CHUNK * 8)
+            self.headers[i].flags.store(0, .Relaxed)
+            if (@cast<HeaderFn>(self.prepare)(self.wave, &mut self.headers[i], size) != 0) return false
+            _ = self.headers[i].flags.fetchOr(DONE, .Relaxed)
+          }
+          self.prepared = true
+        }
+        const header: *WaveHeader = &mut self.headers[self.next]
+        var waited: u32 = 0
+        while (((*header).flags.load(.Acquire) & DONE) == 0) {
+          sleepMs(1)
+          waited++
+          // Nothing for two seconds means that the card was unplugged.
+          if (waited > 2000) return false
+        }
+        const start = self.next * CHUNK * 2
+        for (var i: usize = 0; i < samples.len; i++) self.data[start + i] = samples[i]
+        _ = (*header).flags.fetchAnd(~DONE, .Release)
+        if (@cast<HeaderFn>(self.write)(self.wave, header, size) != 0) return false
+        self.next = (self.next + 1) % BUFFERS
+      }
+      return true
+    }
+
+    pub fn finish(self: &mut Self) {
+      unsafe {
+        _ = @cast<HandleFn>(self.reset)(self.wave)
+        for (var i: usize = 0; self.prepared && i < BUFFERS; i++) {
+          _ = @cast<HeaderFn>(self.unprepare)(self.wave, &mut self.headers[i], @cast<u32>(Type.sizeOf<WaveHeader>()))
+        }
+        _ = @cast<HandleFn>(self.close)(self.wave)
+      }
+    }
+  }
+} else {
+  pub struct Device { nothing: u8 }
+  impl Device {
+    pub fn open(a: AllocRef, rate: u32) -> Option<Self> { return .None }
+    pub fn play(self: &mut Self, samples: &[f32]) -> bool { return false }
+    pub fn finish(self: &mut Self) {}
+  }
+}
