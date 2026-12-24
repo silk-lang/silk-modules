@@ -23,11 +23,11 @@ For a standalone VM, prepend `silkjs_wamr.SOURCE` to an ES module before parsing
 For a combined host use `Runtime.buildWithBuiltins` and include `{ "", "", silkjs_wamr.SOURCE }` in the builtins array. [The combined CLI](../silkjs_runtime/native.vel) shows the extension list for all native providers. Register each capability on every turn, including startup. Keep the same realm across turns and call `realm.close()` on completion or error. For example, inside the turn loop with an existing HTTP provider use
 
 ```vel
-slots: [2]Extension = {
+var slots: [2]Extension = {
   { silkjs_wamr.HOST, &mut realm },
   { "__http", &mut http }
 }
-stage := try runtime.turnWithExtensions(16,slots[..])
+var stage = try runtime.turnWithExtensions(16,slots[..])
 ```
 
 ## Implemented behavior

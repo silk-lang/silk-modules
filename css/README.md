@@ -11,18 +11,18 @@ import css { Entry, Cascade, Element, Media, Origin, Priority, parseColor }
 import css.box
 
 fn main() -> i32 {
-  path: [2]Element = {
+  var path: [2]Element = {
     { .tag = "main" },
     { .tag = "article", .id = "guide", .classes = "card" },
   }
-  sheet: str = "main > .card { width:100%; padding:1rem; color:#123; }"
+  var sheet: str = "main > .card { width:100%; padding:1rem; color:#123; }"
                "@media (width >= 48em) { #guide { width:calc(50% - 1rem) } }"
-  env := Media.headless(960, 600)
-  entries: [16]Entry = {}
-  c := Cascade.make(&mut entries)
+  var env = Media.headless(960, 600)
+  var entries: [16]Entry = {}
+  var c = Cascade.make(&mut entries)
   if (!c.mediaSheet(sheet, path, Priority.make(Origin.Author), &env)) return 1
   if (!c.inlineStyle("color: rebeccapurple")) return 2
-  card := box.style(&c, &env.initial)
+  var card = box.style(&c, &env.initial)
   if (card.width.resolve(960, 0) != 464 || card.padding.left.pixels != 16) return 3
   return match parseColor(c.get("color")) {
     .Some(rgba) => rgba == 0x663399ff ? 0 : 4,
@@ -41,12 +41,12 @@ Pass a complete element-only sibling slice, including the subject, and its zero-
 import css
 
 fn main() -> i32 {
-  attrs: [1]css.Attribute = { { "data-kind", "Guide" } }
-  links: [2]css.Element = {
+  var attrs: [1]css.Attribute = { { "data-kind", "Guide" } }
+  var links: [2]css.Element = {
     { .tag = "a", .classes = "intro" },
     { .tag = "a", .attributes = attrs, .language = "en-GB" },
   }
-  path: [2]css.Element = { { .tag = "nav", .children = links }, links[1] }
+  var path: [2]css.Element = { { .tag = "nav", .children = links }, links[1] }
   path[1].siblings = links
   path[1].index = 1
   match css.matches("nav:has(.intro) > .intro + a[data-kind=guide i]:lang(en):last-child", path) {
@@ -151,9 +151,9 @@ For named lines and rectangular `grid-template-areas`, use
 `box.GridNames` index. After parsing each item, resolve it before appending.
 
 ```vel
-names: box.GridNames = {}
+var names: box.GridNames = {}
 if (!names.load(&parent)) return false
-s := box.style(&child, &metrics)
+var s = box.style(&child, &metrics)
 if (box.requiresGridNames(&s) && !names.place(&child, &mut s)) return false
 ```
 
@@ -260,13 +260,13 @@ returns an error, including in permissive mode. Inspect `report.entries()`
 and `report.name(i)` before reusing the report.
 
 ```vel
-items: [16]Diagnostic = {}
-names: [512]u8 = {}
-edits: [512]u8 = {}
-scratch: [4096]u8 = {}
-output: [4096]u8 = {}
-report := Diagnostics.make(items, names, edits)
-result := report.compile(".x {color: red; made-up: 1}", scratch, output, false)
+var items: [16]Diagnostic = {}
+var names: [512]u8 = {}
+var edits: [512]u8 = {}
+var scratch: [4096]u8 = {}
+var output: [4096]u8 = {}
+var report = Diagnostics.make(items, names, edits)
+var result = report.compile(".x {color: red; made-up: 1}", scratch, output, false)
 ```
 
 The sheet borrows only `output`. The report groups repeated diagnostics.

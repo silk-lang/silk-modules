@@ -6,12 +6,12 @@ This package ports [font-types](https://github.com/silk-lang/modules/tree/f87d61
 import font_types { BigEndian, Fixed, Int24, readScalar }
 
 fn sample() -> bool {
-  bytes: [3]u8 = {254, 29, 192}
-  v := match readScalar<Int24>(bytes[..]) {
+  var bytes: [3]u8 = {254, 29, 192}
+  var v = match readScalar<Int24>(bytes[..]) {
     .Some(value) => value,
     .None => { return false },
   }
-  encoded := BigEndian<Fixed>.fromValue(Fixed.fromF64(1.5))
+  var encoded = BigEndian<Fixed>.fromValue(Fixed.fromF64(1.5))
   return v.toI32() == -123456 && encoded.get().toBits() == 98304
 }
 ```

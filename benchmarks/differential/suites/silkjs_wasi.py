@@ -67,7 +67,7 @@ def vel_guest(ctx, kind):
         objects = ctx.work / "vel/wasi-objects"
         shutil.rmtree(objects, ignore_errors=True)
         objects.mkdir(parents=True)
-        run_checked(common + ["--backend=llvm", "--target", "wasm32-unknown-unknown", "-O3", "-c",
+        run_checked(common + ["--backend=llvm", "--no-cache", "--target", "wasm32-unknown-unknown", "-O3", "-c",
                               "-o", objects / "main.o", source], cwd=ROOT, what="vel wasm llvm")
         units = sorted((objects / "main.o.units").glob("*.o"))
         run_checked([zig, "cc", "-target", "wasm32-wasi", "-O3", "-Wl,-z,stack-size=8388608",

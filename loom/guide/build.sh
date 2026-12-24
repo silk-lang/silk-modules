@@ -13,7 +13,7 @@ case "$backend" in
   llvm)
     dir=$(mktemp -d "$out/guide.XXXXXX")
     trap 'rm -rf "$dir"' EXIT
-    "$vel" --root . --backend=llvm --target wasm32-unknown-unknown -O3 -c \
+    "$vel" --root . --backend=llvm --no-cache --target wasm32-unknown-unknown -O3 -c \
       -o "$dir/entry.o" "$src/app.vel"
     exports=$(awk '/^export fn/{split($3,fn,"[(]");print "--export="fn[1]}' "$src/app.vel")
     "${WASM_LD:-wasm-ld}" --no-entry $exports --strip-all -z stack-size=1048576 "$dir"/entry.o.units/*.o -o "$guest"

@@ -47,7 +47,7 @@ def run(directory):
     values = iter(subprocess.check_output(['./init'], cwd=directory, text=True).splitlines())
     checks = ['import webgpu_sys as sys', 'import std.io', 'fn main() -> i32 {']
     for index, name in enumerate(records):
-        checks.append(f'  x{index} := sys.{name}.init()')
+        checks.append(f'  var x{index} = sys.{name}.init()')
         for path, typ in leaves(name):
             value = next(values)
             expr = f'x{index}{path}'

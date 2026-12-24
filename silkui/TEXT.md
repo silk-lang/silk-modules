@@ -14,21 +14,21 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { makeSystemAllocator }
 
 fn main() -> i32 {
-  sys := makeSystemAllocator()
-  a := AllocRef.from(&mut sys)
-  bytes := match fs.readFile(a, "fonts/fixtures/NotoSans-Regular.subset.ttf") {
+  var sys = makeSystemAllocator()
+  var a = AllocRef.from(&mut sys)
+  var bytes = match fs.readFile(a, "fonts/fixtures/NotoSans-Regular.subset.ttf") {
     .Ok(v) => v, .Err(_) => { return 1 },
   }
-  face := match fonts.parse(bytes.asStr(), 0) {
+  var face = match fonts.parse(bytes.asStr(), 0) {
     .Some(v) => v, .None => { return 2 },
   }
-  faces: [1]fonts.Font = { face }
-  family: [1]str = { "Noto Sans" }
-  system := TextSystem.make(a, faces)
-  key := match system.addStyle(TextStyle.make(family, 16)) {
+  var faces: [1]fonts.Font = { face }
+  var family: [1]str = { "Noto Sans" }
+  var system = TextSystem.make(a, faces)
+  var key = match system.addStyle(TextStyle.make(family, 16)) {
     .Ok(v) => v, .Err(_) => { return 3 },
   }
-  p := match system.layout(key, "The quick brown fox jumps", Options.make(60)) {
+  var p = match system.layout(key, "The quick brown fox jumps", Options.make(60)) {
     .Ok(v) => v, .Err(_) => { return 4 },
   }
   return p.lines().len >= 3 && p.measurement.height > 0 ? 0 : 5

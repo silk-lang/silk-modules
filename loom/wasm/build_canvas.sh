@@ -14,7 +14,7 @@ case "$backend" in
   llvm)
     dir=$(mktemp -d "$out/loom-canvas.XXXXXX")
     trap 'rm -rf "$dir"' EXIT
-    "$vel" --root . --backend=llvm --target wasm32-unknown-unknown --cfg guestHeap -O3 -c \
+    "$vel" --root . --backend=llvm --no-cache --target wasm32-unknown-unknown --cfg guestHeap -O3 -c \
       -o "$dir/entry.o" "$src/canvas.vel"
     printf 'draw\nsqrt\ncbrt\nsin\ncos\ntan\nlog\nfloor\ntrunc\natan2\npow\nfabs\nexp\nlogf\nfmod\n' >"$dir/imports.txt"
     exports=$(awk '/^export fn/{split($3,fn,"[(]");print "--export="fn[1]}' "$src/canvas.vel")

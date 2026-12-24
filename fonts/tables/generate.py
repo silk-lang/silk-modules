@@ -145,11 +145,11 @@ def record(family, name, body):
     out.append(f"  pub fn readAt(data: str<'a>, position: usize{signature}) -> Result<Self,ReadError> {{")
     if size:
         out.append(f"    if (position > data.len || {size} > data.len-position) return .Err(field.invalid())")
-    out.append("    out: Self = { .wire = data, .position = position }")
+    out.append("    var out: Self = { .wire = data, .position = position }")
     if not size:
         for arg in args:
-            out.append(f"    {arg}Value := {arg}")
-        out.append("    end := position")
+            out.append(f"    var {arg}Value = {arg}")
+        out.append("    var end = position")
         for i, (key, expr) in enumerate(rows):
             assert int(key) == i
             out.append(f"    end = field.add(end,{length(family,expr)})")
@@ -206,7 +206,7 @@ def table(family, name, body):
         check = version(condition)
         if not dynamic and (fixed is None or check):
             dynamic = len(rows)-i
-            setup.append(f"    end: usize = {offset}")
+            setup.append(f"    var end: usize = {offset}")
         start = str(offset)
         if dynamic:
             value = f"end = field.add(end,{width})"
@@ -221,7 +221,7 @@ def table(family, name, body):
             methods.append(reader(label,"".join(result[1].split()),fixed,start))
         elif label == "lookupVariationRecords":
             methods.append("""  pub fn lookupVariationRecords(self: &Self) -> Option<str<'a>> {
-    range := self.lookupVariationRecordsByteRange()
+    var range = self.lookupVariationRecordsByteRange()
     if (self.lookupVariationRecordCountByteRange().start == range.start || !range.valid(self.wire)) return .None
     return .Some(range.bytes(self.wire))
   }""")
@@ -230,13 +230,13 @@ def table(family, name, body):
         elif label in ("peakTuple","intermediateStartTuple","intermediateEndTuple"):
             bit = 32768 if label == "peakTuple" else 16384
             methods.append(f"""  pub fn {label}(self: &Self) -> Option<str<'a>> {{
-    range := self.{label}ByteRange()
+    var range = self.{label}ByteRange()
     if ((self.tupleIndex() & {bit}) == 0 || !range.valid(self.wire)) return .None
     return .Some(range.bytes(self.wire))
   }}""")
         for val in re.findall(r"let (\w+Value) = scalarOr<\w+>\(data, ranges\["+key+r"\].start,",read[2]):
             if fixed and read[2].count(val)>1:
-                setup.append(f"    {val} := field.scalar(data,{start.replace('self.', 'out.')},{fixed})")
+                setup.append(f"    var {val} = field.scalar(data,{start.replace('self.', 'out.')},{fixed})")
         offset = stop if dynamic else int(stop)
     out = [f"pub struct {name}<'a> {{ wire: str<'a>" +
            (f", ends: [{dynamic}]usize" if dynamic else "") + " }",
@@ -248,10 +248,10 @@ def table(family, name, body):
     out.append(f"  pub fn read(data: str<'a>{signature}) -> Result<Self,ReadError> {{")
     if size:
         out.append(f"    if (data.len < {size}) return .Err(field.invalid())")
-    out.append("    out: Self = { .wire = data }")
+    out.append("    var out: Self = { .wire = data }")
     for arg in args:
         if read[2].count(arg+"Value") > 1:
-            out.append(f"    {arg}Value := {arg}")
+            out.append(f"    var {arg}Value = {arg}")
     out.extend(setup)
     out.extend(["    return .Ok(out)", "  }"])
     if tag:
@@ -303,7 +303,7 @@ def dispatch(name, body):
                   f"  pub fn read(data: str<'a>{signature}) -> Result<Self,ReadError> {{"])
     if name != "FeatureParams":
         lines.append(f"    if (data.len < {offset+width}) return .Err(field.invalid())")
-        lines.append(f"    format := field.scalar(data,{offset},{width})")
+        lines.append(f"    var format = field.scalar(data,{offset},{width})")
     for test, typ, args, label in tests:
         condition = f"if ({test}) " if test else ""
         lines.append(f"    {condition}return .Ok(.{label}(try {typ}.read(data{args})))")
@@ -323,9 +323,9 @@ SPECIAL = {
 impl<'a> SegmentMaps<'a> {
   pub fn read(data: str<'a>) -> Result<Self,ReadError> {
     if (data.len < 2) return .Err(field.invalid())
-    end := 2+field.scalar(data,0,2)*4
+    var end = 2+field.scalar(data,0,2)*4
     if (end > data.len) return .Err(field.invalid())
-    out: Self = {data,end}
+    var out: Self = {data,end}
     return .Ok(out)
   }
   pub fn positionMapCount(self: &Self) -> u16 { return @cast<u16>((self.end-2)/4) }
@@ -338,7 +338,7 @@ impl<'a> DeviceRecord<'a> {
   pub fn read(data: str<'a>, numGlyphs: usize, sizeDeviceRecord: usize) -> Result<Self,ReadError> {
     // The device record stride includes padding. Only glyph widths are required.
     if (data.len < 2 || numGlyphs > data.len-2) return .Err(field.invalid())
-    out: Self = {data,2+numGlyphs}
+    var out: Self = {data,2+numGlyphs}
     return .Ok(out)
   }
   pub fn pixelSize(self: &Self) -> u8 { return self.wire[0] }

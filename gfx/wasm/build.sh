@@ -77,7 +77,7 @@ EOM
       (
         dir=$(mktemp -d "$out/$guest.XXXXXX")
         trap 'rm -rf "$dir"' EXIT
-        "$vel" --root "$root" --backend=llvm --target wasm32-unknown-unknown -O3 -c \
+        "$vel" --root "$root" --backend=llvm --no-cache --target wasm32-unknown-unknown -O3 -c \
           -o "$dir/entry.o" "$entry"
         exports=$(awk '/^export fn/{split($3,fn,"[(]");print "--export="fn[1]}' "$entry")
         "${WASM_LD:-wasm-ld}" --no-entry $exports --allow-undefined-file=gfx/wasm/imports.txt \

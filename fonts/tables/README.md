@@ -11,9 +11,9 @@ import fonts.directory { FontRef }
 import fonts.tables.cmap
 
 fn firstOffset(font: &FontRef) -> Option<u32> {
-  table := match cmap.Cmap.open(font) { .Ok(v)=>v, _=>{return .None} }
+  var table = match cmap.Cmap.open(font) { .Ok(v)=>v, _=>{return .None} }
   if (table.numTables() == 0) return .None
-  record := match cmap.EncodingRecord.readAt(
+  var record = match cmap.EncodingRecord.readAt(
     table.offsetData(),table.encodingRecordsByteRange().start
   ) { .Ok(v)=>v, _=>{return .None} }
   return .Some(record.subtableOffset())

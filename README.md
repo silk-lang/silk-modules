@@ -4,10 +4,10 @@ Ports of [Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87
 
 ## Quick start
 
-Use Vel release [748-fe1f2dd1db28](https://releases.silklang.org/releases.json) or newer. Vel statements end at line breaks. Keep both semicolons in classic `for` headers. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+Use Vel release [867-cb2d44d5b252](https://releases.silklang.org/releases.json) or newer. Vel statements end at line breaks. Keep both semicolons in classic `for` headers. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/silk-lang/vel/f89417835/install.sh | sh -s -- --release 748-fe1f2dd1db28
+curl -fsSL https://raw.githubusercontent.com/silk-lang/vel/f89417835/install.sh | sh -s -- --release 867-cb2d44d5b252
 export PATH="$HOME/.vel/bin:$PATH"
 vel task example > build-example.html
 vel task render svg
@@ -53,8 +53,8 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
 
 fn main() -> i32 {
-  sys := SystemAllocator.new()
-  html := ui.loom.Html.make(AllocRef.from(&mut sys))
+  var sys = SystemAllocator.new()
+  var html = ui.loom.Html.make(AllocRef.from(&mut sys))
   ui.components.paragraph(&mut html, "Hello from Vel")
   if (!html.finish()) return 1
   io.println(html.markup())

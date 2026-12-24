@@ -19,16 +19,16 @@ python3 tests.py
 [The embedding example](main.vel) accepts a local ES module as its optional argument. It disables guest filesystem access. See [the tasks](tasks.vel) for link flags. Add the following builtins in order to Runtime.buildWithBuiltins, plus the corresponding slots on every runtime turn.
 
 ~~~vel
-builtins: [2]Builtin = {
+var builtins: [2]Builtin = {
   { "", "", wasm.SOURCE },
   { "module", "stripTypeScriptTypes", amaro.SOURCE }
-};
-realm := try wasm.Realm.open(a);
-ts := amaro.Parser.make(a);
-slots: [2]Extension = {
+}
+var realm = try wasm.Realm.open(a)
+var ts = amaro.Parser.make(a)
+var slots: [2]Extension = {
   { wasm.HOST, &mut realm },
   { amaro.HOST, &mut ts }
-};
+}
 ~~~
 
 Both CommonJS and ESM reach the same method.

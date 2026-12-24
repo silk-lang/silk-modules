@@ -19,7 +19,7 @@ case "$backend" in
       -O3 -o "$dir/css.wasm" "$entry/main.vel"
     ;;
   llvm)
-    "$vel" --root . --backend=llvm --target wasm32-unknown-unknown -O3 -c \
+    "$vel" --root . --backend=llvm --no-cache --target wasm32-unknown-unknown -O3 -c \
       -o "$dir/entry.o" "$entry/main.vel"
     "${WASM_LD:-wasm-ld}" --no-entry --export=compile_stylesheet --export=rewrite_stylesheet --export-memory \
       --allow-undefined-file="$entry/imports.txt" --strip-all -z stack-size=1048576 \

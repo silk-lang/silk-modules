@@ -24,7 +24,7 @@ case "$backend" in
       "$opt" -o "$guest" "$src/dom.vel"
     ;;
   llvm)
-    "$vel" --root . --backend=llvm --target wasm32-unknown-unknown "$opt" -c \
+    "$vel" --root . --backend=llvm --no-cache --target wasm32-unknown-unknown "$opt" -c \
       -o "$dir/entry.o" "$src/dom.vel"
     printf 'apply\nmeasure\nnavigate\n' >"$dir/imports.txt"
     "${WASM_LD:-wasm-ld}" --no-entry --export=silk_ui_open --export=silk_ui_call \

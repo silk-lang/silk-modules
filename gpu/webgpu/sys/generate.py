@@ -62,7 +62,7 @@ for name in records:
     emit(name)
 for i, (name, members) in enumerate(ordered.items()):
     v.append(f"\npub struct {name} {{")
-    checks.append(f"  x{i}: {name} = {{}}")
+    checks.append(f"  var x{i}: {name} = {{}}")
     checks.append(f"  if (Type.sizeOf<{name}>() != layout[{len(layout)}]) return false")
     layout.append(f"sizeof({name})")
     for member in members:
@@ -132,9 +132,9 @@ for name, members in ordered.items():
     v.append(f"\nimpl {name} {{")
     v.append("  pub fn init() -> Self {")
     if len(", ".join(fields)) < 80:
-        v.append(f"    value: {name} = {{" + ", ".join(fields) + "}")
+        v.append(f"    var value: {name} = {{" + ", ".join(fields) + "}")
     else:
-        v.append(f"    value: {name} = {{")
+        v.append(f"    var value: {name} = {{")
         v.extend("      "+item+"," for item in fields)
         v.append("    }")
     v.append("    return value\n  }\n}")
@@ -187,11 +187,11 @@ v.append("""  return true
 }
 
 pub fn compatible(lib: &DynamicLib) -> bool {
-  fetch := match symbol(lib, "velWebgpuLayout\\0") {
+  var fetch = match symbol(lib, "velWebgpuLayout\\0") {
     .Some(p) => unsafe { @cast<*fn(usize) -> *const usize>(p) }, .None => { return false }
   }
   unsafe {
-    layout := fetch(LAYOUT_WORDS)
+    var layout = fetch(LAYOUT_WORDS)
     if (layout == nullptr) return false""")
 v[-1] = v[-1].replace("LAYOUT_WORDS", str(len(layout)))
 v.extend("  " + check for check in checks)
