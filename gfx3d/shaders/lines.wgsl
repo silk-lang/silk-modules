@@ -11,7 +11,7 @@ struct Stroke { @builtin(position) position: vec4f, @location(0) color: vec4f }
   if (p.w < near) { p = mix(p, q, (near - p.w) / (q.w - p.w)); }
   if (q.w < near) { q = mix(q, p, (near - q.w) / (p.w - q.w)); }
   let way = normalize((q.xy / q.w - p.xy / p.w) * frame.size.xy + vec2f(1e-5, 0.0));
-  let side = vec2f(-way.y, way.x) * select(-1.0, 1.0, (v & 1u) == 1u) * b.w * frame.size.zw;
+  let side = vec2f(-way.y, way.x) * select(-1.0, 1.0, (v & 1u) == 1u) * b.w * frame.whole.zw;
   var at = select(p, q, v >= 2u);
   at = vec4f(at.xy + side * at.w, at.z + at.w * 1e-5, at.w);
   let c = unpack4x8unorm(bitcast<u32>(a.w));

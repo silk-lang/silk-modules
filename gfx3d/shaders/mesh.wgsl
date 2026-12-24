@@ -112,16 +112,76 @@ struct Surface {
   glow: vec3f, occlusion: f32,
   tangent: vec3f, coat: f32,
   world: vec3f, transmit: f32,
+  // Of cloth: how much brighter a thread is than others, the slopes of warp and weft, the share of the warp.
+  weave: vec4f,
 }
 struct Texel { color: vec4f, orm: vec3f, glow: vec3f, normal: vec3f }
 fn sampleAll(m: Material, uv: vec2f, dx: vec2f, dy: vec2f) -> Texel {
   var t = Texel(vec4f(1.0), vec3f(1.0), vec3f(1.0), vec3f(0.0, 0.0, 1.0));
-  t.color = textureSampleGrad(colorMap, tiled, uv, dx, dy);
-  t.orm = textureSampleGrad(ormMap, tiled, uv, dx, dy).rgb;
-  t.glow = textureSampleGrad(glowMap, tiled, uv, dx, dy).rgb;
-  let n = textureSampleGrad(normalMap, tiled, uv, dx, dy).xy * 2.0 - 1.0;
+  // Textures as sharp as the finished picture, whose missing pixels come from earlier frames.
+  let fine = frame.size.x * frame.whole.z;
+  t.color = textureSampleGrad(colorMap, tiled, uv, dx * fine, dy * fine);
+  t.orm = textureSampleGrad(ormMap, tiled, uv, dx * fine, dy * fine).rgb;
+  t.glow = textureSampleGrad(glowMap, tiled, uv, dx * fine, dy * fine).rgb;
+  let n = textureSampleGrad(normalMap, tiled, uv, dx * fine, dy * fine).xy * 2.0 - 1.0;
   t.normal = vec3f(n * m.normals, sqrt(max(1.0 - dot(n, n), 0.0)));
   return t;
+}
+// A number for a piece of warp and one for a piece of weft. Pieces next to each other start at different places.
+fn threadsAt(p: vec2f) -> vec2f {
+  let i = floor(p);
+  let warp = vec2f(i.x, floor(p.y * 0.55 + hash12(vec2f(i.x, 3.0)) * 17.0));
+  let weft = vec2f(floor(p.x * 0.55 + hash12(vec2f(i.y, 8.0)) * 17.0), i.y);
+  return vec2f(hash12(warp), hash12(weft + 91.0)) - 0.5;
+}
+// Creases and threads of cloth, from UVs in metres. `wide` is the size of a pixel.
+fn weaveAt(s: ptr<function, Surface>, m: Material, uv: vec2f, wide: f32, turn: f32, front: bool) {
+  let n = (*s).normal;
+  let weft = normalize((*s).tangent - n * dot((*s).tangent, n));
+  let warp = cross(n, weft) * turn;
+  // Cloth is never quite flat. Shallow dents, longer along the warp.
+  var slope = vec2f(0.0);
+  var size = 0.045;
+  for (var i = 0; i < 4; i++) {
+    let seen = saturate1(size / (wide * 3.0) - 0.5);
+    if (seen > 0.0) {
+      let stretch = vec2f(1.0 / size, 0.45 / size);
+      slope += (slopeNoise(uv * stretch + f32(i) * 7.3).yz * vec2f(1.0, 0.45)) * (seen * (0.11 - 0.018 * f32(i)));
+    }
+    size *= 0.4;
+  }
+  slope *= m.cloth.z;
+  let share = select(1.0 - m.cloth.y, m.cloth.y, front);
+  (*s).normal = normalize(n - weft * slope.x - warp * slope.y);
+  // Threads differ a little. Seen from far, only the difference between groups of them is left.
+  let p = uv * m.cloth.x;
+  let level = log2(max(wide * m.cloth.x * 1.4, 1.0));
+  let coarse = exp2(floor(level));
+  let step_ = fract(level);
+  let a = threadsAt(p / coarse);
+  let b = threadsAt(p / (coarse * 2.0));
+  let grain = mix(a, b, step_) * exp2(-0.45 * level) * m.yarn.z;
+  var w = vec4f(mix(grain.y, grain.x, share), grain * (m.yarn.y * 0.4), share);
+  // Close up: which thread is on top, how it bows on the way to the next crossing, and the gap next to it.
+  let near = saturate1(1.5 - wide * m.cloth.x * 2.5);
+  if (near > 0.0) {
+    let every = clamp(round(1.0 / max(1.0 - max(share, 1.0 - share), 0.05)), 2.0, 12.0);
+    let skip = select(select(1.0, 2.0, every > 4.0), 3.0, every > 7.0);
+    let long = share >= 0.5;
+    let q = select(p.yx, p, long);
+    let cell = floor(q);
+    let along = fract((cell.y + cell.x * skip) / every) * every + fract(q.y);
+    let under = along < 1.0;
+    let bow = select((along - 1.0) / (every - 1.0) * 2.0 - 1.0, fract(q.x) * 2.0 - 1.0, under);
+    let round_ = select(fract(q.x), fract(q.y), under) * 2.0 - 1.0;
+    let dark = 1.0 - 0.55 * pow(abs(round_), 4.0) - 0.25 * pow(abs(bow), 6.0);
+    let tilt = -bow * bow * bow * m.yarn.y * 1.5;
+    let top = select(f32(long), f32(!long), under);
+    w = mix(w, vec4f(w.x + dark - 0.85, w.y + tilt * top, w.z + tilt * (1.0 - top), mix(share, top, 0.85)), near);
+  }
+  if (m.cloth.y > 1.0) { w = vec4f(grain.x, 0.0, 0.0, 1.0); }
+  (*s).weave = w;
+  (*s).tangent = weft;
 }
 fn surfaceAt(in: Point, front: bool) -> Surface {
   let o = objects[in.id];
@@ -169,6 +229,10 @@ fn surfaceAt(in: Point, front: bool) -> Surface {
   s.glow = m.glow * t.glow;
   s.coat = m.coat;
   s.transmit = m.transmit;
+  if (m.cloth.x > 0.0) {
+    let wide = max(length(uvX * m.uv.xy), length(uvY * m.uv.xy)) * frame.size.x * frame.whole.z;
+    weaveAt(&s, m, in.uv * m.uv.xy + m.uv.zw, max(wide, 1e-6), in.tangent.w, front);
+  }
   //CUSTOM custom(&s, m.custom);
   // Normals that change within a pixel would sparkle. Roughness hides it.
   let dx = dpdx(s.normal);
@@ -178,11 +242,21 @@ fn surfaceAt(in: Point, front: bool) -> Surface {
   return s;
 }
 
+// Thin cloth is mostly holes. Which pixels it leaves out changes every frame, so what is behind shows evenly.
+// Seen at a slant the threads cover more.
+fn missing(m: Material, s: Surface, pixel: vec2f) -> bool {
+  if (m.mode != 1u) { return false; }
+  if (m.cloth.w <= 0.0) { return s.alpha < m.cutoff; }
+  let ray = frame.eye.xyz - s.world;
+  let slant = max(abs(dot(s.smoothNormal, normalize(ray))), 0.12);
+  let layer = floor(length(ray) * 40.0);
+  return 1.0 - s.alpha * (1.0 - pow(m.cloth.w, 1.0 / slant)) > noiseAt(pixel + layer * vec2f(5.0, 11.0), frame.jitter.z);
+}
 struct Depths { @location(0) normal: vec4f, @location(1) motion: vec2f }
 @fragment fn depthMain(in: Point, @builtin(front_facing) front: bool) -> Depths {
   let s = surfaceAt(in, front);
   let m = materials[objects[in.id].material];
-  if (m.mode == 1u && s.alpha < m.cutoff) { discard; }
+  if (missing(m, s, in.position.xy)) { discard; }
   let now = in.now.xy / in.now.w;
   let old = in.old.xy / in.old.w;
   return Depths(vec4f(s.normal, s.rough), (now - old) * vec2f(0.5, -0.5));
@@ -190,5 +264,7 @@ struct Depths { @location(0) normal: vec4f, @location(1) motion: vec2f }
 @fragment fn shadowCutout(in: Point) {
   let m = materials[objects[in.id].material];
   let a = textureSample(colorMap, tiled, in.uv * m.uv.xy + m.uv.zw).a * m.color.a * in.color.a;
-  if (a < m.cutoff) { discard; }
+  if (m.cloth.w > 0.0) {
+    if (1.0 - a * (1.0 - m.cloth.w) > noiseAt(in.position.xy, frame.jitter.z)) { discard; }
+  } else if (a < m.cutoff) { discard; }
 }
