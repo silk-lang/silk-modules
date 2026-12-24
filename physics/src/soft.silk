@@ -1,13 +1,18 @@
 // Cloth, ropes and squashy things: points held together by links. They run
 // next to the world, collide with its bodies and push back on them.
-import gfx_math { Vec3, Quat, Transform }
-import math { vec, abs, min, max, clamp, madd, neg, len, len2, sqrt, unitOr, rotate, normQ, finite3, PI }
+import gfx_math { Aabb, Vec3, Quat, Transform }
+import math { HUGE, vec, abs, min, max, clamp, madd, neg, len, len2, sqrt, unitOr, rotate, normQ, finite3, PI }
 import std.math.single as sf
-import body { BodyId }
-import query { Filter, Hit }
+import body { ALL_LAYERS, BodyId }
+import query { Filter, distanceTo, passes }
+import collide { Solid }
+import jobs { Jobs }
+import math { Pose }
+import shape { Shape }
 import world { World }
 import std.collections.vec { Vec }
 import std.collections.hashmap { HashMap }
+import std.mem { makeSystemAllocator }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
@@ -15,7 +20,28 @@ pub struct SoftLink { pub a: u32, pub b: u32, pub rest: f32, pub bend: bool, pub
 
 struct Pin { i: u32, body: BodyId, at: Vec3, give: f32, start: Vec3, }
 struct Touch { i: u32, body: BodyId, point: Vec3, normal: Vec3, speed: Vec3, push: Vec3, }
-struct Couple { a: u32, b: u32, }
+
+/// What a run of points touches. Every run has its own lists, so the result
+/// doesn't depend on which thread took it.
+struct Run {
+  touches: Vec<Touch>,
+  near: Vec<u32>, ids: Vec<u32>,
+  /// Points with neighbours, where their neighbours end, and the neighbours.
+  who: Vec<u32>, ends: Vec<u32>, others: Vec<u32>,
+}
+
+/// All points of the things that move together, side by side.
+struct Bench {
+  now: Vec<Vec3>, was: Vec<Vec3>, speed: Vec<Vec3>, shift: Vec<Vec3>, home: Vec<Vec3>, sorted: Vec<Vec3>, homes: Vec<Vec3>,
+  weight: Vec<f32>, thick: Vec<f32>,
+  owner: Vec<u32>, slot: Vec<u32>, order: Vec<u32>, cells: Vec<u32>,
+  runs: Vec<Run>,
+}
+
+const RUN: usize = 256
+/// Fewer links than this are solved one after the other.
+const SMALL: usize = 2000
+const LAST: u32 = 63
 
 const NONE: u32 = 0xffffffffu32
 
@@ -58,6 +84,9 @@ pub struct Soft {
   /// Metres per second, and how much it varies (0 to 1).
   pub wind: Vec3,
   pub gusts: f32,
+  /// Weight of the air in kilograms per cubic metre. It slows what moves
+  /// through it, so that sheets billow. 0 is a vacuum.
+  pub air: f32,
   /// Keep the thing from passing through itself. Costs about as much again.
   pub selfCollide: bool,
   /// More is stiffer and slower.
@@ -69,25 +98,29 @@ pub struct Soft {
   volume: f32,
   spin: Quat,
   clock: f32,
-  before: Vec<Vec3>,
   scratch: Vec<Vec3>,
   pins: Vec<Pin>,
-  touches: Vec<Touch>,
-  couples: Vec<Couple>,
-  cells: Vec<u32>,
-  order: Vec<u32>,
-  hits: Vec<Hit>,
+  /// Where the links of each color start, and how many there were.
+  colors: Vec<u32>,
+  colored: usize,
+  blown: bool,
+  base: usize,
+  bench: Bench,
+  alloc: AllocRef,
   broken: bool,
 }
+
+fn least(a: usize, b: usize) -> usize { return a < b ? a : b }
 
 fn edgeKey(a: u32, b: u32) -> u64 { return a < b ? (@cast<u64>(a) << 32) | b : (@cast<u64>(b) << 32) | a }
 
 fn cellOf(p: Vec3, size: f32) -> [3]i32 {
   return { @cast<i32>(sf.floor(p.x / size)), @cast<i32>(sf.floor(p.y / size)), @cast<i32>(sf.floor(p.z / size)) }
 }
+/// Cells along X follow each other, so that three of them are one range.
 fn hashCell(x: i32, y: i32, z: i32, size: u32) -> u32 {
-  var h = (@cast<u32>(x) * 92837111u32) ^ (@cast<u32>(y) * 689287499u32) ^ (@cast<u32>(z) * 283923481u32)
-  return h % size
+  var h = (@cast<u32>(y) * 689287499u32) ^ (@cast<u32>(z) * 283923481u32)
+  return (((h ^ (h >> 15)) % size) + (@cast<u32>(x + 0x100000) % size)) % size
 }
 
 /// Drop a triangle by folding it into a point.
@@ -108,16 +141,21 @@ impl Soft {
   fn empty(alloc: AllocRef) -> Soft {
     var o = vec(0.0f, 0.0f, 0.0f)
     return Soft {
-      Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<f32>.new(alloc), Vec<u32>.new(alloc), Vec<SoftLink>.new(alloc), 0.0f, 0.1f, 0.0f, 0.0f,
-      0.0f, 0.02f, 0.5f, 0.3f, 0.8f, 1.0f, o, 0.4f, false, 8, 0xffffffffu32, Vec<Vec3>.new(alloc), 0.0f, Quat { 0.0f, 0.0f, 0.0f, 1.0f }, 0.0f,
-      Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Pin>.new(alloc), Vec<Touch>.new(alloc), Vec<Couple>.new(alloc), Vec<u32>.new(alloc),
-      Vec<u32>.new(alloc), Vec<Hit>.new(alloc), false,
+      .points = Vec<Vec3>.new(alloc), .speeds = Vec<Vec3>.new(alloc), .weights = Vec<f32>.new(alloc), .triangles = Vec<u32>.new(alloc),
+      .links = Vec<SoftLink>.new(alloc), .stretch = 0.0f, .stiff = 0.1f, .firm = 0.0f, .pressure = 0.0f, .tearAt = 0.0f, .thickness = 0.02f,
+      .friction = 0.5f, .drag = 0.3f, .damping = 0.8f, .gravity = 1.0f, .wind = o, .gusts = 0.4f, .air = 1.2f, .selfCollide = false,
+      .substeps = 8, .mask = 0xffffffffu32, .rest = Vec<Vec3>.new(alloc), .volume = 0.0f, .spin = Quat { 0.0f, 0.0f, 0.0f, 1.0f }, .clock = 0.0f,
+      .scratch = Vec<Vec3>.new(alloc), .pins = Vec<Pin>.new(alloc), .colors = Vec<u32>.new(alloc), .colored = 0, .blown = false, .base = 0,
+      .bench = Bench {
+        Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc),
+        Vec<f32>.new(alloc), Vec<f32>.new(alloc), Vec<u32>.new(alloc), Vec<u32>.new(alloc), Vec<u32>.new(alloc), Vec<u32>.new(alloc), Vec<Run>.new(alloc),
+      },
+      .alloc = alloc, .broken = false,
     }
   }
 
   fn fill(self: &mut Self, points: &[Vec3], mass: f32) -> Result<bool, AllocError> {
     try self.points.pushSlice(points)
-    try self.before.pushSlice(points)
     try self.scratch.pushSlice(points)
     var middle = vec(0.0f, 0.0f, 0.0f)
     for (var i: usize = 0; i < points.len; i++) middle = middle.add(points[i])
@@ -346,56 +384,58 @@ impl Soft {
 
   // -- Moving ---------------------------------------------------------------
 
-  /// Move for one step. Call it before stepping the world.
-  pub fn step(self: &mut Self, world: &mut World, dt: f32) {
-    if (self.broken || !(dt > 0.0f) || world.failed()) return
-    self.clock += dt
-    var r = self.prepare(world, dt)
-    self.note(r)
-    if (self.broken) return
-    var n = self.substeps < 1 ? 1 : self.substeps
-    var h = dt / @cast<f32>(n)
-    var g = world.settings().gravity.scale(self.gravity * h)
-    var keepSpeed = 1.0f / (1.0f + self.drag * h)
-    for (var s: u32 = 0; s < n; s++) {
-      self.drift(g, keepSpeed, h)
-      self.solveLinks(h)
-      if (self.firm > 0.0f) self.solveShape(h)
-      if (self.pressure > 0.0f && self.volume != 0.0f) self.solveVolume()
-      if (self.selfCollide) self.solveCouples()
-      self.solveTouches(h, @cast<f32>(s + 1) * h)
-      var p = self.points.asSlice()
-      var b = self.before.asSlice()
-      var v = self.speeds.asMutSlice()
-      for (var i: usize = 0; i < p.len; i++) v[i] = p[i].sub(b[i]).scale(1.0f / h)
+  /// Push with air that moves differently from place to place: `flow` gives
+  /// its speed at a point. Call it before `step`, which then leaves out `wind`.
+  pub fn blow(self: &mut Self, dt: f32, flow: fn(Vec3) -> Vec3) {
+    self.blown = true
+    if (self.air <= 0.0f || self.broken) return
+    var p = self.points.asSlice()
+    var t = self.triangles.asSlice()
+    var w = self.weights.asSlice()
+    var v = self.speeds.asMutSlice()
+    for (var i: usize = 0; i + 2 < t.len; i += 3) {
+      var a = t[i]
+      var b = t[i + 1]
+      var c = t[i + 2]
+      if (a == b) continue
+      var cross = p[b].sub(p[a]).cross(p[c].sub(p[a]))
+      var twice = len(cross)
+      if (twice < 1e-12f) continue
+      var n = cross.scale(1.0f / twice)
+      var mean = v[a].add(v[b]).add(v[c]).scale(1.0f / 3.0f)
+      var rel = flow(p[a]).sub(mean)
+      var facing = rel.dot(n)
+      // Half of the pressure times area, shared by three corners. Air that
+      // slides along drags a little too.
+      var kick = 0.25f * self.air * twice * len(rel) * dt / 3.0f
+      for (var k: usize = 0; k < 3; k++) {
+        var j = t[i + k]
+        // Never so much that the cloth overtakes the air.
+        var s = min(kick * w[j], 0.3f)
+        v[j] = madd(madd(v[j], n, s * facing), madd(rel, n, -facing), s * 0.04f)
+      }
     }
-    self.calm(dt)
-    self.answer(world, dt)
   }
 
-  /// Threads rub against each other, so stretching doesn't spring back.
-  fn calm(self: &mut Self, dt: f32) {
-    var k = paced(self.damping, dt)
-    if (k == 0.0f) return
-    var p = self.points.asSlice()
-    var v = self.speeds.asMutSlice()
-    var w = self.weights.asSlice()
-    var links = self.links.asSlice()
-    for (var i: usize = 0; i < links.len; i++) {
-      var l = &links[i]
-      var sum = w[l.a] + w[l.b]
-      if (l.torn || l.bend || sum == 0.0f) continue
-      var d = p[l.b].sub(p[l.a])
-      var dd = len2(d)
-      if (dd < 1e-18f) continue
-      var s = k * v[l.b].sub(v[l.a]).dot(d) / (dd * sum)
-      v[l.a] = madd(v[l.a], d, s * w[l.a])
-      v[l.b] = madd(v[l.b], d, -s * w[l.b])
+  fn breeze(self: &mut Self, dt: f32) {
+    var wind = self.wind
+    var gusts = self.gusts
+    var time = self.clock
+    if (len2(wind) == 0.0f) {
+      self.blow(dt, |_q: Vec3| vec(0.0f, 0.0f, 0.0f))
+      return
     }
+    // Waves of stronger and weaker air that travel over the surface.
+    self.blow(dt, |q: Vec3| {
+      var wave = sf.sin(q.x * 1.7f + q.y * 0.9f - time * 5.1f) + sf.sin(q.z * 2.3f - q.y * 1.3f - time * 7.7f) + sf.sin(time * 1.9f + q.x * 0.6f)
+      return wind.scale(1.0f + gusts * wave * 0.4f)
+    })
   }
 
   fn prepare(self: &mut Self, world: &World, dt: f32) -> Result<bool, AllocError> {
-    self.blow(dt)
+    self.clock += dt
+    if (!self.blown) self.breeze(dt)
+    self.blown = false
     // Tied points share the mass of what they are tied to.
     for (var k = self.pins.len(); k > 0; k--) {
       var pin = self.pins.asSlice()[k - 1]
@@ -412,123 +452,52 @@ impl Soft {
       self.pins.asMutSlice()[k - 1].give = give
       self.pins.asMutSlice()[k - 1].start = speed
     }
-    self.touches.clear()
-    if (self.mask != 0) {
-      var filter = Filter.on(self.mask)
-      var fall = len(world.settings().gravity) * abs(self.gravity) * dt
-      for (var i: u32 = 0; i < self.points.len(); i++) {
-        if (self.weights.asSlice()[i] == 0.0f) continue
-        var p = self.points.asSlice()[i]
-        var v = self.speeds.asSlice()[i]
-        var speed = len(v) + fall
-        self.hits.clear()
-        world.nearby(p, self.thickness + min(speed * dt, 0.5f) + 0.01f, filter, &mut self.hits)
-        // Fast points could be behind a thin wall by the next step.
-        if (speed * dt > self.thickness) {
-          match world.raycast(p, v, speed * dt * 1.5f, filter) {
-            .Some(h) => { _ = try self.hits.push(h) },
-            .None => {},
-          }
-        }
-        for (var k: usize = 0; k < self.hits.len(); k++) {
-          var h = self.hits.asSlice()[k]
-          if (self.isTied(i, h.body)) continue
-          try self.touches.push(Touch { i, h.body, h.point, h.normal, world.nextVelocityAt(h.body, h.point, dt), vec(0.0f, 0.0f, 0.0f) })
-        }
-      }
-    }
-    if (self.selfCollide) try self.findCouples()
+    if (self.colored != self.links.len()) try self.color()
     return .Ok(true)
   }
 
-  fn isTied(self: &Self, i: u32, body: BodyId) -> bool {
-    var pins = self.pins.asSlice()
-    for (var k: usize = 0; k < pins.len; k++) if (pins[k].i == i && pins[k].body.same(body)) return true
-    return false
-  }
-
-  fn blow(self: &mut Self, dt: f32) {
-    if (len2(self.wind) == 0.0f) return
-    var p = self.points.asSlice()
-    var t = self.triangles.asSlice()
-    var w = self.weights.asSlice()
-    var v = self.speeds.asMutSlice()
-    var time = self.clock
-    for (var i: usize = 0; i + 2 < t.len; i += 3) {
-      var a = t[i]
-      var b = t[i + 1]
-      var c = t[i + 2]
-      if (a == b) continue
-      var cross = p[b].sub(p[a]).cross(p[c].sub(p[a]))
-      var twice = len(cross)
-      if (twice < 1e-12f) continue
-      var n = cross.scale(1.0f / twice)
-      // Waves of stronger and weaker air that travel over the surface.
-      var q = p[a]
-      var wave = sf.sin(q.x * 1.7f + q.y * 0.9f - time * 5.1f) + sf.sin(q.z * 2.3f - q.y * 1.3f - time * 7.7f) + sf.sin(time * 1.9f + q.x * 0.6f)
-      var air = self.wind.scale(1.0f + self.gusts * wave * 0.4f)
-      var mean = v[a].add(v[b]).add(v[c]).scale(1.0f / 3.0f)
-      var rel = air.sub(mean)
-      var facing = rel.dot(n)
-      // Half of the pressure times area, shared by three corners.
-      var kick = 0.6f * twice * 0.5f * len(rel) * facing * dt / 3.0f
-      for (var k: usize = 0; k < 3; k++) {
-        var j = t[i + k]
-        var most = abs(facing) * 0.3f
-        v[j] = madd(v[j], n, clamp(kick * w[j], -most, most))
-      }
-    }
-  }
-
-  fn drift(self: &mut Self, g: Vec3, keepSpeed: f32, h: f32) {
-    var p = self.points.asMutSlice()
-    var b = self.before.asMutSlice()
-    var v = self.speeds.asSlice()
-    var w = self.weights.asSlice()
-    for (var i: usize = 0; i < p.len; i++) {
-      b[i] = p[i]
-      if (w[i] == 0.0f) {
-        // Held, or tied to something that moves by itself.
-        p[i] = madd(p[i], v[i], h)
-        continue
-      }
-      p[i] = madd(p[i], v[i].add(g).scale(keepSpeed), h)
-    }
-  }
-
-  fn solveLinks(self: &mut Self, h: f32) {
-    var hold = paced(1.0f - self.stretch * 0.98f, h)
-    var bend = paced(self.stiff, h)
-    var tear = self.tearAt
-    var p = self.points.asMutSlice()
-    var w = self.weights.asSlice()
-    var links = self.links.asMutSlice()
-    var tri = self.triangles.asMutSlice()
+  /// Sort the links into groups that share no points, so that threads can
+  /// solve each group together. Small things keep their order, because links
+  /// solved along a rope carry further.
+  fn color(self: &mut Self) -> Result<bool, AllocError> {
+    var links = self.links.asSlice()
+    self.colored = links.len
+    self.colors.clear()
+    if (links.len < SMALL) return .Ok(true)
+    var busy = try Vec<u64>.zeroed(self.alloc, self.points.len() * 2)
+    var chosen = Vec<u32>.new(self.alloc)
+    try self.colors.pushRepeated(0, @cast<usize>(LAST) * 2 + 3)
     for (var i: usize = 0; i < links.len; i++) {
-      var l = &mut links[i]
-      var k = l.bend ? bend : hold
-      if (l.torn || k == 0.0f) continue
-      var sum = w[l.a] + w[l.b]
-      if (sum == 0.0f) continue
-      var d = p[l.b].sub(p[l.a])
-      var length = len(d)
-      if (length < 1e-9f) continue
-      if (tear > 0.0f && !l.bend && length > tear * l.rest) {
-        l.torn = true
-        cut(tri, l.triA)
-        cut(tri, l.triB)
-        continue
+      // Stretching first, then bending.
+      var side: u32 = links[i].bend ? 1 : 0
+      var a = &mut busy.asMutSlice()[links[i].a * 2 + side]
+      var taken = *a | busy.asSlice()[links[i].b * 2 + side]
+      var c: u32 = taken == ~0u64 ? LAST : @cast<u32>(least(@cast<usize>(@ctz(~taken)), LAST))
+      if (c != LAST) {
+        busy.asMutSlice()[links[i].a * 2 + side] |= 1u64 << c
+        busy.asMutSlice()[links[i].b * 2 + side] |= 1u64 << c
       }
-      var s = k * (length - l.rest) / (length * sum)
-      p[l.a] = madd(p[l.a], d, s * w[l.a])
-      p[l.b] = madd(p[l.b], d, -s * w[l.b])
+      try chosen.push(c + side * (LAST + 1))
+      self.colors.asMutSlice()[c + side * (LAST + 1) + 1]++
     }
+    var starts = self.colors.asMutSlice()
+    for (var i: usize = 1; i < starts.len; i++) starts[i] += starts[i - 1]
+    var from = Vec<u32>.new(self.alloc)
+    try from.pushSlice(self.colors.asSlice())
+    var sorted = try Vec<SoftLink>.withCapacity(self.alloc, links.len)
+    try sorted.pushSlice(links)
+    for (var i: usize = 0; i < links.len; i++) {
+      var at = &mut from.asMutSlice()[chosen.asSlice()[i]]
+      sorted.asMutSlice()[*at] = links[i]
+      *at = *at + 1
+    }
+    self.links = sorted
+    return .Ok(true)
   }
 
   /// Pull towards the original shape, moved and turned to fit best.
-  fn solveShape(self: &mut Self, h: f32) {
+  fn solveShape(self: &mut Self, p: &mut [Vec3], h: f32) {
     var k = paced(self.firm, h)
-    var p = self.points.asMutSlice()
     var w = self.weights.asSlice()
     var rest = self.rest.asSlice()
     var c = vec(0.0f, 0.0f, 0.0f)
@@ -558,8 +527,7 @@ impl Soft {
     for (var i: usize = 0; i < p.len; i++) if (w[i] > 0.0f) p[i] = madd(p[i], c.add(rotate(self.spin, rest[i])).sub(p[i]), k)
   }
 
-  fn solveVolume(self: &mut Self) {
-    var p = self.points.asMutSlice()
+  fn solveVolume(self: &mut Self, p: &mut [Vec3]) {
     var w = self.weights.asSlice()
     var t = self.triangles.asSlice()
     var grads = self.scratch.asMutSlice()
@@ -585,96 +553,8 @@ impl Soft {
     for (var i: usize = 0; i < p.len; i++) p[i] = madd(p[i], grads[i], s * w[i])
   }
 
-  fn findCouples(self: &mut Self) -> Result<bool, AllocError> {
-    self.couples.clear()
-    var n = @cast<u32>(self.points.len())
-    var size = n * 2 + 1
-    var cell = max(self.thickness * 3.0f, 1e-4f)
-    self.cells.clear()
-    for (var i: u32 = 0; i <= size; i++) try self.cells.push(0)
-    self.order.clear()
-    for (var i: u32 = 0; i < n; i++) try self.order.push(0)
-    var p = self.points.asSlice()
-    var starts = self.cells.asMutSlice()
-    var order = self.order.asMutSlice()
-    for (var i: u32 = 0; i < n; i++) {
-      var c = cellOf(p[i], cell)
-      starts[hashCell(c[0], c[1], c[2], size)]++
-    }
-    for (var i: u32 = 1; i <= size; i++) starts[i] += starts[i - 1]
-    for (var i: u32 = 0; i < n; i++) {
-      var c = cellOf(p[i], cell)
-      var h = hashCell(c[0], c[1], c[2], size)
-      starts[h]--
-      order[starts[h]] = i
-    }
-    var rest = self.rest.asSlice()
-    for (var i: u32 = 0; i < n; i++) {
-      var c = cellOf(p[i], cell)
-      for (var k: i32 = 0; k < 27; k++) {
-        var h = hashCell(c[0] + k % 3 - 1, c[1] + k / 3 % 3 - 1, c[2] + k / 9 - 1, size)
-        for (var s = starts[h]; s < starts[h + 1]; s++) {
-          var j = order[s]
-          if (j <= i || len2(p[i].sub(p[j])) > cell * cell) continue
-          if (len2(rest[i].sub(rest[j])) < cell * cell) continue
-          try self.couples.push(Couple { i, j })
-        }
-      }
-    }
-    return .Ok(true)
-  }
-
-  fn solveCouples(self: &mut Self) {
-    var gap = self.thickness * 2.0f
-    var p = self.points.asMutSlice()
-    var b = self.before.asMutSlice()
-    var w = self.weights.asSlice()
-    var c = self.couples.asSlice()
-    for (var i: usize = 0; i < c.len; i++) {
-      var x = c[i].a
-      var y = c[i].b
-      var sum = w[x] + w[y]
-      if (sum == 0.0f) continue
-      var d = p[y].sub(p[x])
-      var l = len(d)
-      if (l >= gap || l < 1e-9f) continue
-      var s = (l - gap) / (l * sum)
-      p[x] = madd(p[x], d, s * w[x])
-      p[y] = madd(p[y], d, -s * w[y])
-      // Rub: share a little of the sliding.
-      var slide = p[y].sub(b[y]).sub(p[x].sub(b[x])).scale(0.2f / sum)
-      p[x] = madd(p[x], slide, w[x])
-      p[y] = madd(p[y], slide, -w[y])
-    }
-  }
-
-  fn solveTouches(self: &mut Self, h: f32, time: f32) {
-    var p = self.points.asMutSlice()
-    var b = self.before.asSlice()
-    var w = self.weights.asSlice()
-    var t = self.touches.asMutSlice()
-    for (var i: usize = 0; i < t.len; i++) {
-      var c = &mut t[i]
-      var at = p[c.i]
-      var depth = self.thickness - at.sub(madd(c.point, c.speed, time)).dot(c.normal)
-      if (depth <= 0.0f || w[c.i] == 0.0f) continue
-      var fixed = madd(at, c.normal, depth)
-      var slide = fixed.sub(b[c.i]).sub(c.speed.scale(h))
-      slide = madd(slide, c.normal, -slide.dot(c.normal))
-      var l = len(slide)
-      if (l > 1e-12f) fixed = madd(fixed, slide, -min(1.0f, self.friction * depth / l))
-      p[c.i] = fixed
-      c.push = c.push.add(fixed.sub(at).scale(1.0f / (h * w[c.i])))
-    }
-  }
-
-  /// Hand the pushes back to the bodies.
-  fn answer(self: &mut Self, world: &mut World, dt: f32) {
-    var t = self.touches.asSlice()
-    for (var i: usize = 0; i < t.len; i++) {
-      if (len2(t[i].push) == 0.0f || world.mass(t[i].body) == 0.0f) continue
-      world.kickAt(t[i].body, neg(t[i].push), t[i].point)
-    }
+  /// Hand the pull of tied points back to the bodies.
+  fn answer(self: &Self, world: &mut World, dt: f32) {
     var g = world.settings().gravity.scale(self.gravity * dt)
     var pins = self.pins.asSlice()
     for (var k: usize = 0; k < pins.len; k++) {
@@ -683,5 +563,539 @@ impl Soft {
       var change = self.speeds.asSlice()[pin.i].sub(pin.start).sub(g)
       world.kickAt(pin.body, change.scale(1.0f / pin.give), self.points.asSlice()[pin.i])
     }
+  }
+}
+
+// -- The substeps -----------------------------------------------------------
+
+/// What the stages share. All point numbers count over everything that moves
+/// together, except in links and triangles.
+struct Crew {
+  world: *World, softs: *Soft,
+  now: *Vec3, was: *Vec3, speed: *Vec3, shift: *Vec3, home: *Vec3, sorted: *Vec3, homes: *Vec3,
+  weight: *f32, thick: *f32,
+  owner: *u32, slot: *u32, order: *u32, cells: *u32,
+  points: usize, buckets: u32,
+  runs: *Run,
+  /// Cell size, and whether different things collide.
+  cell: f32, several: bool,
+  dt: f32, h: f32,
+  /// Seconds since the step began, how long lists have to last, and the
+  /// farthest that bodies move in this step.
+  time: f32, lasts: f32, reach: f32,
+  /// The thing at work and its first link.
+  soft: *Soft, link: usize, fall: Vec3, keep: f32, hold: f32,
+  failed: bool,
+}
+
+fn crew(arg: *void) -> *Crew { return unsafe { @cast<*Crew>(arg) } }
+
+fn driftStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    var base = (*(*c).soft).base
+    for (var i = base + from; i < base + to; i++) {
+      (*c).was[i] = (*c).now[i]
+      // Held, or tied to something that moves by itself.
+      if ((*c).weight[i] == 0.0f) (*c).now[i] = madd((*c).now[i], (*c).speed[i], (*c).h)
+      else (*c).now[i] = madd((*c).now[i], (*c).speed[i].add((*c).fall).scale((*c).keep), (*c).h)
+    }
+  }
+}
+
+fn gone(tri: *const u32, t: u32) -> bool { return t == NONE || unsafe { tri[t * 3] == tri[t * 3 + 1] } }
+
+fn linkStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    var soft = (*c).soft
+    var p = (*c).now + (*soft).base
+    var w = (*c).weight + (*soft).base
+    var links = (*soft).links.asMutSlice().ptr
+    var tri = (*soft).triangles.asMutSlice()
+    var tear = (*soft).tearAt
+    var hold = (*c).hold
+    for (var i = (*c).link + from; i < (*c).link + to; i++) {
+      var l = links + i
+      if ((*l).torn) continue
+      var a = (*l).a
+      var b = (*l).b
+      var sum = w[a] + w[b]
+      if (sum == 0.0f) continue
+      var d = p[b].sub(p[a])
+      var length = len(d)
+      if (length < 1e-9f) continue
+      if (tear > 0.0f && (*l).triA != NONE) {
+        // A thread goes with the last triangle that shows it.
+        if (!(*l).bend && length > tear * (*l).rest) {
+          cut(tri, (*l).triA)
+          cut(tri, (*l).triB)
+        }
+        var left = !gone(tri.ptr, (*l).triA)
+        var right = !gone(tri.ptr, (*l).triB)
+        if ((*l).bend ? !(left && right) : !(left || right)) {
+          (*l).torn = true
+          continue
+        }
+      } else if (tear > 0.0f && !(*l).bend && length > tear * (*l).rest) {
+        (*l).torn = true
+        continue
+      }
+      var s = hold * (length - (*l).rest) / (length * sum)
+      p[a] = madd(p[a], d, s * w[a])
+      p[b] = madd(p[b], d, -s * w[b])
+    }
+  }
+}
+
+/// Threads rub against each other, so stretching doesn't spring back.
+fn calmStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    var soft = (*c).soft
+    var p = (*c).now + (*soft).base
+    var v = (*c).speed + (*soft).base
+    var w = (*c).weight + (*soft).base
+    var links = (*soft).links.asSlice().ptr
+    for (var i = (*c).link + from; i < (*c).link + to; i++) {
+      var l = links + i
+      var a = (*l).a
+      var b = (*l).b
+      var sum = w[a] + w[b]
+      if ((*l).torn || (*l).bend || sum == 0.0f) continue
+      var d = p[b].sub(p[a])
+      var dd = len2(d)
+      if (dd < 1e-18f) continue
+      var s = (*c).hold * v[b].sub(v[a]).dot(d) / (dd * sum)
+      v[a] = madd(v[a], d, s * w[a])
+      v[b] = madd(v[b], d, -s * w[b])
+    }
+  }
+}
+
+/// Run a stage over the links of the thing at work, color after color.
+unsafe fn overLinks(c: *Crew, stage: *fn(*void, usize, usize, u32), stretch: f32, bend: f32) {
+  var arg = @cast<*void>(c)
+  var soft = (*c).soft
+  var starts = (*soft).colors.asSlice()
+  if (starts.len == 0) {
+    // In their own order, in runs of the same kind.
+    var links = (*soft).links.asSlice()
+    var i: usize = 0
+    while (i < links.len) {
+      var from = i
+      while (i < links.len && links[i].bend == links[from].bend) i++
+      (*c).link = from
+      (*c).hold = links[from].bend ? bend : stretch
+      if ((*c).hold > 0.0f) stage(arg, 0, i - from, 0)
+    }
+    return
+  }
+  for (var k: usize = 0; k + 1 < starts.len; k++) {
+    var n = @cast<usize>(starts[k + 1] - starts[k])
+    (*c).link = starts[k]
+    (*c).hold = k > LAST ? bend : stretch
+    if (n == 0 || (*c).hold == 0.0f) continue
+    if (k % 64 == LAST) stage(arg, 0, n, 0)
+    else (*(*c).world).core.jobs.each(stage, arg, n, 1024)
+  }
+}
+
+fn sameTie(soft: *const Soft, i: u32, body: BodyId) -> bool {
+  var pins = unsafe { (*soft).pins.asSlice() }
+  for (var k: usize = 0; k < pins.len; k++) if (pins[k].i == i && pins[k].body.same(body)) return true
+  return false
+}
+
+/// The surfaces that each point could reach before the lists are made again.
+unsafe fn findTouches(c: *Crew, r: *Run, from: usize, to: usize) -> Result<bool, AllocError> {
+  (*r).touches.clear()
+  var core = &(*(*c).world).core
+  var o: Vec3 = (*c).now[from]
+  var box = Aabb.new(o, o)
+  var grow: f32 = 0.0f
+  for (var i = from; i < to; i++) {
+    var p = (*c).now[i]
+    box = Aabb.new(box.min.min(p), box.max.max(p))
+    grow = max(grow, len((*c).speed[i]) * (*c).lasts + (*c).thick[i])
+  }
+  grow += (*c).reach + len((*c).fall) + 0.01f
+  var pad = vec(grow, grow, grow)
+  box = Aabb.new(box.min.sub(pad), box.max.add(pad))
+  (*r).near.clear()
+  try core.fixed.query(box, ALL_LAYERS, &mut (*r).near)
+  try core.movers.query(box, ALL_LAYERS, &mut (*r).near)
+  if ((*r).near.len() == 0) return .Ok(true)
+  var point = Solid.of(Shape.sphere(0.0f))
+  var turned = Pose.identity().q
+  for (var i = from; i < to; i++) {
+    var soft = (*c).softs + (*c).owner[i]
+    if ((*c).weight[i] == 0.0f || (*soft).mask == 0) continue
+    var filter = Filter.on((*soft).mask)
+    for (var k: usize = 0; k < (*r).near.len(); k++) {
+      var id = (*r).near.asSlice()[k]
+      if (!passes(core, &filter, id)) continue
+      var body = core.bodyId(core.colliders.asSlice()[id].body)
+      var speed = (*(*c).world).nextVelocityAt(body, (*c).now[i], (*c).dt)
+      // Bodies are where they were when the step began, so go back with them.
+      var at = madd((*c).now[i], speed, -(*c).time)
+      var reach = (*c).thick[i] + (len((*c).speed[i].sub(speed)) + len((*c).fall)) * (*c).lasts + 0.01f
+      var n = try distanceTo(core, id, &point, Pose { at, turned }, reach, &mut (*r).ids)
+      if (n.distance > reach || sameTie(soft, @cast<u32>(i - (*soft).base), body)) continue
+      try (*r).touches.push(Touch { @cast<u32>(i), body, n.point, n.normal, speed, vec(0.0f, 0.0f, 0.0f) })
+    }
+  }
+  return .Ok(true)
+}
+
+fn touchStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    for (var k = from; k < to; k++) {
+      var last = least((k + 1) * RUN, (*c).points)
+      match findTouches(c, (*c).runs + k, k * RUN, last) { .Ok(_) => {}, .Err(_) => { (*c).failed = true } }
+    }
+  }
+}
+
+fn pushStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    for (var k = from; k < to; k++) {
+      var t = (*((*c).runs + k)).touches.asMutSlice()
+      for (var i: usize = 0; i < t.len; i++) {
+        var g = t[i].i
+        var w = (*c).weight[g]
+        var at = (*c).now[g]
+        var n = t[i].normal
+        var depth = (*c).thick[g] - at.sub(madd(t[i].point, t[i].speed, (*c).time)).dot(n)
+        if (depth <= 0.0f || w == 0.0f) continue
+        var fixed = madd(at, n, depth)
+        var slide = fixed.sub((*c).was[g]).sub(t[i].speed.scale((*c).h))
+        slide = madd(slide, n, -slide.dot(n))
+        var l = len(slide)
+        if (l > 1e-12f) fixed = madd(fixed, slide, -min(1.0f, (*((*c).softs + (*c).owner[g])).friction * depth / l))
+        (*c).now[g] = fixed
+        t[i].push = t[i].push.add(fixed.sub(at).scale(1.0f / ((*c).h * w)))
+      }
+    }
+  }
+}
+
+fn slotStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    for (var i = from; i < to; i++) {
+      var q = cellOf((*c).now[i], (*c).cell)
+      (*c).slot[i] = hashCell(q[0], q[1], q[2], (*c).buckets)
+    }
+  }
+}
+
+unsafe fn gather(c: *Crew, r: *Run, i: u32, from: u32, to: u32) -> Result<bool, AllocError> {
+  var p = (*c).now[i]
+  var home = (*c).home[i]
+  var far = (*c).cell * (*c).cell
+  // Points of the same thing that are neighbours anyway don't count.
+  var close = 9.0f * (*c).thick[i] * (*c).thick[i]
+  var alone = !(*((*c).softs + (*c).owner[i])).selfCollide
+  var found: [128]u32 = {}
+  var at = from
+  while (at < to) {
+    // Without branches, because most points nearby are too close at home.
+    var end = to - at > 128 ? at + 128 : to
+    var n: usize = 0
+    while (at < end) {
+      found[n] = at
+      n += @cast<usize>((len2(p.sub((*c).sorted[at])) <= far) & (len2(home.sub((*c).homes[at])) >= close))
+      at++
+    }
+    for (var k: usize = 0; k < n; k++) {
+      var j = (*c).order[found[k]]
+      if ((*c).owner[j] == (*c).owner[i] ? alone : !(*c).several) continue
+      try (*r).others.push(j)
+    }
+  }
+  return .Ok(true)
+}
+
+unsafe fn findOthers(c: *Crew, r: *Run, from: usize, to: usize) -> Result<bool, AllocError> {
+  (*r).who.clear()
+  (*r).ends.clear()
+  (*r).others.clear()
+  var cell = (*c).cell
+  for (var s = from; s < to; s++) {
+    var i = (*c).order[s]
+    var mine = (*c).owner[i]
+    var alone = !(*((*c).softs + mine)).selfCollide
+    if ((*c).weight[i] == 0.0f || (alone && !(*c).several)) continue
+    var p = (*c).now[i]
+    var q = cellOf(p, cell)
+    var before = (*r).others.len()
+    for (var k: i32 = 0; k < 9; k++) {
+      var h = hashCell(q[0] - 1, q[1] + k % 3 - 1, q[2] + k / 3 - 1, (*c).buckets)
+      try gather(c, r, i, (*c).cells[h], (*c).cells[h + 3 < (*c).buckets ? h + 3 : (*c).buckets])
+      // The range goes on at the start of the table.
+      if (h + 3 > (*c).buckets) try gather(c, r, i, 0, (*c).cells[h + 3 - (*c).buckets])
+    }
+    if ((*r).others.len() == before) continue
+    try (*r).who.push(i)
+    try (*r).ends.push(@cast<u32>((*r).others.len()))
+  }
+  return .Ok(true)
+}
+
+fn otherStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    for (var k = from; k < to; k++) {
+      var last = least((k + 1) * RUN, (*c).points)
+      match findOthers(c, (*c).runs + k, k * RUN, last) { .Ok(_) => {}, .Err(_) => { (*c).failed = true } }
+    }
+  }
+}
+
+/// How far each point has to go to clear the others. All look at the same
+/// moment, so the order doesn't matter.
+fn partStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    for (var k = from; k < to; k++) {
+      var r = (*c).runs + k
+      var who = (*r).who.asSlice()
+      var ends = (*r).ends.asSlice()
+      var others = (*r).others.asSlice()
+      var at: usize = 0
+      for (var n: usize = 0; n < who.len; n++) {
+        var i = who[n]
+        var p = (*c).now[i]
+        var moved = p.sub((*c).was[i])
+        var w = (*c).weight[i]
+        var rub = (*((*c).softs + (*c).owner[i])).friction
+        var sum = vec(0.0f, 0.0f, 0.0f)
+        var hits: f32 = 0.0f
+        while (at < ends[n]) {
+          var j = others[at]
+          at++
+          var d = p.sub((*c).now[j])
+          var wide = (*c).thick[i] + (*c).thick[j]
+          var dd = len2(d)
+          if (dd >= wide * wide || dd < 1e-18f) continue
+          var l = sqrt(dd)
+          var share = w / (w + (*c).weight[j])
+          var depth = wide - l
+          sum = madd(sum, d, share * depth / l)
+          var slide = moved.sub((*c).now[j].sub((*c).was[j]))
+          slide = madd(slide, d, -slide.dot(d) / dd)
+          var far = len(slide)
+          if (far > 1e-12f) sum = madd(sum, slide, -share * min(0.5f, rub * depth / far))
+          hits += 1.0f
+        }
+        (*c).shift[i] = hits > 1.0f ? sum.scale(2.0f / (1.0f + hits)) : sum
+      }
+    }
+  }
+}
+fn shiftStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    for (var k = from; k < to; k++) {
+      var who = (*((*c).runs + k)).who.asSlice()
+      for (var n: usize = 0; n < who.len; n++) (*c).now[who[n]] = (*c).now[who[n]].add((*c).shift[who[n]])
+    }
+  }
+}
+fn speedStage(arg: *void, from: usize, to: usize, _lane: u32) {
+  unsafe {
+    var c = crew(arg)
+    var k = 1.0f / (*c).h
+    for (var i = from; i < to; i++) (*c).speed[i] = (*c).now[i].sub((*c).was[i]).scale(k)
+  }
+}
+
+/// Sort the points into cells.
+unsafe fn sortCells(c: *Crew) {
+  (*(*c).world).core.jobs.each(slotStage, @cast<*void>(c), (*c).points, 2048)
+  var cells = (*c).cells
+  for (var i: u32 = 0; i <= (*c).buckets; i++) cells[i] = 0
+  for (var i: usize = 0; i < (*c).points; i++) cells[(*c).slot[i]]++
+  for (var i: u32 = 1; i <= (*c).buckets; i++) cells[i] += cells[i - 1]
+  for (var i = (*c).points; i > 0; i--) {
+    var h = (*c).slot[i - 1]
+    cells[h]--
+    (*c).order[cells[h]] = @cast<u32>(i - 1)
+    (*c).sorted[cells[h]] = (*c).now[i - 1]
+    (*c).homes[cells[h]] = (*c).home[i - 1]
+  }
+}
+
+/// Hand the pushes back to the bodies.
+unsafe fn reply(c: &Crew, runs: usize, world: &mut World) {
+  for (var k: usize = 0; k < runs; k++) {
+    var t = (*(c.runs + k)).touches.asSlice()
+    for (var i: usize = 0; i < t.len; i++) {
+      if (len2(t[i].push) == 0.0f || world.mass(t[i].body) == 0.0f) continue
+      world.kickAt(t[i].body, neg(t[i].push), t[i].point)
+    }
+  }
+}
+
+unsafe fn substeps(softs: *Soft, count: usize, world: &mut World, dt: f32) -> Result<bool, AllocError> {
+  // Lay everything out side by side.
+  var b = &mut (*softs).bench
+  b.now.clear()
+  b.speed.clear()
+  b.home.clear()
+  b.weight.clear()
+  b.thick.clear()
+  b.owner.clear()
+  var steps: u32 = 1
+  var several: usize = 0
+  var crowded = false
+  var wide: f32 = 1e-4f
+  var thin: f32 = HUGE
+  for (var k: usize = 0; k < count; k++) {
+    var s = softs + k
+    (*s).base = b.now.len()
+    if ((*s).broken || (*s).points.len() == 0) continue
+    try (*s).prepare(world, dt)
+    try b.now.pushSlice((*s).points.asSlice())
+    try b.speed.pushSlice((*s).speeds.asSlice())
+    // Different things live far apart, so their points are never neighbours.
+    for (var i: usize = 0; i < (*s).rest.len(); i++) try b.home.push((*s).rest.asSlice()[i].add(vec(4096.0f * @cast<f32>(k), 0.0f, 0.0f)))
+    try b.weight.pushSlice((*s).weights.asSlice())
+    var n = (*s).points.len()
+    try b.thick.pushRepeated((*s).thickness, n)
+    try b.owner.pushRepeated(@cast<u32>(k), n)
+    if ((*s).substeps > steps) steps = (*s).substeps
+    if ((*s).selfCollide) crowded = true
+    wide = max(wide, 2.0f * (*s).thickness)
+    thin = min(thin, 2.0f * (*s).thickness)
+    several++
+  }
+  var n = b.now.len()
+  if (n == 0) return .Ok(true)
+  b.was.clear()
+  try b.was.pushSlice(b.now.asSlice())
+  b.shift.clear()
+  try b.shift.pushSlice(b.now.asSlice())
+  b.sorted.clear()
+  try b.sorted.pushSlice(b.now.asSlice())
+  b.homes.clear()
+  try b.homes.pushSlice(b.now.asSlice())
+  b.slot.clear()
+  try b.slot.pushRepeated(0, n)
+  b.order.clear()
+  try b.order.pushRepeated(0, n)
+  b.cells.clear()
+  try b.cells.pushRepeated(0, n * 2 + 2)
+  // Workers fill these lists, so they can't come from the caller's allocator.
+  var memory = makeSystemAllocator()
+  var safe = AllocRef.from(&mut memory)
+  var runs = Vec<Run>.new(safe)
+  var runCount = (n + RUN - 1) / RUN
+  for (var k: usize = 0; k < runCount; k++) {
+    try runs.push(Run { Vec<Touch>.new(safe), Vec<u32>.new(safe), Vec<u32>.new(safe), Vec<u32>.new(safe), Vec<u32>.new(safe), Vec<u32>.new(safe) })
+  }
+
+  var c = Crew {
+    .world = @cast<*World>(world), .softs = softs, .now = b.now.asMutSlice().ptr, .was = b.was.asMutSlice().ptr, .speed = b.speed.asMutSlice().ptr,
+    .shift = b.shift.asMutSlice().ptr, .home = b.home.asMutSlice().ptr, .sorted = b.sorted.asMutSlice().ptr, .homes = b.homes.asMutSlice().ptr, .weight = b.weight.asMutSlice().ptr, .thick = b.thick.asMutSlice().ptr,
+    .owner = b.owner.asMutSlice().ptr, .slot = b.slot.asMutSlice().ptr, .order = b.order.asMutSlice().ptr, .cells = b.cells.asMutSlice().ptr,
+    .points = n, .buckets = @cast<u32>(n) * 2 + 1, .runs = runs.asMutSlice().ptr, .cell = wide, .several = several > 1,
+    .dt = dt, .h = dt / @cast<f32>(steps), .time = 0.0f, .lasts = dt, .reach = 0.0f, .soft = softs, .link = 0,
+    .fall = vec(0.0f, 0.0f, 0.0f), .keep = 1.0f, .hold = 0.0f, .failed = false,
+  }
+  var arg = @cast<*void>(&mut c)
+  var jobs = world.core.jobs
+  crowded = crowded || c.several
+  var h = c.h
+  var gravity = world.settings().gravity
+  for (var i: usize = 1; i < world.core.awake.len(); i++) {
+    var body = &world.core.bodies.asSlice()[world.core.awake.asSlice()[i]]
+    c.reach = max(c.reach, len(world.nextVelocityAt(world.core.bodyId(world.core.awake.asSlice()[i]), body.center, dt)) * dt)
+  }
+
+  var left: u32 = 0
+  for (var s: u32 = 0; s < steps; s++) {
+    if (left == 0) {
+      // Lists last until something could have crossed a whole thickness.
+      var mean = vec(0.0f, 0.0f, 0.0f)
+      for (var i: usize = 0; i < n; i++) mean = mean.add(c.speed[i])
+      mean = mean.scale(1.0f / @cast<f32>(n))
+      var most: f32 = 0.0f
+      for (var i: usize = 0; i < n; i++) most = max(most, len2(c.speed[i].sub(mean)))
+      var far = (2.0f * sqrt(most) + len(gravity) * dt) * h
+      // A short way needs fewer neighbours, a long way fewer lists.
+      var way = far * 8.0f < thin ? 0.5f * thin : thin
+      c.cell = wide + way
+      left = @cast<u32>(clamp(way / max(far, 1e-9f), 1.0f, @cast<f32>(steps - s)))
+      if (left < 2 && s + 2 <= steps) left = 2
+      c.time = @cast<f32>(s) * h
+      c.lasts = @cast<f32>(left) * h
+      c.fall = gravity.scale(dt)
+      if (s > 0) reply(&c, runCount, world)
+      jobs.each(touchStage, arg, runCount, 1)
+      if (crowded) {
+        sortCells(&mut c)
+        jobs.each(otherStage, arg, runCount, 1)
+      }
+      if (c.failed) return .Err(.OutOfMemory)
+    }
+    left--
+    for (var k: usize = 0; k < count; k++) {
+      var soft = softs + k
+      var m = (*soft).points.len()
+      if ((*soft).broken || m == 0) continue
+      c.soft = soft
+      c.fall = gravity.scale((*soft).gravity * h)
+      c.keep = 1.0f / (1.0f + (*soft).drag * h)
+      jobs.each(driftStage, arg, m, 4096)
+      overLinks(&mut c, linkStage, paced(1.0f - (*soft).stretch * 0.98f, h), paced((*soft).stiff, h))
+      if ((*soft).firm > 0.0f) (*soft).solveShape(b.now.asMutSlice()[(*soft).base..(*soft).base + m], h)
+      if ((*soft).pressure > 0.0f && (*soft).volume != 0.0f) (*soft).solveVolume(b.now.asMutSlice()[(*soft).base..(*soft).base + m])
+    }
+    if (crowded) {
+      jobs.each(partStage, arg, runCount, 2)
+      jobs.each(shiftStage, arg, runCount, 8)
+    }
+    c.time = @cast<f32>(s + 1) * h
+    jobs.each(pushStage, arg, runCount, 4)
+    jobs.each(speedStage, arg, n, 4096)
+  }
+  reply(&c, runCount, world)
+  for (var k: usize = 0; k < count; k++) {
+    var soft = softs + k
+    var m = (*soft).points.len()
+    if ((*soft).broken || m == 0) continue
+    c.soft = soft
+    overLinks(&mut c, calmStage, paced((*soft).damping, dt), 0.0f)
+    var p = (*soft).points.asMutSlice()
+    var v = (*soft).speeds.asMutSlice()
+    for (var i: usize = 0; i < m; i++) {
+      p[i] = c.now[(*soft).base + i]
+      v[i] = c.speed[(*soft).base + i]
+    }
+    (*soft).answer(world, dt)
+  }
+  return .Ok(true)
+}
+
+unsafe fn advance(softs: *Soft, count: usize, world: &mut World, dt: f32) {
+  if (!(dt > 0.0f) || world.failed()) return
+  match substeps(softs, count, world, dt) {
+    .Ok(_) => {},
+    .Err(_) => { for (var k: usize = 0; k < count; k++) (*(softs + k)).broken = true },
+  }
+}
+
+impl Soft {
+  /// Move for one step. Call it before stepping the world.
+  pub fn step(self: &mut Self, world: &mut World, dt: f32) { unsafe { advance(@cast<*Soft>(self), 1, world, dt) } }
+
+  /// Move several things that also collide with each other: scarves in a pile,
+  /// a cloth over jelly. Use it instead of `step`, before stepping the world.
+  pub fn stepAll(softs: &mut [Soft], world: &mut World, dt: f32) {
+    if (softs.len > 0) unsafe { advance(softs.ptr, softs.len, world, dt) }
   }
 }
