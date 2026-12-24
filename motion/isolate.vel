@@ -1,0 +1,796 @@
+// Multi-root namespace isolation from gfx/modules/motion/src/ui_wire.silk.
+// Each surface speaks in its own local node, resource and font family IDs.
+// The applier rewrites them to engine-global IDs, fences every call to the
+// surface's root, and commits a mapping only once the tree has accepted
+// the mutation that introduced it.
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import motion.wire { Batch, Change, Mutation, Span, PendingFrames, UiWireError, KeyframeRule, ItemRange,
+  RESERVED_KEYFRAME_SHEET_ID, MISSING_GLOBAL_ID, NO_NODE, decodeWireChecked, compiledSheet, FamilyName, setFamilyName,
+  resolveFontFamilies }
+
+struct IdPair { localId: u32, globalId: u32 }
+
+pub owned struct IdMap { pairs: Vec<IdPair> }
+
+impl IdMap {
+  fn make(a: AllocRef) -> Self {
+    var m: Self = { Vec<IdPair>.new(a) }
+    return m
+  }
+  fn lookupGlobal(self: &Self, localId: u32) -> Option<u32> {
+    var s = self.pairs.asSlice()
+    for (var i: usize = 0; i < s.len; i++) if (s[i].localId == localId) return .Some(s[i].globalId)
+    return .None
+  }
+  fn lookupLocal(self: &Self, globalId: u32) -> Option<u32> {
+    var s = self.pairs.asSlice()
+    for (var i: usize = 0; i < s.len; i++) if (s[i].globalId == globalId) return .Some(s[i].localId)
+    return .None
+  }
+  fn set(self: &mut Self, localId: u32, globalId: u32) -> Result<bool,AllocError> {
+    var s = self.pairs.asMutSlice()
+    for (var i: usize = 0; i < s.len; i++) {
+      if (s[i].localId == localId) {
+        s[i].globalId = globalId
+        return .Ok(true)
+      }
+    }
+    var pair: IdPair = { localId, globalId }
+    try self.pairs.push(pair)
+    return .Ok(true)
+  }
+  fn removeLocal(self: &mut Self, localId: u32) {
+    for (var i: usize = 0; i < self.pairs.len(); i++) {
+      if (self.pairs.asSlice()[i].localId == localId) {
+        _ = self.pairs.remove(i)
+        return
+      }
+    }
+  }
+  pub fn len(self: &Self) -> usize { return self.pairs.len() }
+  pub fn globalAt(self: &Self, i: usize) -> u32 { return self.pairs.asSlice()[i].globalId }
+}
+
+// Hands out node, resource, font family and root IDs that are unique across surfaces.
+pub struct GlobalIdAllocator { nextNodeId: u32, nextResourceId: u32, nextFamilyId: u32, nextRootId: u32 }
+
+impl GlobalIdAllocator {
+  pub fn make() -> Self {
+    var g: Self = { 1, 1, 0x10000, 1 }
+    return g
+  }
+  pub fn allocRoot(self: &mut Self) -> u32 {
+    var id = self.nextRootId
+    self.nextRootId += 1
+    return id
+  }
+  pub fn allocNode(self: &mut Self) -> u32 {
+    var id = self.nextNodeId
+    self.nextNodeId += 1
+    return id
+  }
+  pub fn allocResource(self: &mut Self) -> u32 {
+    var id = self.nextResourceId
+    self.nextResourceId += 1
+    return id
+  }
+  pub fn allocFamily(self: &mut Self) -> u32 {
+    var id = self.nextFamilyId
+    self.nextFamilyId += 1
+    return id
+  }
+}
+
+struct StopRef { offset: f32, at: usize, len: usize }
+
+owned struct StoredKeyframes { name: ByteBuf, css: ByteBuf, stops: Vec<StopRef> }
+
+impl StoredKeyframes {
+  fn make(a: AllocRef) -> Self {
+    var k: Self = { ByteBuf.new(a), ByteBuf.new(a), Vec<StopRef>.new(a) }
+    return k
+  }
+  fn copy(self: &Self, a: AllocRef) -> Result<Self,AllocError> {
+    var k: Self = { try self.name.clone(a), try self.css.clone(a), try Vec<StopRef>.fromSlice(a, self.stops.asSlice()) }
+    return .Ok(k)
+  }
+  fn add(self: &mut Self, offset: f32, css: str) -> Result<bool,AllocError> {
+    var stop: StopRef = { offset, self.css.len(), css.len }
+    try self.css.pushStr(css)
+    try self.stops.push(stop)
+    return .Ok(true)
+  }
+}
+
+// A rule with no stops deletes the rule of the same name.
+fn upsert(list: &mut Vec<StoredKeyframes>, incoming: StoredKeyframes) -> Result<bool,AllocError> {
+  for (var i: usize = 0; i < list.len(); i++) {
+    if (list.asSlice()[i].name.asStr() == incoming.name.asStr()) {
+      _ = list.remove(i)
+      if (incoming.stops.len() != 0) try list.insert(i, incoming)
+      return .Ok(true)
+    }
+  }
+  if (incoming.stops.len() != 0) try list.push(incoming)
+  return .Ok(true)
+}
+
+// One surface's two-way map between its local wire IDs and engine-global IDs.
+pub owned struct SurfaceNamespace {
+  alloc: AllocRef,
+  pub nodes: IdMap,
+  pub resources: IdMap,
+  pub families: IdMap,
+  keyframes: Vec<StoredKeyframes>,
+  // Family lists by local family ID, for keyframe stops.
+  familyNames: Vec<FamilyName>,
+  pub subscribedGeometry: Vec<u32>,
+  pub subscribedGeometryDirty: bool,
+  pub rootOpen: bool,
+  pub keyframeSheetAdopted: bool,
+}
+
+impl SurfaceNamespace {
+  pub fn make(a: AllocRef) -> Self {
+    var ns: Self = { .alloc = a, .nodes = IdMap.make(a), .resources = IdMap.make(a), .families = IdMap.make(a),
+      .keyframes = Vec<StoredKeyframes>.new(a), .familyNames = Vec<FamilyName>.new(a), .subscribedGeometry = Vec<u32>.new(a) }
+    return ns
+  }
+  pub fn globalNodeOf(self: &Self, localId: u32) -> Option<u32> { return self.nodes.lookupGlobal(localId) }
+  pub fn globalResourceOf(self: &Self, localId: u32) -> Option<u32> { return self.resources.lookupGlobal(localId) }
+  pub fn globalFamilyOf(self: &Self, localId: u32) -> Option<u32> { return self.families.lookupGlobal(localId) }
+  // `.None` when the global node belongs to another surface.
+  pub fn lookupLocalNode(self: &Self, globalId: u32) -> Option<u32> { return self.nodes.lookupLocal(globalId) }
+  pub fn localNodeOf(self: &Self, globalId: u32) -> u32 {
+    return match self.nodes.lookupLocal(globalId) { .Some(v) => v, .None => globalId }
+  }
+  pub fn keyframeRuleCount(self: &Self) -> usize { return self.keyframes.len() }
+  // Teardown reads these to destroy what the surface still owns.
+  pub fn collectGlobalNodes(self: &Self, out: &mut Vec<u32>) -> Result<bool,AllocError> {
+    for (var i: usize = 0; i < self.nodes.len(); i++) try out.push(self.nodes.globalAt(i))
+    return .Ok(true)
+  }
+  pub fn collectGlobalResources(self: &Self, out: &mut Vec<u32>) -> Result<bool,AllocError> {
+    for (var i: usize = 0; i < self.resources.len(); i++) try out.push(self.resources.globalAt(i))
+    return .Ok(true)
+  }
+}
+
+// The wire index of the call the tree rejected. Calls before it stay applied.
+pub struct UiMutationFailure { pub mutationIndex: u32, pub detail: str }
+pub enum ApplyError { Wire(UiWireError), Mutation(UiMutationFailure) }
+pub struct TargetFailure { pub index: usize, pub detail: str }
+
+// The retained tree behind the applier. `apply` runs the batch in order and
+// reports the first mutation it rejects, leaving earlier ones applied.
+pub interface WireTarget {
+  fn apply(self: &mut Self, batch: &Batch) -> Result<Option<TargetFailure>,AllocError>
+  // Selects the root that focus and capture act on. False while it is closed.
+  fn useRoot(self: &mut Self, root: u32) -> bool
+  fn contains(self: &Self, node: u32) -> bool
+}
+
+const MAP_NODE: u8 = 0
+const UNMAP_NODE: u8 = 1
+const MAP_RESOURCE: u8 = 2
+const UNMAP_RESOURCE: u8 = 3
+const MAP_FAMILY: u8 = 4
+const SAVE_KEYFRAMES: u8 = 5
+
+struct Action { mutEnd: usize, kind: u8, localId: u32, globalId: u32, rule: usize }
+
+owned struct Stage {
+  tempNodes: Vec<IdPair>,
+  tempResources: Vec<IdPair>,
+  tempFamilies: Vec<IdPair>,
+  tempKeyframes: Vec<StoredKeyframes>,
+  saved: Vec<StoredKeyframes>,
+  actions: Vec<Action>,
+}
+
+impl Stage {
+  fn make(a: AllocRef) -> Self {
+    var s: Self = { Vec<IdPair>.new(a), Vec<IdPair>.new(a), Vec<IdPair>.new(a), Vec<StoredKeyframes>.new(a),
+      Vec<StoredKeyframes>.new(a), Vec<Action>.new(a) }
+    return s
+  }
+  fn clear(self: &mut Self) {
+    self.tempNodes.clear()
+    self.tempResources.clear()
+    self.tempFamilies.clear()
+    self.tempKeyframes.clear()
+    self.saved.clear()
+    self.actions.clear()
+  }
+  fn act(self: &mut Self, mutEnd: usize, kind: u8, localId: u32, globalId: u32) -> Result<bool,AllocError> {
+    var a: Action = { mutEnd, kind, localId, globalId, 0 }
+    try self.actions.push(a)
+    return .Ok(true)
+  }
+}
+
+fn latest(temp: &[IdPair], localId: u32) -> Option<u32> {
+  var i = temp.len
+  while (i > 0) {
+    i -= 1
+    if (temp[i].localId == localId) return .Some(temp[i].globalId)
+  }
+  return .None
+}
+
+fn resolveTempNode(ns: &SurfaceNamespace, stage: &Stage, localId: u32) -> Option<u32> {
+  if let .Some(g) = latest(stage.tempNodes.asSlice(), localId) {
+    if (g == MISSING_GLOBAL_ID) return .None
+    return .Some(g)
+  }
+  return ns.nodes.lookupGlobal(localId)
+}
+
+fn resolveNode(ns: &SurfaceNamespace, stage: &Stage, localId: u32) -> u32 {
+  return match resolveTempNode(ns, stage, localId) { .Some(v) => v, .None => MISSING_GLOBAL_ID }
+}
+
+fn resolveResource(ns: &SurfaceNamespace, stage: &Stage, localId: u32) -> u32 {
+  if let .Some(g) = latest(stage.tempResources.asSlice(), localId) { return g }
+  return match ns.resources.lookupGlobal(localId) { .Some(v) => v, .None => MISSING_GLOBAL_ID }
+}
+
+fn resolveTempFamily(ns: &SurfaceNamespace, stage: &Stage, localId: u32) -> Option<u32> {
+  if let .Some(g) = latest(stage.tempFamilies.asSlice(), localId) { return .Some(g) }
+  return ns.families.lookupGlobal(localId)
+}
+
+fn resolveFamily(ns: &SurfaceNamespace, stage: &Stage, localId: u32) -> u32 {
+  return match resolveTempFamily(ns, stage, localId) { .Some(v) => v, .None => localId }
+}
+
+fn lower(b: u8) -> u8 { return b >= 65 && b <= 90 ? b + 32 : b }
+fn space(b: u8) -> bool { return b == 32 || b == 9 || b == 10 || b == 13 || b == 12 }
+
+fn isFontFamily(name: str) -> bool {
+  var want: str = "font-family"
+  if (name.len != want.len) return false
+  for (var i: usize = 0; i < want.len; i++) if (lower(name[i]) != want[i]) return false
+  return true
+}
+
+// A numeric `font-family` value is a local family ID. Copies the
+// declarations with each such ID rewritten to its engine-global family.
+fn remapFontFamily(ns: &SurfaceNamespace, stage: &Stage, css: str, out: &mut Batch) -> Result<Span,AllocError> {
+  var text = ByteBuf.new(ns.alloc)
+  var at: usize = 0
+  while (at < css.len) {
+    var end = at
+    var quote: u8 = 0
+    var depth: usize = 0
+    while (end < css.len) {
+      var b = css[end]
+      if (quote != 0) {
+        if (b == 92 && end + 1 < css.len) end++
+        else if (b == quote) quote = 0
+      } else if (b == 34 || b == 39) quote = b
+      else if (b == 40) depth++
+      else if (b == 41 && depth > 0) depth--
+      else if (b == 59 && depth == 0) break
+      end++
+    }
+    var declaration = css[at..end]
+    var colon: usize = 0
+    while (colon < declaration.len && declaration[colon] != 58) colon++
+    var rewritten = false
+    if (colon < declaration.len) {
+      var first: usize = 0
+      var last = colon
+      while (first < last && space(declaration[first])) first++
+      while (last > first && space(declaration[last-1])) last--
+      if (isFontFamily(declaration[first..last])) {
+        var low = colon + 1
+        var high = declaration.len
+        while (low < high && space(declaration[low])) low++
+        while (high > low && space(declaration[high-1])) high--
+        var value: u64 = 0
+        var digits = high > low
+        for (var i = low; i < high && digits; i++) {
+          var d = declaration[i]
+          if (d < 48 || d > 57) digits = false
+          else value = value * 10 + @cast<u64>(d - 48)
+          if (value > 4294967295u64) digits = false
+        }
+        if (digits) {
+          try text.pushStr(declaration[..low])
+          try text.pushU64(@cast<u64>(resolveFamily(ns, stage, @cast<u32>(value))))
+          try text.pushStr(declaration[high..])
+          rewritten = true
+        }
+      }
+    }
+    if (!rewritten) try text.pushStr(declaration)
+    if (end < css.len) try text.push(59)
+    at = end + 1
+  }
+  return out.store(text.asStr())
+}
+
+fn appendKeyframePercent(out: &mut ByteBuf, offset: f32) -> Result<bool,AllocError> {
+  var clamped: f32 = offset < 0 ? 0.0 : offset > 1 ? 1.0 : offset
+  var thousandths = @cast<u32>(@cast<f64>(clamped) * 100000.0 + 0.5)
+  try out.pushU64(@cast<u64>(thousandths / 1000))
+  var frac = thousandths % 1000
+  if (frac != 0) {
+    try out.push(46)
+    try out.push(@cast<u8>(48 + frac / 100))
+    try out.push(@cast<u8>(48 + (frac / 10) % 10))
+    try out.push(@cast<u8>(48 + frac % 10))
+  }
+  try out.push(37)
+  return .Ok(true)
+}
+
+// The committed rules overlaid with the staged ones, as CSS text.
+fn keyframesSource(ns: &SurfaceNamespace, stage: &Stage) -> Result<ByteBuf,AllocError> {
+  var merged = Vec<StoredKeyframes>.new(ns.alloc)
+  for (var i: usize = 0; i < ns.keyframes.len(); i++) try merged.push(try ns.keyframes.asSlice()[i].copy(ns.alloc))
+  for (var i: usize = 0; i < stage.tempKeyframes.len(); i++) {
+    try upsert(&mut merged, try stage.tempKeyframes.asSlice()[i].copy(ns.alloc))
+  }
+  var css = ByteBuf.new(ns.alloc)
+  for (var i: usize = 0; i < merged.len(); i++) {
+    var rule = &merged.asSlice()[i]
+    try css.pushStr("@keyframes ")
+    try css.pushStr(rule.name.asStr())
+    try css.pushStr(" { ")
+    var stops = rule.stops.asSlice()
+    for (var s: usize = 0; s < stops.len; s++) {
+      try appendKeyframePercent(&mut css, stops[s].offset)
+      try css.pushStr(" { ")
+      try resolveFontFamilies(&mut css, rule.css.asStr()[stops[s].at..stops[s].at+stops[s].len], ns.familyNames.asSlice())
+      try css.pushStr(" } ")
+    }
+    try css.pushStr(" }\n")
+  }
+  return .Ok(css)
+}
+
+pub fn keyframesCss(ns: &SurfaceNamespace) -> Result<ByteBuf,AllocError> {
+  var empty = Stage.make(ns.alloc)
+  return keyframesSource(ns, &empty)
+}
+
+fn mem<T>(r: Result<T,AllocError>) -> Result<T,ApplyError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.Wire(.OutOfMemory)) }
+}
+
+fn rejected<T>(wire: u32, detail: str) -> Result<T,ApplyError> {
+  var f: UiMutationFailure = { wire, detail }
+  return .Err(.Mutation(f))
+}
+
+fn keyframesSheet(ns: &SurfaceNamespace, stage: &Stage, wire: u32) -> Result<ByteBuf,ApplyError> {
+  var source = try mem(keyframesSource(ns, stage))
+  return match try mem(compiledSheet(ns.alloc, source.asStr())) {
+    .Some(v) => .Ok(v),
+    .None => rejected<ByteBuf>(wire, "failed to compile keyframes stylesheet"),
+  }
+}
+
+fn commitPrefix(ns: &mut SurfaceNamespace, stage: &mut Stage, limit: usize) -> Result<bool,AllocError> {
+  for (var i: usize = 0; i < stage.actions.len(); i++) {
+    var action = stage.actions.asSlice()[i]
+    if (action.mutEnd > limit) continue
+    if (action.kind == MAP_NODE) try ns.nodes.set(action.localId, action.globalId)
+    else if (action.kind == UNMAP_NODE) ns.nodes.removeLocal(action.localId)
+    else if (action.kind == MAP_RESOURCE) try ns.resources.set(action.localId, action.globalId)
+    else if (action.kind == UNMAP_RESOURCE) ns.resources.removeLocal(action.localId)
+    else if (action.kind == MAP_FAMILY) try ns.families.set(action.localId, action.globalId)
+    else try upsert(&mut ns.keyframes, try stage.saved.asSlice()[action.rule].copy(ns.alloc))
+  }
+  stage.clear()
+  return .Ok(true)
+}
+
+fn flush(target: &mut dyn WireTarget, ns: &mut SurfaceNamespace, stage: &mut Stage, seg: &mut Batch) -> Result<bool,ApplyError> {
+  if (seg.len() == 0) {
+    _ = try mem(commitPrefix(ns, stage, ~0usize))
+    seg.clear()
+    return .Ok(true)
+  }
+  var failure = try mem(target.apply(seg))
+  match failure {
+    .None => {
+      _ = try mem(commitPrefix(ns, stage, ~0usize))
+      seg.clear()
+      return .Ok(true)
+    },
+    .Some(f) => {
+      _ = try mem(commitPrefix(ns, stage, f.index))
+      var list = seg.mutations()
+      var wire: u32 = f.index < list.len ? list[f.index].wire : list[list.len-1].wire
+      seg.clear()
+      return rejected<bool>(wire, f.detail)
+    },
+  }
+}
+
+fn single(target: &mut dyn WireTarget, a: AllocRef, change: Change, wire: u32) -> Result<bool,ApplyError> {
+  var one = Batch.make(a)
+  _ = try mem(one.push(change, wire))
+  return match try mem(target.apply(&one)) {
+    .None => .Ok(true),
+    .Some(f) => rejected<bool>(wire, f.detail),
+  }
+}
+
+const FIRST_ROOT_ID: u32 = 1
+const SHEET_ROOT_DETAIL: str = "invalid stylesheet root or reserved sheet ID"
+
+// The wire names its one root 0; typed calls name it FIRST_ROOT.
+fn badRoot(root: u32) -> bool { return root != 0 && root != FIRST_ROOT_ID }
+
+// Typed SetSource, LoadImage and LoadIcon map a resource on first use, as
+// Silk's getOrAllocResource. `mutEnd` counts the call about to be pushed.
+fn resourceOrAlloc(ids: &mut GlobalIdAllocator, ns: &SurfaceNamespace, stage: &mut Stage, localId: u32,
+    mutEnd: usize) -> Result<u32,AllocError> {
+  if (localId == 0) return .Ok(0)
+  var g = resolveResource(ns, stage, localId)
+  if (g != MISSING_GLOBAL_ID) return .Ok(g)
+  var r = ids.allocResource()
+  var pair: IdPair = { localId, r }
+  try stage.tempResources.push(pair)
+  try stage.act(mutEnd, MAP_RESOURCE, localId, r)
+  return .Ok(r)
+}
+
+// Flushes the calls before a rejected one, then reports it.
+fn refuse(target: &mut dyn WireTarget, ns: &mut SurfaceNamespace, stage: &mut Stage, seg: &mut Batch, wire: u32,
+    detail: str) -> Result<bool,ApplyError> {
+  _ = try flush(target, ns, stage, seg)
+  return rejected<bool>(wire, detail)
+}
+
+
+// `typed` follows Silk's typed mutation path: resources map on first use.
+// The wire path maps a fresh resource on every OP_LOAD.
+fn applyIsolated(target: &mut dyn WireTarget, ids: &mut GlobalIdAllocator, ns: &mut SurfaceNamespace,
+    rootId: u32, input: &Batch, typed: bool) -> Result<bool,ApplyError> {
+  var a = ns.alloc
+  var stage = Stage.make(a)
+  var seg = Batch.make(a)
+  var dirty = false
+  var list = input.mutations()
+  for (var n: usize = 0; n < list.len; n++) {
+    var wire = list[n].wire
+    match list[n].change {
+      .DefineKeyframes(rule) => {
+        var stored = StoredKeyframes.make(a)
+        _ = try mem(stored.name.pushStr(input.text(rule.name)))
+        var stops = input.stops(rule)
+        for (var i: usize = 0; i < stops.len; i++) _ = try mem(stored.add(stops[i].offset, input.text(stops[i].css)))
+        var live = ns.rootOpen && ns.keyframeSheetAdopted
+        if (live) _ = try flush(target, ns, &mut stage, &mut seg)
+        _ = try mem(upsert(&mut stage.tempKeyframes, try mem(stored.copy(a))))
+        if (live) {
+          var sheet = try keyframesSheet(ns, &stage, wire)
+          var span = try mem(seg.store(sheet.asStr()))
+          _ = try mem(seg.push(.ReplaceStyleSheet(rootId, RESERVED_KEYFRAME_SHEET_ID, span), wire))
+          dirty = true
+        }
+        var action: Action = { seg.len(), SAVE_KEYFRAMES, 0, 0, stage.saved.len() }
+        _ = try mem(stage.saved.push(stored))
+        _ = try mem(stage.actions.push(action))
+      },
+      .Create(id, kind) => {
+        var fresh = match resolveTempNode(ns, &stage, id) { .Some(_) => false, .None => true }
+        var node = fresh ? ids.allocNode() : resolveNode(ns, &stage, id)
+        _ = try mem(seg.push(.Create(node, kind), wire))
+        if (fresh) {
+          var pair: IdPair = { id, node }
+          _ = try mem(stage.tempNodes.push(pair))
+          _ = try mem(stage.act(seg.len(), MAP_NODE, id, node))
+        }
+        dirty = true
+      },
+      .InsertBefore(parent, child, before) => {
+        var gBefore = before == NO_NODE ? NO_NODE : resolveNode(ns, &stage, before)
+        _ = try mem(seg.push(.InsertBefore(resolveNode(ns, &stage, parent), resolveNode(ns, &stage, child), gBefore), wire))
+        dirty = true
+      },
+      .OpenRoot(_, id) => {
+        _ = try flush(target, ns, &mut stage, &mut seg)
+        var open = Batch.make(a)
+        _ = try mem(open.push(.OpenRoot(rootId, resolveNode(ns, &stage, id)), wire))
+        var adopt = !ns.keyframeSheetAdopted
+        if (adopt) {
+          var sheet = try keyframesSheet(ns, &stage, wire)
+          var span = try mem(open.store(sheet.asStr()))
+          _ = try mem(open.push(.AdoptStyleSheet(rootId, RESERVED_KEYFRAME_SHEET_ID, span), wire))
+        }
+        match try mem(target.apply(&open)) {
+          .None => {
+            ns.rootOpen = true
+            if (adopt) ns.keyframeSheetAdopted = true
+            dirty = true
+          },
+          .Some(f) => {
+            if (f.index > 0) ns.rootOpen = true
+            return rejected<bool>(wire, f.detail)
+          },
+        }
+      },
+      .Blur => {
+        _ = try flush(target, ns, &mut stage, &mut seg)
+        if (target.useRoot(rootId)) {
+          _ = try single(target, a, .Blur, wire)
+          dirty = true
+        }
+      },
+      .CloseRoot(root) => {
+        if (badRoot(root)) return refuse(target, ns, &mut stage, &mut seg, wire, "extra window root rejected in isolated UI surface")
+        _ = try flush(target, ns, &mut stage, &mut seg)
+        _ = try single(target, a, .CloseRoot(rootId), wire)
+        ns.rootOpen = false
+        ns.keyframeSheetAdopted = false
+        dirty = true
+      },
+      .SubscribeGeometry(range) => {
+        _ = try flush(target, ns, &mut stage, &mut seg)
+        var local = Vec<u32>.new(a)
+        _ = try mem(input.ids(range, &mut local))
+        ns.subscribedGeometry.clear()
+        var l = local.asSlice()
+        for (var i: usize = 0; i < l.len; i++) {
+          var g = resolveNode(ns, &stage, l[i])
+          if (g != MISSING_GLOBAL_ID) _ = try mem(ns.subscribedGeometry.push(g))
+        }
+        ns.subscribedGeometryDirty = true
+      },
+      .SetStyleSheetOrder(root, range) => {
+        if (badRoot(root)) return refuse(target, ns, &mut stage, &mut seg, wire, "invalid stylesheet root ID in batch")
+        var order = Vec<u32>.new(a)
+        _ = try mem(input.ids(range, &mut order))
+        var o = order.asSlice()
+        for (var i: usize = 0; i < o.len; i++) {
+          if (o[i] == RESERVED_KEYFRAME_SHEET_ID) return refuse(target, ns, &mut stage, &mut seg, wire, "stylesheet ID collides with reserved keyframes sheet")
+        }
+        if (ns.keyframeSheetAdopted) _ = try mem(order.push(RESERVED_KEYFRAME_SHEET_ID))
+        var r = try mem(seg.pushIds(order.asSlice()))
+        _ = try mem(seg.push(.SetStyleSheetOrder(rootId, r), wire))
+        dirty = true
+      },
+      .LoadStyleSheet(root, sheet, s, url) => {
+        if (url) return refuse(target, ns, &mut stage, &mut seg, wire, "unsupported remote stylesheet URL load in UiHost")
+        if (badRoot(root) || sheet == RESERVED_KEYFRAME_SHEET_ID) return refuse(target, ns, &mut stage, &mut seg, wire, SHEET_ROOT_DETAIL)
+        var span = try mem(seg.store(input.text(s)))
+        _ = try mem(seg.push(.LoadStyleSheet(rootId, sheet, span, false), wire))
+        dirty = true
+      },
+      .DeclareFontFace(_, _, _, _, _) => { return refuse(target, ns, &mut stage, &mut seg, wire, "unsupported DeclareFontFace mutation in UiHost") },
+      .LoadFontFace(_, _) => { return refuse(target, ns, &mut stage, &mut seg, wire, "unsupported LoadFontFace mutation in UiHost") },
+      .LoadFontStylesheet(_) => { return refuse(target, ns, &mut stage, &mut seg, wire, "unsupported LoadFontStylesheet mutation in UiHost") },
+      .ReleasePointerCapture => {
+        _ = try flush(target, ns, &mut stage, &mut seg)
+        if (target.useRoot(rootId)) _ = try single(target, a, .ReleasePointerCapture, wire)
+      },
+      .SetPointerCapture(id) => {
+        _ = try flush(target, ns, &mut stage, &mut seg)
+        var node = resolveNode(ns, &stage, id)
+        if (target.useRoot(rootId)) _ = try single(target, a, .SetPointerCapture(node), wire)
+        else if (node == MISSING_GLOBAL_ID || !target.contains(node)) return rejected<bool>(wire, "unknown node ID in OP_CAPTURE")
+      },
+      .Focus(id) => {
+        _ = try flush(target, ns, &mut stage, &mut seg)
+        var node = resolveNode(ns, &stage, id)
+        if (target.useRoot(rootId)) {
+          _ = try single(target, a, .Focus(node), wire)
+          dirty = true
+        } else if (node == MISSING_GLOBAL_ID || !target.contains(node)) return rejected<bool>(wire, "unknown node ID in OP_FOCUS")
+      },
+      .SetText(id, s) => {
+        var span = try mem(seg.store(input.text(s)))
+        _ = try mem(seg.push(.SetText(resolveNode(ns, &stage, id), span), wire))
+        dirty = true
+      },
+      .SetListeners(id, flags) => { _ = try mem(seg.push(.SetListeners(resolveNode(ns, &stage, id), flags), wire)) },
+      .SetPassiveListeners(id, flags) => { _ = try mem(seg.push(.SetPassiveListeners(resolveNode(ns, &stage, id), flags), wire)) },
+      .AdoptStyleSheet(root, sheet, s) => {
+        if (badRoot(root) || sheet == RESERVED_KEYFRAME_SHEET_ID) return refuse(target, ns, &mut stage, &mut seg, wire, SHEET_ROOT_DETAIL)
+        var span = try mem(seg.store(input.text(s)))
+        _ = try mem(seg.push(.AdoptStyleSheet(rootId, sheet, span), wire))
+        dirty = true
+      },
+      .ReplaceStyleSheet(root, sheet, s) => {
+        if (badRoot(root) || sheet == RESERVED_KEYFRAME_SHEET_ID) return refuse(target, ns, &mut stage, &mut seg, wire, SHEET_ROOT_DETAIL)
+        var span = try mem(seg.store(input.text(s)))
+        _ = try mem(seg.push(.ReplaceStyleSheet(rootId, sheet, span), wire))
+        dirty = true
+      },
+      .RemoveStyleSheet(root, sheet) => {
+        if (badRoot(root) || sheet == RESERVED_KEYFRAME_SHEET_ID) return refuse(target, ns, &mut stage, &mut seg, wire, SHEET_ROOT_DETAIL)
+        _ = try mem(seg.push(.RemoveStyleSheet(rootId, sheet), wire))
+        dirty = true
+      },
+      .SetStyle(id, state, s) => {
+        var span = try mem(remapFontFamily(ns, &stage, input.text(s), &mut seg))
+        _ = try mem(seg.push(.SetStyle(resolveNode(ns, &stage, id), state, span), wire))
+        dirty = true
+      },
+      .ClearStyle(id, state) => {
+        _ = try mem(seg.push(.ClearStyle(resolveNode(ns, &stage, id), state), wire))
+        dirty = true
+      },
+      .SetAttribute(id, name, value) => {
+        var copy = value
+        var nameSpan = try mem(seg.store(input.text(name)))
+        copy.text = try mem(seg.store(input.text(value.text)))
+        _ = try mem(seg.push(.SetAttribute(resolveNode(ns, &stage, id), nameSpan, copy), wire))
+        dirty = true
+      },
+      .SetValueRange(id, range) => {
+        _ = try mem(seg.push(.SetValueRange(resolveNode(ns, &stage, id), range), wire))
+        dirty = true
+      },
+      .Remove(id) => {
+        _ = try mem(seg.push(.Remove(resolveNode(ns, &stage, id)), wire))
+        dirty = true
+      },
+      .Destroy(id) => {
+        _ = try mem(seg.push(.Destroy(resolveNode(ns, &stage, id)), wire))
+        var pair: IdPair = { id, MISSING_GLOBAL_ID }
+        _ = try mem(stage.tempNodes.push(pair))
+        _ = try mem(stage.act(seg.len(), UNMAP_NODE, id, 0))
+        dirty = true
+      },
+      .ScrollTo(id, x, y) => {
+        _ = try mem(seg.push(.ScrollTo(resolveNode(ns, &stage, id), x, y), wire))
+        dirty = true
+      },
+      .SetVirtualList(id, spec) => {
+        _ = try mem(seg.push(.SetVirtualList(resolveNode(ns, &stage, id), spec), wire))
+        dirty = true
+      },
+      .SetVirtualItems(id, range) => {
+        var rows = input.items(range)
+        var copied: ItemRange = { seg.itemCount(), rows.len }
+        for (var i: usize = 0; i < rows.len; i++) _ = try mem(seg.pushItem(rows[i].index, resolveNode(ns, &stage, rows[i].id)))
+        _ = try mem(seg.push(.SetVirtualItems(resolveNode(ns, &stage, id), copied), wire))
+        dirty = true
+      },
+      .ClearVirtualList(id) => {
+        _ = try mem(seg.push(.ClearVirtualList(resolveNode(ns, &stage, id)), wire))
+        dirty = true
+      },
+      .SetSelection(id, anchor, focus) => {
+        _ = try mem(seg.push(.SetSelection(resolveNode(ns, &stage, id), anchor, focus), wire))
+      },
+      .DefineFontFamily(id, names) => {
+        var family = match resolveTempFamily(ns, &stage, id) { .Some(v) => v, .None => ids.allocFamily() }
+        _ = try mem(setFamilyName(&mut ns.familyNames, a, id, input.text(names)))
+        var pair: IdPair = { id, family }
+        _ = try mem(stage.tempFamilies.push(pair))
+        var span = try mem(seg.store(input.text(names)))
+        _ = try mem(seg.push(.DefineFontFamily(family, span), wire))
+        _ = try mem(stage.act(seg.len(), MAP_FAMILY, id, family))
+        dirty = true
+      },
+      .DefineIcon(id, markup) => {
+        var resource = ids.allocResource()
+        var pair: IdPair = { id, resource }
+        _ = try mem(stage.tempResources.push(pair))
+        var span = try mem(seg.store(input.text(markup)))
+        _ = try mem(seg.push(.DefineIcon(resource, span), wire))
+        _ = try mem(stage.act(seg.len(), MAP_RESOURCE, id, resource))
+      },
+      .SetSource(id, resource) => {
+        var res = typed ? try mem(resourceOrAlloc(ids, ns, &mut stage, resource, seg.len() + 1)) : resolveResource(ns, &stage, resource)
+        _ = try mem(seg.push(.SetSource(resolveNode(ns, &stage, id), res), wire))
+        dirty = true
+      },
+      .LoadIcon(id, url) => {
+        var span = try mem(seg.store(input.text(url)))
+        if (typed) {
+          var resource = try mem(resourceOrAlloc(ids, ns, &mut stage, id, seg.len() + 1))
+          _ = try mem(seg.push(.LoadIcon(resource, span), wire))
+        } else {
+          var resource = ids.allocResource()
+          var pair: IdPair = { id, resource }
+          _ = try mem(stage.tempResources.push(pair))
+          _ = try mem(seg.push(.LoadIcon(resource, span), wire))
+          _ = try mem(stage.act(seg.len(), MAP_RESOURCE, id, resource))
+        }
+      },
+      .LoadImage(id, url) => {
+        var span = try mem(seg.store(input.text(url)))
+        if (typed) {
+          var resource = try mem(resourceOrAlloc(ids, ns, &mut stage, id, seg.len() + 1))
+          _ = try mem(seg.push(.LoadImage(resource, span), wire))
+        } else {
+          var resource = ids.allocResource()
+          var pair: IdPair = { id, resource }
+          _ = try mem(stage.tempResources.push(pair))
+          _ = try mem(seg.push(.LoadImage(resource, span), wire))
+          _ = try mem(stage.act(seg.len(), MAP_RESOURCE, id, resource))
+        }
+      },
+      .SvgInsert(id, item) => {
+        var copy = item
+        copy.tag = try mem(seg.store(input.text(item.tag)))
+        _ = try mem(seg.push(.SvgInsert(resolveNode(ns, &stage, id), copy), wire))
+        dirty = true
+      },
+      .SvgRemove(id, element) => {
+        _ = try mem(seg.push(.SvgRemove(resolveNode(ns, &stage, id), element), wire))
+        dirty = true
+      },
+      .SvgAttribute(id, item) => {
+        var copy = item
+        copy.name = try mem(seg.store(input.text(item.name)))
+        copy.value = try mem(seg.store(input.text(item.value)))
+        _ = try mem(seg.push(.SvgAttribute(resolveNode(ns, &stage, id), copy), wire))
+        dirty = true
+      },
+      .ReleaseResource(id) => {
+        _ = try mem(seg.push(.ReleaseResource(resolveResource(ns, &stage, id)), wire))
+        var pair: IdPair = { id, MISSING_GLOBAL_ID }
+        _ = try mem(stage.tempResources.push(pair))
+        _ = try mem(stage.act(seg.len(), UNMAP_RESOURCE, id, 0))
+        dirty = true
+      },
+      .SetCanvasSurface(id, surface) => {
+        _ = try mem(seg.push(.SetCanvasSurface(resolveNode(ns, &stage, id), surface), wire))
+        dirty = true
+      },
+      .CanvasFrame(_) => { dirty = true },
+      .SetRichText(id, item) => {
+        var copy = item
+        copy.value = try mem(seg.store(input.text(item.value)))
+        copy.marks = try mem(seg.store(input.text(item.marks)))
+        copy.atoms = try mem(seg.store(input.text(item.atoms)))
+        _ = try mem(seg.push(.SetRichText(resolveNode(ns, &stage, id), copy), wire))
+        dirty = true
+      },
+      .DefineMark(id, key, s) => {
+        var span = try mem(remapFontFamily(ns, &stage, input.text(s), &mut seg))
+        _ = try mem(seg.push(.DefineMark(resolveNode(ns, &stage, id), key, span), wire))
+        dirty = true
+      },
+      .DefineAtom(id, key, s) => {
+        var span = try mem(remapFontFamily(ns, &stage, input.text(s), &mut seg))
+        _ = try mem(seg.push(.DefineAtom(resolveNode(ns, &stage, id), key, span), wire))
+        dirty = true
+      },
+      .Format(id, mark, on) => {
+        _ = try mem(seg.push(.Format(resolveNode(ns, &stage, id), mark, on), wire))
+        dirty = true
+      },
+      .InsertAtom(id, item) => {
+        var copy = item
+        copy.atom = try mem(seg.store(input.text(item.atom)))
+        _ = try mem(seg.push(.InsertAtom(resolveNode(ns, &stage, id), copy), wire))
+        dirty = true
+      },
+    }
+  }
+  _ = try flush(target, ns, &mut stage, &mut seg)
+  return .Ok(dirty)
+}
+
+// Applies decoded calls, whose IDs are local to the surface, inside the
+// namespace of `rootId`. Returns whether anything visible changed. On a
+// rejected mutation the earlier calls and their ID mappings stay committed.
+pub fn applyMutationsIsolated(target: &mut dyn WireTarget, ids: &mut GlobalIdAllocator, ns: &mut SurfaceNamespace,
+    rootId: u32, input: &Batch) -> Result<bool,ApplyError> {
+  return applyIsolated(target, ids, ns, rootId, input, true)
+}
+
+// Checks the whole packet, then applies it inside the namespace of `rootId`.
+// A wire error changes nothing. Keyframe stops without their closing
+// OP_KEYFRAMES call are dropped at the end of the packet.
+pub fn applyWireIsolated(target: &mut dyn WireTarget, ids: &mut GlobalIdAllocator, ns: &mut SurfaceNamespace,
+    rootId: u32, bytes: &[u8]) -> Result<bool,ApplyError> {
+  var batch = Batch.make(ns.alloc)
+  var frames = PendingFrames.make(ns.alloc)
+  if let .Err(e) = decodeWireChecked(ns.alloc, bytes, &mut batch, &mut frames) { return .Err(.Wire(e)) }
+  return applyIsolated(target, ids, ns, rootId, &batch, false)
+}

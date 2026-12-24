@@ -47,7 +47,7 @@ def run(directory):
     values = iter(subprocess.check_output(['./init'], cwd=directory, text=True).splitlines())
     checks = ['import webgpu_sys as sys', 'import std.io', 'fn main() -> i32 {']
     for index, name in enumerate(records):
-        checks.append(f'  x{index} := sys.{name}.init();')
+        checks.append(f'  var x{index} = sys.{name}.init()')
         for path, typ in leaves(name):
             value = next(values)
             expr = f'x{index}{path}'
@@ -62,15 +62,15 @@ def run(directory):
                 value = 'nullptr'
             elif typ in ('f32', 'f64'):
                 if 'nan' in value.lower():
-                    checks.append(f'  if ({expr} == {expr}) {{ io.println("{name}{path}"); return 1; }}')
+                    checks.append(f'  if ({expr} == {expr}) {{ io.println("{name}{path}")\n    return 1 }}')
                     continue
                 value = str(float(value))
             elif typ in ('u64', 'usize'):
                 value = f'({typ}){value}ULL'
             elif typ == 'u32':
                 value += 'U'
-            checks.append(f'  if ({expr} != {value}) {{ io.println("{name}{path}"); return 1; }}')
-    checks.extend(['  return 0;', '}'])
+            checks.append(f'  if ({expr} != {value}) {{ io.println("{name}{path}")\n    return 1 }}')
+    checks.extend(['  return 0', '}'])
     (directory / 'main.vel').write_text('\n'.join(checks))
     (directory / 'vel.toml').write_text('[package]\nname="init_check"\nsource="."\n'
                                         f'[dependencies]\nwebgpu_sys={{path="{os.path.relpath(package,directory)}"}}\n')

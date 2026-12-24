@@ -55,7 +55,8 @@ Linux x86-64 checks using Vel `a7db2ce` cover these revisions.
 | CSS colors and feature queries | 16 color groups and 16 supports groups, including deferred programs, gamut mapping and caller budgets | Both backends passed |
 | Retained scenes | All 32 upstream cases, including CPU drawing and cached path coverage | Both backends passed. Software Vulkan passed 32 readbacks per backend |
 | Navigation | 11 Loom scenarios covering scoped loads, clock events, hydration and retained handles | Both backends passed. Native hit testing and exit animation drawing remain separate |
-| Web fonts | Nine tests with local font and HTTP fixtures | Both backends passed. No live HTTP or native adapter verification |
+| Web fonts | Nine tests with local font and HTTP fixtures, and the native HTTPS client over loopback TLS with a test CA | Both backends passed. No live-service verification |
+| Font shaping | 111 shape tool cases and 41 shape harness cases, including 20,000 lookups, 65,536 steps, 70 features and long or private-use language tags | Output matched Silk on both backends |
 | CSS properties | All 19 source tests, including 75 shorthand assertions, round trips for 337 keywords, 720 deferred size comparisons and 20,000 formatted numbers | Both backends passed |
 | SVG | All 23 XML compatibility and six conditional-processing groups, plus 1,899 selected W3C reference files | Both backends passed |
 | Texture atlas | Nine atlas and seven shelf tests | Both backends passed |
@@ -72,6 +73,37 @@ Direct and LLVM results do not imply compatibility with Silk binary files.
 Hardware-specific behavior outside this host remains unverified. WebGPU
 checks on this machine used software Vulkan. Windows, macOS and physical
 GPU paths need separate runs.
+
+## Font shaping speed
+
+`fonts/tools/compare.py --build-reference DIR --corpora DIR --rounds 7 --iterations 20` produced these times on one x86-64 host with Vel release 690. The script builds the LLVM programs with `-O3 -flto=thin`, as Silk's `--release` also uses ThinLTO. Each row is the median of three runs of the script, and each run reports the median of seven samples for one pass over the corpus, with plans reused. Runs on this host vary by up to 30%, so compare ratios, not absolute times. The checksums matched Silk in every row.
+
+| Workload | Silk µs | Direct µs | LLVM µs | Direct / Silk | LLVM / Silk |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| latin-prose lines | 263 | 312 | 205 | 1.19 | 0.78 |
+| latin-prose words | 435 | 195 | 168 | 0.45 | 0.39 |
+| ui-labels lines | 133 | 126 | 92 | 0.95 | 0.69 |
+| ui-labels words | 255 | 144 | 92 | 0.56 | 0.36 |
+| arabic lines | 884 | 936 | 629 | 1.06 | 0.71 |
+| arabic words | 881 | 1179 | 683 | 1.34 | 0.78 |
+| cjk lines | 177 | 161 | 96 | 0.91 | 0.54 |
+| cjk words | 167 | 192 | 115 | 1.15 | 0.69 |
+| mixed lines | 325 | 164 | 108 | 0.50 | 0.33 |
+| mixed words | 307 | 139 | 95 | 0.45 | 0.31 |
+| aat-latin lines | 71 | 57 | 38 | 0.80 | 0.54 |
+| aat-latin words | 116 | 72 | 45 | 0.62 | 0.39 |
+| code lines | 154 | 57 | 45 | 0.37 | 0.29 |
+| code words | 190 | 86 | 57 | 0.45 | 0.30 |
+| devanagari lines | 160 | 179 | 115 | 1.12 | 0.72 |
+| devanagari words | 220 | 227 | 126 | 1.03 | 0.57 |
+| emoji lines | 68 | 75 | 45 | 1.10 | 0.66 |
+| emoji words | 93 | 134 | 70 | 1.44 | 0.75 |
+| scripts lines | 235 | 295 | 215 | 1.26 | 0.91 |
+| scripts words | 322 | 370 | 249 | 1.15 | 0.77 |
+
+LLVM is faster than Silk on all workloads. The slowest ratio, 0.91 on scripts lines, was 0.88 to 0.93 across the three runs. Three changes closed the remaining gaps. First, ThinLTO lets LLVM inline calls between modules, such as the Unicode property lookups behind each mark test. Without it, scripts lines takes about 8% longer than Silk. Second, the normalizer builds each glyph in place in the output buffer. Before, it built the 80-byte glyph on the stack one field at a time and then copied it, and the copy read bytes that were still in the store buffer. Perf attributed about 30% of the normalizer's samples to those failed store forwards. Third, the accelerator that selects the lookups for a run also keeps its bit sets in registers instead of updating memory for every glyph. On scripts lines with ThinLTO, callgrind counts 53.5 million instructions and 4.5 million data writes for 20 passes, against 66.8 and 5.4 million for Silk.
+
+Direct is within 15% of Silk on 16 of 20 workloads. On scripts lines it runs 1.5 times as many instructions as LLVM with ThinLTO. Calls across modules are not inlined, and a function that returns a struct by value builds it in a zeroed stack temporary and then copies it to the caller. A two-module program that returns a 224-byte struct 50 million times takes 109 instructions and 9.6 ns per call on Direct, against 34 instructions and 2.8 ns on LLVM. `fonts.gsub_core.begin` shows the same pattern with its 256-byte state.
 
 ## Reproduction
 
@@ -113,9 +145,16 @@ In the [compiler comparison](../benchmarks/README.md#compiler-costs-at-41fea53)
 the 20-module Direct workload took 2.1% more cold CPU time and 0.13 ms
 more warm CPU time than at Vel 45dbae8.
 
-For SVG rasterization, 11 of 17 source tests have reviewed mappings. Six
-use nested pictures, pattern commands or filter validation that differ in
-the Vel representation. The retained path cache uses dense alpha masks.
+For SVG rasterization, all 17 source tests have reviewed mappings: five
+through the whole-file rows for the clip and image sampling suites and
+twelve through individual rows. The six that use nested pictures, pattern
+commands or filter validation are checked against the Vel representation
+in [the executor checks](../svg/executor_tests.vel), [the pattern scene
+checks](../svg/pattern_scene_tests.vel) and [the raster checks](../svg/raster_tests.vel).
+Filter and layer command validation runs on the executor preflight plan,
+because Vel lowers filters to device images while recording. Rejections
+carry the same error kind as the original through `DisplayList.status`
+and `DisplayList.embedStatus`. The retained path cache uses dense alpha masks.
 Its memory cost relative to Silk’s sparse strips is unmeasured.
 
 The proposed change to link identifier sites during scope discovery was
@@ -141,3 +180,31 @@ the median of three fresh processes per build with the same CPU affinity.
 All measurements include startup, image decoding and shutdown. The
 compiler and runtime both changed. These comparisons cannot isolate the
 effect of a single patch or predict performance for a long-lived server.
+
+## GFX
+
+The [CPU benchmarks](../gfx/bench/README.md) compare tracks, springs,
+matrices, scene updates and view extraction, BVH builds and ray casts,
+WGSL emission and text extrusion with the Silk gfx modules at f87d615.
+Each cell is the median CPU time in milliseconds over eight interleaved
+runs at Vel LLVM `-O3 -flto` and Silk `--release`, on a shared Linux x86-64
+machine.
+
+| Workload | Silk | Vel |
+| --- | ---: | ---: |
+| tracks | 69.74 | 15.48 |
+| spring | 84.19 | 45.25 |
+| matrices | 145.65 | 100.62 |
+| scene-update | 48.03 | 51.82 |
+| scene-extract | 68.98 | 74.54 |
+| bvh-build | 249.61 | 19.23 |
+| bvh-cast | 9.39 | 9.57 |
+| shader-wgsl | 41.77 | 13.35 |
+| extrude-text | 16.96 | 20.44 |
+
+Text extrusion makes 2,900 triangles per mesh in Vel and 1,732 in Silk,
+so its time per triangle is lower in Vel. glTF loading and animation are
+not compared, because Silk's loader and seek upload to a GPU device.
+`vel task check gfx both`, `vel task optimized gfx both`, `vel run` in
+`gfx/example` and the SVG host suite in `gfx/svg/tests` passed on Direct
+and LLVM.

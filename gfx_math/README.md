@@ -8,11 +8,11 @@ import std.mem { AllocRef }
 import std.mem.layout { AllocError }
 
 fn seek(a: AllocRef) -> Result<f32, AllocError> {
-  t := Timeline.make(a);
-  track := t.addTrack();
-  try t.pushKey(track, 0, 10, .Linear);
-  try t.pushKey(track, 1, 110, .Linear);
-  return .Ok(t.evaluate(track, 0.2));
+  var t = Timeline.make(a)
+  var track = t.addTrack()
+  try t.pushKey(track, 0, 10, .Linear)
+  try t.pushKey(track, 1, 110, .Linear)
+  return .Ok(t.evaluate(track, 0.2))
 }
 ~~~
 

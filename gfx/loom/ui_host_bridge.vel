@@ -1,0 +1,497 @@
+// Declarative hosting of Loom components on 3D surfaces, after
+// gfx/modules/loom/src/ui_host_bridge.silk. A `HostedUiFactory` names a
+// zero-prop Loom component. `UiPlaneSpec.loom` puts one on a world
+// plane and the typed `Host3d` keeps a `HostedUiManager` entry per keyed
+// plane: it mounts on first sight, keeps the runtime across rebuilds,
+// remounts when the component type changes, drives frames, timers and
+// pointer input, and closes entries whose plane is gone.
+//
+// Silk erases the component behind a reflected type id and a parked
+// mount execution. Here the component is described in the port's Loom
+// program form (state, program, tree view, route and paint) and erased
+// behind function pointers instantiated per state and message type.
+import hosted { HostedUi, Resource, filterHostedMutations }
+import modules { loomTree, runtime, silkui, layout, uiRuntime, transport, dispatch, event }
+import scene { Node3dRecord, SceneError, Scene3dArena }
+import pointer { PointerAction }
+import reconciler { PickResult }
+import std.mem { AllocRef }
+import std.mem.allocator { SyncAllocRef, allocRawArray, freeRawArray }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+
+// Silk bounds layout feedback (a layout event that changes layout) to this
+// many passes per host frame.
+pub const MAX_HOSTED_FEEDBACK_PASSES: usize = 8
+
+// A zero-prop Loom component in the port's program form. `nodes` sizes
+// the retained UI tree.
+pub struct HostedComponent<A,M> {
+  pub init: *fn() -> A,
+  pub program: runtime.Program<A,M>,
+  pub view: *fn(&A,&mut silkui.Tree) -> silkui.Status,
+  pub route: *fn(&A,&dispatch.Input,event.Step,bool) -> dispatch.Reply<M>,
+  pub paint: *fn(&A,&silkui.Tree,&uiRuntime.Runtime,&mut [u32],u32,u32,f32) -> bool,
+  pub nodes: usize,
+}
+
+// The concrete hosted runtime with the tree it renders into. The tree
+// borrows `nodes`, which never reallocates.
+pub owned struct HostedBox<A,M: Send> {
+  ui: HostedUi<A,M>,
+  nodes: Vec<silkui.Node>,
+  rules: Vec<event.KeyRule>,
+  tree: silkui.Tree<'static>,
+  scratch: Vec<layout.Node>,
+  paint: usize,
+}
+
+pub fn failed<T>(r: Result<T,loomTree.Failure>) -> Result<T,SceneError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.Data) }
+}
+
+
+// Scheduling facts about one entry.
+pub struct HostedSyncResult {
+  pub wantsFrames: bool, pub runnable: bool, pub feedback: bool, pub deadline: u64, pub hasDeadline: bool,
+  pub generation: u64,
+}
+
+impl<A,M: Send> HostedBox<A,M> {
+  pub fn mountErased(parts: *usize, sync: SyncAllocRef, key: u64, w: u32, h: u32, scale: f32) -> Result<HostedUiEntry,SceneError> {
+    var c = unsafe { *@cast<*HostedComponent<A,M>>(parts) }
+    var a = sync.asAllocRef()
+    var rt = match runtime.Runtime<A,M>.mount(a,(c.init)(),c.program,0,"/") { .Ok(v) => v, .Err(_) => { return .Err(.Allocation) } }
+    // Struct fields bind the elided lifetimes of `Tree` and `Input`
+    // differently from parameters, so copy the pointers into locals typed
+    // the way `Driver.make` spells them.
+    var view: *fn(&A,&mut silkui.Tree) -> silkui.Status = nullptr
+    var route: *fn(&A,&dispatch.Input,event.Step,bool) -> dispatch.Reply<M> = nullptr
+    unsafe {
+      *@cast<*usize>(&mut view) = *@cast<*usize>(&c.view)
+      *@cast<*usize>(&mut route) = *@cast<*usize>(&c.route)
+    }
+    var driver = loomTree.Driver<A,M>.make(a,rt,view,route)
+    var ui = match HostedUi<A,M>.mount(sync,driver,key,1,w,h,scale,transport.WakeHandle.noop(),.None) {
+      .Ok(v) => v, .Err(_) => { return .Err(.Allocation) }
+    }
+    var count = c.nodes < 2 ? 2 : c.nodes
+    var nodes = Vec<silkui.Node>.new(a)
+    var scratch = Vec<layout.Node>.new(a)
+    for (var i: usize = 0; i < count; i++) {
+      var n: silkui.Node = {}
+      var l: layout.Node = {}
+      if let .Err(_) = nodes.push(n) { return .Err(.Allocation) }
+      if let .Err(_) = scratch.push(l) { return .Err(.Allocation) }
+    }
+    var rules = Vec<event.KeyRule>.new(a)
+    var ptr = match allocRawArray<HostedBox<A,M>>(a,1) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation) } }
+    unsafe {
+      var none: &'static mut [silkui.Node] = { .ptr = nullptr, .len = 0 }
+      var rs: &'static [event.KeyRule] = { .ptr = nullptr, .len = 0 }
+      *ptr = { .ui = ui, .nodes = nodes, .rules = rules, .scratch = scratch, .paint = unsafe { *@cast<*usize>(&c.paint) },
+        .tree = silkui.Tree.make(none,rs) }
+      var b = &mut *ptr
+      var slice: &'static mut [silkui.Node] = { .ptr = @cast<*silkui.Node>(b.nodes.asMutSlice().ptr), .len = b.nodes.len() }
+      b.tree = silkui.Tree.make(slice,rs)
+    }
+    var e: HostedUiEntry = { .key = key, .typeId = Type.id<HostedComponent<A,M>>(), .data = @cast<*void>(ptr), .alloc = a,
+      .frameFn = HostedBox<A,M>.frameErased, .pointerFn = HostedBox<A,M>.pointerErased,
+      .planeFn = HostedBox<A,M>.planeErased, .resizeFn = HostedBox<A,M>.resizeErased,
+      .stateFn = HostedBox<A,M>.stateErased, .destroyFn = HostedBox<A,M>.destroyErased,
+      .textFn = HostedBox<A,M>.textErased, .resourcesFn = HostedBox<A,M>.resourcesErased, .seen = true }
+    return .Ok(e)
+  }
+
+  pub fn frameErased(p: *void, now: u64) -> Result<bool,SceneError> {
+    var b = unsafe { &mut *@cast<*HostedBox<A,M>>(p) }
+    var paint: *fn(&A,&silkui.Tree,&uiRuntime.Runtime,&mut [u32],u32,u32,f32) -> bool = nullptr
+    unsafe { *@cast<*usize>(&mut paint) = b.paint }
+    var any = false
+    // Layout feedback re-runs the frame, bounded like Silk.
+    for (var i: usize = 0; i < MAX_HOSTED_FEEDBACK_PASSES; i++) {
+      var drew = try failed<bool>(b.ui.frame(&mut b.tree,b.scratch.asMutSlice(),now,paint))
+      any = any || drew
+      if (!drew || !b.ui.feedback) break
+    }
+    return .Ok(any)
+  }
+  pub fn pointerErased(p: *void, hit: Option<PickResult>, action: PointerAction, modifiers: u32) -> Result<bool,SceneError> {
+    var b = unsafe { &mut *@cast<*HostedBox<A,M>>(p) }
+    return failed<bool>(b.ui.pointer(&mut b.tree,hit,action,modifiers))
+  }
+  pub fn planeErased(p: *void, tree: &mut Scene3dArena, record: Node3dRecord) -> Result<Node3dRecord,SceneError> {
+    var b = unsafe { &*@cast<*HostedBox<A,M>>(p) }
+    return b.ui.plane(tree,record)
+  }
+  pub fn resizeErased(p: *void, w: u32, h: u32, scale: f32) -> Result<bool,SceneError> {
+    var b = unsafe { &mut *@cast<*HostedBox<A,M>>(p) }
+    return failed<bool>(b.ui.resize(w,h,scale))
+  }
+  pub fn stateErased(p: *void) -> HostedSyncResult {
+    var b = unsafe { &*@cast<*HostedBox<A,M>>(p) }
+    var r: HostedSyncResult = { .wantsFrames = b.ui.wantsFrames(), .runnable = b.ui.hasRunnableWork(),
+      .feedback = b.ui.feedback, .generation = b.ui.generation }
+    if let .Some(d) = b.ui.nextDeadline() { r.deadline = d
+      r.hasDeadline = true }
+    return r
+  }
+  pub fn textErased(p: *void, surfaceHeight: u32, out: &mut ByteBuf) -> HostedText {
+    var b = unsafe { &*@cast<*HostedBox<A,M>>(p) }
+    return hostedTextOf(&b.tree,surfaceHeight,out)
+  }
+  pub fn destroyErased(a: AllocRef, p: *void) {
+    unsafe {
+      var q = @cast<*HostedBox<A,M>>(p)
+      (*q).ui.close()
+      @dropInPlace<HostedBox<A,M>>(q)
+      freeRawArray<HostedBox<A,M>>(a,q,1)
+    }
+  }
+  // Calls the factory's resource hook with the hosted model.
+  pub fn resourcesErased(p: *void, hook: usize, out: &mut Vec<Resource>) {
+    var b = unsafe { &*@cast<*HostedBox<A,M>>(p) }
+    var f: *fn(&A,&mut Vec<Resource>) = nullptr
+    unsafe { *@cast<*usize>(&mut f) = hook }
+    f(b.ui.app.driver.runtime.model(),out)
+  }
+  // The hosted model, for tests that inspect it.
+  pub fn model(p: *void) -> &A {
+    var b = unsafe { &*@cast<*HostedBox<A,M>>(p) }
+    return b.ui.app.driver.runtime.model()
+  }
+}
+
+// The first text run of a hosted root, for `uiText3d`. Silk extrudes the
+// laid-out text runs of the hosted UI. The port takes the first node in
+// tree order with text (its value, else its accessible label), sizes the
+// font from that node's laid-out height, and wraps to the surface width.
+pub struct HostedText { pub fontSizePx: f32, pub found: bool, pub lines: u32 }
+
+// Collects every text run of the hosted tree in document order, one line per
+// node, into `out`. The size follows the tallest line box, as the text plane
+// of a laid out UI does.
+pub fn hostedTextOf(tree: &silkui.Tree, surfaceHeight: u32, out: &mut ByteBuf) -> HostedText {
+  var r: HostedText = { .fontSizePx = 0, .found = false, .lines = 0 }
+  out.clear()
+  var limit = @cast<f32>(surfaceHeight)
+  var tallest: f32 = 0
+  for (var id = tree.root(); id != silkui.NONE; id = tree.nextInTree(id)) {
+    var n = match tree.view(id) { .Some(v) => v, .None => { break } }
+    var t = n.value.len > 0 ? n.value : n.behavior.label
+    if (t.len == 0) continue
+    var h = match tree.bounds(id) { .Some(b) => b.height, .None => 0 }
+    if (h <= 0 || h > limit) h = limit
+    if (h > tallest) tallest = h
+    if (r.lines > 0) { if let .Err(_) = out.push(10) { return r } }
+    if let .Err(_) = out.pushStr(t) { return r }
+    r.lines++
+  }
+  if (r.lines == 0) return r
+  // Each node is one line of the plane, so the size shares the height between them.
+  var share = limit/@cast<f32>(r.lines)
+  var size = tallest < share ? tallest : share
+  r.fontSizePx = size*0.7 > 1 ? size*0.7 : 1
+  r.found = true
+  return r
+}
+
+// One mounted Loom root, keyed by its plane.
+pub owned struct HostedUiEntry {
+  pub key: u64, pub typeId: u64, data: *void, alloc: AllocRef, pub seen: bool,
+  frameFn: *fn(*void,u64) -> Result<bool,SceneError>,
+  pointerFn: *fn(*void,Option<PickResult>,PointerAction,u32) -> Result<bool,SceneError>,
+  planeFn: *fn(*void,&mut Scene3dArena,Node3dRecord) -> Result<Node3dRecord,SceneError>,
+  resizeFn: *fn(*void,u32,u32,f32) -> Result<bool,SceneError>,
+  stateFn: *fn(*void) -> HostedSyncResult,
+  destroyFn: *fn(AllocRef,*void),
+  textFn: *fn(*void,u32,&mut ByteBuf) -> HostedText,
+  resourcesFn: *fn(*void,usize,&mut Vec<Resource>),
+  // Silk's per-entry wake token, unique within its manager.
+  pub wakeToken: u64,
+  // Font and stylesheet URL resources stripped from this root, as Silk
+  // counts `strippedWarningCount`.
+  pub strippedWarningCount: u64,
+  // The factory's resource hook (0 for none) and how many of its
+  // resources this entry has already filtered.
+  resourcesHook: usize, resourcesSent: usize,
+}
+
+impl HostedUiEntry {
+  pub fn frame(self: &mut Self, now: u64) -> Result<bool,SceneError> { return (self.frameFn)(self.data,now) }
+  pub fn pointer(self: &mut Self, hit: Option<PickResult>, action: PointerAction, modifiers: u32) -> Result<bool,SceneError> {
+    return (self.pointerFn)(self.data,hit,action,modifiers)
+  }
+  pub fn plane(self: &Self, tree: &mut Scene3dArena, record: Node3dRecord) -> Result<Node3dRecord,SceneError> {
+    return (self.planeFn)(self.data,tree,record)
+  }
+  pub fn resize(self: &mut Self, w: u32, h: u32, scale: f32) -> Result<bool,SceneError> { return (self.resizeFn)(self.data,w,h,scale) }
+  pub fn state(self: &Self) -> HostedSyncResult { return (self.stateFn)(self.data) }
+  pub fn text(self: &Self, surfaceHeight: u32, out: &mut ByteBuf) -> HostedText { return (self.textFn)(self.data,surfaceHeight,out) }
+  // Silk `applyHostedBatch`: filter the resources the hosted root declared
+  // since the last call. Unsupported font faces, font stylesheets and URL
+  // stylesheets are stripped and counted; the rest are kept. Returns the
+  // number kept.
+  pub fn applyHostedResources(self: &mut Self) -> Result<usize,SceneError> {
+    var a = self.alloc
+    if (self.resourcesHook == 0 || self.data == nullptr) return .Ok(0)
+    var all = Vec<Resource>.new(a)
+    (self.resourcesFn)(self.data,self.resourcesHook,&mut all)
+    if (all.len() <= self.resourcesSent) return .Ok(0)
+    var kept = Vec<usize>.new(a)
+    var warnings = Vec<usize>.new(a)
+    if let .Err(_) = filterHostedMutations(all.asSlice()[self.resourcesSent..all.len()],&mut kept,&mut warnings) {
+      return .Err(.Allocation)
+    }
+    self.strippedWarningCount += @cast<u64>(warnings.len())
+    self.resourcesSent = all.len()
+    return .Ok(kept.len())
+  }
+  // Borrow the hosted model as `A`. The caller names the state type the
+  // factory was built with; a different type returns `.None`.
+  pub fn model<A,M: Send>(self: &Self) -> Option<&A> {
+    if (self.typeId != Type.id<HostedComponent<A,M>>()) return .None
+    return .Some(HostedBox<A,M>.model(self.data))
+  }
+}
+
+impl Drop for HostedUiEntry {
+  fn drop(self: &mut Self) {
+    if (self.data != nullptr) (self.destroyFn)(self.alloc,self.data)
+    self.data = nullptr
+  }
+}
+
+
+// Silk's `HostedUi` factory. Copyable, so a scene can build one on every
+// pass the way Silk's `HostedUi.component<UC,UM>()` does.
+pub struct HostedUiFactory {
+  typeId: u64,
+  parts: [9]usize,
+  resources: usize,
+  mountFn: *fn(*usize, SyncAllocRef, u64, u32, u32, f32) -> Result<HostedUiEntry,SceneError>,
+}
+
+// A hosted plane requested by the current build pass.
+pub struct HostedRequest {
+  pub staged: u32, pub factory: HostedUiFactory, pub width: u32, pub height: u32, pub text: bool,
+  // Font family for hosted `uiText3d`, a CSS family list.
+  pub family: str,
+}
+
+impl HostedUiFactory {
+  // The description is nine words for every state and message type
+  // (eight function pointers and a count), so the factory keeps a copy of
+  // its bits and `mountErased<A,M>` reads them back with the right type.
+  pub fn component<A,M: Send>(c: HostedComponent<A,M>) -> Self {
+    var f: Self = { .typeId = Type.id<HostedComponent<A,M>>(), .mountFn = HostedBox<A,M>.mountErased }
+    static if (Type.sizeOf<HostedComponent<A,M>>() != 9*Type.sizeOf<usize>()) {
+      @compileError("HostedComponent layout changed")
+    }
+    unsafe { *@cast<*HostedComponent<A,M>>(&mut f.parts) = c }
+    return f
+  }
+  // Silk `componentWithSetup` runs a setup hook on the child scheduler
+  // before mounting. The port's component `init` is that hook.
+  pub fn componentWithSetup<A,M: Send>(c: HostedComponent<A,M>) -> Self {
+    return Self.component<A,M>(c)
+  }
+  // Silk hosted children emit font, stylesheet, image and icon mutations.
+  // The port's hosted components declare them through this hook, which
+  // sees the model after every frame and lists all resources declared so
+  // far; the manager filters the new ones the way Silk filters a batch.
+  pub fn withResources<A>(self: Self, hook: *fn(&A,&mut Vec<Resource>)) -> Self {
+    var r = self
+    unsafe { r.resources = *@cast<*usize>(&hook) }
+    return r
+  }
+  pub fn sameType(self: &Self, other: u64) -> bool { return self.typeId == other }
+  pub fn componentTypeId(self: &Self) -> u64 { return self.typeId }
+  pub fn mount(self: &Self, a: SyncAllocRef, key: u64, width: u32, height: u32, scale: f32) -> Result<HostedUiEntry,SceneError> {
+    var e = try (self.mountFn)(@cast<*usize>(&self.parts),a,key,width,height,scale)
+    e.resourcesHook = self.resources
+    return .Ok(e)
+  }
+}
+
+// Silk `HostedUiManager`: the live hosted roots of one `Host3d`.
+pub owned struct HostedUiManager {
+  pub entries: Vec<HostedUiEntry>,
+  pub mounted: u64, pub closed: u64,
+  // Wake tokens start at 1 and are never reused.
+  pub nextWakeToken: u64,
+  // Stripped warnings of entries that have since closed.
+  pub retiredStrippedWarnings: u64,
+}
+
+impl HostedUiManager {
+  pub fn make(a: AllocRef) -> Self {
+    var m: Self = { .entries = Vec<HostedUiEntry>.new(a), .nextWakeToken = 1 }
+    return m
+  }
+  pub fn index(self: &Self, key: u64) -> Option<usize> {
+    var items = self.entries.asSlice()
+    for (var i: usize = 0; i < items.len; i++) if (items[i].key == key) return .Some(i)
+    return .None
+  }
+  pub fn findByKey(self: &mut Self, key: u64) -> Option<&mut HostedUiEntry> {
+    var i = match self.index(key) { .Some(v) => v, .None => { return .None } }
+    return .Some(&mut self.entries.asMutSlice()[i])
+  }
+  pub fn findTypeByKey(self: &Self, key: u64) -> Option<u64> {
+    var i = match self.index(key) { .Some(v) => v, .None => { return .None } }
+    return .Some(self.entries.asSlice()[i].typeId)
+  }
+  pub fn len(self: &Self) -> usize { return self.entries.len() }
+
+  // Start a pass: entries not synced before `sweepExpired` close.
+  pub fn beginPass(self: &mut Self) {
+    for (var i: usize = 0; i < self.entries.len(); i++) self.entries.asMutSlice()[i].seen = false
+  }
+
+  // Mount or keep the entry for `key`, remounting on a type change and
+  // resizing in place. Returns the entry index.
+  pub fn syncEntry(self: &mut Self, sync: SyncAllocRef, key: u64, factory: &HostedUiFactory, width: u32, height: u32,
+      scale: f32) -> Result<usize,SceneError> {
+    if let .Some(i) = self.index(key) {
+      if (factory.sameType(self.entries.asSlice()[i].typeId)) {
+        var e = &mut self.entries.asMutSlice()[i]
+        e.seen = true
+        try e.resize(width,height,scale)
+        return .Ok(i)
+      }
+      self.retire(i)
+    }
+    var e = try factory.mount(sync,key,width,height,scale)
+    e.wakeToken = self.nextWakeToken
+    self.nextWakeToken++
+    if let .Err(_) = self.entries.push(e) { return .Err(.Allocation) }
+    self.mounted++
+    var idx = self.entries.len()-1
+    _ = try self.entries.asMutSlice()[idx].applyHostedResources()
+    return .Ok(idx)
+  }
+
+  fn retire(self: &mut Self, i: usize) {
+    self.retiredStrippedWarnings += self.entries.asSlice()[i].strippedWarningCount
+    _ = self.entries.swapRemove(i)
+    self.closed++
+  }
+
+  // Drive one entry and filter the resources its frame declared.
+  fn driveAt(self: &mut Self, i: usize, now: u64) -> Result<bool,SceneError> {
+    var e = &mut self.entries.asMutSlice()[i]
+    var drew = try e.frame(now)
+    if (drew) { _ = try e.applyHostedResources() }
+    return .Ok(drew)
+  }
+
+  // Silk `driveBySurface`: drive the root on the plane keyed `key` after
+  // input reached it. Returns false when no root owns the plane.
+  pub fn driveBySurface(self: &mut Self, key: u64, now: u64) -> Result<bool,SceneError> {
+    return match self.index(key) { .Some(i) => self.driveAt(i,now), .None => .Ok(false) }
+  }
+  // Silk `driveByWakeToken`: drive the root whose wake fired.
+  pub fn driveByWakeToken(self: &mut Self, token: u64, now: u64) -> Result<bool,SceneError> {
+    for (var i: usize = 0; i < self.entries.len(); i++) {
+      if (self.entries.asSlice()[i].wakeToken == token) return self.driveAt(i,now)
+    }
+    return .Ok(false)
+  }
+  // Silk `totalStrippedWarnings`: every stripped font or stylesheet URL
+  // resource of this host, including roots that have since closed.
+  pub fn totalStrippedWarnings(self: &Self) -> u64 {
+    var total = self.retiredStrippedWarnings
+    for (var i: usize = 0; i < self.entries.len(); i++) total += self.entries.asSlice()[i].strippedWarningCount
+    return total
+  }
+
+  pub fn sweepExpired(self: &mut Self) -> usize {
+    var n: usize = 0
+    var i: usize = 0
+    while (i < self.entries.len()) {
+      if (!self.entries.asSlice()[i].seen) { self.retire(i)
+        n++ }
+      else i++
+    }
+    return n
+  }
+
+  // Drive every entry for a host frame. Returns whether any repainted.
+  pub fn driveForFrameTick(self: &mut Self, now: u64) -> Result<bool,SceneError> {
+    var any = false
+    for (var i: usize = 0; i < self.entries.len(); i++) {
+      var drew = try self.driveAt(i,now)
+      any = any || drew
+    }
+    return .Ok(any)
+  }
+  // Drive only entries with queued messages or root events.
+  pub fn driveRunnable(self: &mut Self, now: u64) -> Result<bool,SceneError> {
+    var any = false
+    for (var i: usize = 0; i < self.entries.len(); i++) {
+      if (!self.entries.asSlice()[i].state().runnable) continue
+      var drew = try self.driveAt(i,now)
+      any = any || drew
+    }
+    return .Ok(any)
+  }
+  // Drive entries whose timer deadline has passed.
+  pub fn driveDueDeadlines(self: &mut Self, now: u64) -> Result<bool,SceneError> {
+    var any = false
+    for (var i: usize = 0; i < self.entries.len(); i++) {
+      var s = self.entries.asSlice()[i].state()
+      if (!s.hasDeadline || s.deadline > now) continue
+      var drew = try self.driveAt(i,now)
+      any = any || drew
+    }
+    return .Ok(any)
+  }
+  // Route a pointer action. Every entry sees it so that a plane the
+  // pointer left receives its leave. Returns whether any entry used it.
+  pub fn routePointer(self: &mut Self, hit: Option<PickResult>, action: PointerAction, modifiers: u32) -> Result<bool,SceneError> {
+    var any = false
+    for (var i: usize = 0; i < self.entries.len(); i++) {
+      var used = try self.entries.asMutSlice()[i].pointer(hit,action,modifiers)
+      any = any || used
+    }
+    return .Ok(any)
+  }
+  pub fn hasWantsFrames(self: &Self) -> bool {
+    for (var i: usize = 0; i < self.entries.len(); i++) if (self.entries.asSlice()[i].state().wantsFrames) return true
+    return false
+  }
+  // Silk `anySurfaceNeedsFrame`: a hosted root animates, has runnable work or
+  // owes a feedback pass, so the host should render another frame.
+  pub fn anySurfaceNeedsFrame(self: &Self) -> bool {
+    return self.hasWantsFrames() || self.hasRunnableWork() || self.hasPendingFeedback()
+  }
+  pub fn hasPendingFeedback(self: &Self) -> bool {
+    for (var i: usize = 0; i < self.entries.len(); i++) if (self.entries.asSlice()[i].state().feedback) return true
+    return false
+  }
+  pub fn hasRunnableWork(self: &Self) -> bool {
+    for (var i: usize = 0; i < self.entries.len(); i++) if (self.entries.asSlice()[i].state().runnable) return true
+    return false
+  }
+  pub fn earliestDeadline(self: &Self) -> Option<u64> {
+    var best: Option<u64> = .None
+    for (var i: usize = 0; i < self.entries.len(); i++) {
+      var s = self.entries.asSlice()[i].state()
+      if (!s.hasDeadline) continue
+      best = match best { .Some(b) => .Some(b < s.deadline ? b : s.deadline), .None => .Some(s.deadline) }
+    }
+    return best
+  }
+  // Close every root without touching GPU resources, as after device loss.
+  pub fn closeAllWithoutEngine(self: &mut Self) {
+    self.closed += @cast<u64>(self.entries.len())
+    for (var i: usize = 0; i < self.entries.len(); i++) self.retiredStrippedWarnings += self.entries.asSlice()[i].strippedWarningCount
+    self.entries.clear()
+  }
+  pub fn disposeAll(self: &mut Self) { self.closeAllWithoutEngine() }
+  // Silk `Reconciler3d.closeHostedOnDeviceLoss`: a lost device closes
+  // every hosted root, and the rebuild after recreation mounts fresh ones.
+  pub fn closeHostedOnDeviceLoss(self: &mut Self) { self.closeAllWithoutEngine() }
+}
+

@@ -1,0 +1,336 @@
+// Adapted from code_memory_tests.silk. Every Silk test is ported; each `Testing.expect` became a
+// check that returns its own code (the test's number times 100 plus the check's number), and a
+// `MemoryError` where Silk let one escape returns the test's number times 100 plus 99.
+import code_memory { CodeMemory, CodeBlock, CodeWriter, MemoryError, OUT_OF_MEMORY, INVALID_ARGUMENT, NO_SPACE }
+import std.mem.allocator { AllocRef }
+
+extern fn open(path: *const u8, flags: i32, ...) -> i32
+extern fn read(fd: i32, buffer: *void, count: usize) -> isize
+extern fn close(fd: i32) -> i32
+extern fn mincore(address: *void, size: usize, residency: *u8) -> i32
+
+const READ: u8 = 1
+const WRITE: u8 = 2
+const EXECUTE: u8 = 4
+/// What `protectionAt` reports for an address inside no mapping.
+const UNMAPPED: u8 = 0x80
+/// What `protectionAt` reports when /proc/self/maps cannot be read whole.
+const UNREADABLE: u8 = 0xFF
+const NOT_HEX: usize = 0xffffffffffffffff
+const MAPS_BYTES: usize = 262144
+
+fn hexDigit(byte: u8) -> usize {
+  if (byte >= 48 && byte <= 57) return @cast<usize>(byte - 48)
+  if (byte >= 97 && byte <= 102) return @cast<usize>(byte - 87)
+  return NOT_HEX
+}
+
+/// The kernel's protection of the page holding `address`, as a mask of READ, WRITE and EXECUTE,
+/// read from /proc/self/maps. This is the only view that shows executability without executing.
+fn protectionAt(address: usize) -> u8 {
+  var text: [262144]u8 = {}
+  var fd = unsafe { open("/proc/self/maps", 0) }
+  if (fd < 0) return UNREADABLE
+  var length: usize = 0
+  while (length < MAPS_BYTES) {
+    var got = unsafe { read(fd, @cast<*void>(&mut text[length]), MAPS_BYTES - length) }
+    if (got <= 0) break
+    length = length + @cast<usize>(got)
+  }
+  _ = unsafe { close(fd) }
+  if (length == MAPS_BYTES) return UNREADABLE
+  var at: usize = 0
+  while (at < length) {
+    // "start-end rwxp ...\n"
+    var start: usize = 0
+    while (at < length && hexDigit(text[at]) != NOT_HEX) { start = start * 16 + hexDigit(text[at])
+      at = at + 1 }
+    at = at + 1
+    var end: usize = 0
+    while (at < length && hexDigit(text[at]) != NOT_HEX) { end = end * 16 + hexDigit(text[at])
+      at = at + 1 }
+    at = at + 1
+    if (address >= start && address < end && at + 3 <= length) {
+      var mask: u8 = 0
+      if (text[at] == 114) mask = mask + READ
+      if (text[at + 1] == 119) mask = mask + WRITE
+      if (text[at + 2] == 120) mask = mask + EXECUTE
+      return mask
+    }
+    while (at < length && text[at] != 10) at = at + 1
+    at = at + 1
+  }
+  return UNMAPPED
+}
+
+/// Whether the page at `address` currently has physical memory behind it. `mincore` answers for
+/// any mapped page whatever its protection.
+fn isResident(address: *const u8) -> bool {
+  var residency: u8 = 0
+  if (unsafe { mincore(@cast<*void>(address), 1, &mut residency) } != 0) return false
+  return (residency & 1) == 1
+}
+
+/// `mov rax, value; ret`: a C function of no arguments returning `value`.
+fn appendConstant(writer: &mut CodeWriter, value: u64) -> Result<bool, MemoryError> {
+  var code: [11]u8 = {0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xc3}
+  var index: usize = 0
+  while (index < 8) {
+    code[2 + index] = @cast<u8>(value >> @cast<u64>(index * 8))
+    index = index + 1
+  }
+  return writer.append(code[..])
+}
+
+fn constantBlock(memory: &mut CodeMemory, value: u64) -> Result<CodeBlock, MemoryError> {
+  var writer = try memory.allocate(11)
+  try appendConstant(&mut writer, value)
+  return writer.finish()
+}
+
+unsafe fn call(block: &CodeBlock) -> u64 {
+  var function = @cast<*fn() -> u64>(block.entry())
+  return function()
+}
+
+/// Whether an allocation failed with exactly `code`.
+fn failedWith(result: Result<CodeWriter, MemoryError>, code: i32) -> bool {
+  return match result { .Ok(_) => false, .Err(error) => error.code == code }
+}
+
+fn generatedConstantUsesDirectCFunctionPointer() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(65536)
+  var block = try constantBlock(&mut memory, 42)
+  if (unsafe { call(&block) } != 42) return .Ok(101) // Vel calls an RX buffer directly
+  return .Ok(0)
+}
+
+fn pagesAreNeverWritableAndExecutableAtOnce() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(65536)
+  var writer = try memory.allocate(11)
+  var address = writer.address()
+  var page = memory.pageSize()
+  if (protectionAt(address) != READ + WRITE) return .Ok(201) // a writer's page is read-write, not executable
+  if (protectionAt(address + page) != 0) return .Ok(202) // the page after a writer stays inaccessible
+  try appendConstant(&mut writer, 7)
+  var block = try writer.finish()
+  if (@cast<usize>(block.entry()) != address) return .Ok(203) // publishing keeps the address
+  if (protectionAt(address) != READ + EXECUTE) return .Ok(204) // a block's page is read-execute, not writable
+  var second = try memory.allocate(11)
+  if (second.address() != address + page) return .Ok(205) // the next writer takes the next page
+  if (protectionAt(address) != READ + EXECUTE) return .Ok(206) // a new writer leaves the block executable
+  if (protectionAt(address + page) != READ + WRITE) return .Ok(207) // the block leaves the new writer non-executable
+  drop(second)
+  if (protectionAt(address + page) != 0) return .Ok(208) // dropping a writer revokes its page
+  drop(block)
+  if (protectionAt(address) != 0) return .Ok(209) // dropping a block revokes its page
+  if (memory.usedPages() != 0) return .Ok(210) // both pages are free again
+  return .Ok(0)
+}
+
+fn publishingTrimsUnusedPagesAndTrapsTheTail() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(65536)
+  var page = memory.pageSize()
+  var writer = try memory.allocate(3 * page)
+  var address = writer.address()
+  if (memory.usedPages() != 3) return .Ok(301) // the writer owns its whole capacity
+  try appendConstant(&mut writer, 9)
+  var block = try writer.finish()
+  if (block.pages() != 1 || memory.usedPages() != 1) return .Ok(302) // pages the code did not reach are returned
+  if (protectionAt(address + page) != 0) return .Ok(303) // a returned page is inaccessible
+  var bytes = block.entry()
+  if (unsafe { *(bytes + 10) != 0xc3 || *(bytes + 11) != 0xcc || *(bytes + (page - 1)) != 0xcc }) return .Ok(304) // the rest of the page traps
+  return .Ok(0)
+}
+
+fn freedPagesReturnTheirMemoryAndAreReused() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(65536)
+  var first = try constantBlock(&mut memory, 1)
+  var address = @cast<usize>(first.entry())
+  if (!isResident(first.entry())) return .Ok(401) // a published page holds physical memory
+  var entry = first.entry()
+  drop(first)
+  if (isResident(entry)) return .Ok(402) // a freed page gives its physical memory back
+  var writer = try memory.allocate(11)
+  if (writer.address() != address) return .Ok(403) // the freed page is the first fit
+  return .Ok(0)
+}
+
+fn exhaustionFailsCleanlyAndRecovers() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(1)
+  var page = memory.pageSize()
+  if (memory.pageCount() != 1) return .Ok(501) // a reservation rounds up to whole pages
+  if (!failedWith(memory.allocate(0), INVALID_ARGUMENT)) return .Ok(502) // a zero-byte allocation is invalid
+  if (!failedWith(memory.allocate(page + 1), INVALID_ARGUMENT)) return .Ok(503) // an allocation larger than the region is invalid
+  var block = try constantBlock(&mut memory, 5)
+  if (!failedWith(memory.allocate(1), OUT_OF_MEMORY)) return .Ok(504) // a full region reports exhaustion
+  if (unsafe { call(&block) } != 5) return .Ok(505) // exhaustion leaves the published block callable
+  drop(block)
+  var again = try constantBlock(&mut memory, 6)
+  if (unsafe { call(&again) } != 6) return .Ok(506) // the page is usable after its block drops
+  return .Ok(0)
+}
+
+fn fragmentedRegionFindsOnlyLongEnoughRuns() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(1)
+  var page = memory.pageSize()
+  drop(memory)
+  var region = try CodeMemory.reserve(4 * page)
+  var a = try constantBlock(&mut region, 1)
+  var b = try constantBlock(&mut region, 2)
+  var c = try constantBlock(&mut region, 3)
+  var d = try constantBlock(&mut region, 4)
+  var base = @cast<usize>(a.entry())
+  drop(a)
+  drop(c)
+  if (!failedWith(region.allocate(page + 1), OUT_OF_MEMORY)) return .Ok(601) // two free pages that are not adjacent do not hold two pages
+  drop(b)
+  var wide = try region.allocate(3 * page)
+  if (wide.address() != base) return .Ok(602) // three adjacent free pages are found
+  if (unsafe { call(&d) } != 4) return .Ok(603) // the neighbouring block is untouched
+  return .Ok(0)
+}
+
+fn writerRejectsOverflowAndEmptyPublication() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(65536)
+  var writer = try memory.allocate(4)
+  try writer.append("\x90\x90\x90")
+  match writer.append("\x90\xc3") {
+    .Ok(_) => { return .Ok(701) }, // appending past the capacity fails
+    .Err(error) => { if (error.code != NO_SPACE) return .Ok(702) }, // appending past the capacity reports NO_SPACE
+  }
+  if (writer.length() != 3) return .Ok(703) // a rejected append writes nothing
+  try writer.append("\xc3")
+  if (writer.length() != writer.capacity()) return .Ok(704) // the capacity can be filled exactly
+  var empty = try memory.allocate(16)
+  match empty.finish() {
+    .Ok(_) => { return .Ok(705) }, // an empty writer cannot be published
+    .Err(error) => { if (error.code != INVALID_ARGUMENT) return .Ok(706) }, // an empty writer reports INVALID_ARGUMENT
+  }
+  drop(writer)
+  if (memory.usedPages() != 0) return .Ok(707) // failed publication and a dropped writer free their pages
+  return .Ok(0)
+}
+
+fn manyBlocksKeepDistinctCodeAcrossChurn() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(64 * 4096)
+  var round: u64 = 0
+  while (round < 8) {
+    // Each round holds two generations of blocks at once and frees the older one.
+    var a = try constantBlock(&mut memory, round * 4 + 1)
+    var b = try constantBlock(&mut memory, round * 4 + 2)
+    var c = try constantBlock(&mut memory, round * 4 + 3)
+    if (unsafe { call(&a) } != round * 4 + 1) return .Ok(801) // first block
+    drop(a)
+    var d = try constantBlock(&mut memory, round * 4 + 4)
+    if (unsafe { call(&b) } != round * 4 + 2) return .Ok(802) // second block survives its neighbour's reuse
+    if (unsafe { call(&c) } != round * 4 + 3) return .Ok(803) // third block
+    if (unsafe { call(&d) } != round * 4 + 4) return .Ok(804) // the block in the reused page
+    round = round + 1
+  }
+  if (memory.usedPages() != 0) return .Ok(805) // every block was returned
+  return .Ok(0)
+}
+
+fn blockOutlivesItsRegionOwner() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(65536)
+  var block = try constantBlock(&mut memory, 99)
+  var address = @cast<usize>(block.entry())
+  drop(memory)
+  if (protectionAt(address) != READ + EXECUTE) return .Ok(901) // the block keeps its region mapped
+  if (unsafe { call(&block) } != 99) return .Ok(902) // the block is callable after its CodeMemory dropped
+  drop(block)
+  if (protectionAt(address) != UNMAPPED) return .Ok(903) // the last owner unmaps the region
+  return .Ok(0)
+}
+
+fn packedBlock(memory: &mut CodeMemory, value: u64) -> Result<CodeBlock, MemoryError> {
+  var writer = try memory.allocatePacked(11)
+  try appendConstant(&mut writer, value)
+  return writer.finish()
+}
+
+fn packedBlocksShareAPageAndStayExecutable() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(65536)
+  var page = memory.pageSize()
+  var first = try packedBlock(&mut memory, 1)
+  var second = try packedBlock(&mut memory, 2)
+  var a = @cast<usize>(first.entry())
+  var b = @cast<usize>(second.entry())
+  if (b != a + 64) return .Ok(1001) // the next packed block starts at the next cache line after the last
+  if (memory.usedPages() != 1) return .Ok(1002) // both blocks are on one page
+  if (protectionAt(a) != READ + EXECUTE) return .Ok(1003) // the shared page is read-execute
+  if (unsafe { call(&first) } != 1 || unsafe { call(&second) } != 2) return .Ok(1004) // both blocks run
+  var writer = try memory.allocatePacked(11)
+  if (writer.address() != b + 64) return .Ok(1005) // a packed writer goes after the last block
+  if (protectionAt(a) != READ + WRITE) return .Ok(1006) // the blocks on a page a packed writer writes are not executable
+  try appendConstant(&mut writer, 3)
+  var third = try writer.finish()
+  if (protectionAt(a) != READ + EXECUTE) return .Ok(1007) // publishing makes the shared page executable again
+  if (unsafe { call(&first) } != 1 || unsafe { call(&third) } != 3) return .Ok(1008) // the blocks before and the new one run
+  drop(second)
+  if (protectionAt(a) != READ + EXECUTE || unsafe { call(&first) } != 1) return .Ok(1009) // dropping one block keeps the page for the others
+  drop(first)
+  drop(third)
+  if (protectionAt(a) != 0 || memory.usedPages() != 0) return .Ok(1010) // the page goes with its last block
+  if (page < 4096) return .Ok(1011) // a page is at least 4 KiB
+  return .Ok(0)
+}
+
+fn droppedPackedWriterGivesTheSharedPageBack() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(65536)
+  var page = memory.pageSize()
+  var block = try packedBlock(&mut memory, 5)
+  var a = @cast<usize>(block.entry())
+  var writer = try memory.allocatePacked(page)
+  if (writer.address() != a + 64) return .Ok(1101) // a writer that does not fit the page's rest spans the next page too
+  if (memory.usedPages() != 2) return .Ok(1102) // it owns the next page as well
+  var other = try memory.allocatePacked(11)
+  if (other.address() % page != 0 || other.address() == a + 64 + page) return .Ok(1103) // a second packed writer gets pages of its own
+  drop(other)
+  try appendConstant(&mut writer, 6)
+  drop(writer)
+  if (protectionAt(a) != READ + EXECUTE || unsafe { call(&block) } != 5) return .Ok(1104) // the block's page is executable again
+  if (memory.usedPages() != 1) return .Ok(1105) // the writer's own page is free again
+  var next = try packedBlock(&mut memory, 7)
+  if (!(@cast<usize>(next.entry()) == a + 64 + page || memory.usedPages() >= 1)) return .Ok(1106) // packing goes on after a dropped writer
+  if (unsafe { call(&next) } != 7 || unsafe { call(&block) } != 5) return .Ok(1107) // both run
+  return .Ok(0)
+}
+
+fn packedBlockLargerThanAPagePublishesItsTail() -> Result<i32, MemoryError> {
+  var memory = try CodeMemory.reserve(65536)
+  var page = memory.pageSize()
+  var small = try packedBlock(&mut memory, 1)
+  var writer = try memory.allocatePacked(2 * page)
+  var address = writer.address()
+  try appendConstant(&mut writer, 8)
+  var block = try writer.finish()
+  if (memory.usedPages() != 1) return .Ok(1201) // pages the packed code did not reach are returned
+  var bytes = block.entry()
+  if (unsafe { *(bytes + 10) != 0xc3 || *(bytes + 11) != 0xcc }) return .Ok(1202) // the rest after a packed block traps
+  if (unsafe { call(&block) } != 8 || unsafe { call(&small) } != 1 || address != @cast<usize>(small.entry()) + 64) return .Ok(1203) // both run, side by side
+  return .Ok(0)
+}
+
+fn outcome(result: Result<i32, MemoryError>, test: i32) -> i32 {
+  return match result { .Ok(code) => code, .Err(_) => test * 100 + 99 }
+}
+
+/// 0 when every test passes, else the code of the first failing check.
+pub fn check(a: AllocRef) -> i32 {
+  _ = a
+  var code = outcome(generatedConstantUsesDirectCFunctionPointer(), 1)
+  if (code == 0) code = outcome(pagesAreNeverWritableAndExecutableAtOnce(), 2)
+  if (code == 0) code = outcome(publishingTrimsUnusedPagesAndTrapsTheTail(), 3)
+  if (code == 0) code = outcome(freedPagesReturnTheirMemoryAndAreReused(), 4)
+  if (code == 0) code = outcome(exhaustionFailsCleanlyAndRecovers(), 5)
+  if (code == 0) code = outcome(fragmentedRegionFindsOnlyLongEnoughRuns(), 6)
+  if (code == 0) code = outcome(writerRejectsOverflowAndEmptyPublication(), 7)
+  if (code == 0) code = outcome(manyBlocksKeepDistinctCodeAcrossChurn(), 8)
+  if (code == 0) code = outcome(blockOutlivesItsRegionOwner(), 9)
+  if (code == 0) code = outcome(packedBlocksShareAPageAndStayExecutable(), 10)
+  if (code == 0) code = outcome(droppedPackedWriterGivesTheSharedPageBack(), 11)
+  if (code == 0) code = outcome(packedBlockLargerThanAPagePublishesItsTail(), 12)
+  return code
+}

@@ -1,0 +1,622 @@
+// Port of src/pkg/store.silk.
+//
+// The content-addressable store: every file of every package, written once and named by the
+// SHA-256 of its content.
+//
+// A `Store` is a directory. `files/ab/cdef…` holds the file whose content hashes to `abcdef…`,
+// and an executable file has the same name with `-x` appended, so the two modes of one content
+// are two files that can each be hard-linked into a project. `Store.addTarball` turns a gzip tar
+// archive into store files and returns the list a package is made of.
+//
+// Writes can race. The first writer of a content creates its file, and a file with the whole
+// size is complete, so a second writer leaves it alone. One that finds a file with another size
+// writes its own under `staging` and renames it over the name. So threads and processes filling
+// the store at once need no lock. Nothing here knows what kind of package the files belong to.
+//
+// The Silk source failed with StoreError, whose kind was Io (with the errno), Gzip or Tar. No
+// caller looked at the kind or the code, only at whether a failure was a StoreError or a failure
+// of memory, so every failure here is a `Fail`: for Io, its message describes the errno and its
+// subject is the path; `isMemory` tells a failure of memory apart.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import pkg.digest { digest, SHA256 }
+import std.mem.allocator { AllocRef }
+import std.os.fs { OsStat }
+import pkg.fail { Fail, failure, ok }
+import pkg.files { Listed, list, readOptional }
+import pkg.inflate { Inflated, inflateGzip }
+import pkg.integrity { integrityOf }
+import pkg.sys
+import pkg.tar { TarKind, TarReader }
+import pkg.text { compare, same }
+
+const GZIP: str<'static> = "the archive is not valid gzip data"
+const TAR: str<'static> = "the archive is not a valid tar file"
+
+/// One file of a package: its path inside the package and the store file that holds its content.
+pub struct FileEntry {
+  nameStart: usize,
+  nameLength: usize,
+  /// The SHA-256 of the content, which names the store file.
+  pub key: [32]u8,
+  /// The content length in bytes.
+  pub size: u64,
+  /// Whether the file is executable.
+  pub executable: bool,
+}
+
+/// The files of one package, in archive order.
+pub owned struct PackageFiles {
+  names: ByteBuf,
+  entries: Vec<FileEntry>,
+}
+
+fn sha256(content: str) -> [32]u8 {
+  var bytes = digest(SHA256, content)
+  var key: [32]u8 = {}
+  for (var index: usize = 0; index < 32; index++) key[index] = bytes[index]
+  return key
+}
+
+impl PackageFiles {
+  /// The entries, in archive order.
+  pub fn all(self: &Self) -> &[FileEntry] {
+    return self.entries.asSlice()
+  }
+
+  /// The path of `entry` inside the package, with `/` separators and no leading directory.
+  pub fn name(self: &Self, entry: &FileEntry) -> str {
+    return self.names.asStr()[entry.nameStart..entry.nameStart + entry.nameLength]
+  }
+
+  /// A digest of the files, in the form of an integrity string: of the path, the mode and the
+  /// content of each one, in their order. It is what the files of a directory, which have no
+  /// archive, are known by.
+  pub fn digest(self: &Self, a: AllocRef) -> Result<ByteBuf, Fail> {
+    var text = ByteBuf.new(a)
+    var entries = self.all()
+    for (var index: usize = 0; index < entries.len; index++) {
+      try ok(a, text.pushStr(self.name(&entries[index])))
+      try ok(a, text.pushStr(entries[index].executable ? "\x00x" : "\x00-"))
+      try ok(a, text.pushBytes(entries[index].key[..]))
+    }
+    return integrityOf(a, text.asStr())
+  }
+}
+
+// Declared before the functions that take an Option<&Store>: the compiler mistypes such a
+// parameter when the struct comes later.
+/// A store directory.
+pub owned struct Store {
+  root: ByteBuf,
+}
+
+// Gathers the files of the directory at `path`, and of the directories in it, into `names` and
+// `entries`, in the order of their names. `root` is the length of the path of the package
+// directory. With `store`, each file is added to it. False when something cannot be read.
+fn gather(a: AllocRef, store: Option<&Store>, path: &mut ByteBuf, root: usize, names: &mut ByteBuf, entries: &mut Vec<FileEntry>) -> Result<bool, Fail> {
+  var listed = match try list(a, path.asStr()) {
+    .Some(value) => value,
+    .None => { return .Ok(false) },
+  }
+  var all = listed.asSlice()
+  var order = Vec<usize>.new(a)
+  for (var index: usize = 0; index < all.len; index++) {
+    try ok(a, order.push(index))
+    var sorted = order.asMutSlice()
+    var at = index
+    while (at > 0 && compare(all[sorted[at - 1]].name.asStr(), all[index].name.asStr()) > 0) {
+      sorted[at] = sorted[at - 1]
+      at--
+    }
+    sorted[at] = index
+  }
+  var here = path.len()
+  for (var index: usize = 0; index < all.len; index++) {
+    var entry = &all[order.asSlice()[index]]
+    var name = entry.name.asStr()
+    if (entry.link) continue
+    if (entry.directory && (same(name, "node_modules") || same(name, ".git"))) {
+      // What the directory has installed for itself, and its history, are not part of it.
+      continue
+    }
+    path.truncate(here)
+    try ok(a, path.pushStr("/"))
+    try ok(a, path.pushStr(name))
+    if (entry.directory) {
+      var whole = try gather(a, store, path, root, names, entries)
+      if (!whole) return .Ok(false)
+      continue
+    }
+    var content = match try readOptional(a, path.asStr()) {
+      .Some(value) => value,
+      .None => { return .Ok(false) },
+    }
+    var found: OsStat = {}
+    var executable = sys.status(path.asStr(), true, &mut found) == 0 && (found.mode & 73u32) != 0
+    var key: [32]u8 = {}
+    if let .Some(destination) = store {
+      key = try destination.addFile(a, content.asStr(), executable)
+    } else {
+      key = sha256(content.asStr())
+    }
+    var nameStart = names.len()
+    try ok(a, names.pushStr(path.asStr()[root + 1..]))
+    var made: FileEntry = { nameStart, names.len() - nameStart, key, @cast<u64>(content.len()), executable }
+    try ok(a, entries.push(made))
+  }
+  path.truncate(here)
+  return .Ok(true)
+}
+
+/// The files of the directory at `path` as the files of a package: every file in it and below
+/// it, in the order of their names, without links and without the `node_modules` and `.git`
+/// directories. With `store`, the files are added to it, and without, they are only read, which
+/// is enough for `PackageFiles.digest`. None when the directory cannot be read.
+///
+/// Fails when a file cannot be written to the store.
+pub fn directoryFiles(a: AllocRef, path: str, store: Option<&Store>) -> Result<Option<PackageFiles>, Fail> {
+  var names = ByteBuf.new(a)
+  var entries = Vec<FileEntry>.new(a)
+  var walked = try ok(a, ByteBuf.fromStr(a, path))
+  var whole = try gather(a, store, &mut walked, path.len, &mut names, &mut entries)
+  if (!whole) return .Ok(.None)
+  var files: PackageFiles = { names, entries }
+  return .Ok(.Some(files))
+}
+
+fn hexDigit(value: u8) -> u8 {
+  if (value < 10) return value + 48
+  return value + 87
+}
+
+// Makes `path` and every missing directory above it.
+fn makeDirectories(a: AllocRef, path: str) -> Result<bool, Fail> {
+  for (var end: usize = 1; end <= path.len; end++) {
+    if (end == path.len || path[end] == 47) {
+      var code = sys.makeDirectory(path[..end], 493u32)
+      if (code != 0 && code != sys.EXISTS) return .Err(sys.failed(a, code, path[..end]))
+    }
+  }
+  return .Ok(true)
+}
+
+const MAX_OUTPUT: usize = 17179869184
+
+/// Decompresses gzip data held in memory.
+///
+/// Fails when the data is not valid or is cut short.
+pub fn gunzip(a: AllocRef, compressed: str) -> Result<ByteBuf, Fail> {
+  if (compressed.len < 18) return .Err(failure(a, GZIP, ""))
+  // The last four bytes hold the uncompressed size modulo 2^32: the right buffer for one member.
+  var tail = compressed.len - 4
+  var announced = @cast<u32>(compressed[tail]) | (@cast<u32>(compressed[tail + 1]) << 8)
+    | (@cast<u32>(compressed[tail + 2]) << 16) | (@cast<u32>(compressed[tail + 3]) << 24)
+  var capacity = @cast<usize>(announced)
+  // The trailer is not trusted: damaged or hostile data must not size the buffer. Deflate rarely
+  // passes 16 to 1 on package files, and the buffer grows when it does.
+  if (capacity > compressed.len * 16) capacity = compressed.len * 16
+  if (capacity < 512) capacity = 512
+  var output = ByteBuf.new(a)
+  while (true) {
+    output.clear()
+    try ok(a, output.pushRepeated(0, capacity))
+    // The Silk decoder went on where it stopped in the larger buffer; this one decodes again from
+    // the start, which at most doubles the work since the buffer doubles.
+    match inflateGzip(compressed, output.asMutBytes(), 65536, 1024) {
+      .Done(written) => {
+        output.truncate(written)
+        return .Ok(output)
+      },
+      .Invalid => { return .Err(failure(a, GZIP, "")) },
+      .Full => {
+        if (capacity >= MAX_OUTPUT) return .Err(failure(a, GZIP, ""))
+        capacity = capacity * 2
+        if (capacity > MAX_OUTPUT) capacity = MAX_OUTPUT
+      },
+    }
+  }
+  return .Err(failure(a, GZIP, ""))
+}
+
+// The offset after the first path segment and its `/`, or the length when there is none.
+fn afterFirstSegment(path: str) -> usize {
+  for (var index: usize = 0; index < path.len; index++) if (path[index] == 47) return index + 1
+  return path.len
+}
+
+// Whether a path from an archive stays inside the package: relative, without `..` segments
+// and without control characters.
+fn safePath(path: str) -> bool {
+  if (path.len == 0 || path[0] == 47) return false
+  var start: usize = 0
+  for (var index: usize = 0; index <= path.len; index++) {
+    if (index == path.len || path[index] == 47) {
+      var length = index - start
+      if (length == 0 && index < path.len) return false
+      if (length == 2 && path[start] == 46 && path[start + 1] == 46) return false
+      start = index + 1
+    } else if (path[index] < 32) {
+      return false
+    }
+  }
+  return true
+}
+
+// Appends the path of an archive member without its first segment, the directory every file of
+// a package archive is in.
+fn appendPath(a: AllocRef, names: &mut ByteBuf, prefix: str, name: str) -> Result<bool, Fail> {
+  if (prefix.len > 0) {
+    var skip = afterFirstSegment(prefix)
+    if (skip < prefix.len) {
+      try ok(a, names.pushStr(prefix[skip..]))
+      try ok(a, names.pushStr("/"))
+    }
+    try ok(a, names.pushStr(name))
+  } else {
+    try ok(a, names.pushStr(name[afterFirstSegment(name)..]))
+  }
+  return .Ok(true)
+}
+
+// Steps `reader` over `archive`, which it is given whole, from `offset` to the next member
+// header. Answers true with `offset` at the member's content, which a file has in one piece of
+// `size` bytes there, or false at the end of the archive.
+//
+// Fails when the archive is not valid or ends inside a member.
+fn nextMember(a: AllocRef, reader: &mut TarReader, archive: str, offset: &mut usize) -> Result<bool, Fail> {
+  while (true) {
+    var progress = match reader.step(archive[*offset..], true) {
+      .Ok(value) => value,
+      .Err(_) => { return .Err(failure(a, TAR, "")) },
+    }
+    *offset = *offset + progress.consumed
+    match progress.status {
+      .End => { return .Ok(false) },
+      .Member => {
+        // Checked here, so a caller can take the content as one slice.
+        if (reader.member().size > @cast<u64>(archive.len - *offset)) return .Err(failure(a, TAR, ""))
+        return .Ok(true)
+      },
+      .NeedInput => { return .Err(failure(a, TAR, "")) },
+      .Content => {},
+    }
+  }
+  return .Ok(false)
+}
+
+/// The content of the file at `path` inside the package that the gzip tar archive `tarball`
+/// holds, such as its `package.json`. None when the archive has no such file.
+///
+/// Fails when the archive is not valid.
+pub fn fileOf(a: AllocRef, tarball: str, path: str) -> Result<Option<ByteBuf>, Fail> {
+  var archive = try gunzip(a, tarball)
+  var input = archive.asStr()
+  var reader = TarReader.make()
+  var offset: usize = 0
+  var name = ByteBuf.new(a)
+  while (try nextMember(a, &mut reader, input, &mut offset)) {
+    var member = reader.member()
+    if (match member.kind { .File => true, _ => false }) {
+      name.truncate(0)
+      try appendPath(a, &mut name, member.prefix, member.name)
+      if (same(name.asStr(), path)) {
+        var found = try ok(a, ByteBuf.fromStr(a, input[offset..offset + @cast<usize>(member.size)]))
+        return .Ok(.Some(found))
+      }
+    }
+  }
+  return .Ok(.None)
+}
+
+fn hexValue(byte: u8) -> u8 {
+  if (byte >= 48 && byte <= 57) return byte - 48
+  if (byte >= 97 && byte <= 102) return byte - 87
+  return 255
+}
+
+// Reads the lines of an index file. Answers none when the file is not a complete index.
+fn readIndex(a: AllocRef, text: str) -> Result<Option<PackageFiles>, Fail> {
+  var names = ByteBuf.new(a)
+  var entries = Vec<FileEntry>.new(a)
+  var index: usize = 0
+  while (index < text.len) {
+    var start = index
+    while (index < text.len && text[index] != 10) index++
+    // The last line is cut short.
+    if (index == text.len) return .Ok(.None)
+    var line = text[start..index]
+    index++
+    if (line.len >= 4 && line[0] == 101 && line[1] == 110 && line[2] == 100 && line[3] == 32) {
+      // `end <count>` closes the index.
+      var count: usize = 0
+      for (var digit: usize = 4; digit < line.len; digit++) count = count * 10 + @cast<usize>(line[digit] - 48)
+      if (count != entries.len() || index != text.len) return .Ok(.None)
+      var files: PackageFiles = { names, entries }
+      return .Ok(.Some(files))
+    }
+    // `<64 hex> <x or -> <size> <path>`
+    if (line.len < 70 || line[64] != 32 || line[66] != 32) return .Ok(.None)
+    var key: [32]u8 = {}
+    for (var byte: usize = 0; byte < 32; byte++) {
+      var high = hexValue(line[byte * 2])
+      var low = hexValue(line[byte * 2 + 1])
+      if (high == 255 || low == 255) return .Ok(.None)
+      key[byte] = high * 16 + low
+    }
+    var size: u64 = 0
+    var at: usize = 67
+    while (at < line.len && line[at] != 32) {
+      if (line[at] < 48 || line[at] > 57) return .Ok(.None)
+      size = size * 10 + @cast<u64>(line[at] - 48)
+      at++
+    }
+    if (at + 1 >= line.len) return .Ok(.None)
+    var name = line[at + 1..]
+    if (!safePath(name)) return .Ok(.None)
+    var nameStart = names.len()
+    try ok(a, names.pushStr(name))
+    var made: FileEntry = { nameStart, name.len, key, size, line[65] == 120 }
+    try ok(a, entries.push(made))
+  }
+  return .Ok(.None)
+}
+
+fn appendNumber(a: AllocRef, out: &mut ByteBuf, value: u64) -> Result<bool, Fail> {
+  var digits: [20]u8 = {}
+  var at: usize = 20
+  var rest = value
+  while (true) {
+    at--
+    digits[at] = @cast<u8>(48 + rest % 10)
+    rest = rest / 10
+    if (rest == 0) break
+  }
+  try ok(a, out.pushBytes(digits[at..]))
+  return .Ok(true)
+}
+
+// Creates `path`, which must not exist, with `content`. Answers 0 or the errno.
+fn create(path: str, content: str, mode: u32) -> i32 {
+  var fd = match sys.open(path, sys.OPEN_WRITE_ONLY | sys.OPEN_CREATE | sys.OPEN_EXCLUSIVE, mode) {
+    .Ok(value) => value,
+    .Err(code) => { return code },
+  }
+  var written = sys.writeAll(fd, content)
+  var closed = sys.close(fd)
+  if (written != 0) return written
+  return closed
+}
+
+// Appends the 64 hex digits of `key` to `path`, with a `/` after the first two.
+fn appendKey(a: AllocRef, path: &mut ByteBuf, key: &[32]u8) -> Result<bool, Fail> {
+  var hex: [65]u8 = {}
+  var at: usize = 0
+  for (var index: usize = 0; index < 32; index++) {
+    if (index == 1) {
+      hex[at] = 47
+      at++
+    }
+    hex[at] = hexDigit(key[index] >> 4)
+    hex[at + 1] = hexDigit(key[index] & 15)
+    at += 2
+  }
+  try ok(a, path.pushBytes(hex[..]))
+  return .Ok(true)
+}
+
+impl Store {
+  /// Opens the store at `root`, creating the directory when it is missing.
+  pub fn open(a: AllocRef, root: str) -> Result<Store, Fail> {
+    var files = try ok(a, ByteBuf.fromStr(a, root))
+    try ok(a, files.pushStr("/files"))
+    try makeDirectories(a, files.asStr())
+    var staging = try ok(a, ByteBuf.fromStr(a, root))
+    try ok(a, staging.pushStr("/staging"))
+    try makeDirectories(a, staging.asStr())
+    var copied = try ok(a, ByteBuf.fromStr(a, root))
+    var store: Store = { copied }
+    return .Ok(store)
+  }
+
+  /// The store at `root`, which was opened before. Nothing is read or created.
+  pub fn at(root: ByteBuf) -> Store {
+    var store: Store = { root }
+    return store
+  }
+
+  /// The directory of the store.
+  pub fn directory(self: &Self) -> str {
+    return self.root.asStr()
+  }
+
+  /// The directory of the commands that every script can fall back on: it is the last place a
+  /// script looks for a command. The store does not fill it.
+  pub fn commands(self: &Self, a: AllocRef) -> Result<ByteBuf, Fail> {
+    var path = try ok(a, ByteBuf.fromStr(a, self.root.asStr()))
+    try ok(a, path.pushStr("/commands"))
+    return .Ok(path)
+  }
+
+  /// The path of the store file for `key`, whether or not the file exists.
+  pub fn filePath(self: &Self, a: AllocRef, key: &[32]u8, executable: bool) -> Result<ByteBuf, Fail> {
+    var root = self.root.asStr()
+    var path = try ok(a, ByteBuf.withCapacity(a, root.len + 76))
+    try ok(a, path.pushStr(root))
+    try ok(a, path.pushStr("/files/"))
+    try appendKey(a, &mut path, key)
+    if (executable) try ok(a, path.pushStr("-x"))
+    return .Ok(path)
+  }
+
+  // Makes a directory of this writer's own in the store.
+  fn stage(self: &Self, a: AllocRef) -> Result<ByteBuf, Fail> {
+    var template = try ok(a, ByteBuf.fromStr(a, self.root.asStr()))
+    try ok(a, template.pushStr("/staging/XXXXXX"))
+    var made = try ok(a, ByteBuf.fromStr(a, template.asStr()))
+    if let .Err(code) = sys.makeTemporaryDirectory(template.asStr(), made.asMutBytes()) {
+      return .Err(sys.failed(a, code, template.asStr()))
+    }
+    return .Ok(made)
+  }
+
+  // Puts `content` at `target` over a file that is there with another size: one that a writer
+  // is still filling, or that a writer left unfinished. The content is written in a directory
+  // of its own and moved over the name, so the other writer is not disturbed and the name never
+  // holds less than the whole content from here on.
+  fn replace(self: &Self, a: AllocRef, target: str, content: str, mode: u32) -> Result<bool, Fail> {
+    var staging = try self.stage(a)
+    var prepared = try ok(a, ByteBuf.fromStr(a, staging.asStr()))
+    try ok(a, prepared.pushStr("/file"))
+    var source = prepared.asStr()
+    var moved = create(source, content, mode)
+    if (moved == 0) moved = sys.rename(source, target)
+    // Gone after the rename; still there when something failed.
+    _ = sys.remove(source)
+    _ = sys.removeDirectory(staging.asStr())
+    if (moved != 0) return .Err(sys.failed(a, moved, target))
+    return .Ok(true)
+  }
+
+  /// Writes `content` to the store when it is not there yet, and answers its key.
+  ///
+  /// Writers in other threads and processes can add the same content at the same time. The
+  /// first one creates the file, and a file with the whole size is complete.
+  ///
+  /// Fails when the file cannot be written.
+  pub fn addFile(self: &Self, a: AllocRef, content: str, executable: bool) -> Result<[32]u8, Fail> {
+    var key = sha256(content)
+    var path = try self.filePath(a, &key, executable)
+    var target = path.asStr()
+    var mode: u32 = executable ? 365u32 : 292u32
+    for (var attempt: u8 = 1; attempt <= 2; attempt++) {
+      var code = create(target, content, mode)
+      if (code == 0) return .Ok(key)
+      if (code == sys.MISSING && attempt == 1) {
+        // The two-character directory of this key is not there yet.
+        try makeDirectories(a, target[..self.root.len() + 9])
+      } else if (code == sys.EXISTS) {
+        var found: OsStat = {}
+        if (sys.status(target, false, &mut found) == 0 && found.size == @cast<u64>(content.len)) return .Ok(key)
+        try self.replace(a, target, content, mode)
+        return .Ok(key)
+      } else {
+        return .Err(sys.failed(a, code, target))
+      }
+    }
+    return .Err(sys.failed(a, sys.MISSING, target))
+  }
+
+  /// Unpacks a gzip tar archive into the store and answers its files.
+  ///
+  /// The first path segment of every member is dropped, as package archives keep their files
+  /// under one top directory. Only regular files are stored: directories are implied by the file
+  /// paths, and links are left out.
+  ///
+  /// Fails when the archive is not valid gzip or tar data, or when a file cannot be written.
+  pub fn addTarball(self: &Self, a: AllocRef, tarball: str) -> Result<PackageFiles, Fail> {
+    var archive = try gunzip(a, tarball)
+    var names = ByteBuf.new(a)
+    var entries = Vec<FileEntry>.new(a)
+    var input = archive.asStr()
+    var reader = TarReader.make()
+    var offset: usize = 0
+    while (try nextMember(a, &mut reader, input, &mut offset)) {
+      var member = reader.member()
+      if (match member.kind { .File => true, _ => false }) {
+        var nameStart = names.len()
+        try appendPath(a, &mut names, member.prefix, member.name)
+        var nameLength = names.len() - nameStart
+        if (!safePath(names.asStr()[nameStart..nameStart + nameLength])) {
+          // A path that would land outside the package directory is not installed.
+          names.truncate(nameStart)
+        } else {
+          var content = input[offset..offset + @cast<usize>(member.size)]
+          var key = try self.addFile(a, content, member.executable)
+          var made: FileEntry = { nameStart, nameLength, key, member.size, member.executable }
+          try ok(a, entries.push(made))
+        }
+      }
+    }
+    var files: PackageFiles = { names, entries }
+    return .Ok(files)
+  }
+
+  // The path of the index file of the package identified by `id`.
+  fn indexPath(self: &Self, a: AllocRef, id: str) -> Result<ByteBuf, Fail> {
+    var key = sha256(id)
+    var path = try ok(a, ByteBuf.fromStr(a, self.root.asStr()))
+    try ok(a, path.pushStr("/index/"))
+    try appendKey(a, &mut path, &key)
+    return .Ok(path)
+  }
+
+  /// The files of a package that was unpacked before, by the identifier it was recorded under,
+  /// such as the integrity string of its archive. Answers none when the package is not recorded.
+  pub fn recorded(self: &Self, a: AllocRef, id: str) -> Result<Option<PackageFiles>, Fail> {
+    var path = try self.indexPath(a, id)
+    return match try readOptional(a, path.asStr()) {
+      .None => .Ok(.None),
+      .Some(text) => readIndex(a, text.asStr()),
+    }
+  }
+
+  /// Records the files of a package under `id`, so a later `Store.recorded` finds them without
+  /// the archive.
+  ///
+  /// Fails when the record cannot be written.
+  pub fn record(self: &Self, a: AllocRef, id: str, files: &PackageFiles) -> Result<bool, Fail> {
+    var text = ByteBuf.new(a)
+    var entries = files.all()
+    for (var index: usize = 0; index < entries.len; index++) {
+      var entry = entries[index]
+      var hex: [64]u8 = {}
+      for (var byte: usize = 0; byte < 32; byte++) {
+        hex[byte * 2] = hexDigit(entry.key[byte] >> 4)
+        hex[byte * 2 + 1] = hexDigit(entry.key[byte] & 15)
+      }
+      try ok(a, text.pushBytes(hex[..]))
+      try ok(a, text.pushStr(entry.executable ? " x " : " - "))
+      try appendNumber(a, &mut text, entry.size)
+      try ok(a, text.pushStr(" "))
+      try ok(a, text.pushStr(files.name(&entry)))
+      try ok(a, text.pushStr("\n"))
+    }
+    try ok(a, text.pushStr("end "))
+    try appendNumber(a, &mut text, @cast<u64>(entries.len))
+    try ok(a, text.pushStr("\n"))
+
+    // Written in a directory of this writer's own and renamed, so a reader never sees half a
+    // record and two writers of one record do not meet.
+    var path = try self.indexPath(a, id)
+    var target = path.asStr()
+    try makeDirectories(a, target[..target.len - 63])
+    var staging = try self.stage(a)
+    var prepared = try ok(a, ByteBuf.fromStr(a, staging.asStr()))
+    try ok(a, prepared.pushStr("/index"))
+    var source = prepared.asStr()
+    var moved = create(source, text.asStr(), 420u32)
+    if (moved == 0) moved = sys.rename(source, target)
+    _ = sys.remove(source)
+    _ = sys.removeDirectory(staging.asStr())
+    if (moved != 0) return .Err(sys.failed(a, moved, target))
+    return .Ok(true)
+  }
+
+  /// Makes sure the executable variant of a store file exists, for a file that has to be
+  /// executable where it is linked though its archive did not mark it so.
+  ///
+  /// Fails when the store file cannot be read or written.
+  pub fn makeExecutable(self: &Self, a: AllocRef, key: &[32]u8) -> Result<bool, Fail> {
+    var variant = try self.filePath(a, key, true)
+    var found: OsStat = {}
+    if (sys.status(variant.asStr(), false, &mut found) == 0) return .Ok(true)
+    var plain = try self.filePath(a, key, false)
+    var content = match try readOptional(a, plain.asStr()) {
+      .Some(value) => value,
+      .None => { return .Err(sys.failed(a, sys.MISSING, plain.asStr())) },
+    }
+    _ = try self.addFile(a, content.asStr(), true)
+    return .Ok(true)
+  }
+}

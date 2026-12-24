@@ -111,45 +111,114 @@ does not require the source checkout after generation.
 from the actual Wasm programs. It fixes worker progress to capture a
 repeatable intermediate state. Run `node loom/guide/shots.cjs direct`
 to refresh just the shots in the guide build. Site pages show the PNGs
-until an example is ready. This version runs the interactive examples
-in lazy DOM frames and uses ordinary links between pages. It does not
-reproduce the upstream WebGPU canvas, JSPI loading path or SPA history.
+until an example is ready. The window examples that replace them run
+in lazy frames on a WebGPU canvas (see "Window examples in the page"
+below), or as DOM guests where the browser has no WebGPU, JSPI or
+adapter.
+
+The page shell ports the original site program: the top bar with guide
+tabs, a remembered Theme switch and the Menu for windows under 920 px,
+the side bar for the shown guide, the sections list from 1240 px, the
+previous and next cards within a guide, the home page and the page for a
+missing address (`404.html`). It uses the original fonts and colors.
+Following a link to another page swaps the page below the top bar, keeps
+the browser history and falls back to a normal load on any failure.
+Like the original, each `::demo` mounts inline in the page once it
+scrolls into view. [host.mjs](host.mjs) runs the Loom guest in a shadow
+root that holds the example styles, so the page and the demo keep their
+own fonts and colors; the link to the full example stays until the guest
+is ready and comes back if it fails. Like the original, the window
+examples that replace screenshots draw on a WebGPU canvas when the
+browser has an adapter.
+
+### Window examples in the page
+
+[window.html](window.html) is the original's `live.html`: one example per
+frame (`/live/window.html?app=pad`), the first window filling the page,
+later windows (Swatches' preview) under it with a bar of their own, and a
+title bar with a close button for Pad. [native/web.vel](native/web.vel)
+holds all twelve examples in one wasm32 module, like upstream's
+`docs/live`: the same loom.ui views, Scene and CPU painter as the shots
+and X11 windows, drawn at the canvas's device density and shown through
+[silkui/web/app-host.mjs](../../silkui/web/app-host.mjs) on the platform
+window bridge's browser backend. The album's photos, icons and fonts come
+with the module; Pad's open and save come back cancelled. A browser
+without WebGPU or JSPI, or an example that fails before its first frame,
+goes on to the DOM guest at `/live/?app=`, which tells the page the same
+things. `loom/guide/build.sh` builds it (`vel build --target
+loom-guide-web` in `native`) and copies the window host next to it.
+
+[window_tests.cjs](window_tests.cjs) opens each example in Chromium at the
+size of its picture, gives it the shots' input with real pointer and
+keys, reads the frame back from the canvas texture and compares it with
+upstream's picture: Hello after three clicks, the tree window, Board,
+Album, the plan picker, Pad with a typed note and after its close button,
+Swatches and its preview all match exactly. Card, Clicker, Field, Remote
+and the inbox are checked to start and draw.
+
+```sh
+sh loom/guide/build.sh direct
+xvfb-run -a node loom/guide/window_tests.cjs direct
+```
 
 ## Native
 
 Use a current self-hosted Vel. Run the following from `loom/guide/native`,
 including when launching an existing binary, so that Album can read
-`../assets/`. The standalone [package](native/vel.toml) uses SilkUI's
-retained tree, event host, font shaping and CPU renderer. The snapshot
-uses no display or GPU. The other commands require X11. For readback
-checks use an unobscured disposable 24-bit X server.
+`../assets/`. Album, Hello, Pad, Search, Swatches and the tree window run the
+loom.ui ports of the original examples in [views](views) behind
+loom.host's `Host`, drawn on the CPU ([windows.vel](native/windows.vel)).
+The commands require X11. For readback checks use a disposable 24-bit X
+server.
 
 ```sh
-vel run --backend=llvm -O3 -- tree-hello /tmp/hello.png
 vel run --backend=llvm -O3 -- album
-vel run --backend=direct -O3 -- tree-window
+vel run --backend=direct -O3 -- swatches
 for backend in direct llvm
 do
   vel build --backend="$backend" -O3 --cfg allocChecks || exit 1
-  for app in album hello search swatches tree-window
+  for app in album hello search swatches tree-window pad
   do
     .vel-cache/out/loom_guide_native "$app" --check || exit 1
   done
 done
 ```
 
-[tree-hello](native/tree.vel) writes a 960 × 480 PNG at double the
-guide's CSS dimensions. The tree-window fixture feeds two clicks, checks
-the changed label and reads a window pixel. [Album](native/album.vel)
-loads the PNG and JPEG files on two [background workers](../images.vel), renders both SVG
-icons and uses the two Geist faces. Its test checks the open image pixel,
-selection, filter, like button and typed search. The [other windows](native/samples.vel)
-exercise counter updates, a real second X11 window and a cancellable
-OS thread. Search joins its worker on completion, cancellation or close.
+Each check clicks through the example, reads presented pixels back and
+waits for the expected text: Hello counts, the tree window says "Clicked
+again", Search starts, cancels and restarts its worker thread and waits
+for 348513, and Swatches opens its preview as a second X11 window, picks
+a color and closes the preview from its own window.
+Album serves its photos from `../assets/` as the view names them,
+draws its SVG icons in their text color, uses the two Geist faces and
+checks selection, the like button, the liked filter and typed search.
+Pad types a note, asks before a close loses it, keeps editing, copies the
+note, cancels a save (this host has no file dialogs) and then discards
+and closes.
 
-Pad shares its model with [the native Loom examples](../examples/native/README.md)
-and supports both CPU and WebGPU drawing. Run these commands from
-`loom/examples/native`.
+### Shots
+
+`loom-guide-shots` draws the pictures upstream `silk-ui/docs/shots`
+draws, from the same views run with no window, the same input and the
+same 2x CPU snapshot. [expected](native/expected) holds upstream's
+pictures for the ported ones and `shots.py` compares them; all match
+exactly. `sh loom/check goldens` runs both.
+
+```sh
+vel build --target loom-guide-shots --backend=direct -O3
+python3 shots.py --strict
+python3 shots.py --reference <ui-docs-shots output> --sheet /tmp/sheets native-hello
+```
+
+`native-plans-sheet` and `native-inbox-tailwind` adopt their stylesheets
+with `Ui.adoptStyleSheet`, which styles the view through silkui's Styled
+engine. The inbox is drawn but left out of the strict set: its card is
+`width: min(100%, 26rem)`, and layout does not resolve min() sizes with a
+percentage yet.
+
+The older Pad with real menus, file dialogs and WebGPU drawing lives with
+[the native Loom examples](../examples/native/README.md). Run these
+commands from `loom/examples/native`.
 
 ```sh
 vel run --backend=llvm -O3 -- --pad --cpu

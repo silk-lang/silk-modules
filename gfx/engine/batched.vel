@@ -1,0 +1,287 @@
+// Batched meshes from gfx/modules/advanced/src/batched_mesh.silk: sub-meshes
+// merged into one vertex and index buffer in world space, culled against the
+// camera frustum by a compute pass that writes one indexed indirect draw per
+// sub-mesh, then drawn with `drawIndexedIndirect`. The vertex keeps the 48
+// byte PBR layout with the tint in place of the tangent.
+//
+// Silk creates the depth target and bind groups on every call. Here they are
+// kept and the depth target is rebuilt only when the size changes.
+import modules { gfx }
+import webgpu { Device, GpuError, Handle, Binding, ColorTarget, ColorAttachment, RenderPassOptions,
+  RenderPipelineOptions, ComputePipelineOptions, VertexBufferLayout }
+import webgpu_sys as sys
+import std.mem.allocator { AllocRef }
+import std.collections.vec { Vec }
+import std.math.single as math
+import wgsl { INDIRECT_CULL_WGSL, BATCH_DRAW_WGSL }
+import gpuutil { VERTEX, COMPUTE, UNIFORM, READ_STORAGE, STORAGE, bufEntry, uniformBuffer, writeFloats, writeWords }
+
+pub struct BatchedSubMesh {
+  pub worldBounds: gfx.Aabb,
+  pub indexCount: u32,
+  pub firstIndex: u32,
+  pub baseVertex: i32,
+  pub drawId: u32,
+  pub model: gfx.Mat4,
+  pub normalMatrix: gfx.Mat4,
+  pub tint: gfx.Vec4,
+}
+
+pub owned struct IndirectCullReadback {
+  pub visibleCount: u32,
+  pub instanceCounts: Vec<u32>,
+}
+
+pub owned struct BatchedMeshBuilder {
+  vertices: Vec<u32>,
+  indices: Vec<u32>,
+  pub subMeshes: Vec<BatchedSubMesh>,
+}
+
+pub owned struct BatchedMesh {
+  pub vertexBuffer: Handle,
+  pub indexBuffer: Handle,
+  pub cullRecordBuffer: Handle,
+  pub indirectArgsBuffer: Handle,
+  pub statsBuffer: Handle,
+  pub drawUniformBuffer: Handle,
+  pub subMeshes: Vec<BatchedSubMesh>,
+  cullGroup: Handle,
+  drawGroup: Handle,
+}
+
+pub struct BatchedIndirectRenderer {
+  cullLayout: Handle,
+  cullPipeline: Handle,
+  cullUniforms: Handle,
+  renderLayout: Handle,
+  renderPipeline: Handle,
+  depth: Handle,
+  depthWidth: u32,
+  depthHeight: u32,
+  statsRead: Handle,
+  argsRead: Handle,
+  argsReadBytes: u64,
+}
+
+fn gpuBuffer(g: &mut Device, usage: u64, words: &[u32]) -> Result<Handle,GpuError> {
+  var size = words.len*4 < 4 ? 4 : words.len*4
+  var h = try g.buffer(@cast<u64>(size),usage|sys.WGPUBufferUsage_CopyDst)
+  if (words.len > 0) try writeWords(g,h,0,words)
+  return .Ok(h)
+}
+
+impl BatchedMeshBuilder {
+  pub fn make(a: AllocRef) -> Self {
+    var b: BatchedMeshBuilder = { Vec<u32>.new(a),Vec<u32>.new(a),Vec<BatchedSubMesh>.new(a) }
+    return b
+  }
+
+  // Appends 12-float PBR vertices transformed to world space and returns the draw id.
+  pub fn addPbrSubMesh(self: &mut Self, localVertices: &[f32], localIndices: &[u32], model: gfx.Mat4,
+      normalMatrix: gfx.Mat4, tint: gfx.Vec4) -> Result<u32,GpuError> {
+    var baseVertex = @cast<i32>(self.vertices.len()/12)
+    var firstIndex = @cast<u32>(self.indices.len())
+    var drawId = @cast<u32>(self.subMeshes.len())
+    var m = model.v
+    var n = normalMatrix.v
+    var box = gfx.Aabb.empty()
+    if let .Err(_) = self.vertices.reserve(localVertices.len) { return .Err(.Allocation) }
+    for (var vi: usize = 0; vi+11 < localVertices.len; vi += 12) {
+      var lx = localVertices[vi]
+      var ly = localVertices[vi+1]
+      var lz = localVertices[vi+2]
+      var wx = m[0]*lx+m[4]*ly+m[8]*lz+m[12]
+      var wy = m[1]*lx+m[5]*ly+m[9]*lz+m[13]
+      var wz = m[2]*lx+m[6]*ly+m[10]*lz+m[14]
+      box = box.expandPoint(gfx.Vec3.new(wx,wy,wz))
+      var nx = localVertices[vi+3]
+      var ny = localVertices[vi+4]
+      var nz = localVertices[vi+5]
+      var wnx = n[0]*nx+n[4]*ny+n[8]*nz
+      var wny = n[1]*nx+n[5]*ny+n[9]*nz
+      var wnz = n[2]*nx+n[6]*ny+n[10]*nz
+      var len = math.sqrt(wnx*wnx+wny*wny+wnz*wnz)
+      var inv: f32 = len > 1e-6 ? 1/len : 1
+      var v: [12]u32 = { @bitcast<u32>(wx),@bitcast<u32>(wy),@bitcast<u32>(wz),@bitcast<u32>(wnx*inv),@bitcast<u32>(wny*inv),
+        @bitcast<u32>(wnz*inv),@bitcast<u32>(localVertices[vi+6]),@bitcast<u32>(localVertices[vi+7]),@bitcast<u32>(tint.x),
+        @bitcast<u32>(tint.y),@bitcast<u32>(tint.z),@bitcast<u32>(tint.w) }
+      if let .Err(_) = self.vertices.pushSlice(&v) { return .Err(.Allocation) }
+    }
+    if let .Err(_) = self.indices.pushSlice(localIndices) { return .Err(.Allocation) }
+    var s: BatchedSubMesh = { box,@cast<u32>(localIndices.len),firstIndex,baseVertex,drawId,model,normalMatrix,tint }
+    if let .Err(_) = self.subMeshes.push(s) { return .Err(.Allocation) }
+    return .Ok(drawId)
+  }
+
+  // Geometry, the 48 byte cull records and the 20 byte indirect arguments.
+  pub fn upload(self: &Self, g: &mut Device, r: &BatchedIndirectRenderer, a: AllocRef) -> Result<BatchedMesh,GpuError> {
+    var records = Vec<u32>.new(a)
+    var args = Vec<u32>.new(a)
+    var subs = Vec<BatchedSubMesh>.new(a)
+    for (var i: usize = 0; i < self.subMeshes.len(); i++) {
+      var s = self.subMeshes.asSlice()[i]
+      var b = s.worldBounds
+      var rec: [12]u32 = { @bitcast<u32>(b.min.x),@bitcast<u32>(b.min.y),@bitcast<u32>(b.min.z),0,
+        @bitcast<u32>(b.max.x),@bitcast<u32>(b.max.y),@bitcast<u32>(b.max.z),0,
+        s.indexCount,s.firstIndex,@bitcast<u32>(s.baseVertex),s.drawId }
+      var arg: [5]u32 = { s.indexCount,0,s.firstIndex,@bitcast<u32>(s.baseVertex),0 }
+      if let .Err(_) = records.pushSlice(&rec) { return .Err(.Allocation) }
+      if let .Err(_) = args.pushSlice(&arg) { return .Err(.Allocation) }
+      if let .Err(_) = subs.push(s) { return .Err(.Allocation) }
+    }
+    var zeros: [16]u32 = {}
+    var mesh: BatchedMesh = {
+      .vertexBuffer = try gpuBuffer(g,sys.WGPUBufferUsage_Vertex,self.vertices.asSlice()),
+      .indexBuffer = try gpuBuffer(g,sys.WGPUBufferUsage_Index,self.indices.asSlice()),
+      .cullRecordBuffer = try gpuBuffer(g,sys.WGPUBufferUsage_Storage,records.asSlice()),
+      .indirectArgsBuffer = try gpuBuffer(g,sys.WGPUBufferUsage_Storage|sys.WGPUBufferUsage_Indirect|sys.WGPUBufferUsage_CopySrc,
+        args.asSlice()),
+      .statsBuffer = try gpuBuffer(g,sys.WGPUBufferUsage_Storage|sys.WGPUBufferUsage_CopySrc,zeros[..4]),
+      .drawUniformBuffer = try gpuBuffer(g,sys.WGPUBufferUsage_Uniform,&zeros),
+      .subMeshes = subs, .cullGroup = Handle.none(), .drawGroup = Handle.none() }
+    var cb: [4]Binding = { {0,r.cullUniforms},{1,mesh.cullRecordBuffer},{2,mesh.indirectArgsBuffer},{3,mesh.statsBuffer} }
+    mesh.cullGroup = try g.bindGroup(r.cullLayout,&cb)
+    var db: [1]Binding = { {0,mesh.drawUniformBuffer} }
+    mesh.drawGroup = try g.bindGroup(r.renderLayout,&db)
+    return .Ok(mesh)
+  }
+}
+
+
+impl BatchedIndirectRenderer {
+  // The cull pipeline and the batched pipeline for an RGBA8 target.
+  pub fn create(g: &mut Device) -> Result<Self,GpuError> {
+    var entries: [4]sys.WGPUBindGroupLayoutEntry = { bufEntry(0,COMPUTE,UNIFORM,112),bufEntry(1,COMPUTE,READ_STORAGE,48),
+      bufEntry(2,COMPUTE,STORAGE,20),bufEntry(3,COMPUTE,STORAGE,4) }
+    var r: BatchedIndirectRenderer = {}
+    r.cullLayout = try g.bindGroupLayout(&entries,"batch-cull-bgl")
+    var groups: [1]Handle = { r.cullLayout }
+    var cull: ComputePipelineOptions = { .layout = try g.pipelineLayout(&groups,0,""),
+      .compute = { .shader = try g.shader(INDIRECT_CULL_WGSL), .entry = "cs_main" } }
+    r.cullPipeline = try g.createComputePipeline(&cull)
+    r.cullUniforms = try uniformBuffer(g,112)
+    var draw: [1]sys.WGPUBindGroupLayoutEntry = { bufEntry(0,VERTEX,UNIFORM,64) }
+    r.renderLayout = try g.bindGroupLayout(&draw,"batch-draw-bgl")
+    groups[0] = r.renderLayout
+    var attrs: [4]sys.WGPUVertexAttribute = { { .format = sys.WGPUVertexFormat_Float32x3 },
+      { .format = sys.WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 },
+      { .format = sys.WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 },
+      { .format = sys.WGPUVertexFormat_Float32x4, .offset = 32, .shaderLocation = 3 } }
+    var buffers: [1]VertexBufferLayout = { { 48,sys.WGPUVertexStepMode_Vertex,&attrs } }
+    var shader = try g.shader(BATCH_DRAW_WGSL)
+    var primitive = sys.WGPUPrimitiveState.init()
+    primitive.topology = sys.WGPUPrimitiveTopology_TriangleList
+    primitive.frontFace = sys.WGPUFrontFace_CCW
+    primitive.cullMode = sys.WGPUCullMode_Back
+    var depth = sys.WGPUDepthStencilState.init()
+    depth.format = sys.WGPUTextureFormat_Depth24Plus
+    depth.depthCompare = sys.WGPUCompareFunction_LessEqual
+    depth.depthWriteEnabled = sys.WGPUOptionalBool_True
+    var targets: [1]ColorTarget = { ColorTarget.color(sys.WGPUTextureFormat_RGBA8Unorm) }
+    var options: RenderPipelineOptions = { .layout = try g.pipelineLayout(&groups,0,""),
+      .vertex = { .shader = shader, .entry = "vs" }, .buffers = &buffers, .primitive = primitive,
+      .depthStencil = depth, .fragment = { .shader = shader, .entry = "fs" }, .targets = &targets }
+    r.renderPipeline = try g.createRenderPipeline(&options)
+    r.statsRead = try g.buffer(16,sys.WGPUBufferUsage_CopyDst|sys.WGPUBufferUsage_MapRead)
+    return .Ok(r)
+  }
+
+  // Frustum planes and draw count for the cull pass, the camera for the draw pass.
+  fn upload(self: &Self, g: &mut Device, batch: &BatchedMesh, viewProj: gfx.Mat4) -> Result<bool,GpuError> {
+    var frustum = gfx.Frustum.fromViewProjRhZo(viewProj)
+    var u: [28]u32 = {}
+    for (var i: usize = 0; i < 6; i++) {
+      var p = frustum.planes[i]
+      u[i*4] = @bitcast<u32>(p.normal.x)
+      u[i*4+1] = @bitcast<u32>(p.normal.y)
+      u[i*4+2] = @bitcast<u32>(p.normal.z)
+      u[i*4+3] = @bitcast<u32>(p.d)
+    }
+    u[24] = @cast<u32>(batch.subMeshes.len())
+    try writeWords(g,self.cullUniforms,0,&u)
+    var zeros: [4]u32 = {}
+    try writeWords(g,batch.statsBuffer,0,&zeros)
+    return writeFloats(g,batch.drawUniformBuffer,&viewProj.v)
+  }
+
+  // Needs an open encoder.
+  pub fn encode(self: &mut Self, g: &mut Device, batch: &BatchedMesh, viewProj: gfx.Mat4, width: u32, height: u32,
+      target: Handle) -> Result<bool,GpuError> {
+    var drawCount = @cast<u32>(batch.subMeshes.len())
+    if (drawCount == 0) return .Ok(true)
+    try self.upload(g,batch,viewProj)
+    var none: [1]u32 = {}
+    {
+      var pass = try g.beginComputePass()
+      try pass.setPipeline(self.cullPipeline)
+      try pass.setBindGroup(0,batch.cullGroup,none[..0])
+      pass.dispatchWorkgroups((drawCount+63)/64,1,1)
+    }
+    var colors: [1]ColorAttachment = { { .view = target, .clear = { 0.05,0.06,0.10,1 } } }
+    var options: RenderPassOptions = { .colors = &colors, .depth = self.depth, .depthStencil = {
+      .depthLoadOp = sys.WGPULoadOp_Clear, .depthClearValue = 1, .depthStoreOp = sys.WGPUStoreOp_Store } }
+    var pass = try g.beginRenderPassWith(&options)
+    try pass.setPipeline(self.renderPipeline)
+    try pass.setBindGroup(0,batch.drawGroup,none[..0])
+    try pass.setVertexBuffer(0,batch.vertexBuffer,0,sys.WGPU_WHOLE_SIZE)
+    try pass.setIndexBuffer(batch.indexBuffer,false,0,sys.WGPU_WHOLE_SIZE)
+    for (var i: u32 = 0; i < drawCount; i++) try pass.drawIndirect(batch.indirectArgsBuffer,@cast<u64>(i)*20,true)
+    return .Ok(true)
+  }
+
+  fn ensureDepth(self: &mut Self, g: &mut Device, width: u32, height: u32) -> Result<bool,GpuError> {
+    if (self.depth.present() && self.depthWidth == width && self.depthHeight == height) return .Ok(true)
+    var texture = try g.texture(width,height,sys.WGPUTextureFormat_Depth24Plus,1,sys.WGPUTextureUsage_RenderAttachment)
+    self.depth = try g.textureView(texture)
+    self.depthWidth = width
+    self.depthHeight = height
+    return .Ok(true)
+  }
+
+  // Culls and draws into `target` (an RGBA8 view of `width` x `height`) in one submission.
+  pub fn cullAndDraw(self: &mut Self, g: &mut Device, batch: &BatchedMesh, viewProj: gfx.Mat4, width: u32, height: u32,
+      target: Handle) -> Result<bool,GpuError> {
+    try self.ensureDepth(g,width,height)
+    try g.begin()
+    if let .Err(e) = self.encode(g,batch,viewProj,width,height,target) { g.discard()
+      return .Err(e) }
+    try g.submit()
+    return g.checkErrors()
+  }
+
+  // The visible count and each sub-mesh's instance count from the last cull.
+  pub fn readbackIndirectResults(self: &mut Self, g: &mut Device, batch: &BatchedMesh, a: AllocRef)
+      -> Result<IndirectCullReadback,GpuError> {
+    var count = batch.subMeshes.len()
+    var bytes = @cast<u64>(count*20 < 8 ? 8 : count*20)
+    bytes = (bytes+7) & ~7u64
+    if (!self.argsRead.present() || self.argsReadBytes < bytes) {
+      self.argsRead = try g.buffer(bytes,sys.WGPUBufferUsage_CopyDst|sys.WGPUBufferUsage_MapRead)
+      self.argsReadBytes = bytes
+    }
+    try g.begin()
+    if let .Err(e) = g.copyBuffer(batch.statsBuffer,0,self.statsRead,0,16) { g.discard()
+      return .Err(e) }
+    if (count > 0) {
+      if let .Err(e) = g.copyBuffer(batch.indirectArgsBuffer,0,self.argsRead,0,@cast<u64>(count*20)) { g.discard()
+        return .Err(e) }
+    }
+    try g.submit()
+    var stats: [16]u8 = {}
+    try g.readBuffer(self.statsRead,0,&mut stats)
+    var out: IndirectCullReadback = { .visibleCount = @cast<u32>(stats[0])|(@cast<u32>(stats[1])<<8)|(@cast<u32>(stats[2])<<16)|(@cast<u32>(stats[3])<<24),
+      .instanceCounts = Vec<u32>.new(a) }
+    if (count > 0) {
+      var raw = match Vec<u8>.zeroed(a,count*20) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation) } }
+      try g.readBuffer(self.argsRead,0,raw.asMutSlice())
+      var r = raw.asSlice()
+      for (var i: usize = 0; i < count; i++) {
+        var o = i*20+4
+        var v = @cast<u32>(r[o])|(@cast<u32>(r[o+1])<<8)|(@cast<u32>(r[o+2])<<16)|(@cast<u32>(r[o+3])<<24)
+        if let .Err(_) = out.instanceCounts.push(v) { return .Err(.Allocation) }
+      }
+    }
+    return .Ok(out)
+  }
+}

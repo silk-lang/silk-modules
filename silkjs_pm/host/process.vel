@@ -1,0 +1,183 @@
+// Running other programs, as scripts.silk and commands.silk do through
+// ChildProcess (silk.system.child_process) and silk.system.subprocess.
+//
+// A request names the program, the directory it starts in, its arguments
+// and its whole environment. `submit` runs it to its end with nothing to
+// read on standard input and keeps what it wrote on standard output and on
+// standard error. `attached` runs it on the streams of this process.
+import pkg.fail { Fail, ok }
+import std.collections.bytes { ByteBuf }
+import std.env as env
+import std.fs { exists }
+import std.mem.allocator { AllocRef }
+import std.os.fs as os_fs
+import std.os.thread as os_thread
+import std.proc { Command, Child, ExitStatus, ProcError, Stdio }
+
+/// What to run. `environment` is every variable the program gets, as
+/// `name=value` entries each ended by a zero byte: the form `environment`
+/// returns and the Silk runner builds. Nothing else is inherited.
+pub struct Request<'a> {
+  pub program: str<'a>,
+  pub directory: str<'a>,
+  pub arguments: &'a [str<'a>],
+  pub environment: str<'a>,
+}
+
+/// Why a program did not run to an end this process saw.
+pub enum ProcessError {
+  /// The program could not be started.
+  Spawn,
+  /// The program started and its end could not be seen.
+  Wait,
+  /// Memory ran out.
+  Memory,
+}
+
+/// How a program ended and what it wrote.
+pub owned struct Outcome {
+  /// The exit code, or nothing when a signal ended the program.
+  pub code: Option<i32>,
+  /// The signal that ended the program, or 0.
+  pub signal: i32,
+  /// What it wrote on standard output.
+  pub output: ByteBuf,
+  /// What it wrote on standard error.
+  pub error: ByteBuf,
+}
+
+/// The exit code of an outcome, as `ChildProcess.exitCode` gives it.
+pub fn exitCode(outcome: &Outcome) -> Option<i32> {
+  return outcome.code
+}
+
+/// The environment of this process as `name=value` entries each ended by a
+/// zero byte, in the order the system keeps them.
+pub fn environment(a: AllocRef) -> Result<ByteBuf, Fail> {
+  var out = ByteBuf.new(a)
+  var entries = try ok(a, env.listVars(a))
+  var items = entries.asSlice()
+  var i: usize = 0
+  while (i < items.len) {
+    try ok(a, out.pushStr(items[i].key.asStr()))
+    try ok(a, out.push('='))
+    try ok(a, out.pushStr(items[i].value.asStr()))
+    try ok(a, out.push(0))
+    i = i + 1
+  }
+  return .Ok(out)
+}
+
+fn command(a: AllocRef, request: &Request) -> Command {
+  var made = Command.new(a, request.program)
+  made.args(request.arguments)
+  if (request.directory.len > 0) made.cwd(request.directory)
+  made.envClear()
+  var block = request.environment
+  var start: usize = 0
+  while (start < block.len) {
+    var end = start
+    while (end < block.len && block[end] != 0) end = end + 1
+    var split = start
+    while (split < end && block[split] != '=') split = split + 1
+    if (split > start && split < end) made.env(block[start..split], block[(split + 1)..end])
+    start = end + 1
+  }
+  return made
+}
+
+// Whether the program and its directory are there to start. Silk's child
+// reports why it could not start; a forked child here can only exit with
+// 127, so the two plain reasons are looked for first.
+fn startable(a: AllocRef, request: &Request) -> bool {
+  if (request.program.len == 0) return false
+  var slash = false
+  var i: usize = 0
+  while (i < request.program.len) {
+    if (request.program[i] == '/') slash = true
+    i = i + 1
+  }
+  if (slash && !exists(a, request.program)) return false
+  if (request.directory.len > 0 && !exists(a, request.directory)) return false
+  return true
+}
+
+fn failed(error: ProcError) -> ProcessError {
+  return match error { .AllocFailed => ProcessError.Memory, _ => ProcessError.Spawn }
+}
+
+fn shut(descriptor: &mut i32) {
+  if (*descriptor >= 0) {
+    _ = unsafe { os_fs.close(*descriptor) }
+    *descriptor = -1
+  }
+}
+
+// Reads what is ready on one stream. False once the stream has ended.
+fn take(descriptor: i32, into: &mut ByteBuf, memory: &mut bool) -> bool {
+  var chunk: [16384]u8 = {}
+  while (true) {
+    var n = unsafe { os_fs.read(descriptor, @cast<*void>(&mut chunk[0]), 16384) }
+    if (n < 0) {
+      if (unsafe { os_fs.errno() } == os_fs.EINTR) continue
+      return false
+    }
+    if (n == 0) return false
+    var piece: &[u8] = { .ptr = @cast<*const u8>(&chunk[0]), .len = @cast<usize>(n) }
+    match into.pushBytes(piece) { .Ok(_) => {}, .Err(_) => { *memory = true }, }
+    return true
+  }
+  return false
+}
+
+/// Runs a program to its end and keeps what it wrote. Standard input gives
+/// the program an immediate end of input. `Spawn` is for a program path or
+/// a directory that is not there and for a process that could not be made;
+/// any other reason the program could not start is seen as exit code 127.
+pub fn submit(a: AllocRef, request: &Request) -> Result<Outcome, ProcessError> {
+  if (!startable(a, request)) return .Err(.Spawn)
+  var made = command(a, request)
+  made.stdinMode(Stdio.Null)
+  made.stdoutMode(Stdio.Pipe)
+  made.stderrMode(Stdio.Pipe)
+  var child = match made.spawn() { .Ok(v) => v, .Err(e) => { return .Err(failed(e)) }, }
+  var output = ByteBuf.new(a)
+  var error = ByteBuf.new(a)
+  var memory = false
+  while (child.stdoutFd >= 0 || child.stderrFd >= 0) {
+    var watched: [2]os_thread.PollFd = {
+      { .fd = child.stdoutFd, .events = os_thread.POLLIN, .revents = 0 },
+      { .fd = child.stderrFd, .events = os_thread.POLLIN, .revents = 0 },
+    }
+    var ready = unsafe { os_thread.poll(&mut watched[0], 2, -1) }
+    if (ready < 0) {
+      if (unsafe { os_fs.errno() } == os_fs.EINTR) continue
+      shut(&mut child.stdoutFd)
+      shut(&mut child.stderrFd)
+      break
+    }
+    if (child.stdoutFd >= 0 && watched[0].revents != 0) {
+      if (!take(child.stdoutFd, &mut output, &mut memory)) shut(&mut child.stdoutFd)
+    }
+    if (child.stderrFd >= 0 && watched[1].revents != 0) {
+      if (!take(child.stderrFd, &mut error, &mut memory)) shut(&mut child.stderrFd)
+    }
+  }
+  var status = match child.waitStatus() { .Ok(v) => v, .Err(_) => { return .Err(.Wait) }, }
+  if (memory) return .Err(.Memory)
+  var outcome: Outcome = { .code = status.code(), .signal = match status.signal() { .Some(s) => s, .None => 0 }, .output = output, .error = error }
+  return .Ok(outcome)
+}
+
+/// Runs a program on the streams of this process and waits for it. The
+/// answer is its exit code, or 128 plus the signal that ended it.
+pub fn attached(a: AllocRef, request: &Request) -> Result<i32, ProcessError> {
+  if (!startable(a, request)) return .Err(.Spawn)
+  var made = command(a, request)
+  made.stdinMode(Stdio.Inherit)
+  made.stdoutMode(Stdio.Inherit)
+  made.stderrMode(Stdio.Inherit)
+  var child = match made.spawn() { .Ok(v) => v, .Err(e) => { return .Err(failed(e)) }, }
+  var status = match child.waitStatus() { .Ok(v) => v, .Err(_) => { return .Err(.Wait) }, }
+  return .Ok(match status { .Exited(code) => code, .Signaled(signal) => 128 + signal })
+}

@@ -1,0 +1,159 @@
+// UiHost.bakeSurfaceIfDirty and destroySurface from
+// gfx/modules/motion/src/ui_host.silk over a StyledUiTree: lays out the
+// surface, takes a layered renderer slot from the LRU, paints its root into
+// a retained scene and stores the result as an RGBA8 texture in the
+// ResourceStore. An unrooted surface bakes fully transparent. A clean
+// surface returns its cached texture without painting.
+//
+// The scene is rasterized by the graphics CPU compositor, the reference
+// the CpuOracle uses for UiRenderer output, then uploaded. The texture is
+// what upstream returns: the caller samples or reads it back.
+import modules { motion }
+import gfx_gpu { GfxDevice, GfxError }
+import gfx_render { ResourceStore, TextureHandle }
+import modules { graphics }
+import ui_renderer { UiRenderer }
+import painter_atlas { PainterGpuAtlas }
+import webgpu_sys as sys
+import std.collections.vec { Vec }
+import std.mem { AllocRef }
+import std.mem.layout { AllocError }
+
+pub enum BakeError { Host(motion.UiHostError), Gfx(GfxError), OutOfMemory }
+
+struct Baked { surfaceId: u32, texture: TextureHandle }
+
+pub owned struct SurfaceBaker {
+  a: AllocRef,
+  baked: Vec<Baked>,
+  pixels: Vec<u32>,
+  bytes: Vec<u8>,
+  pub bakes: u64,
+}
+
+fn mem<T>(r: Result<T,AllocError>) -> Result<T,BakeError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) }
+}
+fn host<T>(r: Result<T,motion.UiHostError>) -> Result<T,BakeError> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => .Err(.Host(e)) }
+}
+fn gfx<T>(r: Result<T,GfxError>) -> Result<T,BakeError> {
+  return match r { .Ok(v) => .Ok(v), .Err(e) => .Err(.Gfx(e)) }
+}
+
+impl SurfaceBaker {
+  pub fn make(a: AllocRef) -> Result<Self,AllocError> {
+    var b: Self = { a, Vec<Baked>.new(a), Vec<u32>.new(a), Vec<u8>.new(a), 0 }
+    return .Ok(b)
+  }
+
+  fn index(self: &Self, surfaceId: u32) -> usize {
+    var b = self.baked.asSlice()
+    for (var i: usize = 0; i < b.len; i++) if (b[i].surfaceId == surfaceId) return i
+    return ~0usize
+  }
+
+  pub fn textureOf(self: &Self, surfaceId: u32) -> Option<TextureHandle> {
+    var at = self.index(surfaceId)
+    return at == ~0usize ? .None : .Some(self.baked.asSlice()[at].texture)
+  }
+
+  pub fn bakeSurfaceIfDirty<'t>(self: &mut Self, ui: &mut motion.UiHost, tree: &mut motion.StyledUiTree<'t>,
+      g: &mut GfxDevice, store: &mut ResourceStore, fonts: &[str], surfaceId: u32, timeSec: f64) -> Result<TextureHandle,BakeError> {
+    var at = self.index(surfaceId)
+    if (at != ~0usize && !(try host(ui.needsBakeSurface(tree, surfaceId, fonts.len)))) return .Ok(self.baked.asSlice()[at].texture)
+    var s = match ui.surface(surfaceId) { .Some(v) => v, .None => { return .Err(.Host(.InvalidSurface)) } }
+    var width = s.width
+    var height = s.height
+    var root = s.rootId
+    _ = try mem(ui.layered.acquire(surfaceId))
+    var rooted = try host(ui.layoutSurface(tree, surfaceId, fonts, timeSec))
+    var n = @cast<usize>(width)*height
+    self.pixels.clear()
+    try mem(self.pixels.pushRepeated(0, n))
+    if (rooted && !(try mem(tree.rasterizeRoot(root, @cast<usize>(width), self.pixels.asMutSlice())))) return .Err(.Host(.Tree))
+    self.bytes.clear()
+    try mem(self.bytes.pushRepeated(0, n*4))
+    var px = self.pixels.asSlice()
+    var out = self.bytes.asMutSlice()
+    for (var i: usize = 0; i < n; i++) {
+      var v = px[i]
+      out[i*4] = @cast<u8>(v >> 24)
+      out[i*4+1] = @cast<u8>((v >> 16) & 255)
+      out[i*4+2] = @cast<u8>((v >> 8) & 255)
+      out[i*4+3] = @cast<u8>(v & 255)
+    }
+    var texture = try gfx(store.createRgba8Texture(g, "ui-surface", width, height, self.bytes.asSlice()))
+    if (at != ~0usize) {
+      store.destroyTexture(g, self.baked.asSlice()[at].texture)
+      self.baked.asMutSlice()[at].texture = texture
+    } else {
+      var e: Baked = { surfaceId, texture }
+      try mem(self.baked.push(e))
+    }
+    _ = try host(ui.markBaked(surfaceId))
+    self.bakes++
+    return .Ok(texture)
+  }
+
+  // bakeSurfaceIfDirty with upstream's GPU path: the painted scene is drawn
+  // by `renderer` into an RGBA8 render target, with the tree's glyph and
+  // image atlases mirrored by `atlas`. An unrooted surface clears to
+  // transparent. The target is reused while the surface size holds.
+  pub fn bakeSurfaceIfDirtyGpu<'t>(self: &mut Self, ui: &mut motion.UiHost, tree: &mut motion.StyledUiTree<'t>,
+      g: &mut GfxDevice, store: &mut ResourceStore, fonts: &[str], surfaceId: u32, timeSec: f64,
+      renderer: &mut UiRenderer, atlas: &mut PainterGpuAtlas) -> Result<TextureHandle,BakeError> {
+    var at = self.index(surfaceId)
+    if (at != ~0usize && !(try host(ui.needsBakeSurface(tree, surfaceId, fonts.len)))) return .Ok(self.baked.asSlice()[at].texture)
+    var s = match ui.surface(surfaceId) { .Some(v) => v, .None => { return .Err(.Host(.InvalidSurface)) } }
+    var width = s.width
+    var height = s.height
+    var root = s.rootId
+    _ = try mem(ui.layered.acquire(surfaceId))
+    var rooted = try host(ui.layoutSurface(tree, surfaceId, fonts, timeSec))
+    var texture = try gfx(store.createRenderTarget(g, "gfx-ui-surface", width, height, sys.WGPUTextureFormat_RGBA8Unorm))
+    var target = try gfx(store.getTexture(g, texture))
+    if (rooted) {
+      if (!(try mem(tree.paintRoot(root)))) return .Err(.Host(.Tree))
+      match atlas.sync(&mut g.device, tree) { .Ok(_) => {}, .Err(_) => { return .Err(.Gfx(.ValidationFailed)) } }
+      match renderer.draw(&mut g.device, tree.scene(), &atlas.gpu, target.view, width, height, 0) {
+        .Ok(_) => {}, .Err(_) => { return .Err(.Gfx(.ValidationFailed)) }
+      }
+    } else {
+      var empty = graphics.Scene.make(self.a)
+      _ = try mem(empty.finish())
+      match renderer.draw(&mut g.device, &empty, &atlas.gpu, target.view, width, height, 0) {
+        .Ok(_) => {}, .Err(_) => { return .Err(.Gfx(.ValidationFailed)) }
+      }
+    }
+    if (at != ~0usize) {
+      store.destroyTexture(g, self.baked.asSlice()[at].texture)
+      self.baked.asMutSlice()[at].texture = texture
+    } else {
+      var e: Baked = { surfaceId, texture }
+      try mem(self.baked.push(e))
+    }
+    _ = try host(ui.markBaked(surfaceId))
+    self.bakes++
+    return .Ok(texture)
+  }
+
+  // Destroys the surface in the host and tree and releases its texture.
+  pub fn destroySurface<'t>(self: &mut Self, ui: &mut motion.UiHost, tree: &mut motion.StyledUiTree<'t>,
+      g: &mut GfxDevice, store: &mut ResourceStore, surfaceId: u32) -> Result<bool,BakeError> {
+    _ = try host(ui.destroySurface(tree, surfaceId))
+    var at = self.index(surfaceId)
+    if (at != ~0usize) {
+      store.destroyTexture(g, self.baked.asSlice()[at].texture)
+      _ = self.baked.swapRemove(at)
+    }
+    return .Ok(true)
+  }
+
+  // Releases every baked texture, as UiHost.destroy does.
+  pub fn destroy(self: &mut Self, g: &mut GfxDevice, store: &mut ResourceStore) {
+    var b = self.baked.asSlice()
+    for (var i: usize = 0; i < b.len; i++) store.destroyTexture(g, b[i].texture)
+    self.baked.clear()
+  }
+}

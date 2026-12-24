@@ -41,7 +41,7 @@ probe = [header, '#include <webgpu/webgpu.h>', '#include <stddef.h>']
 flag_checks = []
 for name, value in schema["constants"].items():
     t = vel(name.split("_")[0])
-    v.append(f"pub const {name}: {t} = {value};")
+    v.append(f"pub const {name}: {t} = {value}")
     if t == "u64":
         flag_checks.append(f"  if ({name} != {value}ULL) return NULL;")
         continue
@@ -62,13 +62,13 @@ for name in records:
     emit(name)
 for i, (name, members) in enumerate(ordered.items()):
     v.append(f"\npub struct {name} {{")
-    checks.append(f"  x{i}: {name} = {{}};")
-    checks.append(f"  if (sizeof({name}) != layout[{len(layout)}]) return false;")
+    checks.append(f"  var x{i}: {name} = {{}}")
+    checks.append(f"  if (Type.sizeOf<{name}>() != layout[{len(layout)}]) return false")
     layout.append(f"sizeof({name})")
     for member in members:
         f = member["name"]
         v.append(f'  pub {field(f)}: {vel(member["type"])},')
-        checks.append(f"  if ((usize)(*const void)&x{i}.{field(f)} - (usize)(*const void)&x{i} != layout[{len(layout)}]) return false;")
+        checks.append(f"  if (@cast<usize>(@cast<*const void>(&x{i}.{field(f)})) - @cast<usize>(@cast<*const void>(&x{i})) != layout[{len(layout)}]) return false")
         layout.append(f"offsetof({name}, {f})")
     v.append("}")
 probe.append("\nconst size_t* velWebgpuLayout(size_t count) {\n  static const size_t layout[] = {")
@@ -88,12 +88,12 @@ assert defaults.keys() == records.keys()
 special = {}
 for key, typ, val in re.findall(r"^pub const (WGPU_\w+): (\w+) = (\S+)$", source, re.M):
     if val == "f32.NAN":
-        special[key] = "f32FromBits(0x7fc00000U)"
+        special[key] = "f32FromBits(0x7fc00000u32)"
     elif val == typ+".MAX":
         special[key] = key
-        v.append(f"pub const {key}: {typ} = ~({typ})0;")
+        v.append(f"pub const {key}: {typ} = ~0{typ}")
     elif typ == "WGPUBool":
-        v.append(f"pub const {key}: u32 = {val};")
+        v.append(f"pub const {key}: u32 = {val}")
         special[key] = key
     else:
         raise ValueError(f"Unknown special value {key}: {val}")
@@ -132,16 +132,18 @@ for name, members in ordered.items():
     v.append(f"\nimpl {name} {{")
     v.append("  pub fn init() -> Self {")
     if len(", ".join(fields)) < 80:
-        v.append(f"    value: {name} = {{" + ", ".join(fields) + "};")
+        v.append(f"    var value: {name} = {{" + ", ".join(fields) + "}")
     else:
-        v.append(f"    value: {name} = {{")
+        v.append(f"    var value: {name} = {{")
         v.extend("      "+item+"," for item in fields)
-        v.append("    };")
-    v.append("    return value;\n  }\n}")
+        v.append("    }")
+    v.append("    return value\n  }\n}")
 
 v.append("\npub struct Api {")
 load = []
 browser = []
+host = []
+hostLoad = []
 for f in schema["functions"]:
     name = f["name"]
     result = f["result"]
@@ -165,33 +167,45 @@ for f in schema["functions"]:
     # Browser host reads record arguments from linear memory. Its only
     # scalarized return record is WGPUFuture, represented by the u64 ID.
     named = ", ".join(f"x{i}: {kind}" for i,kind in enumerate(signature.split(", ")) if kind)
-    browser.append(f"  pub extern fn {name}({named}) -> {vel(result)};")
+    browser.append(f"  pub extern fn {name}({named}) -> {vel(result)}")
+    args = ", ".join(f"x{i}" for i,kind in enumerate(signature.split(", ")) if kind)
+    body = f"unsafe {{ {name}({args}) }}" if vel(result) == "void" else f"return unsafe {{ {name}({args}) }}"
+    host.append(f"  fn host_{name}({named}) -> {vel(result)} {{ {body} }}")
+    hostLoad.append(f"    api.{name} = host_{name}")
     v.append(f"  pub {name}: {ty},")
-    load.append(f'  api.{name} = match symbol(lib, "{symbol}\\0") {{\n    .Some(p) => unsafe {{ ({ty})p }}, .None => {{ return false; }}\n  }};')
+    load.append(f'  api.{name} = match symbol(lib, "{symbol}\\0") {{\n    .Some(p) => unsafe {{ @cast<{ty}>(p) }}, .None => {{ return false }}\n  }}')
 v.append("""}
 
 static if (Target.os != TargetOs.Freestanding) {
 fn symbol(lib: &DynamicLib, name: str) -> Option<*void> {
-  return lib.symbolCStr(name.ptr);
+  return lib.symbolCStr(name.ptr)
 }
 
 pub fn load(lib: &DynamicLib, api: &mut Api) -> bool {""")
 v.extend(load)
-v.append("""  return true;
+v.append("""  return true
 }
 
 pub fn compatible(lib: &DynamicLib) -> bool {
-  fetch := match symbol(lib, "velWebgpuLayout\\0") {
-    .Some(p) => unsafe { (*fn(usize) -> *const usize)p }, .None => { return false; }
-  };
+  var fetch = match symbol(lib, "velWebgpuLayout\\0") {
+    .Some(p) => unsafe { @cast<*fn(usize) -> *const usize>(p) }, .None => { return false }
+  }
   unsafe {
-    layout := fetch(LAYOUT_WORDS);
-    if (layout == nullptr) return false;""")
+    var layout = fetch(LAYOUT_WORDS)
+    if (layout == nullptr) return false""")
 v[-1] = v[-1].replace("LAYOUT_WORDS", str(len(layout)))
 v.extend("  " + check for check in checks)
-v.append("  }\n  return true;\n}")
+v.append("  }\n  return true\n}")
 v.append("} else {")
 v.extend(browser)
+v.append("")
+v.append("  // The direct Wasm linker cannot take the address of an import, so the")
+v.append("  // table holds guest wrappers. The browser host supplies every import.")
+v.extend(host)
+v.append("")
+v.append("  pub fn loadHost(api: &mut Api) {")
+v.extend(hostLoad)
+v.append("  }")
 v.append("}")
 (out / "lib.vel").write_text("\n".join(v)+"\n")
 (out / "abi.c").write_text("\n".join(probe)+"\n")

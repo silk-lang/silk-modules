@@ -1,0 +1,326 @@
+//! Exit tables for x64_backend (jit_exit_state has the format and the reason): one record per
+//! exit, chunks shared between records, a two-instruction stub per exit and one common stub
+//! per function that hands the record to the EXIT_STATE helper.
+//!
+//! Vel port: only the compiled-entry mode is ported (x64_backend's header). Silk's frame mode
+//! (the common stub handing the record to FRAME_EXIT, the frame trailer of exits that leave
+//! inlined bodies, the virtual trailer of escape-eliminated objects, lazy stores, preset and
+//! armed closures' slots) is not: x64_backend.supported refuses inline frames and virtual
+//! objects, so no exit here has frames or virtuals, and every exit slot is the value's own
+//! (Silk's exitSlotOf off a baseline frame). The EXIT_STATE helper is relocation symbol
+//! jit_helpers.helperSymbol(Helper.ExitState), called through RAX. Errors: AllocError.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+import std.collections.vec { Vec }
+import std.panic { die }
+import asm_x64 { Alu, Assembler, Label, Mem, Reg, Width }
+import ssa { Function, Op, Type, Own, SlotMode, NONE }
+import x64_regalloc { Allocation, GPR, XMM, gprAt, gprCount, xmmAt }
+import jit_helpers { Helper, helperSymbol }
+import jit_exit_state { CHUNK, RECORD_HEAD, CODE_FROM_FRAME, ARGUMENTS_FOLLOW, DUMP_BYTES, DUMP_INTEGERS, DUMP_DOUBLES, ENTRY_VALUE, ENTRY_VALUE_RETAIN, ENTRY_INT_CONST, ENTRY_INT_REGISTER, ENTRY_INT_FRAME, ENTRY_BOOL_REGISTER, ENTRY_BOOL_FRAME, ENTRY_F64_REGISTER, ENTRY_F64_FRAME, ENTRY_RELEASE }
+
+/// x64_backend.SLOT_BYTES and INPUT_ENV (x64_backend imports this module, so these cannot
+/// come from there).
+const SLOT_BYTES: u32 = 16
+const INPUT_ENV: u32 = 4
+/// js_compiled.EXIT_DEOPT and EXIT_POLL.
+const EXIT_DEOPT: u32 = 1
+const EXIT_POLL: u32 = 2
+
+const CHUNK_WORDS: usize = 16
+/// In a record's chunk word before emission: the rest is a word offset into Tables.tails.
+const TAIL: u32 = 2147483648
+/// How many of the latest tails a new one is compared with.
+const TAILS_SEEN: usize = 4
+
+/// The records and chunks of one function, as u32 words; chunks are told apart by content.
+owned struct Tables {
+  records: Vec<u32>,
+  /// Word index in `records` of each exit's record.
+  recordAt: Vec<u32>,
+  chunks: Vec<u32>,
+  /// Open addressing over chunk numbers (NONE: empty); its length is a power of two.
+  buckets: Vec<u32>,
+  chunkCount: u32,
+  /// Partial last chunks, at their own length, emitted after `chunks`; tailAt is where each begins.
+  tails: Vec<u32>,
+  tailAt: Vec<u32>,
+}
+
+fn hashChunk(words: &[u32]) -> u32 {
+  var hash: u32 = 2166136261
+  var i: usize = 0
+  while (i < words.len) { hash = (hash ^ words[i]) * 16777619
+    i = i + 1 }
+  return hash
+}
+
+impl Tables {
+  fn make(a: AllocRef) -> Result<Tables, AllocError> {
+    var buckets = Vec<u32>.new(a)
+    try buckets.pushRepeated(NONE, 64)
+    return .Ok(Tables { records: Vec<u32>.new(a), recordAt: Vec<u32>.new(a), chunks: Vec<u32>.new(a), buckets: buckets, chunkCount: 0, tails: Vec<u32>.new(a), tailAt: Vec<u32>.new(a) })
+  }
+  fn same(self: &Self, chunk: u32, words: &[u32]) -> bool {
+    var base = @cast<usize>(chunk) * CHUNK_WORDS
+    var i: usize = 0
+    while (i < CHUNK_WORDS) { if (self.chunks.asSlice()[base + i] != words[i]) return false
+      i = i + 1 }
+    return true
+  }
+  fn place(self: &mut Self, chunk: u32, hash: u32) {
+    var mask = @cast<u32>(self.buckets.len()) - 1
+    var at = hash & mask
+    while (self.buckets.asSlice()[at] != NONE) { at = (at + 1) & mask }
+    self.buckets.asMutSlice()[at] = chunk
+  }
+  /// The word offset in `tails` of the first `used` words of `words`: an exit's last, partial
+  /// chunk, stored at its own length (the helper reads only the entries the record counts).
+  /// Equal to one of the last few tails, it shares that one: neighbouring exits often agree.
+  fn tail(self: &mut Self, words: &[u32], used: usize) -> Result<u32, AllocError> {
+    var back: usize = 0
+    while (back < TAILS_SEEN && back < self.tailAt.len()) {
+      var at = @cast<usize>(self.tailAt.asSlice()[self.tailAt.len() - 1 - back])
+      var end = self.tails.len()
+      if (back > 0) end = @cast<usize>(self.tailAt.asSlice()[self.tailAt.len() - back])
+      if (end - at >= used) {
+        var i: usize = 0
+        while (i < used && self.tails.asSlice()[at + i] == words[i]) { i = i + 1 }
+        if (i == used) return .Ok(@cast<u32>(at))
+      }
+      back = back + 1
+    }
+    var at = @cast<u32>(self.tails.len())
+    try self.tailAt.push(at)
+    try self.tails.pushSlice(words[0..used])
+    return .Ok(at)
+  }
+  /// The number of the chunk holding `words` (CHUNK_WORDS of them), stored once.
+  fn intern(self: &mut Self, words: &[u32]) -> Result<u32, AllocError> {
+    var hash = hashChunk(words)
+    var mask = @cast<u32>(self.buckets.len()) - 1
+    var at = hash & mask
+    while (true) {
+      var found = self.buckets.asSlice()[at]
+      if (found == NONE) break
+      if (self.same(found, words)) return .Ok(found)
+      at = (at + 1) & mask
+    }
+    var chunk = self.chunkCount
+    try self.chunks.pushSlice(words)
+    self.chunkCount = chunk + 1
+    // Half full: double and place every chunk again.
+    if (@cast<usize>(self.chunkCount) * 2 > self.buckets.len()) {
+      var size = self.buckets.len() * 2
+      self.buckets.clear()
+      try self.buckets.pushRepeated(NONE, size)
+      var c: u32 = 0
+      while (c < self.chunkCount) {
+        var base = @cast<usize>(c) * CHUNK_WORDS
+        var copy: [16]u32 = {}
+        var i: usize = 0
+        while (i < CHUNK_WORDS) { copy[i] = self.chunks.asSlice()[base + i]
+          i = i + 1 }
+        self.place(c, hashChunk(&copy))
+        c = c + 1
+      }
+    } else self.place(chunk, hash)
+    return .Ok(chunk)
+  }
+}
+
+/// What emit reads of x64_backend's Emitter (Silk passed the Emitter; Vel forbids the
+/// import cycle): where each value lives, each `const.i32`'s constant, the exit labels and
+/// the record labels, where the ABI inputs are and the frame's size (Emitter.inputs, frame).
+pub struct Context<'s> {
+  pub a: &'s mut Assembler,
+  pub places: &'s Allocation,
+  pub constantKnown: &'s [bool],
+  pub constantValues: &'s [i32],
+  pub exitLabels: &'s [Label],
+  pub records: &'s [Label],
+  pub inputs: i32,
+  pub frame: i32,
+}
+
+/// Whether the prologue saved allocatable register `index` (Emitter.saves).
+fn saves(places: &Allocation, index: usize) -> bool { return ((places.savedMask >> @cast<u32>(index)) & 1) != 0 }
+
+/// Frees the frame and pops the saved registers (Emitter.unwind). Keeps RAX.
+fn unwind(a: &mut Assembler, places: &Allocation, frame: i32) -> Result<bool, AllocError> {
+  if (frame != 0) try a.aluImm(Alu.Add, Width.W64, Reg.Rsp, frame)
+  var r = gprCount()
+  while (r > 0) { r = r - 1
+    if (saves(places, r)) try a.pop(gprAt(r)) }
+  return .Ok(true)
+}
+
+/// The exit stubs, the common stub and the tables of `function`'s exits, at the end of the
+/// code. Each exit label is bound to its stub.
+pub fn emit(e: Context, function: &Function) -> Result<bool, AllocError> {
+  var exitCount = function.exits.len()
+  if (exitCount == 0) return .Ok(true)
+  var alloc = function.a
+  // What each exit returns: a poll's is an interrupt, a call's the status in its result slot.
+  var codes = Vec<u32>.new(alloc)
+  try codes.pushRepeated(EXIT_DEOPT, exitCount)
+  var i: usize = 0
+  while (i < function.insts.len()) {
+    var inst = function.insts.asSlice()[i]
+    if (inst.exit != NONE) {
+      if (inst.op == Op.Poll) codes.asMutSlice()[inst.exit] = EXIT_POLL
+      else if (inst.op == Op.Call) codes.asMutSlice()[inst.exit] = CODE_FROM_FRAME | (inst.result * SLOT_BYTES)
+    }
+    i = i + 1
+  }
+  var tables = try Tables.make(alloc)
+  var chunkSize = @cast<usize>(CHUNK)
+  // Kind and operand per entry of the exit at hand: one per slot, then the releases. Reused
+  // from exit to exit.
+  var entries = Vec<u32>.new(alloc)
+  var x: usize = 0
+  while (x < exitCount) {
+    var exit = function.exits.asSlice()[x]
+    var count = function.exitSlots(exit)
+    entries.clear()
+    if (exit.frames != 0) die("x64_exits: an exit that leaves inlined bodies is frame mode, which is not ported")
+    var s: u32 = 0
+    while (s < count + exit.inner) {
+      var slot = function.slot(exit, s)
+      if (slot.mode == SlotMode.Virtual) die("x64_exits: a virtual object is frame mode, which is not ported")
+      var v = slot.value
+      var info = function.value(v)
+      var kind = e.places.kind(v)
+      var entry = ENTRY_VALUE
+      var operand = v * SLOT_BYTES
+      if (info.ty == Type.I32 || info.ty == Type.Bool) {
+        var boolean = info.ty == Type.Bool
+        if (e.constantKnown[v]) { entry = ENTRY_INT_CONST
+          operand = @cast<u32>(e.constantValues[v]) }
+        else if (kind == GPR) {
+          operand = @cast<u32>(e.places.registerOf(v))
+          if (boolean) entry = ENTRY_BOOL_REGISTER
+          else entry = ENTRY_INT_REGISTER
+        } else if (boolean) entry = ENTRY_BOOL_FRAME
+        else entry = ENTRY_INT_FRAME
+      } else if (info.ty == Type.F64) {
+        if (kind == XMM) { operand = @cast<u32>(e.places.registerOf(v))
+          entry = ENTRY_F64_REGISTER }
+        else entry = ENTRY_F64_FRAME
+      } else if (!(info.own == Own.Imm || slot.mode == SlotMode.Imm || info.own == Own.Owned)) {
+        // A move hands its count over; a dup (a borrow) adds the slot's own.
+        entry = ENTRY_VALUE_RETAIN
+      }
+      try entries.push(entry)
+      try entries.push(operand)
+      s = s + 1
+    }
+    // What an inlined body still owned (Exit.drops): released once the state is written.
+    while (s < function.slotCount(exit)) {
+      var slot = function.slot(exit, s)
+      if (slot.mode == SlotMode.Move) {
+        try entries.push(ENTRY_RELEASE)
+        try entries.push(slot.value * SLOT_BYTES)
+      }
+      s = s + 1
+    }
+    var total = @cast<u32>(entries.len() / 2)
+    try tables.recordAt.push(@cast<u32>(tables.records.len()))
+    try tables.records.push(exit.pc)
+    // Bit 31 of the depth: parameter values follow the stack (jit_exit_state).
+    if (function.argumentSlots != 0) try tables.records.push(exit.stackDepth | ARGUMENTS_FOLLOW)
+    else try tables.records.push(exit.stackDepth)
+    try tables.records.push(codes.asSlice()[x])
+    try tables.records.push(count)
+    try tables.records.push(total)
+    try tables.records.push(exit.frames)
+    var at: usize = 0
+    while (at < entries.len()) {
+      var words: [16]u32 = {}
+      var within: usize = 0
+      while (within < chunkSize * 2 && at < entries.len()) {
+        words[within] = entries.asSlice()[at]
+        within = within + 1
+        at = at + 1
+      }
+      // The chunk's number for now, or TAIL with a tail's word offset; its byte offset once
+      // the records' size is known.
+      var named: u32 = 0
+      if (within < chunkSize * 2) { var t = try tables.tail(&words, within)
+        named = TAIL | t }
+      else named = try tables.intern(&words)
+      try tables.records.push(named)
+    }
+    x = x + 1
+  }
+  // Stubs: the record's address, then the common stub.
+  var common = try e.a.label()
+  x = 0
+  while (x < exitCount) {
+    var label = e.records[x]
+    e.a.bind(e.exitLabels[x])
+    try e.a.leaLabel(Reg.Rax, label)
+    try e.a.jmp(common)
+    x = x + 1
+  }
+  // The common stub: RAX the record, RSI the state. The registers go below the frame, where
+  // the helper reads them; the frame base is then DUMP_BYTES above RSP.
+  e.a.bind(common)
+  try e.a.aluImm(Alu.Sub, Width.W64, Reg.Rsp, DUMP_BYTES)
+  var r: usize = 0
+  while (r < gprCount()) {
+    if (saves(e.places, r)) try e.a.store(Width.W64, Mem.at(Reg.Rsp, @cast<i32>(r) * 8), e.places.pool.registers[r])
+    r = r + 1
+  }
+  var doubles: u32 = 0
+  var v: u32 = 0
+  while (v < function.valueCount()) {
+    if (e.places.kind(v) == XMM) doubles = doubles | (@cast<u32>(1) << @cast<u32>(e.places.registerOf(v)))
+    v = v + 1
+  }
+  var d: u32 = 0
+  while (d < DUMP_DOUBLES) {
+    if (((doubles >> d) & 1) != 0) try e.a.storeDouble(Mem.at(Reg.Rsp, @cast<i32>((DUMP_INTEGERS + d) * 8)), xmmAt(@cast<usize>(d)))
+    d = d + 1
+  }
+  // exit_state(env, state, frame, record, dump): RSI still holds the state.
+  try e.a.load(Width.W64, Reg.Rdi, Mem.at(Reg.Rsp, DUMP_BYTES + e.inputs + @cast<i32>(INPUT_ENV * 8)))
+  try e.a.lea(Width.W64, Reg.Rdx, Mem.at(Reg.Rsp, DUMP_BYTES))
+  try e.a.mov(Width.W64, Reg.Rcx, Reg.Rax)
+  try e.a.mov(Width.W64, Reg.R8, Reg.Rsp)
+  try e.a.movSymbol(Reg.Rax, helperSymbol(Helper.ExitState))
+  try e.a.callReg(Reg.Rax)
+  try e.a.aluImm(Alu.Add, Width.W64, Reg.Rsp, DUMP_BYTES)
+  try unwind(e.a, e.places, e.frame)
+  try e.a.ret()
+  // The tables: records, then chunks. A record's words are gathered in `out` and appended
+  // at once, before the next record's label.
+  var recordWords = @cast<u32>(tables.records.len())
+  var out = try Vec<u32>.withCapacity(alloc, tables.records.len())
+  x = 0
+  var wordAt: usize = 0
+  while (x < exitCount) {
+    var start = tables.recordAt.asSlice()[x]
+    try e.a.data32s(out.asSlice())
+    out.clear()
+    e.a.bind(e.records[x])
+    var end = recordWords
+    if (x + 1 < exitCount) end = tables.recordAt.asSlice()[x + 1]
+    // The chunk words, one per CHUNK entries.
+    var chunked = start + RECORD_HEAD + (tables.records.asSlice()[@cast<usize>(start) + 4] + CHUNK - 1) / CHUNK
+    while (@cast<u32>(wordAt) < end) {
+      var value = tables.records.asSlice()[wordAt]
+      if (@cast<u32>(wordAt) >= start + RECORD_HEAD && @cast<u32>(wordAt) < chunked) {
+        if ((value & TAIL) != 0) value = (recordWords + @cast<u32>(tables.chunks.len()) + (value & (TAIL - 1)) - start) * 4
+        else value = (recordWords + value * @cast<u32>(CHUNK_WORDS) - start) * 4
+      }
+      try out.push(value)
+      wordAt = wordAt + 1
+    }
+    x = x + 1
+  }
+  try e.a.data32s(out.asSlice())
+  try e.a.data32s(tables.chunks.asSlice())
+  try e.a.data32s(tables.tails.asSlice())
+  return .Ok(true)
+}

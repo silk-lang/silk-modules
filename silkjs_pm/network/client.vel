@@ -1,0 +1,835 @@
+// NativeHttp: the real HTTP client behind pm.host.http, for http:// and
+// https://, as silk.http.client_native gives it to npm/registry.silk.
+//
+// HTTP/1.1 only. Requests of one sendAll run at the same time on a pool of
+// threads, up to the concurrency limit; the answers come back in request
+// order. Idle keep-alive connections are kept between batches, shared by
+// every thread, and a GET on a kept connection that turns out to be closed
+// is sent once more on a new connection. TLS is OpenSSL (std.tls) with the
+// platform trust store, or the PEM bundle in SSL_CERT_FILE. Redirects follow
+// the Silk client: up to 10, never from HTTPS to HTTP, and Authorization and
+// Cookie are dropped when the origin changes. HTTPS_PROXY, HTTP_PROXY,
+// ALL_PROXY and NO_PROXY are read like Silk reads them; only http:// proxies
+// work, HTTPS goes through a CONNECT tunnel.
+//
+// Everything a worker makes (responses, connections) comes from the
+// synchronized system allocator of pm.host.pool, so it can be dropped on
+// any thread.
+import pm { Http, Request, Response, HttpError, HttpErrorKind, Field, httpError, Pool, Ticket, workerAlloc, syncAlloc, variable, workingDirectory, Fail, exhausted }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.ops { swap }
+import std.sync { Mutex, Arc }
+import std.http as http { Message, Options }
+import std.http.head as head { Header }
+import std.http { HttpError as WireError }
+import std.io.writer as writer { Writer }
+import std.net as net { TcpStream }
+import std.tls { Client, ClientOptions, TlsError }
+import std.url as url { Url }
+import std.encoding.base64 as base64 { Encoding }
+import std.text { eqIgnoreAsciiCase }
+import std.time { Instant }
+
+/// How many requests run at the same time unless the client says otherwise.
+pub const DEFAULT_CONCURRENCY: usize = 32
+/// How many redirects a request follows unless the client says otherwise.
+pub const DEFAULT_MAX_REDIRECTS: usize = 10
+/// The time limit of each connection attempt and each read or write, in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: i32 = 30000
+/// How many idle connections are kept.
+pub const MAX_IDLE: usize = 64
+const IDLE_MS: u64 = 30000
+
+// An http:// proxy: where it is, and the Basic credentials from its URL.
+owned struct Proxy {
+  host: ByteBuf,
+  port: u16,
+  // "Basic <token>", or empty.
+  auth: ByteBuf,
+}
+
+owned struct Settings {
+  maxRedirects: usize,
+  timeoutMs: i32,
+  // The PEM bundle; empty for platform trust.
+  trust: ByteBuf,
+  secureProxy: Option<Proxy>,
+  plainProxy: Option<Proxy>,
+  bypass: ByteBuf,
+}
+
+// One idle connection. For a plain connection through a proxy the key is the
+// proxy; for a tunnel it is the origin.
+owned struct PlainConn { host: ByteBuf, port: u16, proxied: bool, since: Instant, stream: TcpStream }
+owned struct SecureConn { host: ByteBuf, port: u16, since: Instant, stream: Client }
+unsafe impl Send for SecureConn {}
+
+owned struct Idle {
+  plain: Vec<PlainConn>,
+  secure: Vec<SecureConn>,
+}
+
+/// Internal: what the client and its threads share.
+pub owned struct Shared {
+  settings: Settings,
+  idle: Mutex<Idle>,
+}
+unsafe impl Send for Shared {}
+unsafe impl Sync for Shared {}
+
+/// Internal: one request given to a thread.
+pub owned struct Job {
+  shared: Arc<Shared>,
+  request: Request,
+}
+unsafe impl Send for Job {}
+
+/// Internal: the end of one request.
+pub owned enum Outcome {
+  Answer(Response),
+  Failed(HttpError),
+  Exhausted,
+}
+unsafe impl Send for Outcome {}
+
+/// The HTTP client. Make it with `fromEnvironment` or `direct`.
+pub owned struct NativeHttp {
+  shared: Arc<Shared>,
+  concurrency: usize,
+  workers: Option<Pool<Job, Outcome>>,
+}
+
+fn failure(kind: HttpErrorKind, message: str<'static>) -> Outcome {
+  return Outcome.Failed(httpError(kind, message))
+}
+
+fn copy(text: str) -> Result<ByteBuf, bool> {
+  return match ByteBuf.fromStr(workerAlloc(), text) { .Ok(v) => .Ok(v), .Err(_) => .Err(false), }
+}
+
+fn put(b: &mut ByteBuf, s: str) -> bool {
+  return match b.pushStr(s) { .Ok(_) => true, .Err(_) => false, }
+}
+
+fn putByte(b: &mut ByteBuf, c: u8) -> bool {
+  return match b.push(c) { .Ok(_) => true, .Err(_) => false, }
+}
+
+fn hasQuery(u: &Url) -> bool {
+  return match u.query { .Some(_) => true, .None => false, }
+}
+
+fn hasProxy(p: &Option<Proxy>) -> bool {
+  return match p { .Some(_) => true, .None => false, }
+}
+
+fn isSpace(c: u8) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+fn hexValue(c: u8) -> Option<u8> {
+  if (c >= '0' && c <= '9') return .Some(c - '0')
+  if (c >= 'a' && c <= 'f') return .Some(c - 'a' + 10)
+  if (c >= 'A' && c <= 'F') return .Some(c - 'A' + 10)
+  return .None
+}
+
+fn lowered(c: u8) -> u8 { return (c >= 'A' && c <= 'Z') ? c + 32 : c }
+
+fn badProxy() -> HttpError {
+  return httpError(HttpErrorKind.InvalidUrl, "The proxy URL is not valid; only http://host:port proxies are supported.")
+}
+
+enum Read { Ok, Bad, Memory }
+
+// Reads a proxy URL such as `http://user:pass@proxy:3128/` like Silk's proxyConfig.
+fn proxyConfig(raw: str, out: &mut Option<Proxy>) -> Result<Read, HttpError> {
+  var start: usize = 0
+  var end = raw.len
+  while (start < end && isSpace(raw[start])) start++
+  while (end > start && isSpace(raw[end - 1])) end--
+  var full = ByteBuf.new(workerAlloc())
+  var index = start
+  var scheme = false
+  while (index + 2 < end) {
+    if (raw[index] == ':' && raw[index + 1] == '/' && raw[index + 2] == '/') { scheme = true
+      break }
+    if (raw[index] == '/' || raw[index] == '@') break
+    index++
+  }
+  if (!scheme) { if let .Err(_) = full.pushStr("http://") { return .Ok(Read.Memory) } }
+  if let .Err(_) = full.pushStr(raw[start..end]) { return .Ok(Read.Memory) }
+  var text = full.asStr()
+  var authority: usize = 0
+  for (var i: usize = 0; i + 2 < text.len; i++) {
+    if (text[i] == ':' && text[i + 1] == '/' && text[i + 2] == '/') { authority = i + 3
+      break }
+  }
+  if (!eqIgnoreAsciiCase(text[..authority], "http://")) {
+    return .Err(httpError(HttpErrorKind.InvalidUrl, "HTTPS proxies are not supported; use an http:// proxy URL."))
+  }
+  var finish = authority
+  while (finish < text.len && text[finish] != '/' && text[finish] != '?' && text[finish] != '#') finish++
+  if (finish < text.len && !(finish + 1 == text.len && text[finish] == '/')) return .Err(badProxy())
+  var at: usize = authority
+  var hasAt = false
+  for (var i: usize = authority; i < finish; i++) { if (text[i] == '@') { at = i
+    hasAt = true } }
+  var hostStart = hasAt ? at + 1 : authority
+  var stripped = ByteBuf.new(workerAlloc())
+  if let .Err(_) = stripped.pushStr("http://") { return .Ok(Read.Memory) }
+  if let .Err(_) = stripped.pushStr(text[hostStart..finish]) { return .Ok(Read.Memory) }
+  var parsed = match url.parse(stripped.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(badProxy()) }, }
+  if (parsed.host.len == 0) return .Err(badProxy())
+  var auth = ByteBuf.new(workerAlloc())
+  if (hasAt) {
+    var credentials = ByteBuf.new(workerAlloc())
+    var i = authority
+    while (i < at) {
+      var byte = text[i]
+      if (byte == '%' && i + 2 < at) {
+        match hexValue(text[i + 1]) {
+          .Some(high) => {
+            match hexValue(text[i + 2]) { .Some(low) => { byte = high * 16 + low
+              i += 2 }, .None => {}, }
+          },
+          .None => {},
+        }
+      }
+      if let .Err(_) = credentials.push(byte) { return .Ok(Read.Memory) }
+      i++
+    }
+    var size = match base64.encodedLength(credentials.len(), Encoding.Standard) { .Ok(v) => v, .Err(_) => { return .Err(badProxy()) }, }
+    var token = match ByteBuf.withCapacity(workerAlloc(), size) { .Ok(v) => v, .Err(_) => { return .Ok(Read.Memory) }, }
+    if let .Err(_) = token.pushRepeated(0, size) { return .Ok(Read.Memory) }
+    var written = match base64.encode(credentials.asBytes(), token.asMutBytes(), Encoding.Standard) {
+      .Ok(v) => v, .Err(_) => { return .Err(badProxy()) },
+    }
+    if let .Err(_) = auth.pushStr("Basic ") { return .Ok(Read.Memory) }
+    if let .Err(_) = auth.pushBytes(token.asBytes()[..written]) { return .Ok(Read.Memory) }
+  }
+  var host = match copy(parsed.host) { .Ok(v) => v, .Err(_) => { return .Ok(Read.Memory) }, }
+  var port: u16 = match parsed.port { .Some(p) => p, .None => 80, }
+  var made: Proxy = { host, port, auth }
+  *out = .Some(made)
+  return .Ok(Read.Ok)
+}
+
+// The first of `names` that is set and not empty.
+fn firstVariable(a: AllocRef, names: &[str]) -> Result<Option<ByteBuf>, Fail> {
+  for (var i: usize = 0; i < names.len; i++) {
+    match try variable(a, names[i]) {
+      .Some(value) => { if (value.len() > 0) return .Ok(.Some(value)) },
+      .None => {},
+    }
+  }
+  return .Ok(.None)
+}
+
+fn entryMatches(raw: str, host: str) -> bool {
+  var start: usize = 0
+  var end = raw.len
+  while (start < end && isSpace(raw[start])) start++
+  while (end > start && isSpace(raw[end - 1])) end--
+  if (end - start == 1 && raw[start] == '*') return true
+  if (start < end && raw[start] == '*') start++
+  if (start < end && raw[start] == '.') start++
+  if (start < end && raw[start] == '[') {
+    start++
+    var close = start
+    while (close < end && raw[close] != ']') close++
+    end = close
+  } else {
+    var colons: usize = 0
+    var last = end
+    for (var i: usize = start; i < end; i++) { if (raw[i] == ':') { colons++
+      last = i } }
+    if (colons == 1) end = last
+  }
+  var length = end - start
+  if (length == 0 || length > host.len) return false
+  var offset = host.len - length
+  if (offset > 0 && host[offset - 1] != '.') return false
+  for (var i: usize = 0; i < length; i++) {
+    if (lowered(raw[start + i]) != lowered(host[offset + i])) return false
+  }
+  return true
+}
+
+// Whether `host` matches an entry of a NO_PROXY list, as Silk decides it.
+pub fn bypassed(list: str, host: str) -> bool {
+  var name = host
+  if (name.len >= 2 && name[0] == '[' && name[name.len - 1] == ']') name = host[1..host.len - 1]
+  var start: usize = 0
+  while (start <= list.len) {
+    var end = start
+    while (end < list.len && list[end] != ',') end++
+    if (entryMatches(list[start..end], name)) return true
+    start = end + 1
+  }
+  return false
+}
+
+fn emptySettings() -> Settings {
+  var made: Settings = {
+    DEFAULT_MAX_REDIRECTS, DEFAULT_TIMEOUT_MS, ByteBuf.new(workerAlloc()), .None, .None, ByteBuf.new(workerAlloc()),
+  }
+  return made
+}
+
+fn build(a: AllocRef, settings: Settings) -> Result<NativeHttp, Fail> {
+  var idle: Idle = { Vec<PlainConn>.new(workerAlloc()), Vec<SecureConn>.new(workerAlloc()) }
+  var shared: Shared = { settings, Mutex<Idle>.new(idle) }
+  var arc = match Arc<Shared>.new(syncAlloc(), shared) { .Ok(v) => v, .Err(_) => { return .Err(exhausted(a)) }, }
+  var made: NativeHttp = { arc, DEFAULT_CONCURRENCY, .None }
+  return .Ok(made)
+}
+
+impl NativeHttp {
+  /// A client with platform trust and no proxy, whatever the environment says.
+  pub fn direct(a: AllocRef) -> Result<NativeHttp, Fail> {
+    return build(a, emptySettings())
+  }
+
+  /// A client that uses SSL_CERT_FILE as its PEM bundle and the proxy variables, like Silk's
+  /// NativeHttp.fromEnvironment. The inner error is a bad SSL_CERT_FILE or proxy URL.
+  pub fn fromEnvironment(a: AllocRef) -> Result<Result<NativeHttp, HttpError>, Fail> {
+    var settings = emptySettings()
+    var secureNames: [4]str = { "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy" }
+    var plainNames: [4]str = { "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy" }
+    var bypassNames: [2]str = { "NO_PROXY", "no_proxy" }
+    match try firstVariable(a, secureNames[..]) {
+      .Some(text) => {
+        match proxyConfig(text.asStr(), &mut settings.secureProxy) {
+          .Ok(r) => { if (r != Read.Ok) return .Err(exhausted(a)) },
+          .Err(e) => { return .Ok(.Err(e)) },
+        }
+      },
+      .None => {},
+    }
+    match try firstVariable(a, plainNames[..]) {
+      .Some(text) => {
+        match proxyConfig(text.asStr(), &mut settings.plainProxy) {
+          .Ok(r) => { if (r != Read.Ok) return .Err(exhausted(a)) },
+          .Err(e) => { return .Ok(.Err(e)) },
+        }
+      },
+      .None => {},
+    }
+    match try firstVariable(a, bypassNames[..]) {
+      .Some(text) => { if let .Err(_) = settings.bypass.pushStr(text.asStr()) { return .Err(exhausted(a)) } },
+      .None => {},
+    }
+    match try variable(a, "SSL_CERT_FILE") {
+      .Some(value) => {
+        if (value.len() == 0) {
+          return .Ok(.Err(httpError(HttpErrorKind.Tls, "SSL_CERT_FILE is empty; unset it to use platform trust.")))
+        }
+        if (value.asBytes()[0] != '/') {
+          var cwd = try workingDirectory(a)
+          if let .Err(_) = settings.trust.pushStr(cwd.asStr()) { return .Err(exhausted(a)) }
+          if (cwd.len() > 0 && cwd.asBytes()[cwd.len() - 1] != '/') {
+            if let .Err(_) = settings.trust.push('/') { return .Err(exhausted(a)) }
+          }
+        }
+        if let .Err(_) = settings.trust.pushStr(value.asStr()) { return .Err(exhausted(a)) }
+      },
+      .None => {},
+    }
+    return .Ok(.Ok(try build(a, settings)))
+  }
+
+  /// Runs up to `count` requests at the same time (at least 1).
+  pub fn withConcurrency(self: Self, count: usize) -> NativeHttp {
+    self.concurrency = count == 0 ? 1usize : count
+    self.workers = .None
+    return self
+  }
+
+  /// How many requests run at the same time.
+  pub fn concurrency(self: &Self) -> usize { return self.concurrency }
+
+  /// How many idle connections are kept now.
+  pub fn idleConnections(self: &Self) -> usize {
+    var guard = self.shared.get().idle.lock()
+    var state = guard.getMut()
+    return state.plain.len() + state.secure.len()
+  }
+}
+
+fn wireFailure(e: WireError) -> Outcome {
+  if (e == WireError.ResolveFailed || e == WireError.InvalidHost) return failure(HttpErrorKind.Connect, "Could not resolve the host name.")
+  if (e == WireError.ConnectFailed) return failure(HttpErrorKind.Connect, "Could not connect to the server.")
+  if (e == WireError.Timeout) return failure(HttpErrorKind.Timeout, "The request deadline passed.")
+  if (e == WireError.BodyTooLarge) return failure(HttpErrorKind.TooLarge, "The response body exceeds the configured limit.")
+  if (e == WireError.OutOfMemory) return Outcome.Exhausted
+  return failure(HttpErrorKind.Protocol, "The HTTP exchange failed.")
+}
+
+fn tlsFailure(e: TlsError) -> Outcome {
+  if (e == TlsError.Timeout) return failure(HttpErrorKind.Timeout, "The TLS handshake did not finish before the deadline.")
+  if (e == TlsError.UntrustedPeer) return failure(HttpErrorKind.Tls, "The server certificate chain is not valid.")
+  if (e == TlsError.InvalidHost) return failure(HttpErrorKind.Tls, "The server name cannot be checked against its certificate.")
+  if (e == TlsError.Configuration || e == TlsError.InvalidPath) return failure(HttpErrorKind.Tls, "Could not load the trust source.")
+  if (e == TlsError.IoFailed || e == TlsError.Closed || e == TlsError.Truncated) {
+    return failure(HttpErrorKind.Tls, "The connection failed during the TLS handshake.")
+  }
+  return failure(HttpErrorKind.Tls, "The TLS connection failed.")
+}
+
+fn redirectFailure(message: str<'static>) -> Outcome { return failure(HttpErrorKind.Redirect, message) }
+
+// What one hop sends.
+struct Target<'a> {
+  secure: bool,
+  host: str<'a>,
+  port: u16,
+  authority: str<'a>,
+  // The request target: origin form, or the absolute URL for a plain request through a proxy.
+  path: str<'a>,
+}
+
+fn writeHead(stream: &mut dyn Writer, target: &Target, fields: &[Header], proxyAuth: str) -> Result<bool, WireError> {
+  var buffer = ByteBuf.new(workerAlloc())
+  var ok = put(&mut buffer, "GET ") && put(&mut buffer, target.path) && put(&mut buffer, " HTTP/1.1\r\nHost: ") &&
+    put(&mut buffer, target.authority) && put(&mut buffer, "\r\n")
+  for (var i: usize = 0; i < fields.len && ok; i++) {
+    ok = put(&mut buffer, fields[i].name) && put(&mut buffer, ": ") && put(&mut buffer, fields[i].value) &&
+      put(&mut buffer, "\r\n")
+  }
+  if (ok && proxyAuth.len > 0) {
+    ok = put(&mut buffer, "Proxy-Authorization: ") && put(&mut buffer, proxyAuth) && put(&mut buffer, "\r\n")
+  }
+  if (ok) ok = put(&mut buffer, "\r\n")
+  if (!ok) return .Err(.OutOfMemory)
+  if let .Err(_) = writer.writeAll(stream, buffer.asBytes()) { return .Err(.IoFailed) }
+  return match stream.flush() { .Ok(done) => done ? .Ok(true) : .Err(WireError.IoFailed), .Err(_) => .Err(WireError.IoFailed), }
+}
+
+fn exchange<T>(stream: &mut T, target: &Target, fields: &[Header], proxyAuth: str, maxBody: usize) -> Result<Message, WireError> {
+  try writeHead(stream, target, fields, proxyAuth)
+  return http.readResponse(workerAlloc(), stream, maxBody, false)
+}
+
+fn takePlain(shared: &Shared, host: str, port: u16, proxied: bool) -> Option<PlainConn> {
+  var guard = shared.idle.lock()
+  var state = guard.getMut()
+  var i: usize = 0
+  while (i < state.plain.len()) {
+    var entry = &state.plain.asSlice()[i]
+    if (entry.since.elapsed().asMs() >= IDLE_MS) { _ = state.plain.remove(i)
+      continue }
+    if (entry.port == port && entry.proxied == proxied && eqIgnoreAsciiCase(entry.host.asStr(), host)) {
+      return state.plain.swapRemove(i)
+    }
+    i++
+  }
+  return .None
+}
+
+fn takeSecure(shared: &Shared, host: str, port: u16) -> Option<SecureConn> {
+  var guard = shared.idle.lock()
+  var state = guard.getMut()
+  var i: usize = 0
+  while (i < state.secure.len()) {
+    var entry = &state.secure.asSlice()[i]
+    if (entry.since.elapsed().asMs() >= IDLE_MS) { _ = state.secure.remove(i)
+      continue }
+    if (entry.port == port && eqIgnoreAsciiCase(entry.host.asStr(), host)) return state.secure.swapRemove(i)
+    i++
+  }
+  return .None
+}
+
+fn makeRoom(state: &mut Idle) {
+  while (state.plain.len() + state.secure.len() >= MAX_IDLE) {
+    // Drop the oldest.
+    var oldestPlain: usize = state.plain.len()
+    var oldestSecure: usize = state.secure.len()
+    for (var i: usize = 0; i < state.plain.len(); i++) {
+      if (oldestPlain == state.plain.len() || state.plain.asSlice()[i].since.elapsed().asMs() >
+        state.plain.asSlice()[oldestPlain].since.elapsed().asMs()) oldestPlain = i
+    }
+    for (var i: usize = 0; i < state.secure.len(); i++) {
+      if (oldestSecure == state.secure.len() || state.secure.asSlice()[i].since.elapsed().asMs() >
+        state.secure.asSlice()[oldestSecure].since.elapsed().asMs()) oldestSecure = i
+    }
+    if (oldestSecure == state.secure.len() || (oldestPlain < state.plain.len() &&
+      state.plain.asSlice()[oldestPlain].since.elapsed().asMs() >= state.secure.asSlice()[oldestSecure].since.elapsed().asMs())) {
+      _ = state.plain.remove(oldestPlain)
+    } else {
+      _ = state.secure.remove(oldestSecure)
+    }
+  }
+}
+
+fn keepPlain(shared: &Shared, conn: PlainConn) {
+  var guard = shared.idle.lock()
+  var state = guard.getMut()
+  makeRoom(state)
+  conn.since = Instant.now()
+  _ = state.plain.push(conn)
+}
+
+fn keepSecure(shared: &Shared, conn: SecureConn) {
+  var guard = shared.idle.lock()
+  var state = guard.getMut()
+  makeRoom(state)
+  conn.since = Instant.now()
+  _ = state.secure.push(conn)
+}
+
+fn dial(host: str, port: u16, timeoutMs: i32) -> Result<TcpStream, WireError> {
+  var stream = try http.dial(host, port, timeoutMs)
+  stream.setReadTimeoutMs(timeoutMs)
+  stream.setWriteTimeoutMs(timeoutMs)
+  return .Ok(stream)
+}
+
+// Opens a CONNECT tunnel to host:port through `proxy`.
+fn tunnel(proxy: &Proxy, host: str, port: u16, timeoutMs: i32) -> Result<TcpStream, Outcome> {
+  var socket = match dial(proxy.host.asStr(), proxy.port, timeoutMs) { .Ok(v) => v, .Err(e) => { return .Err(wireFailure(e)) }, }
+  var authority = ByteBuf.new(workerAlloc())
+  var bracket = false
+  for (var i: usize = 0; i < host.len; i++) { if (host[i] == ':') bracket = true }
+  var ok = (!bracket || putByte(&mut authority, '[')) && put(&mut authority, host) && (!bracket || putByte(&mut authority, ']')) &&
+    putByte(&mut authority, ':') && match authority.pushU64(@cast<u64>(port)) { .Ok(_) => true, .Err(_) => false, }
+  if (!ok) return .Err(Outcome.Exhausted)
+  var line = ByteBuf.new(workerAlloc())
+  ok = put(&mut line, "CONNECT ") && put(&mut line, authority.asStr()) && put(&mut line, " HTTP/1.1\r\nHost: ") &&
+    put(&mut line, authority.asStr()) && put(&mut line, "\r\n")
+  if (ok && proxy.auth.len() > 0) {
+    ok = put(&mut line, "Proxy-Authorization: ") && put(&mut line, proxy.auth.asStr()) && put(&mut line, "\r\n")
+  }
+  if (ok) ok = put(&mut line, "\r\n")
+  if (!ok) return .Err(Outcome.Exhausted)
+  if let .Err(_) = writer.writeAll(&mut socket, line.asBytes()) { return .Err(failure(HttpErrorKind.Connect, "Could not open the connection.")) }
+  var answer = match http.readResponse(workerAlloc(), &mut socket, 0, true) {
+    .Ok(v) => v,
+    .Err(e) => {
+      if (e == WireError.Timeout) return .Err(failure(HttpErrorKind.Timeout, "The request deadline passed."))
+      return .Err(failure(HttpErrorKind.Connect, "The proxy answer is not valid."))
+    },
+  }
+  var status = match answer.head() { .Ok(h) => h.status, .Err(_) => { return .Err(failure(HttpErrorKind.Connect, "The proxy answer is not valid.")) }, }
+  if (status == 407) return .Err(failure(HttpErrorKind.Connect, "The proxy requires authentication; put the credentials in the proxy URL."))
+  if (status < 200 || status > 299) return .Err(failure(HttpErrorKind.Connect, "The proxy refused to open a tunnel to the server."))
+  return .Ok(socket)
+}
+
+fn handshake(settings: &Settings, socket: TcpStream, host: str) -> Result<Client, Outcome> {
+  var options = ClientOptions.defaults()
+  if (settings.trust.len() > 0) options.caFile = .Some(settings.trust.asStr())
+  var none: [1]str = { "" }
+  return match Client.connectWithOptions(socket, host, none[..0], &options) {
+    .Ok(v) => .Ok(v),
+    .Err(e) => .Err(tlsFailure(e)),
+  }
+}
+
+fn secureOver(settings: &Settings, socket: TcpStream, target: &Target) -> Result<SecureConn, Outcome> {
+  var stream = try handshake(settings, socket, target.host)
+  var name = match copy(target.host) { .Ok(v) => v, .Err(_) => { return .Err(Outcome.Exhausted) }, }
+  var made: SecureConn = { name, target.port, Instant.now(), stream }
+  return .Ok(made)
+}
+
+fn openSecure(settings: &Settings, target: &Target, routed: bool, proxy: &Option<Proxy>) -> Result<SecureConn, Outcome> {
+  if (routed) {
+    match proxy {
+      .Some(p) => {
+        var socket = try tunnel(p, target.host, target.port, settings.timeoutMs)
+        return secureOver(settings, socket, target)
+      },
+      .None => {},
+    }
+  }
+  var socket = match dial(target.host, target.port, settings.timeoutMs) { .Ok(s) => s, .Err(e) => { return .Err(wireFailure(e)) }, }
+  return secureOver(settings, socket, target)
+}
+
+// One exchange over a kept or new connection. A failure on a kept connection
+// before any answer is tried once more on a new one.
+fn send(shared: &Shared, target: &Target, fields: &[Header], maxBody: usize) -> Result<Message, Outcome> {
+  var settings = &shared.settings
+  var proxy: &Option<Proxy> = target.secure ? &settings.secureProxy : &settings.plainProxy
+  var routed = false
+  if (hasProxy(proxy)) { routed = !bypassed(settings.bypass.asStr(), target.host) }
+  if (target.secure) {
+    for (var attempt: usize = 0; attempt < 2; attempt++) {
+      var kept = attempt == 0 ? takeSecure(shared, target.host, target.port) : Option<SecureConn>.None
+      var reused = false
+      var conn = match kept {
+        .Some(c) => { reused = true
+          c },
+        .None => try openSecure(settings, target, routed, proxy),
+      }
+      match exchange(&mut conn.stream, target, fields, "", maxBody) {
+        .Ok(message) => {
+          if (message.allowsReuse()) keepSecure(shared, conn)
+          return .Ok(message)
+        },
+        .Err(e) => {
+          if (reused && (e == WireError.IoFailed || e == WireError.Incomplete)) continue
+          return .Err(wireFailure(e))
+        },
+      }
+    }
+    return .Err(failure(HttpErrorKind.Protocol, "The HTTP exchange failed."))
+  }
+  var host = target.host
+  var port = target.port
+  var auth: str = ""
+  match proxy {
+    .Some(p) => { if (routed) { host = p.host.asStr()
+      port = p.port
+      auth = p.auth.asStr() } },
+    .None => {},
+  }
+  for (var attempt: usize = 0; attempt < 2; attempt++) {
+    var kept = attempt == 0 ? takePlain(shared, host, port, routed) : Option<PlainConn>.None
+    var reused = false
+    var conn = match kept {
+      .Some(c) => { reused = true
+        c },
+      .None => {
+        var socket = match dial(host, port, settings.timeoutMs) { .Ok(s) => s, .Err(e) => { return .Err(wireFailure(e)) }, }
+        var name = match copy(host) { .Ok(v) => v, .Err(_) => { return .Err(Outcome.Exhausted) }, }
+        var made: PlainConn = { name, port, routed, Instant.now(), socket }
+        made
+      },
+    }
+    match exchange(&mut conn.stream, target, fields, auth, maxBody) {
+      .Ok(message) => {
+        if (message.allowsReuse()) keepPlain(shared, conn)
+        return .Ok(message)
+      },
+      .Err(e) => {
+        if (reused && (e == WireError.IoFailed || e == WireError.Incomplete)) continue
+        return .Err(wireFailure(e))
+      },
+    }
+  }
+  return .Err(failure(HttpErrorKind.Protocol, "The HTTP exchange failed."))
+}
+
+fn sameOrigin(a: &Url, b: &Url) -> bool {
+  var pa: u16 = match a.port { .Some(p) => p, .None => eqIgnoreAsciiCase(a.scheme, "https") ? 443 : 80, }
+  var pb: u16 = match b.port { .Some(p) => p, .None => eqIgnoreAsciiCase(b.scheme, "https") ? 443 : 80, }
+  return pa == pb && eqIgnoreAsciiCase(a.scheme, b.scheme) && eqIgnoreAsciiCase(a.host, b.host)
+}
+
+fn isRedirect(status: u16) -> bool {
+  return status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fn utf8(bytes: str) -> bool {
+  var i: usize = 0
+  while (i < bytes.len) {
+    var c = bytes[i]
+    var need: usize = 0
+    if (c < 0x80) { i++
+      continue }
+    if (c >= 0xc2 && c <= 0xdf) need = 1
+    else if (c >= 0xe0 && c <= 0xef) need = 2
+    else if (c >= 0xf0 && c <= 0xf4) need = 3
+    else return false
+    if (i + need >= bytes.len) return false
+    for (var k: usize = 1; k <= need; k++) { if ((bytes[i + k] & 0xc0) != 0x80) return false }
+    i += need + 1
+  }
+  return true
+}
+
+// Sends `request`, following redirects.
+fn fetch(shared: &Shared, request: &Request) -> Outcome {
+  var settings = &shared.settings
+  var current = match copy(request.url.asStr()) { .Ok(v) => v, .Err(_) => { return Outcome.Exhausted }, }
+  var credentials = true
+  var hops: usize = 0
+  while (true) {
+    var u = match url.parse(current.asStr()) {
+      .Ok(v) => v,
+      .Err(_) => { return failure(HttpErrorKind.InvalidUrl, "The URL is not a valid absolute URI.") },
+    }
+    var secure = eqIgnoreAsciiCase(u.scheme, "https")
+    var hasUser = false
+    if let .Some(_) = u.userInfo { hasUser = true }
+    if ((!secure && !eqIgnoreAsciiCase(u.scheme, "http")) || u.host.len == 0 || hasUser || !head.validHost(u.authority)) {
+      return failure(HttpErrorKind.InvalidUrl, "The URL must be http or https with a host and no credentials.")
+    }
+    var port: u16 = match u.port { .Some(p) => p, .None => secure ? 443 : 80, }
+    if (port == 0) return failure(HttpErrorKind.InvalidUrl, "The URL must be http or https with a host and no credentials.")
+    // The request target.
+    var routedPlain = false
+    if (!secure) {
+      if (hasProxy(&settings.plainProxy)) { routedPlain = !bypassed(settings.bypass.asStr(), u.host) }
+    }
+    var path = ByteBuf.new(workerAlloc())
+    if (routedPlain) {
+      // The absolute URL without a fragment.
+      var end = current.len()
+      var text = current.asStr()
+      for (var i: usize = 0; i < text.len; i++) { if (text[i] == '#') { end = i
+        break } }
+      if let .Err(_) = path.pushStr(text[..end]) { return Outcome.Exhausted }
+      if (u.path.len == 0 && !hasQuery(&u)) { if let .Err(_) = path.push('/') { return Outcome.Exhausted } }
+    } else {
+      path = match http.originForm(workerAlloc(), &u) { .Ok(v) => v, .Err(_) => { return Outcome.Exhausted }, }
+    }
+    // The headers: the request's, without credentials after a cross-origin redirect, and
+    // Accept-Encoding: identity unless the request names an encoding.
+    var given = request.fields.asSlice()
+    var fields = Vec<Header>.new(workerAlloc())
+    var encoding = false
+    for (var i: usize = 0; i < given.len; i++) {
+      var name = given[i].name.asStr()
+      if (!credentials && (eqIgnoreAsciiCase(name, "authorization") || eqIgnoreAsciiCase(name, "cookie"))) continue
+      if (eqIgnoreAsciiCase(name, "accept-encoding")) encoding = true
+      if (!head.validHeaderName(name) || !head.validValue(given[i].value.asStr()) || eqIgnoreAsciiCase(name, "host") ||
+        eqIgnoreAsciiCase(name, "connection") || eqIgnoreAsciiCase(name, "content-length") ||
+        eqIgnoreAsciiCase(name, "transfer-encoding")) {
+        return failure(HttpErrorKind.InvalidRequest, "Could not prepare the request.")
+      }
+      var field: Header = { name, given[i].value.asStr() }
+      if let .Err(_) = fields.push(field) { return Outcome.Exhausted }
+    }
+    if (!encoding) {
+      var field: Header = { "Accept-Encoding", "identity" }
+      if let .Err(_) = fields.push(field) { return Outcome.Exhausted }
+    }
+    var target: Target = { secure, u.host, port, u.authority, path.asStr() }
+    var message = match send(shared, &target, fields.asSlice(), request.maxBody) { .Ok(m) => m, .Err(o) => { return o }, }
+    var h = match message.head() { .Ok(v) => v, .Err(_) => { return failure(HttpErrorKind.Protocol, "The HTTP exchange failed.") }, }
+    // A redirect without Location is the answer.
+    var location: str = ""
+    var found = false
+    if (isRedirect(h.status)) {
+      var list = h.headers()
+      while (true) {
+        match list.next() {
+          .Some(field) => {
+            if (eqIgnoreAsciiCase(field.name, "location")) {
+              if (found) return redirectFailure("The redirect has more than one Location header.")
+              found = true
+              location = field.value
+            }
+          },
+          .None => { break },
+        }
+      }
+    }
+    if (found && settings.maxRedirects > 0) {
+      if (location.len == 0 || location.len > 8192) return redirectFailure("The redirect Location must contain 1 to 8192 bytes.")
+      if (!utf8(location)) return redirectFailure("The redirect Location is not UTF-8.")
+      if (hops == settings.maxRedirects) return redirectFailure("The request exceeded its redirect limit.")
+      if let .Err(_) = url.parse(current.asStr()) { return redirectFailure("The redirect source URL is invalid.") }
+      var next = match url.resolve(workerAlloc(), current.asStr(), location) {
+        .Ok(v) => v,
+        .Err(e) => {
+          if (e == url.UrlError.OutOfMemory) return Outcome.Exhausted
+          return redirectFailure("The redirect Location is not a valid URI reference.")
+        },
+      }
+      var to = match url.parse(next.asStr()) {
+        .Ok(v) => v,
+        .Err(_) => { return redirectFailure("The redirect Location does not resolve to a URL.") },
+      }
+      if let .Some(_) = to.userInfo { return redirectFailure("The redirect Location contains credentials.") }
+      if (!eqIgnoreAsciiCase(to.scheme, "http") && !eqIgnoreAsciiCase(to.scheme, "https")) {
+        return redirectFailure("The redirect Location is not an http or https URL.")
+      }
+      if (secure && eqIgnoreAsciiCase(to.scheme, "http")) return redirectFailure("Refused a redirect from HTTPS to HTTP.")
+      if (!sameOrigin(&u, &to)) credentials = false
+      current = next
+      hops++
+      continue
+    }
+    // The answer.
+    var kept = Vec<Field>.new(workerAlloc())
+    var list = h.headers()
+    while (true) {
+      match list.next() {
+        .Some(field) => {
+          var name = match copy(field.name) { .Ok(v) => v, .Err(_) => { return Outcome.Exhausted }, }
+          var value = match copy(field.value) { .Ok(v) => v, .Err(_) => { return Outcome.Exhausted }, }
+          var entry: Field = { name, value }
+          if let .Err(_) = kept.push(entry) { return Outcome.Exhausted }
+        },
+        .None => { break },
+      }
+    }
+    if (message.body().len > request.maxBody) return failure(HttpErrorKind.TooLarge, "The response body exceeds the configured limit.")
+    // The message was read with workerAlloc too, so its body moves over instead of being
+    // copied: a registry document can be tens of megabytes.
+    var body = message.takeBody(workerAlloc())
+    var answer: Response = { h.status, kept, body }
+    return Outcome.Answer(answer)
+  }
+  return failure(HttpErrorKind.Protocol, "The HTTP exchange failed.")
+}
+
+fn hasWorkers(p: &Option<Pool<Job, Outcome>>) -> bool {
+  return match p { .Some(_) => true, .None => false, }
+}
+
+// A copy of `request` in worker memory.
+fn moved(request: &Request) -> Result<Request, bool> {
+  var w = workerAlloc()
+  var made = match Request.get(w, request.url.asStr()) { .Ok(v) => v, .Err(_) => { return .Err(false) }, }
+  made.maxBodyBytes(request.maxBody)
+  var fields = request.fields.asSlice()
+  for (var i: usize = 0; i < fields.len; i++) {
+    if let .Err(_) = made.header(w, fields[i].name.asStr(), fields[i].value.asStr()) { return .Err(false) }
+  }
+  return .Ok(made)
+}
+
+/// Internal: the thread entry.
+pub fn runJob(job: Job) -> Outcome {
+  return fetch(job.shared.get(), &job.request)
+}
+
+impl Http for NativeHttp {
+  fn sendAll(self: &mut Self, a: AllocRef, requests: Vec<Request>) -> Result<Vec<Result<Response, HttpError>>, Fail> {
+    var out = Vec<Result<Response, HttpError>>.new(a)
+    var count = requests.len()
+    if let .Err(_) = out.reserve(count) { return .Err(exhausted(a)) }
+    var items = requests.asSlice()
+    if (count <= 1 || self.concurrency <= 1) {
+      for (var i: usize = 0; i < count; i++) {
+        match fetch(self.shared.get(), &items[i]) {
+          .Answer(r) => { _ = out.push(.Ok(r)) },
+          .Failed(e) => { _ = out.push(.Err(e)) },
+          .Exhausted => { return .Err(exhausted(a)) },
+        }
+      }
+      return .Ok(out)
+    }
+    if (!hasWorkers(&self.workers)) {
+      self.workers = .Some(try Pool<Job, Outcome>.make(a, self.concurrency, runJob))
+    }
+    var tickets = Vec<Ticket>.new(a)
+    if let .Err(_) = tickets.reserve(count) { return .Err(exhausted(a)) }
+    match &self.workers {
+      .Some(pool) => {
+        for (var i: usize = 0; i < count; i++) {
+          var request = match moved(&items[i]) { .Ok(v) => v, .Err(_) => { return .Err(exhausted(a)) }, }
+          var job: Job = { self.shared.clone(), request }
+          _ = tickets.push(try pool.fork(a, job))
+        }
+        var lacking = false
+        for (var i: usize = 0; i < count; i++) {
+          match pool.join(tickets.asSlice()[i]) {
+            .Answer(r) => { _ = out.push(.Ok(r)) },
+            .Failed(e) => { _ = out.push(.Err(e)) },
+            .Exhausted => { lacking = true },
+          }
+        }
+        if (lacking) return .Err(exhausted(a))
+      },
+      .None => {},
+    }
+    return .Ok(out)
+  }
+}

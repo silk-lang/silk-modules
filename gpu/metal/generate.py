@@ -24,7 +24,7 @@ def bindings(source):
             imports.append(line)
             continue
         if line.startswith('unsafe extern'):
-            externs.append(pointers(line) + ';')
+            externs.append(pointers(line))
             continue
         if not line.strip() or line.lstrip().startswith('//'):
             body.append(line)
@@ -36,8 +36,6 @@ def bindings(source):
             line = line.replace('return ', '')
         if line.lstrip().startswith('if '):
             line = re.sub(r'if (\w+) {', r'if (\1) {', line)
-        if not line.endswith(('{','}')):
-            line += ';'
         body.append(line)
     externs.insert(0, '\nstatic if (Target.os == TargetOs.Darwin || Build.cfg("metalProbe")) {')
     body.append('}')
@@ -54,15 +52,15 @@ def types(source):
         line = line.replace('pub extern "C" struct', 'pub struct')
         line = line.replace('fn default(', 'fn defaultValue(').replace('[[f32; 3]; 4]', '[4][3]f32')
         line = re.sub(r'\[f32; (\d+)\]', r'[\1]f32', line)
-        if line.startswith('pub const'):
-            line += 'ULL;' if ': u64' in line else ';'
+        if line.startswith('pub const') and ': u64' in line:
+            line += 'ULL'
         if line.strip().startswith('return '):
             if 'transformation_matrix' in line:
-                line = '        return {};'
+                line = '        return {}'
             else:
                 line = re.sub(r'MTL(Origin|Size) \{', '{', line)
                 line = re.sub(r'return \w+ \{', 'return {', line)
-                line = re.sub(r'\b(\w+): ', r'.\1 = ', line) + ';'
+                line = re.sub(r'\b(\w+): ', r'.\1 = ', line)
         out.append(line)
     return '\n'.join(out) + '\n'
 

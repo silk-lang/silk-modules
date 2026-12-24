@@ -1,0 +1,471 @@
+#!/usr/bin/env python3
+"""Generate asm_x64_fixtures.vel: every encoder form beside the bytes LLVM assembles.
+
+The Vel port of silkjs/modules/jit/scripts/encodings.py. Each case pairs one `Assembler` call
+with the Intel-syntax instruction it must encode. llvm-mc assembles the instructions and its
+bytes become the expectation, so the encoder is checked against a real assembler and the
+checked-in tests need no LLVM to run.
+
+    python3 silkjs_jit/scripts/encodings.py           # rewrite the fixtures
+    python3 silkjs_jit/scripts/encodings.py --check   # exit 1 if the checked-in file is stale
+
+llvm-mc is $LLVM_MC, else the one beside $SILK_CLANG, else `llvm-mc` on PATH. The case list is
+the Silk script's, so a fixture file converted from asm_x64_fixtures.silk by
+scripts/fixtures_to_vel.py (which renders with `render_vel` below) is byte-identical to this
+script's output when both used the same llvm-mc release.
+"""
+from __future__ import annotations
+
+import itertools
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+OUTPUT = ROOT / "asm_x64_fixtures.vel"
+
+REG = ["Rax", "Rcx", "Rdx", "Rbx", "Rsp", "Rbp", "Rsi", "Rdi",
+       "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"]
+NAME64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"] + [f"r{n}" for n in range(8, 16)]
+NAME32 = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"] + [f"r{n}d" for n in range(8, 16)]
+NAME16 = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"] + [f"r{n}w" for n in range(8, 16)]
+NAME8 = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil"] + [f"r{n}b" for n in range(8, 16)]
+ALL = list(range(16))
+# Registers whose encodings differ in kind: rsp/r12 force a SIB byte as a base, rbp/r13 force a
+# displacement, r8 and up set REX bits, and 4-7 need REX to mean spl/bpl/sil/dil as bytes.
+EDGE = [0, 3, 4, 5, 6, 8, 12, 13, 15]
+WIDTHS = [("W64", NAME64, "qword"), ("W32", NAME32, "dword")]
+ALU = ["Add", "Or", "Adc", "Sbb", "And", "Sub", "Xor", "Cmp"]
+SHIFTS = ["Rol", "Ror", "Shl", "Shr", "Sar"]
+UNARY = ["Not", "Neg", "Mul", "Imul", "Div", "Idiv"]
+SCALAR = [("Sqrt", "sqrtsd"), ("Add", "addsd"), ("Mul", "mulsd"), ("Sub", "subsd"),
+          ("Min", "minsd"), ("Div", "divsd"), ("Max", "maxsd")]
+PACKED = ["Movapd", "Ucomisd", "Andpd", "Andnpd", "Orpd", "Xorpd"]
+CONDS = [("Overflow", "o"), ("NoOverflow", "no"), ("Below", "b"), ("AboveOrEqual", "ae"),
+         ("Equal", "e"), ("NotEqual", "ne"), ("BelowOrEqual", "be"), ("Above", "a"),
+         ("Sign", "s"), ("NoSign", "ns"), ("Parity", "p"), ("NoParity", "np"),
+         ("Less", "l"), ("GreaterOrEqual", "ge"), ("LessOrEqual", "le"), ("Greater", "g")]
+IMMEDIATES = [0, 1, -1, 127, 128, -128, -129, 0x12345678, 0x7FFFFFFF, -0x80000000]
+SCALES = [("One", 1), ("Two", 2), ("Four", 4), ("Eight", 8)]
+
+
+def reg(n: int) -> str:
+    return f"Reg.{REG[n]}"
+
+
+def xmm(n: int) -> str:
+    return f"Xmm.Xmm{n}"
+
+
+def mem_operands() -> list[tuple[str, str]]:
+    """(Vel expression, Intel text without the size prefix) for the memory operand shapes."""
+    out = []
+    for base in ALL:
+        for disp in (0, 8):
+            out.append((base, None, None, disp))
+    for base in (0, 4, 5, 12, 13):
+        for disp in (127, 128, -128, -129, 0x12345678, -0x80000000):
+            out.append((base, None, None, disp))
+    pairs = [(0, 1), (4, 0), (5, 5), (12, 13), (13, 12), (15, 8), (7, 15), (5, 9)]
+    disps = itertools.cycle((0, 16, -0x1000, 127, -129))
+    for (base, index), (scale_name, scale) in itertools.product(pairs, SCALES):
+        out.append((base, index, (scale_name, scale), next(disps)))
+    rendered = []
+    for base, index, scale, disp in out:
+        text = NAME64[base]
+        if index is None:
+            call = f"Mem.at({reg(base)}, {disp})"
+        else:
+            call = f"Mem.indexed({reg(base)}, {reg(index)}, Scale.{scale[0]}, {disp})"
+            text += f" + {NAME64[index]}*{scale[1]}"
+        if disp > 0:
+            text += f" + {disp}"
+        elif disp < 0:
+            text += f" - {-disp}"
+        rendered.append((call, f"[{text}]"))
+    return rendered
+
+
+MEMS = mem_operands()
+# A sample that still has every addressing shape: plain, SIB-forced, displacement-forced, each
+# displacement size, and indexed with low and high registers.
+MEM_SAMPLE = [MEMS[i] for i in (0, 9, 10, 17, 24, 27, 32, 35, 39, 44, 50, 55, 61, 62, 67, 72, 77, 82, 87, 93)]
+
+
+def rotate(values, count=None):
+    """Zip dimensions of different lengths so each value of each appears, without the product."""
+    lists = [list(v) for v in values]
+    count = count or max(len(v) for v in lists)
+    return [tuple(v[i % len(v)] for v in lists) for i in range(count)]
+
+
+def cases() -> dict[str, list[tuple[str, str]]]:
+    groups: dict[str, list[tuple[str, str]]] = {}
+
+    def add(group: str, call: str, text: str) -> None:
+        groups.setdefault(group, []).append((call, text))
+
+    pairs = [(d, s) for d in EDGE for s in (1, 7, 9, 14)]
+    for width, names, size in WIDTHS:
+        for d, s in pairs:
+            add("moves", f"a.mov(Width.{width}, {reg(d)}, {reg(s)})", f"mov {names[d]}, {names[s]}")
+        for i, (m, text) in enumerate(MEMS if width == "W64" else MEM_SAMPLE):
+            r = ALL[(i * 7 + 3) % 16]
+            add("loads", f"a.load(Width.{width}, {reg(r)}, {m})", f"mov {names[r]}, {size} ptr {text}")
+        for i, (m, text) in enumerate(MEM_SAMPLE):
+            r = ALL[(i * 5 + 1) % 16]
+            add("stores", f"a.store(Width.{width}, {m}, {reg(r)})", f"mov {size} ptr {text}, {names[r]}")
+            value = IMMEDIATES[i % len(IMMEDIATES)]
+            add("stores", f"a.storeImm(Width.{width}, {m}, {value})", f"mov {size} ptr {text}, {value}")
+            add("moves", f"a.lea(Width.{width}, {reg(r)}, {m})", f"lea {names[r]}, {text}")
+    for r in ALL:
+        add("moves", f"a.movImm32({reg(r)}, {0x12345678 + r})", f"mov {NAME32[r]}, {0x12345678 + r}")
+        add("moves", f"a.movImmSigned32({reg(r)}, {-1 - r})", f"mov {NAME64[r]}, {-1 - r}")
+        add("moves", f"a.movImm64({reg(r)}, {0x1122334455667788 + r})", f"movabs {NAME64[r]}, {0x1122334455667788 + r}")
+        add("moves", f"a.push({reg(r)})", f"push {NAME64[r]}")
+        add("moves", f"a.pop({reg(r)})", f"pop {NAME64[r]}")
+    add("moves", "a.movImm32(Reg.Rax, 0)", "mov eax, 0")
+    add("moves", "a.movImm32(Reg.R15, 4294967295)", "mov r15d, 4294967295")
+    add("moves", "a.movImmSigned32(Reg.Rax, 2147483647)", "mov rax, 2147483647")
+    add("moves", "a.movImmSigned32(Reg.R9, -2147483648)", "mov r9, -2147483648")
+    add("moves", "a.movImm64(Reg.Rax, 18446744073709551615)", "movabs rax, 18446744073709551615")
+    for i, (m, text) in enumerate(MEM_SAMPLE):
+        r = ALL[(i * 3 + 2) % 16]
+        s = ALL[(i * 11 + 4) % 16]
+        add("narrow", f"a.store8({m}, {reg(s)})", f"mov byte ptr {text}, {NAME8[s]}")
+        add("narrow", f"a.store16({m}, {reg(s)})", f"mov word ptr {text}, {NAME16[s]}")
+        add("narrow", f"a.loadZero8({reg(r)}, {m})", f"movzx {NAME32[r]}, byte ptr {text}")
+        add("narrow", f"a.loadZero16({reg(r)}, {m})", f"movzx {NAME32[r]}, word ptr {text}")
+        add("narrow", f"a.loadSigned32({reg(r)}, {m})", f"movsxd {NAME64[r]}, dword ptr {text}")
+        add("narrow", f"a.loadSigned8({reg(r)}, {m})", f"movsx {NAME32[r]}, byte ptr {text}")
+        add("narrow", f"a.loadSigned16({reg(r)}, {m})", f"movsx {NAME32[r]}, word ptr {text}")
+    for d, s in rotate([ALL, [0, 4, 5, 6, 7, 8, 15, 1, 2, 3]], 20):
+        add("narrow", f"a.zeroExtend8({reg(d)}, {reg(s)})", f"movzx {NAME32[d]}, {NAME8[s]}")
+        add("narrow", f"a.signExtend32({reg(d)}, {reg(s)})", f"movsxd {NAME64[d]}, {NAME32[s]}")
+
+    for op in ALU:
+        lower = op.lower()
+        for width, names, size in WIDTHS:
+            for d, s in rotate([EDGE, [1, 9, 7, 14]], 9):
+                add("alu", f"a.alu(Alu.{op}, Width.{width}, {reg(d)}, {reg(s)})", f"{lower} {names[d]}, {names[s]}")
+            for d, value in rotate([[0, 1, 5, 8, 12, 13, 15], IMMEDIATES], 10) + [(0, 0x12345678), (0, 127), (0, -129)]:
+                add("alu", f"a.aluImm(Alu.{op}, Width.{width}, {reg(d)}, {value})", f"{lower} {names[d]}, {value}")
+            for i, (m, text) in enumerate(MEM_SAMPLE[::3]):
+                r = ALL[(i * 9 + ALU.index(op)) % 16]
+                value = IMMEDIATES[(i + ALU.index(op)) % len(IMMEDIATES)]
+                add("aluMemory", f"a.aluLoad(Alu.{op}, Width.{width}, {reg(r)}, {m})", f"{lower} {names[r]}, {size} ptr {text}")
+                add("aluMemory", f"a.aluStore(Alu.{op}, Width.{width}, {m}, {reg(r)})", f"{lower} {size} ptr {text}, {names[r]}")
+                add("aluMemory", f"a.aluStoreImm(Alu.{op}, Width.{width}, {m}, {value})", f"{lower} {size} ptr {text}, {value}")
+
+    for width, names, size in WIDTHS:
+        for d, s in rotate([EDGE, [1, 9, 7, 14]], 9):
+            add("arithmetic", f"a.test(Width.{width}, {reg(d)}, {reg(s)})", f"test {names[d]}, {names[s]}")
+            add("arithmetic", f"a.imul(Width.{width}, {reg(d)}, {reg(s)})", f"imul {names[d]}, {names[s]}")
+        for d, s, value in rotate([EDGE, [1, 9, 7, 14], IMMEDIATES], 10):
+            add("arithmetic", f"a.imulImm(Width.{width}, {reg(d)}, {reg(s)}, {value})", f"imul {names[d]}, {names[s]}, {value}")
+        for d, value in rotate([[0, 1, 5, 8, 13], [1, -1, 0x12345678, -0x80000000, 255]], 5):
+            add("arithmetic", f"a.testImm(Width.{width}, {reg(d)}, {value})", f"test {names[d]}, {value}")
+        for op in UNARY:
+            for r in (0, 1, 5, 8, 13):
+                add("arithmetic", f"a.unary(Unary.{op}, Width.{width}, {reg(r)})", f"{op.lower()} {names[r]}")
+        for op in SHIFTS:
+            for d, count in rotate([[0, 3, 5, 9, 12], [1, 2, 31, 63 if width == "W64" else 17, 7]], 5):
+                add("arithmetic", f"a.shiftImm(Shift.{op}, Width.{width}, {reg(d)}, {count})", f"{op.lower()} {names[d]}, {count}")
+            for d in (0, 2, 13):
+                add("arithmetic", f"a.shiftCl(Shift.{op}, Width.{width}, {reg(d)})", f"{op.lower()} {names[d]}, cl")
+    add("arithmetic", "a.signExtendAccumulator(Width.W32)", "cdq")
+    add("arithmetic", "a.signExtendAccumulator(Width.W64)", "cqo")
+
+    for i, (cond, suffix) in enumerate(CONDS):
+        for r in (EDGE[i % len(EDGE)], ALL[(i * 3 + 1) % 16]):
+            add("conditions", f"a.setcc(Cond.{cond}, {reg(r)})", f"set{suffix} {NAME8[r]}")
+        for width, names, size in WIDTHS:
+            d, s = ALL[(i * 5) % 16], ALL[(i * 7 + 3) % 16]
+            add("conditions", f"a.cmov(Cond.{cond}, Width.{width}, {reg(d)}, {reg(s)})", f"cmov{suffix} {names[d]}, {names[s]}")
+
+    for i, (m, text) in enumerate(MEM_SAMPLE):
+        x = (i * 7 + 1) % 16
+        add("doubles", f"a.loadDouble({xmm(x)}, {m})", f"movsd {'xmm' + str(x)}, qword ptr {text}")
+        add("doubles", f"a.storeDouble({m}, {xmm(x)})", f"movsd qword ptr {text}, xmm{x}")
+        add("doubles", f"a.loadFloat({xmm(x)}, {m})", f"cvtss2sd {'xmm' + str(x)}, dword ptr {text}")
+        add("doubles", f"a.storeFloat({m}, {xmm(x)})", f"movss dword ptr {text}, xmm{x}")
+    for op, mnemonic in SCALAR:
+        for d, s in rotate([[0, 1, 7, 8, 15], [1, 9, 0, 15, 8]], 5):
+            add("doubles", f"a.scalar(ScalarOp.{op}, {xmm(d)}, {xmm(s)})", f"{mnemonic} xmm{d}, xmm{s}")
+        for i, (m, text) in enumerate(MEM_SAMPLE[::4]):
+            x = (i * 5 + 2) % 16
+            add("doubles", f"a.scalarLoad(ScalarOp.{op}, {xmm(x)}, {m})", f"{mnemonic} xmm{x}, qword ptr {text}")
+    for op in PACKED:
+        for d, s in rotate([[0, 1, 7, 8, 15], [1, 9, 0, 15, 8]], 5):
+            add("doubles", f"a.packed(PackedOp.{op}, {xmm(d)}, {xmm(s)})", f"{op.lower()} xmm{d}, xmm{s}")
+    for x, r in rotate([[0, 1, 7, 8, 15], [0, 9, 4, 13, 7]], 5):
+        for width, names, size in WIDTHS:
+            add("doubles", f"a.intToDouble(Width.{width}, {xmm(x)}, {reg(r)})", f"cvtsi2sd xmm{x}, {names[r]}")
+            add("doubles", f"a.doubleToInt(Width.{width}, {reg(r)}, {xmm(x)})", f"cvttsd2si {names[r]}, xmm{x}")
+        add("doubles", f"a.bitsToDouble({xmm(x)}, {reg(r)})", f"movq xmm{x}, {NAME64[r]}")
+        add("doubles", f"a.doubleToBits({reg(r)}, {xmm(x)})", f"movq {NAME64[r]}, xmm{x}")
+    for d, s in rotate([[0, 1, 7, 8, 15], [1, 9, 0, 15, 8]], 5):
+        add("doubles", f"a.doubleToFloat({xmm(d)}, {xmm(s)})", f"cvtsd2ss xmm{d}, xmm{s}")
+
+    for r in ALL:
+        add("control", f"a.jmpReg({reg(r)})", f"jmp {NAME64[r]}")
+        add("control", f"a.callReg({reg(r)})", f"call {NAME64[r]}")
+    for m, text in MEM_SAMPLE[::2]:
+        add("control", f"a.callMem({m})", f"call qword ptr {text}")
+        add("control", f"a.jmpMem({m})", f"jmp qword ptr {text}")
+    add("control", "a.ret()", "ret")
+    add("control", "a.int3()", "int3")
+    add("control", "a.ud2()", "ud2")
+    add("control", "a.nop()", "nop")
+    return groups
+
+
+def llvm_mc() -> str:
+    explicit = os.environ.get("LLVM_MC")
+    if explicit:
+        return explicit
+    clang = os.environ.get("SILK_CLANG")
+    if clang:
+        beside = Path(shutil.which(clang) or clang).resolve().parent / "llvm-mc"
+        if beside.exists():
+            return str(beside)
+    found = shutil.which("llvm-mc")
+    if not found:
+        sys.exit("encodings.py: no llvm-mc; set LLVM_MC or SILK_CLANG")
+    return found
+
+
+def assemble(lines: list[str]) -> list[bytes]:
+    result = subprocess.run(
+        [llvm_mc(), "--triple=x86_64-unknown-linux-gnu", "-x86-asm-syntax=intel", "--show-encoding"],
+        input="\n".join(lines) + "\n", capture_output=True, text=True)
+    if result.returncode != 0:
+        sys.exit("encodings.py: llvm-mc rejected a case:\n" + result.stderr)
+    encodings = [bytes(int(b, 16) for b in match.split(","))
+                 for match in re.findall(r"# encoding: \[([^\]]*)\]", result.stdout)]
+    if len(encodings) != len(lines):
+        sys.exit(f"encodings.py: {len(lines)} instructions gave {len(encodings)} encodings")
+    return encodings
+
+
+# Whole programs with labels, checked after `finish`: they cover branch relaxation, which a
+# single instruction cannot show. Each step is ("bind", n), ("jmp", n), ("jcc", cond, n),
+# ("call", n), ("lea", reg, n), ("nops", count) or ("ret",); labels count from 0.
+def programs() -> dict[str, list[tuple]]:
+    return {
+        # Forward and backward, every kind of reference, all within reach.
+        "nearRefs": [("bind", 0), ("jcc", "Equal", 1), ("jmp", 0), ("call", 1), ("lea", 9, 0), ("bind", 1), ("ret",)],
+        # 127 bytes forward fits in 8 bits; 128 does not.
+        "forwardEdge": [("jmp", 0), ("nops", 127), ("bind", 0), ("jcc", "Below", 1), ("nops", 128), ("bind", 1), ("ret",)],
+        # -128 fits, -129 does not (measured from the end of the 2-byte jump).
+        "backwardEdge": [("bind", 0), ("nops", 126), ("jmp", 0), ("bind", 1), ("nops", 127), ("jcc", "Greater", 1), ("ret",)],
+        # The second jump reaches only once the first has shrunk; the first only once the second has.
+        "chain": [("jmp", 1), ("nops", 60), ("jcc", "Sign", 2), ("nops", 63), ("bind", 1), ("nops", 2), ("bind", 2), ("ret",)],
+        # A long jump over short ones: its distance shrinks with theirs.
+        "longOverShort": [("jmp", 2)] + [x for i in range(40) for x in (("jcc", "Parity", 1), ("nops", 3))]
+                         + [("bind", 1), ("nops", 100), ("bind", 2), ("ret",)],
+        # Many branches to one exit at the end, the backend's shape.
+        "exits": [x for i in range(30) for x in (("nops", 4), ("jcc", "Overflow", 0))] + [("ret",), ("bind", 0), ("ud2",)],
+    }
+
+
+def program_text(steps: list[tuple]) -> tuple[list[str], list[str]]:
+    """The program's statements (`run` marks a fallible call; `labels[n]` is label n) and its assembly."""
+    cond = dict(CONDS)
+    call, asm = [], []
+    for step in steps:
+        kind = step[0]
+        if kind == "bind":
+            call.append(f"a.bind(labels[{step[1]}])")
+            asm.append(f".L{step[1]}:")
+        elif kind == "jmp":
+            call.append(f"run a.jmp(labels[{step[1]}])")
+            asm.append(f"jmp .L{step[1]}")
+        elif kind == "jcc":
+            call.append(f"run a.jcc(Cond.{step[1]}, labels[{step[2]}])")
+            asm.append(f"j{cond[step[1]]} .L{step[2]}")
+        elif kind == "call":
+            call.append(f"run a.call(labels[{step[1]}])")
+            asm.append(f"call .L{step[1]}")
+        elif kind == "lea":
+            call.append(f"run a.leaLabel({reg(step[1])}, labels[{step[2]}])")
+            asm.append(f"lea {NAME64[step[1]]}, [rip + .L{step[2]}]")
+        elif kind == "nops":
+            call.append(f"run nops(&mut a, {step[1]})")
+            asm += ["nop"] * step[1]
+        elif kind == "ret":
+            call.append("run a.ret()")
+            asm.append("ret")
+        elif kind == "ud2":
+            call.append("run a.ud2()")
+            asm.append("ud2")
+    return call, asm
+
+
+def assemble_program(lines: list[str]) -> bytes:
+    with tempfile.TemporaryDirectory() as work:
+        source, obj, text = Path(work, "p.s"), Path(work, "p.o"), Path(work, "p.bin")
+        source.write_text(".intel_syntax noprefix\n.text\n" + "\n".join(lines) + "\n")
+        result = subprocess.run([llvm_mc(), "--triple=x86_64-unknown-linux-gnu", "-filetype=obj", "-o", str(obj), str(source)],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            sys.exit("encodings.py: llvm-mc rejected a program:\n" + result.stderr)
+        objcopy = Path(llvm_mc()).resolve().parent / "llvm-objcopy"
+        result = subprocess.run([str(objcopy), "-O", "binary", "--only-section=.text", str(obj), str(text)],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            sys.exit("encodings.py: llvm-objcopy failed:\n" + result.stderr)
+        return text.read_bytes()
+
+
+U64_SIGN = 1 << 63
+
+
+def vel_call(call: str) -> str:
+    """A generated call in Vel: decimal constants at or above 2^63 need the `u64` suffix."""
+    return re.sub(r"(?<![\w.])(\d{19,20})(?!\w)",
+                  lambda m: m.group(1) + ("u64" if int(m.group(1)) >= U64_SIGN else ""), call)
+
+
+def vel_statement(line: str) -> str:
+    """One program statement from `program_text` in Vel."""
+    line = line.replace("labels[", "labels.asSlice()[")
+    if line.startswith("run "):
+        return f"try allocated({vel_call(line[4:])})"
+    return f"{vel_call(line)}"
+
+
+def hex_bytes(data: bytes) -> str:
+    return "".join(f"\\x{b:02x}" for b in data)
+
+
+def render_vel(groups: dict[str, list[tuple[str, bytes, str]]],
+               programs: dict[str, tuple[int, list[str], bytes]], release: str) -> str:
+    """The fixture module. `groups` maps a group name to its (call, bytes, Intel text) cases;
+    `programs` maps a program name to (label count, `program_text` statements, bytes)."""
+    total = sum(len(group) for group in groups.values())
+    out = [
+        "// Generated by scripts/encodings.py (or converted from asm_x64_fixtures.silk by",
+        "// scripts/fixtures_to_vel.py); do not edit. Each `Assembler` call is followed by the",
+        f"// bytes llvm-mc {release} assembles for the Intel-syntax instruction in the comment.",
+        f"// {total} cases and {len(programs)} programs. `check` returns 0, or the number of the",
+        "// first case or program whose bytes differ (cases count from 1, programs follow them),",
+        "// or ALLOC_FAILED or ASM_FAILED.",
+        "import asm_x64 { Alu, AsmError, Assembler, Code, Cond, Label, Mem, PackedOp, Reg, Scale, ScalarOp, Shift, Unary, Width, Xmm, allocated }",
+        "import std.collections.vec { Vec }",
+        "import std.mem.allocator { AllocRef }",
+        "import std.mem.layout { AllocError }",
+        "",
+        "const ALLOC_FAILED: i32 = 100001",
+        "const ASM_FAILED: i32 = 100002",
+        "",
+        "/// Whether the bytes emitted since offset `at` are exactly `expected`; moves `at` past them.",
+        "fn emitted(a: &Assembler, at: &mut usize, expected: &[u8]) -> bool {",
+        "  var bytes = a.bytes()",
+        "  var start = *at",
+        "  *at = bytes.len",
+        "  if (bytes.len - start != expected.len) return false",
+        "  var index: usize = 0",
+        "  while (index < expected.len) {",
+        "    if (bytes[start + index] != expected[index]) return false",
+        "    index = index + 1",
+        "  }",
+        "  return true",
+        "}",
+        "",
+        "fn sameBytes(actual: &[u8], expected: &[u8]) -> bool {",
+        "  if (actual.len != expected.len) return false",
+        "  var index: usize = 0",
+        "  while (index < expected.len) {",
+        "    if (actual[index] != expected[index]) return false",
+        "    index = index + 1",
+        "  }",
+        "  return true",
+        "}",
+    ]
+    number = 0
+    for name, group in groups.items():
+        out += ["", f"fn {name}Cases(a: &mut Assembler) -> Result<i32, AllocError> {{",
+                "  var at: usize = 0"]
+        for call, data, text in group:
+            number += 1
+            out.append(f"  try {vel_call(call)}")
+            out.append(f'  if (!emitted(a, &mut at, "{hex_bytes(data)}")) return .Ok({number}) // {text}')
+        out += ["  return .Ok(0)", "}", "",
+                f"fn {name}MatchLlvm(alloc: AllocRef) -> Result<i32, AllocError> {{",
+                "  var a = Assembler.make(alloc)",
+                f"  return {name}Cases(&mut a)",
+                "}"]
+    out += ["", "fn nops(a: &mut Assembler, count: usize) -> Result<bool, AllocError> {",
+            "  var index: usize = 0",
+            "  while (index < count) { try a.nop()\n    index = index + 1 }",
+            "  return .Ok(true)",
+            "}"]
+    for name, (count, lines, data) in programs.items():
+        number += 1
+        out += ["", f"fn {name}Program(alloc: AllocRef) -> Result<Code, AsmError> {{",
+                "  var a = Assembler.make(alloc)",
+                "  var labels = Vec<Label>.new(alloc)",
+                f"  while (labels.len() < {count}) {{ var label = try allocated(a.label())\n    try allocated(labels.push(label)) }}"]
+        out += [f"  {vel_statement(line)}" for line in lines]
+        out += ["  return a.finish()", "}", "",
+                f"fn {name}MatchesLlvm(alloc: AllocRef) -> Result<i32, AsmError> {{",
+                f"  var code = try {name}Program(alloc)",
+                f'  if (!sameBytes(code.bytes.asSlice(), "{hex_bytes(data)}")) return .Ok({number}) // {name}: the bytes llvm-mc assembles',
+                "  return .Ok(0)",
+                "}"]
+    out += ["", "fn fromAlloc(result: Result<i32, AllocError>) -> i32 {",
+            "  return match result { .Ok(code) => code, .Err(_) => ALLOC_FAILED }",
+            "}",
+            "",
+            "fn fromAsm(result: Result<i32, AsmError>) -> i32 {",
+            "  return match result { .Ok(code) => code, .Err(_) => ASM_FAILED }",
+            "}",
+            "",
+            "/// 0 when every case and program matches llvm-mc, else the first failure's number.",
+            "pub fn check(alloc: AllocRef) -> i32 {",
+            "  var code: i32 = 0"]
+    for name in groups:
+        out.append(f"  if (code == 0) code = fromAlloc({name}MatchLlvm(alloc))")
+    for name in programs:
+        out.append(f"  if (code == 0) code = fromAsm({name}MatchesLlvm(alloc))")
+    out += ["  return code", "}"]
+    return "\n".join(out) + "\n"
+
+
+def program_count(steps: list[tuple]) -> int:
+    return 1 + max([s[1] for s in steps if s[0] in ("bind", "jmp", "call")]
+                   + [s[2] for s in steps if s[0] in ("jcc", "lea")])
+
+
+def render() -> str:
+    groups = cases()
+    flat = [text for group in groups.values() for _, text in group]
+    encodings = iter(assemble(flat))
+    version = subprocess.run([llvm_mc(), "--version"], capture_output=True, text=True).stdout
+    release = re.search(r"LLVM version (\S+)", version)
+    assembled = {name: [(call, next(encodings), text) for call, text in group] for name, group in groups.items()}
+    built = {}
+    for name, steps in programs().items():
+        lines, asm = program_text(steps)
+        built[name] = (program_count(steps), lines, assemble_program(asm))
+    return render_vel(assembled, built, release.group(1) if release else "unknown")
+
+
+def main() -> None:
+    text = render()
+    if "--check" in sys.argv[1:]:
+        if not OUTPUT.exists() or OUTPUT.read_text() != text:
+            sys.exit(f"encodings.py: {OUTPUT.name} is stale; run scripts/encodings.py")
+        print(f"{OUTPUT.name} is current")
+        return
+    OUTPUT.write_text(text)
+    print(f"wrote {OUTPUT.name}: {text.count('emitted(a, &mut at')} cases")
+
+
+if __name__ == "__main__":
+    main()

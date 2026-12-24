@@ -69,6 +69,12 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
     this.put(bytes)
     if(this.run('font',bytes.length)<1)throw new Api.FontInvalidError({detail:'Invalid font'})
     this.fontCount++
+    if(this.mod.exports.vel_register_font){
+      this.put(bytes)
+      const id=this.run('register_font',bytes.length)
+      if(id===-3)throw new Api.OutOfMemoryErrorError()
+      if(id<1)throw new Api.FontInvalidError({detail:'invalid font binary'})
+    }
   }
   private textMesh(key:string,slot:number,text:string,weight:number,depth:number,bevel:number,segments:number,scale:number){
     if(!this.fontCount)throw new Api.FontNotLoadedError({slot})
@@ -106,7 +112,16 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
   }
   pollShaderGraph(id:number){return id===this.compiler?1:2}
   private render(packet:Uint8Array,n:number,retained:boolean){
-    if(this.planes.length||this.overlays.length||this.root)this.updateLayers(packet)
+    if(this.planes.length||this.overlays.length||this.root){
+      // Animated surfaces rasterize through the slab, which may hold the packet.
+      if(packet.buffer===this.mod.memory.buffer)packet=packet.slice()
+      this.updateLayers(packet)
+    }
+    // The Studio path of the host renders this packet itself.
+    this.host.job={packet:packet.slice(),retained,count:n,textMask:this.textMask,
+      planes:this.planes.map(p=>({key:this.surface(p.surface).key,slot:p.surface.slot,model:mat(p.modelMat4),
+        halfWidth:p.halfWidth,halfHeight:p.halfHeight,opacity:p.opacity,doubleSided:p.doubleSided})),
+      overlays:(this.root?[this.root,...this.overlays]:this.overlays).map(id=>this.surface(id).key)}
     this.put(packet)
     const result=this.run('render',packet.length,n,+retained,this.textMask)
     if(result===-2)throw new Api.OutOfMemoryErrorError()
@@ -172,9 +187,10 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
       o?.depth??0,o?.bevelSize??0,o?.bevelSegments??0,o?.scale??1,o?.fallbackPlane?1:0)
   }
   private raster(s:Surface,wire?:Uint8Array){
-    const w=Math.round(s.width*s.scale),h=Math.round(s.height*s.scale)
+    // Extents are physical pixels. The scale only sets the UI layout viewport.
+    const w=s.width,h=s.height
     validateSize(w,h)
-    const source=s.ui?.frame(s.width,s.height,wire)??s.markup
+    const source=s.ui?.frame(w/s.scale,h/s.scale,w,h,wire)??s.markup
     if(source?.length && (!s.ui||s.ui.hits.length)){
       if(this.svg(source,s.mode??'SecureStatic',w,h,s.time??0,0)<0)throw new Api.InvalidSvgError({detail:'Invalid SVG'})
       s.pixels=this.host.image
@@ -184,10 +200,50 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
   private makeSurface(w:number,h:number,markup?:Uint8Array,mode:Api.SvgSecurityMode='SecureStatic'){
     validateSize(w,h)
     const id=this.handle()
-    const s:Surface={id,key:'surface'+id.slot,width:w,height:h,scale:1,edges:new Set(),pixels:new Uint8Array(),...(markup?{markup:markup.slice(),mode}:{ui:new VelUi(this.mod.ui!)})}
+    const s:Surface={id,key:'surface'+id.slot,width:w,height:h,scale:1,edges:new Set(),pixels:new Uint8Array(),...(markup?{markup:markup.slice(),mode}:{ui:this.uiGuest()})}
     this.raster(s)
     this.surfaces.set(id.slot,s)
     return id
+  }
+  private uiGuest(){
+    const ui=new VelUi(this.mod.ui!)
+    if(this.mod.exports.vel_measure_text)ui.measure=(text,family,size,weight,maxWidth)=>{
+      if(!this.token||!this.fontCount||!text)return undefined
+      const body=encode(text),face=encode(family),bytes=new Uint8Array(body.length+face.length)
+      bytes.set(body);bytes.set(face,body.length)
+      this.put(bytes)
+      const width=this.run('measure_text',body.length,face.length,size,weight,maxWidth)
+      return width>=0?{width,lines:Math.max(1,this.host.counts[1]!)}:undefined
+    }
+    if(this.mod.exports.vel_font_metrics)ui.face=(family,size,weight)=>{
+      if(!this.token||!this.fontCount)return undefined
+      const face=encode(family)
+      this.put(face)
+      if(this.run('font_metrics',face.length,size,weight)<1)return undefined
+      const v=this.host.outline
+      return {ascent:v[0]!,descent:v[1]!,lineGap:v[2]!,capHeight:v[3]!,xHeight:v[4]!}
+    }
+    ui.fonts=()=>this.fontCount
+    if(this.mod.exports.vel_text_path)ui.textPath=(text,family,size,weight,width,rtl)=>{
+      if(!this.token||!this.fontCount)return undefined
+      const body=encode(text),face=encode(family),bytes=new Uint8Array(body.length+face.length)
+      bytes.set(body);bytes.set(face,body.length)
+      this.put(bytes)
+      const n=this.run('text_path',body.length,face.length,size,weight,width,rtl?1:0)
+      if(n<0)return undefined
+      const v=this.host.outline,f=(x:number)=>Math.round(x*100)/100
+      let d=''
+      for(let i=0;i<n;i++){
+        const k=v[i*7]!,a=i*7
+        if(k===0)d+=`M${f(v[a+1]!)} ${f(v[a+2]!)}`
+        else if(k===1)d+=`L${f(v[a+1]!)} ${f(v[a+2]!)}`
+        else if(k===2)d+=`Q${f(v[a+3]!)} ${f(v[a+4]!)} ${f(v[a+1]!)} ${f(v[a+2]!)}`
+        else if(k===3)d+=`C${f(v[a+3]!)} ${f(v[a+4]!)} ${f(v[a+5]!)} ${f(v[a+6]!)} ${f(v[a+1]!)} ${f(v[a+2]!)}`
+        else if(k===5)d+='Z'
+      }
+      return d
+    }
+    return ui
   }
   createUiSurface(w:number,h:number){this.full('createUiSurface');return this.makeSurface(w,h)}
   createSvgSurface(bytes:Uint8Array,w:number,h:number){this.full('createSvgSurface');return this.makeSurface(w,h,bytes)}
@@ -288,7 +344,7 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
     this.full('svgHitTest')
     const s=this.surface(id)
     if(!s.markup)throw new Api.InvalidSvgError({detail:'Not an SVG surface'})
-    const hit=this.svg(s.markup,s.mode??'SecureStatic',Math.round(s.width*s.scale),Math.round(s.height*s.scale),s.time??0,1,x*s.scale,y*s.scale)>0
+    const hit=this.svg(s.markup,s.mode??'SecureStatic',s.width,s.height,s.time??0,1,x,y)>0
     const host=hit?this.host.hit[1]!:0
     return {hit,documentId:id.slot,nodeId:hit?this.host.hit[0]!:0,hasHost:!!host,hostDocumentId:host?id.slot:0,hostNodeId:host}
   }
@@ -308,7 +364,7 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
   uiApplyMutations(id:Handle,wire:Uint8Array){
     this.full('uiApplyMutations');this.ui(id);this.raster(this.surface(id),wire)
   }
-  uiHitSnapshot(id:Handle,time:number){this.full('uiHitSnapshot');return this.ui(id).hits.slice()}
+  uiHitSnapshot(id:Handle,time:number){this.full('uiHitSnapshot');return this.ui(id).snapshot()}
   uiHitTest(id:Handle,x:number,y:number,time:number){this.full('uiHitTest');return this.ui(id).hit(x,y)}
   createCustomMesh(v:Uint8Array,i:Uint8Array){
     if(!v.length||!i.length||v.length%48||i.length%12)invalid('Invalid triangle mesh buffers')
@@ -317,6 +373,8 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
     const id=this.handle(),k='mesh'+id.slot
     this.host.upload(k+'v',v,GPUBufferUsage.VERTEX)
     this.host.upload(k+'i',i,GPUBufferUsage.INDEX)
+    // The Studio guest keeps its own copy, uploaded on first use.
+    this.host.cpu[k+'v']=v.slice();this.host.cpu[k+'i']=i.slice()
     this.meshes.set(id.slot,id)
     return id
   }
@@ -334,15 +392,62 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
   }
   extrudeShapedText(text:string,o:Api.ShapedTextExtrudeOptions){
     this.full('extrudeShapedText')
+    const body=encode(text),family=encode(o.family),axes=o.variations
+    const bytes=new Uint8Array(body.length+family.length+axes.length*8)
+    bytes.set(body);bytes.set(family,body.length)
+    const view=new DataView(bytes.buffer)
+    axes.forEach((axis,i)=>{
+      const tag=axis.tag
+      if(tag.length!==4||[...tag].some(c=>c.charCodeAt(0)<0x20||c.charCodeAt(0)>0x7e))invalid('font axis tag must be 4 ASCII bytes')
+      const at=body.length+family.length+i*8
+      view.setUint32(at,(tag.charCodeAt(0)<<24|tag.charCodeAt(1)<<16|tag.charCodeAt(2)<<8|tag.charCodeAt(3))>>>0,true)
+      view.setFloat32(at+4,axis.value,true)
+    })
     const mesh=this.handle()
-    const bounds=this.textMesh('mesh'+mesh.slot,mesh.slot,text,o.weight,o.depth,o.bevelSize,o.bevelSegments,o.scale)
+    this.put(bytes)
+    this.host.meshKey='mesh'+mesh.slot
+    const triangleCount=this.run('shaped_text',body.length,family.length,axes.length,o.fontSizePx,o.maxWidthPx,
+      o.rtl?1:0,o.weight,o.depth,o.bevelSize,o.bevelSegments,o.scale)
+    if(triangleCount===-3)throw new Api.OutOfMemoryErrorError()
+    if(triangleCount===-4)invalid('extrudeShapedText')
+    if(triangleCount===-5)throw new Api.FontNotLoadedError({slot:undefined})
+    if(triangleCount===-6)throw new Api.FontInvalidError({detail:'invalid font binary'})
+    if(triangleCount<1)throw new Api.FontExtrudeFailedError({slot:0,text:undefined,detail:'failed to shape or extrude text'})
     this.meshes.set(mesh.slot,mesh)
-    return {...bounds,mesh,glyphCount:[...text].length,lineCount:1,nonOutlineGlyphCount:0}
+    const b=this.host.bounds,c=this.host.counts
+    return {mesh,triangleCount,minX:b[0]!,minY:b[1]!,minZ:b[2]!,maxX:b[3]!,maxY:b[4]!,maxZ:b[5]!,
+      glyphCount:c[0]!,lineCount:c[1]!,nonOutlineGlyphCount:c[2]!}
   }
   extrudeUiSurface(id:Handle,options:Api.UiSurfaceExtrudeOptions):Api.ShapedTextMeshResult{
     this.full('extrudeUiSurface');this.surface(id)
-    const text=this.ui(id).caption()
-    return this.extrudeShapedText(text,{...options,family:'',weight:400,fontSizePx:16,maxWidthPx:0,rtl:false,variations:[]})
+    const ui=this.ui(id)
+    if(!this.mod.exports.vel_ui_text||!ui.runs.length)
+      return this.extrudeShapedText(ui.caption(),{...options,family:'',weight:400,fontSizePx:16,maxWidthPx:0,rtl:false,variations:[]})
+    if(!this.fontCount)throw new Api.FontNotLoadedError({slot:undefined})
+    // Every text node keeps its laid out box: runs wrap at the box width.
+    const parts:Uint8Array[]=[]
+    for(const run of ui.runs){
+      const text=encode(run.text),family=encode(run.family),head=new DataView(new ArrayBuffer(32))
+      ;[run.x,run.y,run.width,run.size,run.weight].forEach((v,i)=>head.setFloat32(i*4,v,true))
+      head.setUint32(20,text.length,true);head.setUint32(24,family.length,true);head.setUint32(28,run.rtl?1:0,true)
+      parts.push(new Uint8Array(head.buffer),text,family)
+    }
+    const bytes=new Uint8Array(parts.reduce((n,p)=>n+p.length,0))
+    let at=0
+    for(const part of parts){bytes.set(part,at);at+=part.length}
+    const mesh=this.handle()
+    this.put(bytes)
+    this.host.meshKey='mesh'+mesh.slot
+    const triangleCount=this.run('ui_text',ui.runs.length,bytes.length,options.depth,options.bevelSize,options.bevelSegments,options.scale)
+    if(triangleCount===-3)throw new Api.OutOfMemoryErrorError()
+    if(triangleCount===-4)invalid('extrudeUiSurface')
+    if(triangleCount===-5)throw new Api.FontNotLoadedError({slot:undefined})
+    if(triangleCount===-6)throw new Api.FontInvalidError({detail:'invalid font binary'})
+    if(triangleCount<1)throw new Api.FontExtrudeFailedError({slot:0,text:undefined,detail:'failed to shape or extrude UI text'})
+    this.meshes.set(mesh.slot,mesh)
+    const b=this.host.bounds,c=this.host.counts
+    return {mesh,triangleCount,minX:b[0]!,minY:b[1]!,minZ:b[2]!,maxX:b[3]!,maxY:b[4]!,maxZ:b[5]!,
+      glyphCount:c[0]!,lineCount:c[1]!,nonOutlineGlyphCount:c[2]!}
   }
   extrudeSvg(markup:Uint8Array,options:Api.SvgExtrudeOptions):Api.SvgExtrudeMeshResult{
     this.full('extrudeSvg')
@@ -358,7 +463,10 @@ class Scene implements Omit<Api.GfxScene,'_cell'> {
       fellBackToPlane:!!this.host.feature,unsupportedFeature:this.host.feature||undefined}
   }
   dispose(){
-    if(this.token)this.run('dispose')
+    if(this.token){
+      if(this.mod.exports.vel_release_fonts)this.run('release_fonts')
+      this.run('dispose')
+    }
     this.token=0
     this.assets.clear();this.surfaces.clear();this.meshes.clear()
   }
@@ -386,6 +494,9 @@ class Module {
 }
 export async function instantiateVel(module:WebAssembly.Module,opts?:InstantiateOptions){
   const host=new EngineHost(opts?.vel)
+  // Packages embed the Studio frame pipeline guest beside the reactor.
+  const studio=WebAssembly.Module.customSections(module,'vel.studio')[0]
+  if(studio&&!host.studioWasm&&(opts?.vel as {profile?:string}|undefined)?.profile!=='compact')host.studioWasm=new Uint8Array(studio)
   const imports=host.bindings()
   const instance=await WebAssembly.instantiate(module,{...imports,webgpu:imports.env!})
   host.attach(instance)

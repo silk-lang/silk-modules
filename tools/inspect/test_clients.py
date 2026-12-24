@@ -44,6 +44,8 @@ class App(socketserver.StreamRequestHandler):
     def handle(self):
         message = json.loads(self.rfile.readline())
         self.server.calls.append(message)
+        if not isinstance(message, dict):
+            return
         cmd = message["cmd"]
         answer = {"ok": True}
         if cmd == "hello":
@@ -52,7 +54,7 @@ class App(socketserver.StreamRequestHandler):
                                                 "inputSchema": {"type": "object"}}]}]
         elif cmd == "wait":
             self.server.waits += 1
-            if self.server.waits % 2:
+            if self.server.waits % 2 or message.get("testId") == "never":
                 answer = {"ok": False, "pending": True}
         elif cmd == "snapshot":
             answer["text"] = "☀\nsecond line\n"
@@ -85,9 +87,12 @@ def exercise(server, address, directory):
         return proc.stdout
 
     assert cli("snapshot") == "☀\nsecond line\n"
-    assert json.loads(cli("snapshot", "--json"))["text"] == "☀\nsecond line\n"
+    # Text replies print their text even with --json, as in Silk.
+    assert cli("snapshot", "--json") == "☀\nsecond line\n"
     assert json.loads(cli("wait"))["ok"] and server.waits == 2
-    cli("wait", "--timeout", "8", expected=1)
+    waited = subprocess.run([BIN / "ui-inspect-cli", "--connect", address, "wait", "--timeout", "8", "--test-id", "never"],
+                            timeout=10, capture_output=True, text=True)
+    assert waited.returncode == 1 and waited.stderr == "ui-inspect-cli: timed out\n", waited
     cli("pick", "x", "2", expected=2)
     cli("raw", "[]", expected=2)
     cli("raw", '{"cmd":"bad"}', expected=2)
@@ -96,10 +101,10 @@ def exercise(server, address, directory):
     cli("set-style", 'font: "test"', "--node", "33")
     assert server.calls[-1] == dict(cmd="setStyle", id=1, style='font: "test"', node=33)
     sheet = directory / "sheet.png"
-    cli("capture", sheet, "--count", "25", expected=2)
+    cli("capture", sheet, "--count", "25", expected=1)
     cli("capture", sheet, "--count", "2", "--interval", "16", "--tile-width", "160")
     check_sheet(sheet.read_bytes())
-    assert server.calls[-1] == dict(cmd="screenshot", maxWidth=160)
+    assert server.calls[-1] == dict(cmd="screenshot", count=2, intervalMs=16, tileWidth=160, maxWidth=160)
 
     lines = ["!", '{"method":"notifications/initialized"}', '{"id":0}', '{"method":"missing","id":1}']
     for method, params in [
@@ -112,7 +117,7 @@ def exercise(server, address, directory):
     ]:
         lines.append(json.dumps(dict(jsonrpc="2.0", method=method, id=f"id:{len(lines)}", params=params)))
     result = subprocess.check_output([BIN / "ui-inspect-mcp", "--connect", address], timeout=15,
-                                     input="\n".join(lines), text=True)
+                                     input="\n".join(lines) + "\n", text=True)
     replies = list(map(json.loads, result.splitlines()))
     assert len(replies) == len(lines) - 1
     assert [r["error"]["code"] for r in replies[:3]] == [-32700, -32600, -32601]
@@ -125,14 +130,14 @@ def exercise(server, address, directory):
     assert base64.b64decode(replies[8]["result"]["content"][0]["data"]) == frame(4, 2)
     assert all(r["error"]["code"] == -32602 for r in replies[9:12])
     assert '"frame":5' in replies[12]["result"]["content"][1]["text"]
-    assert server.calls[-2:] == [dict(cmd="screenshot", maxWidth=160)] * 2
+    assert server.calls[-2:] == [dict(cmd="screenshot", count=2, intervalMs=100, columns=2, tileWidth=160, maxWidth=160)] * 2
     content = replies[12]["result"]["content"]
     assert content[0]["type"] == "image" and content[0]["mimeType"] == "image/png"
     check_sheet(base64.b64decode(content[0]["data"]), (b"\xff\x00\x00\xff", b"\x00\x00\xff\xff"))
     samples = json.loads(content[1]["text"].split("Samples: ")[1])
     assert [sample["frame"] for sample in samples] == [4, 5]
     assert 10 <= samples[0]["elapsedMs"] < samples[1]["elapsedMs"] and samples[1]["elapsedMs"] >= 109
-    assert sum(call["cmd"] == "screenshot" for call in server.calls) == 5
+    assert sum(isinstance(call, dict) and call["cmd"] == "screenshot" for call in server.calls) == 5
     source = {"a": [1, -2500.5, True, False, None], "b": 'q"\n', "c": {}}
     raw = cli("raw", json.dumps(dict(cmd="echo", **source)))
     assert json.loads(raw)["echo"] == dict(cmd="echo", **source)
@@ -159,7 +164,7 @@ def live(work):
         lines = [json.dumps(dict(jsonrpc="2.0", method=method, id=f"id:{i}", params=params))
                  for i, (method, params) in enumerate(batch)]
         result = subprocess.check_output([BIN / "ui-inspect-mcp", "--connect", path], timeout=15,
-                                         input="\n".join(lines), text=True)
+                                         input="\n".join(lines) + "\n", text=True)
         replies = list(map(json.loads, result.splitlines()))
         assert [r["id"] for r in replies] == [f"id:{i}" for i in range(len(batch))]
         return replies
@@ -240,6 +245,65 @@ def live(work):
     print("MCP passed against the live retained tree")
 
 
+def styled(work):
+    """A retained app styled by silkui.styled reports its style passes,
+    matched rules, frame times and interactions to the live inspector."""
+    path = Path(work) / "styled.sock"
+    app = subprocess.Popen([BIN / "loom-host-tests"],
+                           env=dict(os.environ, INSPECT_TEST_SOCKET=str(path), INSPECT_TEST_APP="styled"))
+
+    def raw(**request):
+        out = subprocess.check_output([BIN / "ui-inspect-cli", "--connect", path, "raw", json.dumps(request)],
+                                      timeout=10, text=True)
+        reply = json.loads(out)
+        assert reply["ok"], reply
+        return reply
+
+    try:
+        until = time.monotonic() + 10
+        while not path.exists():
+            assert app.poll() is None and time.monotonic() < until, "styled host unavailable"
+            time.sleep(.01)
+        stats = raw(cmd="stats")
+        style = stats["style"]
+        assert style["calls"] >= 1 and style["fullPasses"] == 1 and style["matches"] == 5, stats
+        assert style["fullCauses"] == {"13": 1}, stats
+        assert stats["styledNodes"] == 5 and stats["work"]["style.dirty-cause.13-set-root"] == 1, stats
+        text = raw(cmd="inspect", node=30)["text"]
+        assert "style base {\n  width: 96px;\n}" in text, text
+        assert "rule button from stylesheet specificity 0,0,1 {\n  width: 80px; /* overridden */\n" in text, text
+        rules = raw(cmd="styles", node=10)["rules"]
+        assert [r["selector"] for r in rules] == [".primary", "button"], rules
+        assert rules[1]["declarations"][2] == {"property": "background-color", "value": "#e5e7eb", "overridden": True}
+        # Hover restyles one button without a full pass.
+        raw(cmd="hover", node=20)
+        after = raw(cmd="stats")["style"]
+        assert after["passes"] > style["passes"] and after["fullPasses"] == 1, after
+        snapshot = subprocess.check_output([BIN / "ui-inspect-cli", "--connect", path, "snapshot", "--styles"],
+                                           timeout=10, text=True)
+        assert 'label="Archive" [100,12 80x31] background=rgba(209,213,219,1) radius=6' in snapshot, snapshot
+        raw(cmd="click", node=20)
+        raw(cmd="setStyle", node=30, style="color: red", replace=True)
+        replaced = raw(cmd="inspect", node=30)["text"]
+        assert "width: 96px; /* overridden */" in replaced and "style base edited, replacing {\n  color: red;\n}" in replaced, replaced
+        frames = raw(cmd="frames")
+        assert frames["timed"] and frames["count"] >= 3 and frames["frames"][0]["nodes"] == 5, frames
+        assert any(f["layoutMs"] > 0 for f in frames["frames"]), frames
+        performance = raw(cmd="performance")
+        assert performance["startup"]["windowMs"] > 0 and performance["startup"]["firstFrameMs"] > 0, performance
+        [click] = [i for i in performance["interactions"] if i["input"] == "press"]
+        assert click["target"] == 'button "Archive"' and click["totalMs"] > 0, performance
+    finally:
+        path.unlink(missing_ok=True)
+        try:
+            assert app.wait(timeout=10) == 0
+        except subprocess.TimeoutExpired:
+            app.kill()
+            app.wait()
+            raise
+    print("Style passes, rules and frame times passed against the live styled tree")
+
+
 with tempfile.TemporaryDirectory() as work:
     for kind, path in [(socketserver.UnixStreamServer, work + "/app.sock"),
                        (socketserver.TCPServer, ("127.0.0.1", 0))]:
@@ -254,4 +318,5 @@ with tempfile.TemporaryDirectory() as work:
                 thread.join()
     if "--live" in sys.argv:
         live(work)
+        styled(work)
 print("Inspector CLI and MCP passed over Unix and TCP")

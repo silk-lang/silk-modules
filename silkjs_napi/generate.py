@@ -19,9 +19,9 @@ for i,(name, args) in enumerate(sorted(rows),1):
     assert len(values) <= 10
     key = re.sub(r"^(node_api_|napi_)", "", name).upper()
     c.append(f"napi_status {name}({', '.join(params)}) {{\n  uintptr_t a[10] = {{ {', '.join(values) or '0'} }};\n  return vel_dispatch(env,{i},a);\n}}\n")
-    vel.append(f"pub const {key}: u32 = {i};\n")
+    vel.append(f"pub const {key}: u32 = {i}\n")
 (HERE/"native/entry.inc").write_text("".join(c))
 (HERE/"op.vel").write_text("".join(vel))
 import json
 js=(HERE/"bootstrap.js").read_text().splitlines(keepends=True)
-(HERE/"bootstrap.vel").write_text('// Generated from bootstrap.js by generate.py.\npub const HOST: str = "__silkNapi";\npub const SOURCE: str =\n'+'\n'.join('  '+json.dumps(line) for line in js)+';\n')
+(HERE/"bootstrap.vel").write_text('// Generated from bootstrap.js by generate.py.\npub const HOST: str = "__silkNapi"\npub const SOURCE: str =\n'+'\n'.join('  '+json.dumps(line) for line in js)+'\n')

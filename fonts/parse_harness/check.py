@@ -17,6 +17,8 @@ from struct import pack
 import subprocess
 import tempfile
 
+import wide_axes
+
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 GOLDEN = HERE / 'expected.sha256'
@@ -400,14 +402,21 @@ def collection(faces):
     return header+data
 
 
-def layout_collections(vel, temp):
+def fixture_dir(args, temp, kind):
+    if args.fixture_dir is not None:
+        return args.fixture_dir
+    dest = temp/kind
+    subprocess.run([args.vel, 'task', 'generate-' + kind, dest], cwd=ROOT/'fonts/maintenance', check=True)
+    return dest
+
+
+def layout_collections(args, temp):
     """Batch single-table fixtures as TTC faces to amortize subprocess startup.
 
     The graph cache must start fresh for each face. Relocate only the one
     table record in each directory. Its original table bytes stay intact.
     """
-    dest = temp/'layout'
-    subprocess.run([vel, 'task', 'generate-layout', dest], cwd=ROOT/'fonts/maintenance', check=True)
+    dest = fixture_dir(args, temp, 'layout')
     paths = sorted(dest.glob('*.ttf'))
     if len(paths) != 2650:
         raise ValueError(f'expected 2650 layout probes, received {len(paths)}')
@@ -423,9 +432,8 @@ def layout_collections(vel, temp):
         yield f'layout-{start:04d}.ttc', collection(faces)
 
 
-def aat_collections(vel, temp):
-    dest = temp/'aat'
-    subprocess.run([vel, 'task', 'generate-aat', dest], cwd=ROOT/'fonts/maintenance', check=True)
+def aat_collections(args, temp):
+    dest = fixture_dir(args, temp, 'aat')
     paths = sorted(dest.glob('*.ttc'))
     count = 0
     for path in paths:
@@ -496,9 +504,8 @@ def model_fixtures(source):
         yield name, bytes.fromhex(fonts[name].replace('\\x',''))
 
 
-def cff_fixtures(vel, temp):
-    dest = temp/'cff'
-    subprocess.run([vel, 'task', 'generate-cff', dest], cwd=ROOT/'fonts/maintenance', check=True)
+def cff_fixtures(args, temp):
+    dest = fixture_dir(args, temp, 'cff')
     paths = sorted(dest.glob('*.otf'))
     if len(paths) != 78:
         raise ValueError(f'expected the 78 CFF fixtures, received {len(paths)}')
@@ -578,6 +585,10 @@ def compare(args, temp):
         if args.all_source:
             cases = itertools.chain(phase2_fixtures(args.all_source),model_fixtures(args.all_source))
             verify_suite('complete source','--all',cases,'all-source.sha256')
+        for name, data in wide_axes.fonts():
+            if (ROOT/'fonts/fixtures/axes'/name).read_bytes() != data:
+                raise ValueError(f'fonts/fixtures/axes/{name} differs from wide_axes.py')
+        verify_suite('wide axis','--all',wide_axes.fonts(),'wide.sha256')
         if args.all_only:
             return
     if not args.cff_only and not args.model_only:
@@ -592,7 +603,7 @@ def compare(args, temp):
             verify_suite('model source','--model',model_fixtures(args.model_source),'model-source.sha256')
         if args.model_only:
             return
-    verify_suite('CFF','--cff',cff_fixtures(args.vel,temp),'cff.sha256')
+    verify_suite('CFF','--cff',cff_fixtures(args,temp),'cff.sha256')
     if args.cff_only:
         return
     manifest = []
@@ -617,9 +628,9 @@ def compare(args, temp):
             lines[profile] += expected.count(b'\n')
             manifest.append(f'{hashlib.sha256(expected).hexdigest()}  {name}.{mode}\n')
     fixtures = len(manifest)//len(flags)
-    probe_lines = probe_dumps(temp,tools,reference,manifest,layout_collections(args.vel,temp),'--layout',3)
+    probe_lines = probe_dumps(temp,tools,reference,manifest,layout_collections(args,temp),'--layout',3)
     extra_lines = probe_dumps(temp,tools,reference,manifest,variation_collections(),'--variations',4)
-    aat_lines = probe_dumps(temp,tools,reference,manifest,aat_collections(args.vel,temp),'--aat',5)
+    aat_lines = probe_dumps(temp,tools,reference,manifest,aat_collections(args,temp),'--aat',5)
     if args.variation_source:
         extra = []
         total = probe_dumps(temp,tools,reference,extra,source_variations(args.variation_source),'--variations',4)
@@ -639,6 +650,7 @@ def compare(args, temp):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--fixture-dir',type=Path,help='use existing CFF, layout and AAT probes instead of generating them')
     parser.add_argument('--vel',default=os.environ.get('VEL','vel'))
     parser.add_argument('--backend',choices=['direct','llvm','both'],default='both')
     group = parser.add_mutually_exclusive_group()

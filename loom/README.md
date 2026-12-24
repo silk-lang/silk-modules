@@ -29,25 +29,25 @@ import std.mem.allocator { AllocRef }
 import std.mem.system { SystemAllocator }
 
 fn view(h: &mut Html, name: str) {
-  h.open("main");
-  h.className("loom-container");
-  h.heading(1, "title", name);
-  ui.card(h);
-  ui.paragraph(h, "Build once and serve the HTML.");
-  h.link("#title", "Back to top");
-  h.close();
-  h.close();
+  h.open("main")
+  h.className("loom-container")
+  h.heading(1, "title", name)
+  ui.card(h)
+  ui.paragraph(h, "Build once and serve the HTML.")
+  h.link("#title", "Back to top")
+  h.close()
+  h.close()
 }
 
 fn main() -> i32 {
-  system := SystemAllocator.new();
-  h := Html.make(AllocRef.from(&mut system));
-  h.useTheme();
-  h.beginPage("First page", "A static Loom page", "");
-  view(&mut h, "Vel & Loom");
-  if (!h.finish()) return 1;
-  io.println(h.markup());
-  return 0;
+  var system = SystemAllocator.new()
+  var h = Html.make(AllocRef.from(&mut system))
+  h.useTheme()
+  h.beginPage("First page", "A static Loom page", "")
+  view(&mut h, "Vel & Loom")
+  if (!h.finish()) return 1
+  io.println(h.markup())
+  return 0
 }
 ```
 
@@ -106,6 +106,39 @@ vel run --target loom-host-tests --backend=direct
 vel run --target loom-host-tests --backend=llvm
 LOOM_X11_TEST=1 vel run --target loom-host-tests --backend=direct
 ```
+
+## Declarative tree views
+
+[loom.ui](ui.vel) builds a retained SilkUI tree from a declarative view, like upstream Loom's `View<M>` and `Node<M>`. The view is a plain function from the model to a node:
+
+```vel
+fn view(m: &Counter, h: &View<Msg>) -> Node<Msg> {
+  return h.column().padding(8).gap(4)
+    .child(h.number(@cast<i64>(m.count)))
+    .child(h.button("Add").width(80).hover("background-color:#eef").disabled(m.count >= 10).onClick(Msg.Add))
+}
+```
+
+The easiest host is the [tree driver](tree.vel): `Driver<A, M>.declarative(allocator, runtime, nodes.len, view)` renders when the model changes, runs layout, routes events and works with `Harness` and the window host like a hand-written tree view. To drive it yourself, make one `Ui<M>.make(allocator, nodes.len)` per tree, call `ui.render(&mut tree, model, view)` after every update and `ui.dispatch(&mut runtime, view, &input)` for every event. Keep the tree alive between renders, because it holds the root and focus.
+
+* **Diff.** The first render creates a container box and makes it the tree root. Later renders reconcile each parent's children with [loom.diff](diff.vel), keep the tree IDs of matched nodes and only write what changed. Use `key` or `keyText` on siblings that move. `fragment`, `when`, `each`, `enumerate` and `none` build conditional and repeated children without wrapper nodes.
+* **Events.** `dispatch` reruns the view in dispatch mode and calls only the handlers for the event's kind, then delivers them along the event path with capture, target and bubble phases. Handlers return a message or a `Reply` that can stop propagation or prevent the default. Unhandled key presses and root-relative link clicks fall through to the runtime as with [dispatch](dispatch.vel). A view that changed shape since the last render is not dispatched to; render first.
+* **Styles.** `style`, `hover`, `active`, `focused` and `focusVisible` take CSS declaration blocks, and shortcuts such as `width`, `padding`, `gap`, `grow`, `background`, `color`, `cursor`, `transition`, `customProperty` and `dragRegion` add to them. Each changed node is cascaded with `tree.applyCss`; `ui.metrics` sets the viewport and font units. The driver restyles state styles after hover, press and focus changes; hosts that drive `Ui` directly call `ui.restyle(&mut tree, hover)`.
+* **Lazy subtrees.** `h.lazy(key, version, || view)` copies the last render's subtree while `version` matches, without running the view or diffing its children. The version must cover everything the subtree reads, including nested lazy subtrees. Dispatch always runs the view.
+* **Change log.** `ui.watch(true)` makes each render record what it did to the tree in `ui.changes` (created, class list, text, scroll offset asked, released), with copies of class, `href` and style strings; call `ui.clearChanges()` after reading it. A host with its own style or paint engine uses it to follow the tree, as [vel-loom](../silkui/xbench/README.md#vel-loom-the-loom-app) does.
+* **Overlays and anchors.** `h.overlay(key)` makes a layer over the whole view, mounted under the container wherever the view declares it, so its events do not bubble into the declaring node. `anchor(key)` names a node and `anchored(key, options)` places a node below or above it with [silkui.anchors](../silkui/anchors.vel) after each layout.
+* **Virtual lists.** `h.virtualList(key, count, options, itemKey, row)` mounts only the rows near its viewport. Give it a height. After each layout `ui.settle` measures the rows and asks for a new render when the window moves, which the driver does on its own.
+* **Paint.** Each restyle also projects the node's cascade into a paint style, with text inheriting its parent's color. `ui.look(id)` returns one and `ui.paints(styles[..])` fills a `[N]Paint` by tree ID for `silkui.paint.render` or `Host.present`. Images, decoration lines and glyph masks are not kept.
+* **Behavior.** `prevent(actions)` skips the tree's default actions, `capturePointer(when)` keeps pointer capture during a press, and `reveal()`/`revealWhen(when)` scroll a node into view after the layout of the render that first asks, and `scrollTo(x, y)` sets a scroll position whenever it changes. `valueRange`, `posInSet`, `setSize`, `atomic`, `busy`, `invalid`, `modal`, `multiSelectable`, `indeterminate`, `roleDescription` and `valueText` go to assistive technology through `ui.relations(tree, out)`, which fills an id-indexed `[N]Relations` for `access.updateWithRelations`. While a view builds, `h.anchorRect(key)` and `h.anchorPressed(key)` read the last layout box and press state of a named node.
+* **Editing.** Inputs take `multiline()`, `editMode(config)` (a `silkui.edit.EditConfig`), `forceValue(revision)` (puts the view's text back over what the user typed whenever `revision` changes) and `select(anchor, focus, moves)` (applied whenever `moves` changes). `Driver.feed` hands them to the host's editors through `ui.edit(tree, runtime)`. Managed editing hosts use `editable(view, revision, moves)`, `textScope(key)`/`textUnitScope(key)`, `textWeight(bytes)`, `selectText(anchor, focus, moves)` and, for a popup, `anchoredToCaret(view, options)`; `ui.edit` registers them with the host's `hosts`. `subscribeGeometry()` and anchored nodes are listed by `ui.geometryIds(out)` for hosts that lay out remotely.
+* **Images.** `h.image(url)` and `h.icon(url)` name sources. The first URL a view names is resource 1, and the same URL shares one resource and loads once. Hosts take loads with `ui.nextLoad()`, `ui.sourceUrl(r)` and `ui.sourceIsIcon(r)`, then answer with `ui.supplyImage(r, width, height, pixels)` or `ui.settleSource(r, ok)`. `Driver.sourceEvents()` delivers `onLoad` or `onError` to every node showing the source, including nodes that show it after it loaded. Painters read pixels with `ui.pictureOf(id)`, and `ui.releaseImage(r)` drops them. [ui_paint](ui_paint.vel) draws them on the native canvas in the content box, placed by `object-fit` and `object-position`. [UiImages](ui_images.vel) serves those loads with `loom.images`: call `pump(&mut loader, &mut ui)` each frame. It loads `http:`/`https:` URLs from the network and `file:` URLs and paths from disk.
+* **Canvas.** `h.canvas(commands)` draws `silkui.canvas_command.Command`s in the node's content box. Painters read `ui.canvasOf(id)`: the commands and a `revision` that changes only when they do.
+* **Motion.** `transition` declarations animate opacity, color, background, border color, radius, translate and the layout lengths between renders, and `starting(block)` gives the `@starting-style` a node appears with. The host sets the clock with `ui.at(seconds)` before a frame and calls `ui.tick(tree, seconds)` while `ui.animating()`; looks carry `transparency` and `translateX`/`translateY` for painters.
+* **Fonts.** `Part.fonts` declares a component's fonts as upstream `Component.fonts` does; `driver.fonts(programFonts, &mut fonts)` gathers the program's and the mounted children's after a frame, for the host to load.
+* **Text.** Each node's font (size, weight, style, family list and line height) inherits from its parents' cascades like CSS, readable with `ui.font(id)`. Give the view a measurer with `ui.measureWith(hook)`, and text nodes get layout measurements in their own font; changed text and parent font or color changes reach unchanged descendants. [TextMeasurer](ui_text.vel) measures with [silkui.text](../silkui/TEXT.md): make one over a `TextSystem` with the faces and pass `measurer.hook()`. It registers one shaping style per font. A `Measurer` from [loom.ui_font](ui_font.vel) can wrap any other text engine.
+* **Child components.** A `Part<A, P, CM, O>` gives a component's `init`, `same`, `propsChanged`, `update` and `view`. `h.child(part, key, props, map)` mounts it with its own model and messages, keeps the model while the key and part stay, calls `propsChanged` when `same` says the props differ, and passes each output through `map` to the parent. Child handlers take part in the same capture and bubble walk as the parent's; a parent sees child updates as rendered messages. Use `h.allocator()` for props that own their data. Optional `subscriptions` and `handle` give an instance its own timers, shortcuts and other runtime events, scoped by its route; the driver collects them after each render and sends their events to that instance. Optional `shares` derives values for descendants by type, and `h.shared<T>()` reads the nearest one: a view that read a value renders again when it changes, appears or goes away, even when its parent does not. The driver's root shares with `ui.share<T>(value)`. Hosts that drive `Ui` themselves pass `ui.extension()` to `runtime.extend` and call `runtime.collect()` after rendering children.
+
+[The tests](ui_tests.vel) port upstream's chained builder, control flow and event trace view tests, and cover the driver, lazy subtrees, overlays, virtual lists and child components. Grid track sizes, painted images, canvases and image sources are not in `loom.ui` yet.
 
 ## Application scheduling and canvas frames
 
@@ -223,12 +256,12 @@ Use `Services<Row>` for cloneable singleton handles such as clocks, pools and sh
 ```vel
 owned struct Handles { pub clock: Option<HostClock> }
 
-row: Handles = { Option<HostClock>.None };
-root := Services<Handles>.make(row);
-root.provideService(HostClock.system());
-layers: [1]&Services<Handles> = { &root };
-scope := ServiceScope<Handles>.over(layers);
-clock := scope.get<HostClock>();
+var row: Handles = { Option<HostClock>.None }
+var root = Services<Handles>.make(row)
+root.provideService(HostClock.system())
+var layers: [1]&Services<Handles> = { &root }
+var scope = ServiceScope<Handles>.over(layers)
+var clock = scope.get<HostClock>()
 ```
 
 Pass borrowed provider tables nearest first. An empty field falls back to the next ancestor. Use `tryGet<T>()` for an optional capability. A missing required `get<T>()` traps with the type name. `provideService` returns false if the row has no matching field. Vel resolves field selection at compile time. Hosts can resolve the required handles before mounting a child.
@@ -300,6 +333,10 @@ The Program tab subscribes to `silk-ui.view.program` while open. The [view host]
 Send `{"id":4,"cmd":"highlight","role":"button","selected":[3,5]}` to outline every button while marking two nodes as selected. Send an empty `highlight` command to clear both sets. The `hello` response includes the current `highlight` and `selected` IDs. Subscribe to `highlight` for subsequent updates. Each update carries `nodes` and `selected` arrays. Notes draws these outlines over the live application.
 
 Hosts that use this feature should call `inspector.design.suspend(tree)` before replacing application styles, `design.layout` after rebuilding the tree and `design.paint` over the frame's paint records. For pointer picking, intercept mouse movement and presses using `design.point` while picking is active and render the hover and selected targets. [The Notes launcher](notes_app.vel) demonstrates these steps. It draws one hover and one selection outline. A control that updates its own style while edited may need a fresh render after reset.
+
+## GPU live frames
+
+[The native host package](native_host/README.md) runs a retained tree styled by `silkui.styled` in a native window with WebGPU presentation, under the [retained inspector](retained_server.vel). It turns on the inspector's `liveFrames`, so a `screenshot` answers with the next presented frame read back from the GPU (`"source":"gpu"`), and `performance` reports `gpuMs`. The package is separate so that Loom itself does not need Dawn or the window bridge library.
 
 ## DevTools window
 
@@ -476,7 +513,7 @@ node loom/dom_template_tests.cjs build/loom/templates
 
 [loom.navigation](navigation.vel) models a screen by its path. `Stack.of(allocator, "/")` returns a result. Use `push`, `pop`, `popTo(key)`, `popToRoot`, `replace` and `reset` to update the stack. Paths are copied. `topKey()` identifies an entry, and `pop()` returns false at the root. An empty path represents a screen that leaves the previous URL active. `currentPath()` and `backPath()` return borrowed strings. `header(h, title, back)` renders a heading and an optional back link.
 
-Given `patterns: [3]str = { "/", "/guide/:slug", "/assets/*path" };`, `resolve(patterns, url)` returns the first matching index. A colon captures one segment and a final star captures a nonempty remainder. `param(pattern, url, "slug")` and `query(url, "lang")` return optional slices, preserving percent escapes and plus signs. Match against site paths starting at `/`. Do not use captured strings as filesystem paths without separate validation.
+Given `var patterns: [3]str = { "/", "/guide/:slug", "/assets/*path" }`, `resolve(patterns, url)` returns the first matching index. A colon captures one segment and a final star captures a nonempty remainder. `param(pattern, url, "slug")` and `query(url, "lang")` return optional slices, preserving percent escapes and plus signs. Match against site paths starting at `/`. Do not use captured strings as filesystem paths without separate validation.
 
 `stack.locate(url, patterns)` keeps the current screen on an exact URL match, pops to the most recent matching entry, opens a recognized new route, or ignores an unknown one. `isCurrent` ignores query, fragment and one trailing slash for page links, and compares fragments for anchor links. The `nav` component uses it to set `aria-current`.
 
@@ -526,13 +563,13 @@ Use [`Registry<Parent>`](registry.vel) for a single sibling order containing dif
 Bind each component once and retain its registration in the parent. For example, a parent with two counters and a label can build a batch like this. The mappers return the same parent message type.
 
 ```vel
-items := Registry<Action>.make(a);
-counters := try items.bind(counterComponent);
-labels := try items.bind(labelComponent);
-try items.child(counters, .Some(1), firstProps, onCount);
-try items.child(labels, .None, labelProps, onLabel);
-try items.child(counters, .Some(2), secondProps, onCount);
-try items.reconcile();
+var items = Registry<Action>.make(a)
+var counters = try items.bind(counterComponent)
+var labels = try items.bind(labelComponent)
+try items.child(counters, .Some(1), firstProps, onCount)
+try items.child(labels, .None, labelProps, onLabel)
+try items.child(counters, .Some(2), secondProps, onCount)
+try items.reconcile()
 ```
 
 Pass `.Some(key)` for a keyed child or `.None` for unkeyed ordinal matching. Each successful `reconcile()` starts an empty pending batch. Call `begin()` to discard an unfinished batch or restart after a failed initialization. Previous models and mappers remain available on failure. Props, messages and outputs may own buffers. Keep any borrowed resources in props or models valid throughout their mounted lifetime.
@@ -546,7 +583,7 @@ Use `registry.listen(registration, on, lift)` to attach a typed event callback t
 After reconciliation, use `try registry.own(handle, node)` for each physical event node in the child's subtree. This returns false for a stale handle or the missing-node sentinel. Release a removed node with `releaseNode(node)` or rebuild the mapping with `clearOwners()` when host IDs change. In the parent's event callback, forward each step before handling its own nodes.
 
 ```vel
-if let .Some(reply) = root.children.route(ev, step, capture) { return reply; }
+if let .Some(reply) = root.children.route(ev, step, capture) { return reply }
 ```
 
 Nested components repeat this step in their own registry. The host's physical path determines capture, target and bubble order, including overlays. All handlers see the same model snapshot. Stopping propagation or preventing the default works even without a message. The [tests](propagation_tests.vel) reproduce the upstream three-level event order and check that 200 warmed clicks allocate nothing.
@@ -563,12 +600,12 @@ Register `registry.subscribe(registration, collect, handle, lift)` once. The chi
 
 ```vel
 fn subscriptions(root: &Root, subs: &mut Subscriptions) {
-  root.children.subscriptions(subs);
+  root.children.subscriptions(subs)
 }
 
 fn handle(root: &Root, token: u64, ev: &Event) -> Option<Action> {
-  if (ev.route.len != 0) return root.children.deliver(token, ev);
-  return .None;
+  if (ev.route.len != 0) return root.children.deliver(token, ev)
+  return .None
 }
 ```
 

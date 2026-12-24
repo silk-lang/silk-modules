@@ -3,8 +3,10 @@
 Use this adapter with a live `silkui.Tree` and the [protocol package](../ui_inspect/). Queries walk a subtree in document order. `queryFirst` and `queryAll` match ARIA names using the same descendant traversal as the accessibility snapshot, including names split across children. Supply a `Targets.testId` callback for host-owned test IDs.
 
 * `hitPath` reports the element path. `pick` can select an individual text fragment. Synthetic inputs use the visible portion of a target and skip covered or scrolled-out targets.
-* `view.inspectNode` includes layout boxes, listener flags and current states. Pass a `Details` record with the host's source declarations and computed styles. Without those declarations the computed section shows the used content dimensions.
-* `overlay.Overlay.compose` draws a highlight or a selection ring into a caller-owned premultiplied RGBA frame. Pass a copy to preserve a retained frame. The adapter exposes the single border box available per node in `silkui.Tree`.
+* `view.inspectNode` includes layout boxes, listener flags and current states. Pass a `Details` record with the host's declarations per state and the inspector's edits, and `cascade.Sources` with the stylesheets and the node's selector path. The style section then lists each state's block, the edits and the matching rules, highest priority first, and marks hidden declarations `/* overridden */`. `cascade.rulesJson` writes the same rules for the `styles` command.
+* [computed.vel](computed.vel) cascades the node's and its ancestors' blocks into computed longhands (`fromBlocks`). Without declarations, `usedDeclarations` derives them from the used layout style and paint.
+* [describe.vel](describe.vel) writes Silk's `describe` text for `snapshot`, with optional paint styles.
+* `overlay.Overlay.compose` draws a highlight or a selection ring into a caller-owned premultiplied RGBA frame. Pass a copy to preserve a retained frame. `Overlay.composeScene` does the same for a `graphics.ui_scene` frame: it replays the frame into a second scene and appends the highlight layer, so a GPU host can draw both in one pass. The adapter exposes the single border box available per node in `silkui.Tree`.
 * [Loom replay](../loom/replay.vel) captures mutations, inputs, frame boundaries, event checkpoints and time advances, including text in mutable source buffers.
 
 Run from the repository root with either backend.
@@ -17,14 +19,14 @@ vel run --target loom-host-tests --backend=direct -O3 --cfg allocChecks
 
 ## Inspector goldens
 
-Run this standalone comparison from the repository root with the Silk modules checkout alongside it.
+Run this standalone comparison from the repository root with the Silk modules checkout at `../modules`.
 
 ```sh
 vel --root . --backend=direct -O3 --cfg allocChecks -o build/inspect-goldens ui_inspect_live/goldens.vel
 build/inspect-goldens
 ```
 
-[The golden test](goldens.vel) builds the retained tree and serializes the Archive button, nested scroll box and first nested text node. The [computed declaration adapter](computed.vel) takes the node's and parent's resolved longhands and emits properties in inspector order. The test compares the result byte for byte with the upstream `inspect.txt`.
+[The golden test](goldens.vel) builds the retained tree and serializes the Archive button, nested scroll box and first nested text node. The [computed declaration adapter](computed.vel) takes the node's and parent's resolved longhands and emits properties in inspector order. The test compares the result byte for byte with the upstream `inspect.txt`. A second check compares `describe` lines with the upstream `inbox.txt`. That line leaves out `font-size=14 font-weight=700`, because `silkui.paint.Paint` has no font size or weight.
 
 For the visual comparison the test takes [an unmarked inbox](inbox@2x.png) as the application frame. Vel constructs a separate retained layer with the selection ring, wash and outline through `Overlay.paintHighlight`. The CPU compositor draws that layer over the frame and the test checks every channel against the upstream `highlight.png` within tolerance 2. This isolates inspector rendering from the host's font and layout renderer.
 

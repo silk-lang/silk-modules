@@ -1,0 +1,386 @@
+// CFF differential probe for charstring fuzzing. The output format matches
+// the probe built from the original read-fonts sources: raw commands with
+// hint events in 16.16 bits, transformed widths and drawn outlines as f32
+// bits, for every glyph at the default and two variation locations. The
+// second part replays the drawn outlines through the production renderer.
+import fonts.cff_eval { commandsWithHintsAxes, drawAtAxes, measureAxes }
+import fonts.cff_index { Container, Index }
+import fonts.cff_model { Model, Subfont }
+import fonts.charstring { HintSink, CharstringContext, Evaluator, Blend, standardId }
+import fonts.path_sink { PathSink }
+import fonts.directory { FileRef }
+import fonts.view { word, longWord, tail }
+import fonts.cff as production
+import std.collections { ByteBuf, Vec }
+import std.mem.allocator { AllocRef }
+import std.mem.system { makeSystemAllocator }
+import std.io.writer { FdWriter, writeAll }
+import std.fs
+import std.env
+import std.io
+import std.num { f32ToBits }
+import std.text { eq }
+import fonts.parse { parseModel }
+
+struct Rec {
+  out: ByteBuf,
+  a: AllocRef,
+}
+
+impl Rec {
+  fn put(self: &mut Self, v: i64) {
+    if let .Err(_) = self.out.push(32) { return }
+    if let .Err(_) = self.out.pushI64(v) { return }
+  }
+  fn text(self: &mut Self, s: str) {
+    if let .Err(_) = self.out.pushStr(s) { return }
+  }
+  fn fixed(self: &mut Self, v: f64) { self.put(@cast<i64>(v*65536.0)) }
+  fn bits(self: &mut Self, v: f64) { self.put(@cast<i64>(f32ToBits(@cast<f32>(v)))) }
+  fn mask(self: &mut Self, kind: i64, m: str) {
+    self.put(kind)
+    self.put(@cast<i64>(m.len))
+    for (var i: usize = 0; i < m.len; i++) self.put(@cast<i64>(m[i]))
+  }
+}
+
+// Raw commands carry 16.16 values. Path and hint events share one record
+// through a raw pointer so that their order is kept.
+struct Raw { p: *Rec }
+
+impl Raw {
+  fn put(self: &mut Self, v: i64) { unsafe { (*self.p).put(v) } }
+  fn fixed(self: &mut Self, v: f64) { unsafe { (*self.p).fixed(v) } }
+  fn mask(self: &mut Self, kind: i64, m: str) { unsafe { (*self.p).mask(kind,m) } }
+}
+
+impl PathSink for Raw {
+  fn moveTo(self: &mut Self, x: f64, y: f64) -> bool { self.put(1)
+    self.fixed(x)
+    self.fixed(y)
+    return true }
+  fn lineTo(self: &mut Self, x: f64, y: f64) -> bool { self.put(2)
+    self.fixed(x)
+    self.fixed(y)
+    return true }
+  fn quadTo(self: &mut Self, a: f64, b: f64, x: f64, y: f64) -> bool {
+    self.put(11)
+    self.fixed(a)
+    self.fixed(b)
+    self.fixed(x)
+    self.fixed(y)
+    return true
+  }
+  fn curveTo(self: &mut Self, a: f64, b: f64, c: f64, d: f64, x: f64, y: f64) -> bool {
+    self.put(3)
+    self.fixed(a)
+    self.fixed(b)
+    self.fixed(c)
+    self.fixed(d)
+    self.fixed(x)
+    self.fixed(y)
+    return true
+  }
+  fn close(self: &mut Self) -> bool { self.put(4)
+    return true }
+}
+
+impl HintSink for Raw {
+  fn hstem(self: &mut Self, y: f64, dy: f64) { self.put(5)
+    self.fixed(y)
+    self.fixed(dy) }
+  fn vstem(self: &mut Self, x: f64, dx: f64) { self.put(6)
+    self.fixed(x)
+    self.fixed(dx) }
+  fn hintMask(self: &mut Self, m: str) { self.mask(7,m) }
+  fn counterMask(self: &mut Self, m: str) { self.mask(8,m) }
+  fn clearHints(self: &mut Self) { self.put(9) }
+  fn finish(self: &mut Self) { self.put(10) }
+}
+
+// Drawn outlines carry f32 bits.
+struct Drawn<'a> { r: &'a mut Rec }
+
+impl<'a> PathSink for Drawn<'a> {
+  fn moveTo(self: &mut Self, x: f64, y: f64) -> bool { self.r.put(1)
+    self.r.bits(x)
+    self.r.bits(y)
+    return true }
+  fn lineTo(self: &mut Self, x: f64, y: f64) -> bool { self.r.put(2)
+    self.r.bits(x)
+    self.r.bits(y)
+    return true }
+  fn quadTo(self: &mut Self, a: f64, b: f64, x: f64, y: f64) -> bool {
+    self.r.put(11)
+    self.r.bits(a)
+    self.r.bits(b)
+    self.r.bits(x)
+    self.r.bits(y)
+    return true
+  }
+  fn curveTo(self: &mut Self, a: f64, b: f64, c: f64, d: f64, x: f64, y: f64) -> bool {
+    self.r.put(3)
+    self.r.bits(a)
+    self.r.bits(b)
+    self.r.bits(c)
+    self.r.bits(d)
+    self.r.bits(x)
+    self.r.bits(y)
+    return true
+  }
+  fn close(self: &mut Self) -> bool { self.r.put(4)
+    return true }
+}
+
+fn advance(r: &mut Rec, v: i32) {
+  r.text("")
+  if let .Err(_) = r.out.pushI64(@cast<i64>(f32ToBits(@cast<f32>(@cast<f64>(v)/65536.0)))) { return }
+}
+
+fn glyph(r: &mut Rec, f: &Model, gid: usize, location: usize, coords: &[i32]) {
+  r.text("g=")
+  r.out.pushI64(@cast<i64>(gid))
+  r.text(" l=")
+  r.out.pushI64(@cast<i64>(location))
+  var index = match f.selectFont(gid) { .Some(v) => v, .None => { r.text(" nosubfont\n")
+    return } }
+  var sub = Subfont.readAxes(f,index,coords)
+  if (sub.error.len != 0) { r.text(" subfont=")
+    r.text(sub.error)
+    r.text("\n")
+    return }
+  r.text(" fd=")
+  r.out.pushI64(@cast<i64>(index))
+  r.text("\n width=")
+  var m = measureAxes(f,&sub,gid,coords)
+  if (m.widthError.len != 0) r.text(m.widthError)
+  else if let .Some(w) = m.width { r.out.pushI64(@cast<i64>(w)) }
+  else r.text("none")
+  r.text("\n raw=")
+  var tail: Rec = {ByteBuf.new(r.a),r.a}
+  {
+    var path: Raw = {unsafe { @cast<*Rec>(&mut tail) }}
+    var hints: Raw = {unsafe { @cast<*Rec>(&mut tail) }}
+    match commandsWithHintsAxes(f,&sub,gid,coords,&mut path,&mut hints) {
+      .Ok(w) => { if let .Some(v) = w { r.out.pushI64(@cast<i64>(v)) } else r.text("none") },
+      .Err(e) => { r.text(e) },
+    }
+  }
+  r.text(tail.out.asStr())
+  r.text("\n")
+  for (var s: usize = 0; s < 2; s++) {
+    r.text(s == 0 ? " draw0=" : " draw1=")
+    var ppem: Option<f32> = s == 0 ? .None : .Some(16.0)
+    var out: Rec = {ByteBuf.new(r.a),r.a}
+    {
+      var drawn: Drawn = {&mut out}
+      match drawAtAxes(f,&sub,gid,coords,ppem,&mut drawn) {
+        .Ok(w) => { if let .Some(v) = w { advance(r,v) } else r.text("none") },
+        .Err(e) => { r.text(e) },
+      }
+    }
+    r.text(out.out.asStr())
+    r.text("\n")
+  }
+}
+
+// The production renderer: the drawn outlines must match draw0 and draw1.
+fn replay(r: &mut Rec, font: str, f: &Model, count: usize, location: usize, coords: &[i32]) {
+  var parsed = match parseModel(font,0) { .Some(v) => v, .None => { r.text("production=none\n")
+    return } }
+  var face = match production.open(&parsed) { .Some(v) => v, .None => { r.text("production=none\n")
+    return } }
+  var drawer = production.Drawer.new(face)
+  for (var gid: usize = 0; gid < count; gid++) {
+    for (var s: usize = 0; s < 2; s++) {
+      r.text("p=")
+      r.out.pushI64(@cast<i64>(gid))
+      r.text(" l=")
+      r.out.pushI64(@cast<i64>(location))
+      r.text(s == 0 ? " draw0=" : " draw1=")
+      var drawn: Drawn = {r}
+      var ok = s == 0 ? drawer.drawAxes(coords,gid,&mut drawn) : drawer.drawAtSizeAxes(coords,gid,16.0,&mut drawn)
+      if (!ok) drawn.r.text(" failed")
+      r.text("\n")
+    }
+  }
+}
+
+fn table(r: &mut Rec, font: str, data: str, v2: bool, upem: Option<usize>, both: bool) {
+  var c = match Container.read(data,v2) { .Some(v) => v, .None => { r.text("font=Malformed\n")
+    return } }
+  var f = Model.read(c,0,upem)
+  if (f.error.len != 0) { r.text("font=")
+    r.text(f.error)
+    r.text("\n")
+    return }
+  var axes: usize = 0
+  if (f.store != 0) {
+    var store = tail(f.bytes,f.store)
+    var regions = tail(store,longWord(store,2))
+    axes = word(regions,0)
+  }
+  var count = f.chars.count > 2000 ? 2000 : f.chars.count
+  r.text("glyphs=")
+  r.out.pushI64(@cast<i64>(count))
+  r.text(" axes=")
+  r.out.pushI64(@cast<i64>(axes))
+  r.text("\n")
+  var locations: [3]i32 = {0,8192,-16384}
+  var coords = Vec<i32>.new(r.a)
+  if let .Err(_) = coords.pushRepeated(0,axes) { return }
+  for (var l: usize = 0; l < 3; l++) {
+    if (l > 0 && axes == 0) break
+    var values = coords.asMutSlice()
+    for (var k: usize = 0; k < axes; k++) values[k] = locations[l]
+    for (var gid: usize = 0; gid < count; gid++) glyph(r,&f,gid,l,coords.asSlice())
+  }
+  if (both) {
+    for (var l: usize = 0; l < 3; l++) {
+      if (l > 0 && axes == 0) break
+      var values = coords.asMutSlice()
+      for (var k: usize = 0; k < axes; k++) values[k] = locations[l]
+      replay(r,font,&f,count,l,coords.asSlice())
+    }
+  }
+}
+
+// Standalone programs: the kind, an optional weight vector, the BuildChar
+// length and the charstrings, local and global subroutines of the context.
+struct Programs<'a> {
+  type1: bool,
+  hasWeights: bool,
+  weights: [16]i32,
+  weightCount: usize,
+  buildLen: usize,
+  starts: [192]usize,
+  ends: [192]usize,
+  chars: usize,
+  subrs: usize,
+  globals: usize,
+  data: str<'a>,
+}
+
+fn bias(count: usize) -> i64 { return count < 1240 ? 107 : count < 33900 ? 1131 : 32768 }
+
+impl<'a> Programs<'a> {
+  fn program(self: &Self, i: usize) -> str<'a> { return self.data[self.starts[i]..self.ends[i]] }
+  fn gid(self: &Self, code: i32) -> Result<usize, str<'static>> {
+    if (code < 0 || code > 255) return .Err("InvalidOperation")
+    var sid = standardId(@cast<usize>(code))
+    if (sid >= self.chars) return .Err("InvalidOperation")
+    return .Ok(sid)
+  }
+}
+
+impl<'a> CharstringContext for Programs<'a> {
+  fn isType1(self: &Self) -> bool { return self.type1 }
+  fn seacComponents(self: &Self, base: i32, accent: i32) -> Result<[2]str, str<'static>> {
+    var a = try self.gid(accent)
+    var b = try self.gid(base)
+    var out: [2]str = {self.program(b),self.program(a)}
+    return .Ok(out)
+  }
+  fn globalSubr(self: &Self, index: i32) -> Result<str, str<'static>> {
+    var raw = @cast<i64>(index)+bias(self.globals)
+    if (raw < 0 || raw >= @cast<i64>(self.globals)) return .Err("Malformed")
+    return .Ok(self.program(self.chars+self.subrs+@cast<usize>(raw)))
+  }
+  fn subr(self: &Self, index: i32) -> Result<str, str<'static>> {
+    var raw = @cast<i64>(index)+bias(self.subrs)
+    if (raw < 0 || raw >= @cast<i64>(self.subrs)) return .Err("Malformed")
+    return .Ok(self.program(self.chars+@cast<usize>(raw)))
+  }
+  fn subrIndexes(self: &Self) -> Option<[2]Index> { return .None }
+  fn weightVector(self: &Self) -> Option<&[i32]> {
+    if (!self.hasWeights) return .None
+    return .Some(self.weights[..self.weightCount])
+  }
+  fn buildCharLen(self: &Self) -> usize { return self.buildLen }
+}
+
+fn programs(r: &mut Rec, data: str) {
+  var p: Programs = {}
+  p.data = data
+  p.type1 = data[0] == 1
+  p.hasWeights = data[1] != 0
+  p.weightCount = @cast<usize>(data[2])
+  var at: usize = 3
+  for (var w: usize = 0; w < p.weightCount; w++) {
+    p.weights[w] = @cast<i32>(longWord(data,at))
+    at += 4
+  }
+  p.buildLen = word(data,at)
+  p.chars = word(data,at+2)
+  p.subrs = word(data,at+4)
+  p.globals = word(data,at+6)
+  at += 8
+  for (var i: usize = 0; i < p.chars+p.subrs+p.globals; i++) {
+    var n = word(data,at)
+    p.starts[i] = at+2
+    p.ends[i] = at+2+n
+    at += 2+n
+  }
+  var scratch: [256]i32 = {}
+  for (var g: usize = 0; g < p.chars; g++) {
+    r.text("g=")
+    r.out.pushI64(@cast<i64>(g))
+    r.text(" raw=")
+    var tail: Rec = {ByteBuf.new(r.a),r.a}
+    {
+      var path: Raw = {unsafe { @cast<*Rec>(&mut tail) }}
+      var hints: Raw = {unsafe { @cast<*Rec>(&mut tail) }}
+      var e: Evaluator = {}
+      match e.evaluate(&p,.None,p.program(g),&mut path,&mut hints,false,scratch[..]) {
+        .Ok(w) => { if let .Some(v) = w { r.out.pushI64(@cast<i64>(v)) } else r.text("none") },
+        .Err(err) => { r.text(err) },
+      }
+    }
+    r.text(tail.out.asStr())
+    r.text("\n width=")
+    {
+      var none: Raw = {unsafe { @cast<*Rec>(&mut tail) }}
+      var skip: Raw = {unsafe { @cast<*Rec>(&mut tail) }}
+      var e: Evaluator = {}
+      match e.evaluate(&p,.None,p.program(g),&mut none,&mut skip,true,scratch[..]) {
+        .Ok(w) => { if let .Some(v) = w { r.out.pushI64(@cast<i64>(v)) } else r.text("none") },
+        .Err(err) => { r.text(err) },
+      }
+    }
+    r.text("\n")
+  }
+}
+
+fn emit(r: &Rec) -> i32 {
+  var out = FdWriter.new(1)
+  return match writeAll(&mut out,r.out.asBytes()) { .Ok(_) => 0, .Err(_) => 2 }
+}
+
+fn main(argc: i32, argv: **u8) -> i32 {
+  var sys = makeSystemAllocator()
+  var a = AllocRef.from(&mut sys)
+  var raw = match env.argsFromMain(a,argc,argv) { .Ok(v) => v, .Err(_) => { return 2 } }
+  var args = raw.asSlice()[1..]
+  var both = args.len == 2 && eq(args[0],"--production")
+  var standalone = args.len == 2 && eq(args[0],"--programs")
+  if (args.len != (both || standalone ? 2 : 1)) { io.eprintln("usage: cff-probe [--production | --programs] FILE")
+    return 2 }
+  var input = match fs.readFile(a,args[args.len-1]) { .Ok(v) => v, .Err(_) => { io.eprintln("unable to read font")
+    return 2 } }
+  var bytes = input.asStr()
+  var r: Rec = {ByteBuf.new(a),a}
+  if (standalone) { programs(&mut r,bytes)
+    return emit(&r) }
+  var file = match FileRef.read(bytes) { .Ok(v) => v, .Err(_) => { r.text("file=error\n")
+    return emit(&r) } }
+  var f = match file.get(0) { .Ok(v) => v, .Err(_) => { r.text("file=error\n")
+    return emit(&r) } }
+  var upem: Option<usize> = .None
+  if let .Some(head) = f.tableData(0x68656164) { if (head.len >= 54) upem = .Some(word(head,18)) }
+  if let .Some(data) = f.tableData(0x43464632) { table(&mut r,bytes,data,true,upem,both)
+    return emit(&r) }
+  if let .Some(data) = f.tableData(0x43464620) { table(&mut r,bytes,data,false,upem,both)
+    return emit(&r) }
+  r.text("nocff\n")
+  return emit(&r)
+}

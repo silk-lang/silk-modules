@@ -6,10 +6,10 @@ Add `jpeg = { path = "../vel-modules/jpeg" }` to the consumer's `[dependencies]`
 import jpeg
 
 fn decodeInto(data: &[u8], pixels: &mut [u32], scratch: &mut [i32]) -> bool {
-  h := match jpeg.inspect(data) { .Some(v) => v, .None => { return false; }, };
-  words := match jpeg.scratchWords(data) { .Some(n) => n, .None => { return false; }, };
-  if (pixels.len != h.width * h.height || scratch.len < words) return false;
-  return jpeg.decode(data, pixels, scratch);
+  var h = match jpeg.inspect(data) { .Some(v) => v, .None => { return false }, }
+  var words = match jpeg.scratchWords(data) { .Some(n) => n, .None => { return false }, }
+  if (pixels.len != h.width * h.height || scratch.len < words) return false
+  return jpeg.decode(data, pixels, scratch)
 }
 ```
 

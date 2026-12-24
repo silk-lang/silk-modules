@@ -1,0 +1,583 @@
+//! The verifier of the SSA form (docs/jit/ssa.md, "The verifier"). It reads a compacted
+//! function and fails with the first rule it finds broken.
+//!
+//! Port notes: Silk's `! VerifyError | OutOfMemoryError` is `VerifyFailure` here: `Broken`
+//! carries the broken rule (the `VerifyError` struct, as in Silk), `OutOfMemory` an
+//! allocation failure. The checks that cannot run out of memory return
+//! `Result<bool, VerifyError>`.
+import std.collections.vec { Vec }
+import std.mem.layout { AllocError }
+import ssa { Function, Inst, Edge, DeoptExit, Type, Own, RootKind, Op, SlotMode, NONE, IMM_CATCH, isTerminator, edgeCount, isNumberOp, numberOpReadsB, numberOpHasExit, readsK }
+import ssa_calls as calls
+
+/// A broken rule: where (block, instruction index or NONE, value or NONE) and which.
+pub struct VerifyError { pub block: u32, pub inst: u32, pub value: u32, pub reason: str<'static> }
+
+/// Why `verify` failed: a broken rule, or no memory for its tables.
+pub enum VerifyFailure { Broken(VerifyError), OutOfMemory }
+
+fn broken(block: u32, inst: u32, value: u32, reason: str<'static>) -> VerifyError {
+  return VerifyError { block: block, inst: inst, value: value, reason: reason }
+}
+
+fn allocated<T>(result: Result<T, AllocError>) -> Result<T, VerifyFailure> {
+  return match result { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) }
+}
+fn checked(result: Result<bool, VerifyError>) -> Result<bool, VerifyFailure> {
+  return match result { .Ok(v) => .Ok(v), .Err(e) => .Err(VerifyFailure.Broken(e)) }
+}
+
+/// Whether `op` reads operand `a` / `b` as a value.
+pub fn readsA(op: Op) -> bool {
+  return op == Op.Unbox || op == Op.UnboxBool || op == Op.BoxI32 || op == Op.BoxBool || op == Op.Add || op == Op.Sub
+    || op == Op.Mul || op == Op.Cmp || op == Op.Retain || op == Op.Release || op == Op.Branch || op == Op.Return
+    || op == Op.CheckTag || op == Op.CheckArray || op == Op.CheckBound || op == Op.GrowBound || op == Op.Elements || op == Op.GetField || op == Op.PutField || op == Op.PutVar || op == Op.PutScope
+    || op == Op.GetKey || op == Op.GetElem || op == Op.GetElemF64 || op == Op.PutElemF64 || op == Op.PutElem || op == Op.PutKey || op == Op.GetLength || op == Op.Truthy || op == Op.TagIs || op == Op.TypeofAtom || op == Op.Typeof || op == Op.InstanceOf || op == Op.Equals || op == Op.CallArg || op == Op.Call
+    || op == Op.CheckCallee || op == Op.CheckShape || op == Op.CheckWatched || op == Op.IsCallee || op == Op.InlineFrame || op == Op.NewObject || op == Op.InitSlot || op == Op.CheckConstruct || isNumberOp(op)
+}
+pub fn readsB(op: Op) -> bool { return op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.Cmp || op == Op.CheckBound || op == Op.GrowBound || op == Op.PutField || op == Op.GetKey || op == Op.GetElem || op == Op.GetElemF64 || op == Op.PutElemF64 || op == Op.PutElem || op == Op.PutKey || op == Op.InstanceOf || op == Op.Equals || op == Op.Call || op == Op.NewObject || op == Op.InitSlot || op == Op.CheckConstruct || numberOpReadsB(op) }
+/// Whether `op` must, and alone may, carry a deoptimization exit.
+pub fn hasExit(op: Op) -> bool {
+  return op == Op.Unbox || op == Op.UnboxBool || op == Op.Add || op == Op.Sub || op == Op.Mul || op == Op.Poll
+    || op == Op.CheckTag || op == Op.CheckArray || op == Op.CheckBound || op == Op.GrowBound || op == Op.GetField || op == Op.PutField || op == Op.AtomValue
+    || op == Op.GetVar || op == Op.PutVar || op == Op.GetScope || op == Op.PutScope
+    || op == Op.GetKey || op == Op.GetElem || op == Op.GetElemF64 || op == Op.PutElemF64 || op == Op.PutElem || op == Op.PutKey || op == Op.GetLength || op == Op.TypeofAtom || op == Op.Typeof || op == Op.InstanceOf || op == Op.Equals || op == Op.Call || op == Op.CheckCallee || op == Op.CheckShape || op == Op.CheckWatched || op == Op.CheckChain || op == Op.CheckOwner || op == Op.NewObject || op == Op.CheckConstruct || op == Op.KnownMethod || numberOpHasExit(op)
+}
+
+fn isOwned(f: &Function, v: u32) -> bool { var info = f.value(v)
+  return info.ty == Type.Value && info.own == Own.Owned }
+
+fn intersect(idom: &[u32], a: u32, b: u32) -> u32 {
+  var x = a
+  var y = b
+  while (x != y) {
+    while (x > y) x = idom[x]
+    while (y > x) y = idom[y]
+  }
+  return x
+}
+
+/// The immediate dominators of a compacted function (blocks in reverse postorder).
+pub fn dominators(f: &Function) -> Result<Vec<u32>, AllocError> {
+  var count = f.blockCount()
+  var idom = try Vec<u32>.withCapacity(f.a, count)
+  try idom.pushRepeated(NONE, count)
+  if (count == 0) return .Ok(idom)
+  idom.asMutSlice()[0] = 0
+  // The block each edge leaves (sourceOf), and the edges into each block:
+  // into[first[b] .. first[b + 1]].
+  var edgeList = f.edges.asSlice()
+  var edges = edgeList.len
+  var source = try Vec<u32>.withCapacity(f.a, edges)
+  try source.pushRepeated(NONE, edges)
+  {
+    var sources = source.asMutSlice()
+    for (var b: u32 = 0; b < count; b++) {
+      var term = f.terminator(f.blocks.asSlice()[b])
+      if (term.edge != NONE) {
+        for (var k: u32 = 0; k < edgeCount(term.op); k++) {
+          var e: usize = term.edge + k
+          if (e < edges && sources[e] == NONE) sources[e] = b
+        }
+      }
+    }
+  }
+  var first = try Vec<u32>.withCapacity(f.a, count + 1)
+  try first.pushRepeated(0, count + 1)
+  {
+    var firsts = first.asMutSlice()
+    for (var e: usize = 0; e < edges; e++) {
+      var t = edgeList[e].target
+      if (t < count) firsts[t + 1] = firsts[t + 1] + 1
+    }
+    for (var i: usize = 0; i < count; i++) firsts[i + 1] = firsts[i + 1] + firsts[i]
+  }
+  var next = try Vec<u32>.fromSlice(f.a, first.asSlice())
+  var into = try Vec<u32>.withCapacity(f.a, edges)
+  try into.pushRepeated(0, edges)
+  {
+    var nexts = next.asMutSlice()
+    var intos = into.asMutSlice()
+    for (var e: usize = 0; e < edges; e++) {
+      var t = edgeList[e].target
+      if (t < count) { var at = nexts[t]
+        intos[at] = @cast<u32>(e)
+        nexts[t] = at + 1 }
+    }
+  }
+  var firsts = first.asSlice()
+  var intos = into.asSlice()
+  var sources = source.asSlice()
+  var doms = idom.asMutSlice()
+  var changed = true
+  while (changed) {
+    changed = false
+    for (var b: u32 = 1; b < count; b++) {
+      var chosen = NONE
+      for (var k = firsts[b]; k < firsts[b + 1]; k++) {
+        var pred = sources[intos[k]]
+        if (pred != NONE && doms[pred] != NONE) {
+          if (chosen == NONE) chosen = pred
+          else chosen = intersect(doms, chosen, pred)
+        }
+      }
+      if (chosen != doms[b]) { doms[b] = chosen
+        changed = true }
+    }
+  }
+  return .Ok(idom)
+}
+
+/// The block whose terminator owns edge `e`.
+pub fn sourceOf(f: &Function, e: u32) -> u32 {
+  for (var b: u32 = 0; b < f.blockCount(); b++) {
+    var block = f.blocks.asSlice()[b]
+    var term = f.terminator(block)
+    if (term.edge != NONE && e >= term.edge && e < term.edge + edgeCount(term.op)) return b
+  }
+  return NONE
+}
+
+fn dominates(idom: &[u32], a: u32, b: u32) -> bool {
+  var x = b
+  while (true) {
+    if (x == a) return true
+    if (x == 0 || x == NONE) return false
+    x = idom[x]
+  }
+  return false
+}
+
+/// Checks that `v` is defined where the instruction at `index` in block `b` can use it.
+fn defined(f: &Function, idom: &[u32], v: u32, b: u32, index: u32) -> bool {
+  if (v >= f.valueCount()) return false
+  var info = f.value(v)
+  if (info.block == b) return info.def == NONE || info.def < index
+  return dominates(idom, info.block, b)
+}
+
+fn resultIs(f: &Function, inst: Inst, ty: Type, own: Own) -> bool {
+  if (inst.result == NONE) return false
+  var info = f.value(inst.result)
+  return info.ty == ty && info.own == own
+}
+fn typeOf(f: &Function, v: u32) -> Type { return f.value(v).ty }
+/// Whether the first operand of element access `inst` is a value, or the elements of an
+/// Array, which only a proven access reads.
+fn arrayIs(f: &Function, inst: Inst) -> bool {
+  if (typeOf(f, inst.a) == Type.Value) return true
+  return inst.trusted && inst.proven && f.isElements(inst.a)
+}
+
+/// Operand and result types of the K operations (docs/jit/doubles.md).
+fn numberTypes(f: &Function, inst: Inst) -> bool {
+  var op = inst.op
+  if (op == Op.UnboxF64) return typeOf(f, inst.a) == Type.Value && resultIs(f, inst, Type.F64, Own.Unboxed)
+  if (op == Op.BoxF64) return typeOf(f, inst.a) == Type.F64 && resultIs(f, inst, Type.Value, Own.Imm)
+  if (op == Op.ToF64) return typeOf(f, inst.a) == Type.I32 && resultIs(f, inst, Type.F64, Own.Unboxed)
+  if (op == Op.AddF64 || op == Op.SubF64 || op == Op.MulF64 || op == Op.DivF64 || op == Op.ModF64) {
+    return typeOf(f, inst.a) == Type.F64 && typeOf(f, inst.b) == Type.F64 && resultIs(f, inst, Type.F64, Own.Unboxed)
+  }
+  if (op == Op.CmpF64) {
+    return typeOf(f, inst.a) == Type.F64 && typeOf(f, inst.b) == Type.F64 && resultIs(f, inst, Type.Bool, Own.Unboxed) && inst.k >= 0 && inst.k <= 5
+  }
+  if (op == Op.NegF64 || op == Op.SqrtF64 || op == Op.AbsF64 || op == Op.FloorF64) return typeOf(f, inst.a) == Type.F64 && resultIs(f, inst, Type.F64, Own.Unboxed)
+  if (op == Op.ToInt32 || op == Op.ExactI32) return typeOf(f, inst.a) == Type.F64 && resultIs(f, inst, Type.I32, Own.Unboxed)
+  if (op == Op.NotBool) return typeOf(f, inst.a) == Type.Bool && resultIs(f, inst, Type.Bool, Own.Unboxed)
+  if (op == Op.Neg || op == Op.BitNot) return typeOf(f, inst.a) == Type.I32 && resultIs(f, inst, Type.I32, Own.Unboxed)
+  return typeOf(f, inst.a) == Type.I32 && typeOf(f, inst.b) == Type.I32 && resultIs(f, inst, Type.I32, Own.Unboxed)
+}
+
+fn types(f: &Function, b: u32, index: u32, inst: Inst) -> Result<bool, VerifyError> {
+  var op = inst.op
+  var n = f.valueCount()
+  if (readsA(op) && inst.a >= n) return .Err(broken(b, index, inst.a, "an operand that is not a value"))
+  if (readsB(op) && inst.b >= n) return .Err(broken(b, index, inst.b, "an operand that is not a value"))
+  if (readsK(op) && (inst.k < 0 || @cast<u32>(inst.k) >= n)) return .Err(broken(b, index, NONE, "an operand that is not a value"))
+  var targets: i64 = @cast<i64>(f.inlineTargets.len())
+  var constructs: i64 = @cast<i64>(f.constructTargets.len())
+  var ok = true
+  if (op == Op.Arg) {
+    ok = resultIs(f, inst, Type.Value, Own.Borrowed) && inst.k >= 0 && @cast<i64>(f.argumentCount) > @cast<i64>(inst.k)
+    if (ok) { var info = f.value(inst.result)
+      ok = info.rootKind == RootKind.Argument && @cast<i64>(inst.k) == @cast<i64>(info.root) }
+  }
+  else if (op == Op.ConstI32) ok = resultIs(f, inst, Type.I32, Own.Unboxed)
+  else if (op == Op.Imm) ok = resultIs(f, inst, Type.Value, Own.Imm) && ((inst.k >= 0 && inst.k <= 4) || inst.k >= IMM_CATCH)
+  else if (op == Op.Unbox) ok = typeOf(f, inst.a) == Type.Value && resultIs(f, inst, Type.I32, Own.Unboxed)
+  else if (op == Op.UnboxBool) ok = typeOf(f, inst.a) == Type.Value && resultIs(f, inst, Type.Bool, Own.Unboxed)
+  else if (op == Op.BoxI32) ok = typeOf(f, inst.a) == Type.I32 && resultIs(f, inst, Type.Value, Own.Imm)
+  else if (op == Op.BoxBool) ok = typeOf(f, inst.a) == Type.Bool && resultIs(f, inst, Type.Value, Own.Imm)
+  else if (op == Op.Add || op == Op.Sub || op == Op.Mul) ok = typeOf(f, inst.a) == Type.I32 && typeOf(f, inst.b) == Type.I32 && resultIs(f, inst, Type.I32, Own.Unboxed)
+  else if (op == Op.Cmp) ok = typeOf(f, inst.a) == Type.I32 && typeOf(f, inst.b) == Type.I32 && resultIs(f, inst, Type.Bool, Own.Unboxed) && inst.k >= 0 && inst.k <= 5
+  // A borrowed result (ssa_ownership.borrowFields) is a copy that takes no count.
+  else if (op == Op.Retain) ok = typeOf(f, inst.a) == Type.Value && (resultIs(f, inst, Type.Value, Own.Owned) || resultIs(f, inst, Type.Value, Own.Borrowed))
+  else if (op == Op.Release) ok = isOwned(f, inst.a) && inst.result == NONE
+  else if (op == Op.Poll || op == Op.Jump) ok = inst.result == NONE
+  else if (op == Op.This) {
+    ok = resultIs(f, inst, Type.Value, Own.Borrowed)
+    if (ok) { var info = f.value(inst.result)
+      ok = info.rootKind == RootKind.Argument && info.root == f.argumentCount }
+  }
+  else if (op == Op.CheckTag || op == Op.CheckArray || op == Op.CheckShape || op == Op.CheckWatched) ok = typeOf(f, inst.a) == Type.Value && inst.result == NONE
+  else if (op == Op.CheckChain) ok = inst.a == NONE && inst.result == NONE && @cast<u32>(inst.k) / 4 < @cast<u32>(f.inlineShapes.len())
+  else if (op == Op.CheckOwner) ok = inst.a == NONE && inst.result == NONE && inst.block == 0
+  else if (op == Op.CheckBound) ok = typeOf(f, inst.a) == Type.Value && typeOf(f, inst.b) == Type.I32 && inst.result == NONE
+  else if (op == Op.GrowBound) ok = typeOf(f, inst.a) == Type.Value && typeOf(f, inst.b) == Type.I32 && typeOf(f, @cast<u32>(inst.k)) == Type.I32 && inst.result == NONE
+  else if (op == Op.TagIn) ok = typeOf(f, inst.a) == Type.Value && resultIs(f, inst, Type.Bool, Own.Unboxed)
+  else if (op == Op.GetField) ok = typeOf(f, inst.a) == Type.Value && (resultIs(f, inst, Type.Value, Own.Owned) || resultIs(f, inst, Type.Value, Own.Borrowed))
+  else if (op == Op.GetKey) ok = typeOf(f, inst.a) == Type.Value && typeOf(f, inst.b) == Type.Value && resultIs(f, inst, Type.Value, Own.Owned)
+  else if (op == Op.Elements) ok = typeOf(f, inst.a) == Type.Value && resultIs(f, inst, Type.Raw, Own.Unboxed)
+  else if (op == Op.GetElem) ok = arrayIs(f, inst) && typeOf(f, inst.b) == Type.I32 && (resultIs(f, inst, Type.Value, Own.Owned) || resultIs(f, inst, Type.Value, Own.Borrowed))
+  else if (op == Op.GetElemF64) ok = typeOf(f, inst.a) == Type.Value && typeOf(f, inst.b) == Type.I32 && resultIs(f, inst, Type.F64, Own.Unboxed)
+  else if (op == Op.PutKey) ok = typeOf(f, inst.a) == Type.Value && typeOf(f, inst.b) == Type.Value && typeOf(f, @cast<u32>(inst.k)) == Type.Value && inst.result == NONE
+  else if (op == Op.PutElemF64) ok = typeOf(f, inst.a) == Type.Value && typeOf(f, inst.b) == Type.F64 && typeOf(f, @cast<u32>(inst.k)) == Type.I32 && inst.result == NONE
+  else if (op == Op.PutElem) ok = arrayIs(f, inst) && typeOf(f, inst.b) == Type.Value && typeOf(f, @cast<u32>(inst.k)) == Type.I32 && inst.result == NONE
+  else if (op == Op.GetLength) ok = typeOf(f, inst.a) == Type.Value && (resultIs(f, inst, Type.Value, Own.Owned) || resultIs(f, inst, Type.Value, Own.Borrowed))
+  else if (op == Op.Truthy) ok = typeOf(f, inst.a) == Type.Value && resultIs(f, inst, Type.Bool, Own.Unboxed)
+  else if (op == Op.TagIs) ok = typeOf(f, inst.a) == Type.Value && resultIs(f, inst, Type.Bool, Own.Unboxed) && inst.k >= 1 && inst.k <= 7
+  else if (op == Op.Equals) ok = typeOf(f, inst.a) == Type.Value && typeOf(f, inst.b) == Type.Value && resultIs(f, inst, Type.Bool, Own.Unboxed) && (inst.k == 0 || inst.k == 1)
+  else if (op == Op.InstanceOf) ok = typeOf(f, inst.a) == Type.Value && typeOf(f, inst.b) == Type.Value && resultIs(f, inst, Type.Bool, Own.Unboxed)
+  else if (op == Op.TypeofAtom) ok = typeOf(f, inst.a) == Type.Value && resultIs(f, inst, Type.I32, Own.Unboxed)
+  else if (op == Op.Typeof) ok = typeOf(f, inst.a) == Type.Value && resultIs(f, inst, Type.Value, Own.Owned)
+  else if (op == Op.GetScope) ok = resultIs(f, inst, Type.Value, Own.Owned) || resultIs(f, inst, Type.Value, Own.Borrowed)
+  else if (op == Op.PutScope) ok = typeOf(f, inst.a) == Type.Value && inst.result == NONE
+  else if (op == Op.GetVar) ok = resultIs(f, inst, Type.Value, Own.Owned) || resultIs(f, inst, Type.Value, Own.Borrowed)
+  else if (op == Op.PutVar) ok = typeOf(f, inst.a) == Type.Value && inst.result == NONE
+  else if (op == Op.AtomValue) ok = resultIs(f, inst, Type.Value, Own.Owned)
+  else if (op == Op.ConstVal) ok = (resultIs(f, inst, Type.Value, Own.Owned) || resultIs(f, inst, Type.Value, Own.Borrowed)) && inst.k >= 0
+  else if (op == Op.PutField) ok = typeOf(f, inst.a) == Type.Value && typeOf(f, inst.b) == Type.Value && inst.result == NONE && (inst.k == 0 || inst.k == 1)
+  else if (op == Op.CallArg || op == Op.Call) ok = calls.wellFormed(f, b, index, inst)
+  else if (op == Op.CallResult) ok = calls.resultWellFormed(f, b, index, inst)
+  else if (op == Op.CheckCallee || op == Op.InlineFrame) {
+    ok = typeOf(f, inst.a) == Type.Value && inst.result == NONE && inst.k >= 0 && @cast<i64>(inst.k) < targets
+  }
+  else if (op == Op.IsCallee) {
+    ok = typeOf(f, inst.a) == Type.Value && resultIs(f, inst, Type.Bool, Own.Unboxed) && inst.k >= 0 && @cast<i64>(inst.k) < targets
+  }
+  else if (op == Op.NewObject) {
+    ok = typeOf(f, inst.a) == Type.Value && typeOf(f, inst.b) == Type.Value && resultIs(f, inst, Type.Value, Own.Owned) && inst.k >= 0 && @cast<i64>(inst.k) < constructs
+  }
+  else if (op == Op.InitSlot) {
+    ok = typeOf(f, inst.a) == Type.Value && inst.result == NONE && inst.k >= 0 && inst.k < 8
+  }
+  else if (op == Op.CheckConstruct) {
+    ok = typeOf(f, inst.a) == Type.Value && typeOf(f, inst.b) == Type.Value && inst.result == NONE && inst.k >= 0 && @cast<i64>(inst.k) < constructs
+  }
+  else if (op == Op.KnownMethod) {
+    ok = inst.a == NONE && inst.b == NONE && (resultIs(f, inst, Type.Value, Own.Owned) || resultIs(f, inst, Type.Value, Own.Borrowed))
+      && inst.k >= 0 && @cast<i64>(inst.k & 0xffffff) < targets
+      && (inst.k >> 24) >= 0 && (inst.k >> 24) < 4
+  }
+  else if (op == Op.Branch) ok = typeOf(f, inst.a) == Type.Bool && inst.result == NONE
+  else if (op == Op.Return) {
+    var info = f.value(inst.a)
+    ok = info.ty == Type.Value && (info.own == Own.Owned || info.own == Own.Imm) && inst.result == NONE
+  }
+  else if (op == Op.ConstF64) ok = resultIs(f, inst, Type.F64, Own.Unboxed) && inst.k >= 0 && @cast<i64>(inst.k) < @cast<i64>(f.numbers.len())
+  else if (isNumberOp(op)) ok = numberTypes(f, inst)
+  if (!ok) return .Err(broken(b, index, inst.result, "operand or result types do not fit the instruction"))
+  if ((op == Op.Jump || op == Op.Branch) != (inst.edge != NONE)) return .Err(broken(b, index, NONE, "a terminator without its edges"))
+  if (inst.edge != NONE && inst.edge + edgeCount(op) > @cast<u32>(f.edges.len())) return .Err(broken(b, index, NONE, "an edge index out of range"))
+  return .Ok(true)
+}
+
+fn edgeTypes(f: &Function, b: u32, index: u32, edge: Edge) -> Result<bool, VerifyError> {
+  if (edge.target >= f.blockCount()) return .Err(broken(b, index, NONE, "an edge to no block"))
+  var target = f.blocks.asSlice()[edge.target]
+  if (edge.argCount != target.paramCount) return .Err(broken(b, index, NONE, "edge arguments do not match the target's parameters"))
+  for (var g: u32 = 0; g < edge.argCount; g++) {
+    var arg = f.edgeArg(edge, g)
+    if (arg >= f.valueCount()) return .Err(broken(b, index, arg, "an edge argument that is not a value"))
+    var a = f.value(arg)
+    var p = f.value(f.paramAt(target, g))
+    if (a.ty != p.ty) return .Err(broken(b, index, arg, "an edge argument of the wrong type"))
+    if (a.ty == Type.Value) {
+      var fits = a.own == Own.Imm || a.own == p.own
+      if (!fits) return .Err(broken(b, index, arg, "an edge argument whose ownership the parameter cannot take"))
+    }
+  }
+  return .Ok(true)
+}
+
+fn exitTypes(f: &Function, b: u32, index: u32, exit: DeoptExit) -> Result<bool, VerifyError> {
+  if (exit.firstSlot + f.slotCount(exit) > @cast<u32>(f.slots.len())) return .Err(broken(b, index, NONE, "an exit's slots out of range"))
+  for (var s: u32 = 0; s < f.slotCount(exit); s++) {
+    var slot = f.slot(exit, s)
+    if (slot.mode == SlotMode.Virtual) {
+      if (slot.value >= f.virtualObjs.len() || slot.root != NONE) {
+        return .Err(broken(b, index, slot.value, "a virtual exit slot out of range or with a root"))
+      }
+      var vo = f.virtualObjs.asSlice()[slot.value]
+      if (vo.constructSite >= f.constructTargets.len() || vo.slotCount == 0 || vo.slotCount > 8) {
+        return .Err(broken(b, index, slot.value, "a virtual object with invalid construct site or slot count"))
+      }
+      for (var fk: u32 = 0; fk < vo.slotCount; fk++) {
+        if (vo.fields[fk] >= f.valueCount()) {
+          return .Err(broken(b, index, vo.fields[fk], "a virtual object field that is not a value"))
+        }
+      }
+      continue
+    }
+    if (slot.value >= f.valueCount()) return .Err(broken(b, index, slot.value, "an exit slot that is not a value"))
+    var info = f.value(slot.value)
+    var ok = false
+    if (slot.mode == SlotMode.Int) ok = info.ty == Type.I32
+    else if (slot.mode == SlotMode.Bool) ok = info.ty == Type.Bool
+    else if (slot.mode == SlotMode.F64) ok = info.ty == Type.F64
+    else if (slot.mode == SlotMode.Imm) ok = info.ty == Type.Value && info.own == Own.Imm
+    else if (slot.mode == SlotMode.Move) ok = info.ty == Type.Value && info.own == Own.Owned
+    else ok = info.ty == Type.Value && info.own == Own.Borrowed && (info.rootKind != RootKind.Argument || slot.root == info.root)
+    if (!ok) return .Err(broken(b, index, slot.value, "an exit slot's mode does not fit its value"))
+    if (slot.mode != SlotMode.Dup && slot.root != NONE) return .Err(broken(b, index, slot.value, "a root on a slot that is not dup"))
+  }
+  return .Ok(true)
+}
+
+fn structure(f: &Function) -> Result<bool, VerifyError> {
+  // Definitions: each parameter belongs to its block; each result to its instruction.
+  for (var b: u32 = 0; b < f.blockCount(); b++) {
+    var block = f.blocks.asSlice()[b]
+    if (block.instCount == 0) return .Err(broken(b, NONE, NONE, "a block without a terminator"))
+    for (var p: u32 = 0; p < block.paramCount; p++) {
+      var v = f.paramAt(block, p)
+      var info = f.value(v)
+      if (info.block != b || info.def != NONE) return .Err(broken(b, NONE, v, "a parameter defined twice or elsewhere"))
+    }
+    for (var i: u32 = 0; i < block.instCount; i++) {
+      var index = block.firstInst + i
+      var inst = f.inst(index)
+      if (inst.block != b) return .Err(broken(b, index, NONE, "an instruction outside its block's range"))
+      var last = i + 1 == block.instCount
+      if (isTerminator(inst.op) != last) return .Err(broken(b, index, NONE, "the terminator is not the last instruction"))
+      if (inst.op == Op.Removed) return .Err(broken(b, index, NONE, "a removed instruction"))
+      if (inst.result != NONE) {
+        var info = f.value(inst.result)
+        if (info.def != index || info.block != b) return .Err(broken(b, index, inst.result, "a result defined twice or elsewhere"))
+      }
+      if (hasExit(inst.op) != (inst.exit != NONE)) return .Err(broken(b, index, NONE, "an exit on an instruction that cannot leave, or a guard without one"))
+      try types(f, b, index, inst)
+      if (inst.exit != NONE) try exitTypes(f, b, index, f.exit(inst.exit))
+      if (inst.edge != NONE) {
+        for (var e: u32 = 0; e < edgeCount(inst.op); e++) try edgeTypes(f, b, index, f.edge(inst.edge + e))
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+/// The owned root of a borrowed operand of `inst`, or NONE.
+fn rootOf(f: &Function, inst: Inst) -> u32 {
+  if (!readsA(inst.op)) return NONE
+  var info = f.value(inst.a)
+  if (info.own == Own.Borrowed && info.rootKind == RootKind.Value) return info.root
+  return NONE
+}
+
+/// Every operand, edge argument and exit slot is defined where it is used.
+fn uses(f: &Function, idom: &[u32]) -> Result<bool, VerifyError> {
+  for (var b: u32 = 0; b < f.blockCount(); b++) {
+    var block = f.blocks.asSlice()[b]
+    for (var i: u32 = 0; i < block.instCount; i++) {
+      var index = block.firstInst + i
+      var inst = f.inst(index)
+      if (readsA(inst.op) && !defined(f, idom, inst.a, b, index)) return .Err(broken(b, index, inst.a, "an operand used where its definition does not dominate"))
+      if (readsB(inst.op) && !defined(f, idom, inst.b, b, index)) return .Err(broken(b, index, inst.b, "an operand used where its definition does not dominate"))
+      if (readsK(inst.op) && !defined(f, idom, @cast<u32>(inst.k), b, index)) return .Err(broken(b, index, @cast<u32>(inst.k), "an operand used where its definition does not dominate"))
+      if (inst.edge != NONE) {
+        for (var e: u32 = 0; e < edgeCount(inst.op); e++) {
+          var edge = f.edge(inst.edge + e)
+          for (var g: u32 = 0; g < edge.argCount; g++) {
+            var arg = f.edgeArg(edge, g)
+            if (!defined(f, idom, arg, b, index)) return .Err(broken(b, index, arg, "an edge argument whose definition does not dominate"))
+          }
+        }
+      }
+      if (inst.exit != NONE) {
+        var exit = f.exit(inst.exit)
+        for (var s: u32 = 0; s < f.slotCount(exit); s++) {
+          var slot = f.slot(exit, s)
+          if (slot.mode == SlotMode.Virtual) {
+            var vo = f.virtualObjs.asSlice()[slot.value]
+            for (var fk: u32 = 0; fk < vo.slotCount; fk++) {
+              var fv = vo.fields[fk]
+              if (!defined(f, idom, fv, b, index)) return .Err(broken(b, index, fv, "a virtual object field whose definition does not dominate"))
+            }
+          } else {
+            var v = slot.value
+            if (!defined(f, idom, v, b, index)) return .Err(broken(b, index, v, "an exit slot whose definition does not dominate"))
+          }
+        }
+      }
+      var root = rootOf(f, inst)
+      if (root != NONE && !defined(f, idom, root, b, index)) return .Err(broken(b, index, root, "a borrow whose root does not dominate"))
+    }
+  }
+  return .Ok(true)
+}
+
+/// Whether value v is in the set of bits `set`.
+fn has(set: &[u64], v: u32) -> bool {
+  return ((set[v / 64] >> @cast<u64>(v % 64)) & 1) != 0
+}
+fn put(set: &mut [u64], v: u32, on: bool) {
+  var at: usize = v / 64
+  var bit = @cast<u64>(1) << @cast<u64>(v % 64)
+  var word = set[at]
+  if (on) set[at] = word | bit
+  else set[at] = word & ~bit
+}
+/// The first value in which the set at `base` of `sets` and `other` differ, or with `alone`
+/// the first value in the set at base; NONE when there is none.
+fn firstDifference(sets: &[u64], base: usize, other: &[u64], words: usize, alone: bool) -> u32 {
+  for (var w: usize = 0; w < words; w++) {
+    var word = sets[base + w]
+    if (!alone) word = word ^ other[w]
+    if (word != 0) return @cast<u32>(w * 64) + @cast<u32>(@ctz(word))
+  }
+  return NONE
+}
+
+/// `v` may be read here: an owned value not yet consumed, a borrow whose owned root is live.
+fn live(f: &Function, state: &[u64], b: u32, index: u32, v: u32) -> Result<bool, VerifyError> {
+  var info = f.value(v)
+  if (info.ty != Type.Value) return .Ok(true)
+  if (info.own == Own.Owned && !has(state, v)) return .Err(broken(b, index, v, "an owned value used after it was consumed"))
+  if (info.own == Own.Borrowed && info.rootKind == RootKind.Value && !has(state, info.root)) return .Err(broken(b, index, v, "a borrow used after its root was consumed"))
+  return .Ok(true)
+}
+
+fn zeros<T>(f: &Function, value: T, count: usize) -> Result<Vec<T>, VerifyFailure> {
+  var out = try allocated<Vec<T>>(Vec<T>.withCapacity(f.a, count))
+  try allocated<bool>(out.pushRepeated(value, count))
+  return .Ok(out)
+}
+
+/// Owned values: consumed exactly once on every path, never used after, predecessors agree,
+/// exits move every outstanding value exactly once.
+/// The outstanding values are sets of bits, a word per 64 values: `state` in the block being
+/// walked, `entry` one set per block as its first forward edge left it.
+fn ownership(f: &Function) -> Result<bool, VerifyFailure> {
+  var n: usize = f.valueCount()
+  var words = n / 64 + 1
+  var blocks: usize = f.blockCount()
+  var knownList = try zeros<bool>(f, false, blocks)
+  var entryList = try zeros<u64>(f, 0, blocks * words)
+  var stateList = try zeros<u64>(f, 0, words)
+  var scratchList = try zeros<u64>(f, 0, words)
+  var movedList = try zeros<u32>(f, 0, n)
+  // Per value: the last exit (by serial) that moved it. With `outstanding`, the number of
+  // values in state, an exit is checked in time linear in its slots; the scan over every
+  // value below only runs to name the value when that check fails.
+  var stampList = try zeros<u32>(f, 0, n)
+  var known = knownList.asMutSlice()
+  var entry = entryList.asMutSlice()
+  var state = stateList.asMutSlice()
+  var scratch = scratchList.asMutSlice()
+  var moved = movedList.asMutSlice()
+  var stamp = stampList.asMutSlice()
+  if (blocks > 0) known[0] = true
+  var serial: u32 = 0
+  var outstanding: u32 = 0
+  for (var b: u32 = 0; b < f.blockCount(); b++) {
+    var base: usize = b * words
+    if (!known[b]) return .Err(VerifyFailure.Broken(broken(b, NONE, NONE, "a block reached by no forward edge")))
+    outstanding = 0
+    for (var w: usize = 0; w < words; w++) { var word = entry[base + w]
+      state[w] = word
+      outstanding = outstanding + @cast<u32>(@popcount(word)) }
+    var block = f.blocks.asSlice()[b]
+    for (var p: u32 = 0; p < block.paramCount; p++) {
+      var pv = f.paramAt(block, p)
+      if (isOwned(f, pv)) { if (!has(state, pv)) outstanding = outstanding + 1
+        put(state, pv, true) }
+    }
+    for (var i: u32 = 0; i < block.instCount; i++) {
+      var index = block.firstInst + i
+      var inst = f.inst(index)
+      // Uses read live values only.
+      if (readsA(inst.op)) try checked(live(f, state, b, index, inst.a))
+      if (readsB(inst.op)) try checked(live(f, state, b, index, inst.b))
+      if (inst.exit != NONE) {
+        var exit = f.exit(inst.exit)
+        // Each outstanding value in exactly one move slot, and nothing else moved: every move
+        // is of a distinct outstanding value, and there are as many as outstanding values.
+        serial = serial + 1
+        var distinct: u32 = 0
+        var wrong = false
+        for (var s: u32 = 0; s < f.slotCount(exit); s++) {
+          var slot = f.slot(exit, s)
+          if (slot.mode == SlotMode.Virtual) {
+            var vo = f.virtualObjs.asSlice()[slot.value]
+            for (var fk: u32 = 0; fk < vo.slotCount; fk++) try checked(live(f, state, b, index, vo.fields[fk]))
+          } else {
+            try checked(live(f, state, b, index, slot.value))
+            if (slot.mode == SlotMode.Move) {
+              var at = slot.value
+              if (stamp[at] == serial || !has(state, slot.value)) wrong = true
+              else { stamp[at] = serial
+                distinct = distinct + 1 }
+            }
+          }
+        }
+        if (wrong || distinct != outstanding) {
+          for (var s: u32 = 0; s < f.exitSlots(exit); s++) {
+            var slot = f.slot(exit, s)
+            if (slot.mode == SlotMode.Move) moved[slot.value] = moved[slot.value] + 1
+          }
+          for (var v: usize = 0; v < n; v++) {
+            var count = moved[v]
+            var held = has(state, @cast<u32>(v))
+            if (held && count != 1) return .Err(VerifyFailure.Broken(broken(b, index, @cast<u32>(v), "an exit does not move an outstanding owned value exactly once")))
+            if (!held && count != 0) return .Err(VerifyFailure.Broken(broken(b, index, @cast<u32>(v), "an exit moves a value that is not outstanding")))
+            moved[v] = 0
+          }
+          return .Err(VerifyFailure.Broken(broken(b, index, NONE, "an exit does not move an outstanding owned value exactly once")))
+        }
+      }
+      if (inst.op == Op.Release) { if (has(state, inst.a)) outstanding = outstanding - 1
+        put(state, inst.a, false) }
+      if (inst.result != NONE && isOwned(f, inst.result)) { if (!has(state, inst.result)) outstanding = outstanding + 1
+        put(state, inst.result, true) }
+      if (inst.op == Op.Return) {
+        if (isOwned(f, inst.a)) { if (has(state, inst.a)) outstanding = outstanding - 1
+          put(state, inst.a, false) }
+        var leak = firstDifference(state, 0, scratch, words, true)
+        if (leak != NONE) return .Err(VerifyFailure.Broken(broken(b, index, leak, "an owned value outstanding at return (a leak)")))
+      }
+      if (inst.edge != NONE) {
+        for (var e: u32 = 0; e < edgeCount(inst.op); e++) {
+          var edge = f.edge(inst.edge + e)
+          for (var w: usize = 0; w < words; w++) scratch[w] = state[w]
+          var target = f.blocks.asSlice()[edge.target]
+          for (var g: u32 = 0; g < edge.argCount; g++) {
+            var arg = f.edgeArg(edge, g)
+            try checked(live(f, state, b, index, arg))
+            if (isOwned(f, arg) && isOwned(f, f.paramAt(target, g))) {
+              if (!has(scratch, arg)) return .Err(VerifyFailure.Broken(broken(b, index, arg, "an owned value passed twice on one edge")))
+              put(scratch, arg, false)
+            }
+          }
+          var tbase: usize = edge.target * words
+          if (known[edge.target]) {
+            var differs = firstDifference(entry, tbase, scratch, words, false)
+            if (differs != NONE) return .Err(VerifyFailure.Broken(broken(b, index, differs, "predecessors disagree on the outstanding owned values of a block")))
+          } else {
+            for (var w: usize = 0; w < words; w++) entry[tbase + w] = scratch[w]
+            known[edge.target] = true
+          }
+        }
+      }
+    }
+  }
+  return .Ok(true)
+}
+
+/// Verifies `f`. It must be compacted.
+pub fn verify(f: &Function) -> Result<bool, VerifyFailure> {
+  try checked(structure(f))
+  var idom = try allocated<Vec<u32>>(dominators(f))
+  try checked(uses(f, idom.asSlice()))
+  if (f.uncounted) return .Ok(true)
+  return ownership(f)
+}

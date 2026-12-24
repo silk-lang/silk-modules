@@ -1,0 +1,169 @@
+// HiDPI baking, as Silk's UiHost does at a surface's device pixel ratio:
+// prepareFrameAndAtlas lays the root out at the physical size divided by
+// the scale and paints at that scale, so boxes land on device pixels and
+// glyphs are rasterized at the device size, not magnified. Checks the CPU
+// and GPU bake paths against each other at scale 2 with gate 8's tolerance,
+// and that a scale change restarts the glyph atlas and uploads it again.
+import gfx_gpu { GfxDevice, GfxError, readbackRgba8, gpu }
+import gfx_render { ResourceStore, TextureHandle }
+import motion_gpu { MotionHost, PainterGpuAtlas, SurfaceBaker }
+import motion_export { compareRgba8 }
+import modules { motion, silkui, ui_assets }
+import ui_renderer { TextSettings }
+import webgpu_sys as sys
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem { AllocRef }
+import std.mem.layout { AllocError }
+import m1 { Checks }
+
+fn word(out: &mut ByteBuf, v: u32) -> Result<bool,AllocError> {
+  for (var k: u32 = 0; k < 4; k++) try out.push(@cast<u8>((v >> (k*8)) & 255))
+  return .Ok(true)
+}
+fn text(out: &mut ByteBuf, s: str) -> Result<bool,AllocError> {
+  try word(out, @cast<u32>(s.len))
+  try out.pushStr(s)
+  return .Ok(true)
+}
+fn op1(out: &mut ByteBuf, op: u8, id: u32) -> Result<bool,AllocError> {
+  try out.push(op)
+  return word(out, id)
+}
+fn op2(out: &mut ByteBuf, op: u8, id: u32, arg: u32) -> Result<bool,AllocError> {
+  try op1(out, op, id)
+  return word(out, arg)
+}
+fn style(out: &mut ByteBuf, id: u32, css: str) -> Result<bool,AllocError> {
+  try op2(out, motion.wire.OP_STYLE, id, 0)
+  return text(out, css)
+}
+fn mem<T>(r: Result<T,AllocError>) -> Result<T,GfxError> {
+  return match r { .Ok(v) => .Ok(v), .Err(_) => .Err(.OutOfMemory) }
+}
+
+// A 128x48 CSS card: a dark root, an orange box at (8, 8) sized 48x24 and
+// white 20px text at (64, 10).
+fn cardWire(a: AllocRef) -> Result<ByteBuf,AllocError> {
+  var w = ByteBuf.new(a)
+  try op2(&mut w, motion.wire.OP_CREATE, 1, 0)
+  try op1(&mut w, motion.wire.OP_ROOT, 1)
+  try style(&mut w, 1, "width: 100%; height: 100%; position: relative; background-color: #1e293b;")
+  try op2(&mut w, motion.wire.OP_CREATE, 2, 0)
+  try style(&mut w, 2, "position: absolute; left: 8px; top: 8px; width: 48px; height: 24px; background-color: #f97316;")
+  try op2(&mut w, motion.wire.OP_CREATE, 3, 0)
+  try style(&mut w, 3, "position: absolute; left: 64px; top: 10px; font-family: Geist; font-size: 20px; color: #ffffff;")
+  try op2(&mut w, motion.wire.OP_CREATE, 4, 1)
+  try op1(&mut w, motion.wire.OP_SET_TEXT, 4)
+  try text(&mut w, "Silk")
+  try op2(&mut w, motion.wire.OP_APPEND, 1, 2)
+  try op2(&mut w, motion.wire.OP_APPEND, 1, 3)
+  try op2(&mut w, motion.wire.OP_APPEND, 3, 4)
+  return .Ok(w)
+}
+
+fn bakeRead(g: &mut GfxDevice, a: AllocRef, store: &ResourceStore, t: TextureHandle, w: u32, h: u32) -> Result<Vec<u8>,GfxError> {
+  var tex = try store.getTexture(g, t)
+  return readbackRgba8(g, a, tex.texture, w, h)
+}
+
+fn near(x: u8, y: u8, tol: u8) -> bool { return x > y ? x - y <= tol : y - x <= tol }
+fn samePixel(p: &[u8], i: usize, q: &[u8], j: usize, tol: u8) -> bool {
+  return near(p[i], q[j], tol) && near(p[i+1], q[j+1], tol) && near(p[i+2], q[j+2], tol) && near(p[i+3], q[j+3], tol)
+}
+
+// Green channel above the background over the text box, summed: a measure
+// of glyph ink in device pixels.
+fn ink(p: &[u8], width: usize, x0: usize, y0: usize, x1: usize, y1: usize) -> u64 {
+  var sum: u64 = 0
+  for (var y = y0; y < y1; y++) for (var x = x0; x < x1; x++) {
+    var gch = p[(y*width + x)*4+1]
+    if (gch > 0x29) sum += @cast<u64>(gch - 0x29)
+  }
+  return sum
+}
+
+pub fn gateHiDpiBake(c: &mut Checks, gfx: &mut GfxDevice, a: AllocRef, store: &mut ResourceStore) -> Result<bool,GfxError> {
+  // One node store per surface root.
+  var storage = Vec<silkui.Node>.new(a)
+  try mem(storage.pushRepeated({}, 64))
+  var storage2 = Vec<silkui.Node>.new(a)
+  try mem(storage2.pushRepeated({}, 64))
+  var tree = try mem(motion.StyledUiTree.make(a))
+  try mem(tree.provide(storage.asMutSlice()))
+  try mem(tree.provide(storage2.asMutSlice()))
+  var fonts: [1]str = { ui_assets.geistFont() }
+  var ui = motion.UiHost.makeEmpty(a, 0)
+  var wire = try mem(cardWire(a))
+  // The same card at scale 1 (128x48 device pixels) and at scale 2 (256x96).
+  var one = match ui.createSurface(128, 48) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed) } }
+  var two = match ui.createSurface(256, 96) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed) } }
+  c.expect(match ui.setSurfaceScale(two, 2.0) { .Ok(_) => true, .Err(_) => false }, "HiDPI setSurfaceScale 2")
+  c.expect(match ui.applyWireTo(&mut tree, one, wire.asBytes()) { .Ok(_) => true, .Err(_) => false }, "HiDPI scale 1 wire applies")
+  c.expect(match ui.applyWireTo(&mut tree, two, wire.asBytes()) { .Ok(_) => true, .Err(_) => false }, "HiDPI scale 2 wire applies")
+
+  var cpu = try mem(SurfaceBaker.make(a))
+  var t1 = match cpu.bakeSurfaceIfDirty(&mut ui, &mut tree, gfx, store, fonts[..], one, 0.0) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed) } }
+  var t2 = match cpu.bakeSurfaceIfDirty(&mut ui, &mut tree, gfx, store, fonts[..], two, 0.0) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed) } }
+  c.expect(tree.paintScale() == 2.0f, "HiDPI scale 2 bake paints at the surface scale")
+  var p1 = try bakeRead(gfx, a, store, t1, 128, 48)
+  var p2 = try bakeRead(gfx, a, store, t2, 256, 96)
+  var s1 = p1.asSlice()
+  var s2 = p2.asSlice()
+
+  // Solid fills match pixel for pixel at the doubled position.
+  c.expect(samePixel(s1, (20*128 + 32)*4, s2, (40*256 + 64)*4, 2), "HiDPI box fill matches the scale 1 bake")
+  c.expect(samePixel(s1, (40*128 + 4)*4, s2, (80*256 + 8)*4, 2), "HiDPI background matches the scale 1 bake")
+  // The box edge at 8 CSS px falls on device pixel 16, not 15 or 17.
+  var orange = s2[(40*256 + 16)*4] > 200 && s2[(40*256 + 16)*4+2] < 60
+  var back = s2[(40*256 + 15)*4] < 60
+  c.expect(orange && back, "HiDPI box edge lands on device pixel 16")
+  c.expect(s2[(31*256 + 64)*4] > 200 && s2[(15*256 + 64)*4] < 60, "HiDPI box top edge lands on device pixel 16")
+
+  // Glyphs cover about four times the device pixels, and are rasterized at
+  // the device size: the scale 2 bake is not a pixel doubling of scale 1.
+  var inkOne = ink(s1, 128, 60, 4, 128, 44)
+  var inkTwo = ink(s2, 256, 120, 8, 256, 88)
+  c.expect(inkOne > 0 && inkTwo*100 >= inkOne*4*85 && inkTwo*100 <= inkOne*4*115, "HiDPI glyph ink scales with device area (4x within 15%)")
+  var differ: u32 = 0
+  for (var y: usize = 8; y < 88; y++) for (var x: usize = 120; x < 256; x++) {
+    if (!samePixel(s2, (y*256 + x)*4, s1, ((y/2)*128 + x/2)*4, 24)) differ++
+  }
+  c.expect(differ > 40, "HiDPI glyphs are rasterized at the device size, not magnified")
+
+  // The GPU bake path at scale 2 matches the CPU bake.
+  var host = try gpu<MotionHost>(MotionHost.make(a,&mut gfx.device,sys.WGPUTextureFormat_RGBA8Unorm,"../../graphics/ui_renderer/shaders"))
+  host.setTextSettings(TextSettings.none())
+  var atlas = PainterGpuAtlas.make(a)
+  var gpuBaker = try mem(SurfaceBaker.make(a))
+  _ = ui.markSurfaceDirty(two)
+  var g2 = match gpuBaker.bakeSurfaceIfDirtyGpu(&mut ui, &mut tree, gfx, store, fonts[..], two, 0.0, &mut host.renderer, &mut atlas) {
+    .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed) }
+  }
+  var gp2 = try bakeRead(gfx, a, store, g2, 256, 96)
+  var d2 = match compareRgba8(s2, gp2.asSlice(), 256, 96, 8) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed) } }
+  c.expect(d2.differingPixels*1000 <= d2.totalPixels*15, "HiDPI GPU bake matches the CPU bake within 1.5% tolerance 8")
+
+  // A scale change restarts the painter's glyph atlas; the GPU atlas notices
+  // the new generation and the next GPU bake still matches the CPU bake.
+  var gen = tree.glyphGeneration()
+  var reuploads = atlas.reuploads
+  c.expect(match ui.setSurfaceScale(two, 1.0) { .Ok(_) => true, .Err(_) => false }, "HiDPI scale change to 1")
+  var g3 = match gpuBaker.bakeSurfaceIfDirtyGpu(&mut ui, &mut tree, gfx, store, fonts[..], two, 0.0, &mut host.renderer, &mut atlas) {
+    .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed) }
+  }
+  c.expect(tree.glyphGeneration() > gen && tree.paintScale() == 1.0f, "HiDPI scale change restarts the glyph atlas")
+  c.expect(atlas.reuploads == reuploads + 1, "HiDPI scale change uploads the GPU atlas again")
+  _ = ui.markSurfaceDirty(two)
+  var c3 = match cpu.bakeSurfaceIfDirty(&mut ui, &mut tree, gfx, store, fonts[..], two, 0.0) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed) } }
+  var gp3 = try bakeRead(gfx, a, store, g3, 256, 96)
+  var cp3 = try bakeRead(gfx, a, store, c3, 256, 96)
+  var d3 = match compareRgba8(cp3.asSlice(), gp3.asSlice(), 256, 96, 8) { .Ok(v) => v, .Err(_) => { return .Err(.ValidationFailed) } }
+  c.expect(d3.differingPixels*1000 <= d3.totalPixels*15, "HiDPI GPU bake after a scale change has no stale glyphs")
+  // At scale 1 the 256x96 surface is 256x96 CSS px: the box is back at x = 8.
+  var q = cp3.asSlice()
+  c.expect(q[(20*256 + 8)*4] > 200 && q[(20*256 + 7)*4] < 60, "HiDPI scale 1 relayout puts the box edge at device pixel 8")
+  cpu.destroy(gfx, store)
+  gpuBaker.destroy(gfx, store)
+  return .Ok(true)
+}

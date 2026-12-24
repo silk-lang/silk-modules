@@ -1,0 +1,183 @@
+import {
+  // error constructors
+  RangeError as RangeErrorCtor,
+  TypeError as TypeErrorCtor,
+
+  // class static functions and methods
+  ObjectAssign,
+  ObjectCreate
+} from './primordials.mjs';
+
+import * as ES from './ecmascript.mjs';
+import * as EngineIntl from '../engine_intl.mjs';
+import { CreateDateTimeFormat } from './intl.mjs';
+import { MakeIntrinsicClass } from './intrinsicclass.mjs';
+
+import { GetSlot, TIME } from './slots.mjs';
+import { installNative, nativeFunction, setLength } from '../native.mjs';
+
+const initTime = nativeFunction(299, () => false);
+
+export class PlainTime {
+  constructor(isoHour, isoMinute, isoSecond, isoMillisecond, isoMicrosecond, isoNanosecond) {
+    if (initTime(this, isoHour, isoMinute, isoSecond, isoMillisecond, isoMicrosecond, isoNanosecond)) return;
+    if (isoHour === undefined) isoHour = 0;
+    if (isoMinute === undefined) isoMinute = 0;
+    if (isoSecond === undefined) isoSecond = 0;
+    if (isoMillisecond === undefined) isoMillisecond = 0;
+    if (isoMicrosecond === undefined) isoMicrosecond = 0;
+    if (isoNanosecond === undefined) isoNanosecond = 0;
+    const hour = ES.SnapToInteger(isoHour, 'truncate', 'hour');
+    const minute = ES.SnapToInteger(isoMinute, 'truncate', 'minute');
+    const second = ES.SnapToInteger(isoSecond, 'truncate', 'second');
+    const millisecond = ES.SnapToInteger(isoMillisecond, 'truncate', 'millisecond');
+    const microsecond = ES.SnapToInteger(isoMicrosecond, 'truncate', 'microsecond');
+    const nanosecond = ES.SnapToInteger(isoNanosecond, 'truncate', 'nanosecond');
+
+    const time = ES.CreateTimeRecord(hour, minute, second, millisecond, microsecond, nanosecond);
+    ES.CreateTemporalTimeSlots(this, time);
+  }
+
+  get hour() {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    return GetSlot(this, TIME).hour;
+  }
+  get minute() {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    return GetSlot(this, TIME).minute;
+  }
+  get second() {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    return GetSlot(this, TIME).second;
+  }
+  get millisecond() {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    return GetSlot(this, TIME).millisecond;
+  }
+  get microsecond() {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    return GetSlot(this, TIME).microsecond;
+  }
+  get nanosecond() {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    return GetSlot(this, TIME).nanosecond;
+  }
+
+  with(temporalTimeLike, options = undefined) {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    if (ES.Type(temporalTimeLike) !== 'Object') {
+      throw new TypeErrorCtor('invalid argument');
+    }
+    ES.RejectTemporalLikeObject(temporalTimeLike);
+
+    const partialTime = ES.ToTemporalTimeRecord(temporalTimeLike, 'partial');
+
+    const fields = ES.ToTemporalTimeRecord(this);
+    let { hour, minute, second, millisecond, microsecond, nanosecond } = ObjectAssign(fields, partialTime);
+    const overflow = ES.GetTemporalOverflowOption(ES.GetOptionsObject(options));
+    ({ hour, minute, second, millisecond, microsecond, nanosecond } = ES.RegulateTime(
+      hour,
+      minute,
+      second,
+      millisecond,
+      microsecond,
+      nanosecond,
+      overflow
+    ));
+    return new PlainTime(hour, minute, second, millisecond, microsecond, nanosecond);
+  }
+  add(temporalDurationLike) {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    return ES.AddDurationToTime('add', this, temporalDurationLike);
+  }
+  subtract(temporalDurationLike) {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    return ES.AddDurationToTime('subtract', this, temporalDurationLike);
+  }
+  until(other, options = undefined) {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    return ES.DifferenceTemporalPlainTime('until', this, other, options);
+  }
+  since(other, options = undefined) {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    return ES.DifferenceTemporalPlainTime('since', this, other, options);
+  }
+  round(roundTo) {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    if (roundTo === undefined) throw new TypeErrorCtor('options parameter is required');
+    if (ES.Type(roundTo) === 'String') {
+      const stringParam = roundTo;
+      roundTo = ObjectCreate(null);
+      roundTo.smallestUnit = stringParam;
+    } else {
+      roundTo = ES.GetOptionsObject(roundTo);
+    }
+    const roundingIncrement = ES.GetRoundingIncrementOption(roundTo);
+    const roundingMode = ES.GetRoundingModeOption(roundTo, 'halfExpand');
+    const smallestUnit = ES.GetTemporalUnitValuedOption(roundTo, 'smallestUnit', ES.REQUIRED);
+    ES.ValidateTemporalUnitValue(smallestUnit, 'time');
+    const MAX_INCREMENTS = {
+      hour: 24,
+      minute: 60,
+      second: 60,
+      millisecond: 1000,
+      microsecond: 1000,
+      nanosecond: 1000
+    };
+    ES.ValidateTemporalRoundingIncrement(roundingIncrement, MAX_INCREMENTS[smallestUnit], false);
+
+    const time = ES.RoundTime(GetSlot(this, TIME), roundingIncrement, smallestUnit, roundingMode);
+    return ES.CreateTemporalTime(time);
+  }
+  equals(other) {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    other = ES.ToTemporalTime(other);
+    return ES.CompareTimeRecord(GetSlot(this, TIME), GetSlot(other, TIME)) === 0;
+  }
+
+  toString(options = undefined) {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    const resolvedOptions = ES.GetOptionsObject(options);
+    const digits = ES.GetTemporalFractionalSecondDigitsOption(resolvedOptions);
+    const roundingMode = ES.GetRoundingModeOption(resolvedOptions, 'trunc');
+    const smallestUnit = ES.GetTemporalUnitValuedOption(resolvedOptions, 'smallestUnit');
+    ES.ValidateTemporalUnitValue(smallestUnit, 'time');
+    if (smallestUnit === 'hour') throw new RangeErrorCtor('smallestUnit must be a time unit other than "hour"');
+    const { precision, unit, increment } = ES.ToSecondsStringPrecisionRecord(smallestUnit, digits);
+    const time = ES.RoundTime(GetSlot(this, TIME), increment, unit, roundingMode);
+    return ES.TimeRecordToString(time, precision);
+  }
+  toJSON() {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    return ES.TimeRecordToString(GetSlot(this, TIME), 'auto');
+  }
+  toLocaleString(locales = undefined, options = undefined) {
+    if (!ES.IsTemporalTime(this)) throw new TypeErrorCtor('invalid receiver');
+    if (EngineIntl.available()) return EngineIntl.localeString(this, locales, options);
+    return CreateDateTimeFormat(locales, options, 'time').format(this);
+  }
+  valueOf() {
+    ES.ValueOfThrows('PlainTime');
+  }
+
+  static from(item, options = undefined) {
+    return ES.ToTemporalTime(item, options);
+  }
+  static compare(one, two) {
+    one = ES.ToTemporalTime(one);
+    two = ES.ToTemporalTime(two);
+    return ES.CompareTimeRecord(GetSlot(one, TIME), GetSlot(two, TIME));
+  }
+}
+
+setLength(PlainTime, 0);
+MakeIntrinsicClass(PlainTime, 'Temporal.PlainTime');
+installNative(
+  PlainTime.prototype,
+  {
+    hour: 200, minute: 201, second: 202, millisecond: 203, microsecond: 204, nanosecond: 205,
+    toString: 206, toJSON: 207, add: 208, subtract: 209, with: 210, equals: 211, round: 212
+  },
+  PlainTime.prototype
+);
+installNative(PlainTime, { compare: 290, from: 291 }, PlainTime.prototype);

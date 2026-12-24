@@ -1,6 +1,6 @@
 // Port of lib/gfx/modules/svg/src/host.silk. A host borrows its WebGPU
 // device per bake. Texture ownership stays with the device.
-import modules { svg, fonts }
+import modules { svg, fonts, system }
 import gpu_scene as gpu { SceneRenderer, Scene }
 import svg_gpu
 import webgpu { Device, Handle }
@@ -29,6 +29,11 @@ pub struct SvgHitResult {
   pub hostNodeId: u32,
 }
 
+impl SvgHitResult {
+  pub fn miss() -> Self { var result: Self = {}
+  return result }
+}
+
 owned struct CacheEntry {
   source: ByteBuf,
   scene: Scene,
@@ -52,29 +57,37 @@ owned struct Document {
 }
 
 fn validate(source: str, w: u32, h: u32) -> Result<bool,SvgHostError> {
-  if (source.len == 0) return .Err(.EmptyMarkup);
-  if (w == 0 || h == 0 || w > 8192 || h > 8192) return .Err(.InvalidSize);
-  return .Ok(true);
+  if (source.len == 0) return .Err(.EmptyMarkup)
+  if (w == 0 || h == 0 || w > 8192 || h > 8192) return .Err(.InvalidSize)
+  return .Ok(true)
 }
 
 fn record(a: AllocRef, source: str, mode: SvgSecurityMode, w: u32, h: u32, time: f64,
-    faces: &[fonts.Font], assets: &HostAssetStore) -> Result<svg.DisplayList,SvgHostError> {
-  try validate(source,w,h);
-  buf := ByteBuf.new(a);
+    faces: &[fonts.Font], assets: &HostAssetStore, scratch: &mut svg.RenderScratch) -> Result<svg.DisplayList,SvgHostError> {
+  try validate(source,w,h)
+  var buf = ByteBuf.new(a)
   if (usesAssets(mode) || (animated(mode) && animationHint(source))) {
-    buf = match sample(a,source,mode,time,assets) { .Ok(v) => v, .Err(_) => { return .Err(.Render); } };
-    source = buf.asStr();
+    buf = match sample(a,source,mode,time,assets) { .Ok(v) => v, .Err(_) => { return .Err(.Render) } }
+    source = buf.asStr()
   }
-  return match svg.record(a,source,w,h,faces) { .Some(list) => .Ok(list), .None => .Err(.Render) };
+  return match svg.recordWith(scratch,a,source,w,h,faces) { .Some(list) => .Ok(list), .None => .Err(.Render) }
 }
 
 fn stale(doc: &Document, time: f64, epoch: u64, assets: &HostAssetStore) -> bool {
   return doc.dirty || doc.last.len() == 0 || doc.fonts != epoch ||
-    (usesAssets(doc.mode) && doc.assets != assets.assetEpoch()) || (doc.anim && time != doc.time);
+    (usesAssets(doc.mode) && doc.assets != assets.assetEpoch()) || (doc.anim && time != doc.time)
 }
 
+// Silk's host keeps its own font database, synchronized from the
+// engine's validated font sources. These are owned copies of those
+// sources; parse them with fontDatabase for any call that takes faces.
 pub owned struct SvgHost {
   a: AllocRef,
+  sources: Vec<ByteBuf>,
+  // A font collection shared with the engine: its sources are reference
+  // counted, never copied (Silk's FontDatabase over Arc<Source>).
+  shared: Vec<system.Collection>,
+  synced: u64,
   renderer: Vec<SceneRenderer>,
   cache: Vec<CacheEntry>,
   docs: Vec<Document>,
@@ -82,183 +95,270 @@ pub owned struct SvgHost {
   epoch: u64,
   tick: u64,
   nextId: u32,
+  // Layers and rasterizer storage kept across recordings and lowerings.
+  scratch: svg.RenderScratch,
 }
 
 impl SvgHost {
   pub fn make(a: AllocRef) -> Self {
-    host: Self = { .a = a, .renderer = Vec<SceneRenderer>.new(a), .cache = Vec<CacheEntry>.new(a),
-      .docs = Vec<Document>.new(a), .pool = Vec<Target>.new(a), .nextId = 1 };
-    return host;
+    var host: Self = { .a = a, .sources = Vec<ByteBuf>.new(a), .shared = Vec<system.Collection>.new(a), .renderer = Vec<SceneRenderer>.new(a), .cache = Vec<CacheEntry>.new(a),
+      .docs = Vec<Document>.new(a), .pool = Vec<Target>.new(a), .nextId = 1,
+      .scratch = svg.RenderScratch.make(a,0) }
+    return host
   }
 
-  pub fn fontEpoch(self: &Self) -> u64 { return self.epoch; }
-  pub fn styleCacheLen(self: &Self) -> usize { return self.cache.len(); }
-  pub fn documentCount(self: &Self) -> usize { return self.docs.len(); }
-  pub fn isRendererInitialized(self: &Self) -> bool { return self.renderer.len() != 0; }
+  // A host seeded with copies of `base`, which syncFonts treats as the
+  // first `base.len` engine sources.
+  pub fn makeWithBase(a: AllocRef, base: &[&[u8]]) -> Result<Self,SvgHostError> {
+    var host = SvgHost.make(a)
+    try host.syncFonts(0, base)
+    return .Ok(host)
+  }
+
+  // A host whose font database shares the sources of `base` with no copies:
+  // sourceIdentity(i) matches the base collection's for every source.
+  pub fn makeWithCollection(a: AllocRef, base: &system.Collection) -> Result<Self,SvgHostError> {
+    var host = SvgHost.make(a)
+    var col = system.Collection.new(a,system.Options.defaults())
+    match col.appendFrom(base) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation) } }
+    match host.shared.push(col) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation) } }
+    return .Ok(host)
+  }
+
+  // The shared collection behind the font database, if the host has one.
+  pub fn sourceDatabase(self: &Self) -> Option<&system.Collection> {
+    if (self.shared.len() == 0) return .None
+    return .Some(&self.shared.asSlice()[0])
+  }
+
+  // Copies the sources it has not seen, in order, and records `epoch`.
+  pub fn syncFonts(self: &mut Self, epoch: u64, sources: &[&[u8]]) -> Result<bool,SvgHostError> {
+    while (self.sources.len() < sources.len) {
+      var copy = match ByteBuf.fromSlice(self.a, sources[self.sources.len()]) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation) } }
+      match self.sources.push(copy) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation) } }
+    }
+    self.synced = epoch
+    return .Ok(true)
+  }
+  pub fn fontSourceCount(self: &Self) -> usize { return self.sources.len() }
+
+  // Appends every face of every synchronized source. The faces borrow
+  // this host. Sources that fail to parse add no faces, like Silk's
+  // FontDatabase.add.
+  pub fn fontDatabase<'h>(self: &'h Self, out: &mut Vec<fonts.Font<'h>>) -> Result<usize,SvgHostError> {
+    var added: usize = 0
+    // Shared sources first. Cold (lazy) sources stay unopened.
+    if (self.shared.len() != 0) {
+      var col = &self.shared.asSlice()[0]
+      for (var i: usize = 0; i < col.len(); i++) {
+        var meta = match col.metadata(i) { .Some(m) => m, .None => { continue } }
+        if (!col.sourceReady(meta.file)) continue
+        var font = match col.face(i) { .Some(v) => v, .None => { continue } }
+        match out.push(font) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation) } }
+        added++
+      }
+    }
+    for (var i: usize = 0; i < self.sources.len(); i++) {
+      var data = self.sources.asSlice()[i].asStr()
+      for (var face: usize = 0; face < 256; face++) {
+        var font = match fonts.parse(data, face) { .Some(v) => v, .None => { break } }
+        match out.push(font) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation) } }
+        added++
+      }
+    }
+    return .Ok(added)
+  }
+
+  pub fn fontEpoch(self: &Self) -> u64 { return self.epoch }
+  pub fn styleCacheLen(self: &Self) -> usize { return self.cache.len() }
+  pub fn documentCount(self: &Self) -> usize { return self.docs.len() }
+  pub fn isRendererInitialized(self: &Self) -> bool { return self.renderer.len() != 0 }
 
   fn index(self: &Self, id: u32) -> Result<usize,SvgHostError> {
-    for (i: usize = 0; i < self.docs.len(); i++) if (self.docs.asSlice()[i].id == id) return .Ok(i);
-    return .Err(.InvalidDocument);
+    for (var i: usize = 0; i < self.docs.len(); i++) if (self.docs.asSlice()[i].id == id) return .Ok(i)
+    return .Err(.InvalidDocument)
   }
 
   fn allocate(self: &mut Self, device: &mut Device, w: u32, h: u32) -> Result<Target,SvgHostError> {
     if (!self.isRendererInitialized()) {
-      renderer := match SceneRenderer.make(self.a,device) { .Ok(v) => v, .Err(_) => { return .Err(.Gfx); } };
-      match self.renderer.push(renderer) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); } };
+      var renderer = match SceneRenderer.make(self.a,device) { .Ok(v) => v, .Err(_) => { return .Err(.Gfx) } }
+      match self.renderer.push(renderer) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation) } }
     }
-    for (i: usize = 0; i < self.pool.len(); i++) {
-      target := self.pool.asSlice()[i];
+    for (var i: usize = 0; i < self.pool.len(); i++) {
+      var target = self.pool.asSlice()[i]
       if (target.width == w && target.height == h && device.live(target.view)) {
-        _ := self.pool.swapRemove(i);
-        return .Ok(target);
+        _ = self.pool.swapRemove(i)
+        return .Ok(target)
       }
     }
-    usage := sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc|sys.WGPUTextureUsage_TextureBinding;
-    mark := device.mark();
-    texture := match device.texture(w,h,gpu.FORMAT,1,usage) { .Ok(v) => v, .Err(_) => { return .Err(.Gfx); } };
-    view := match device.textureView(texture) { .Ok(v) => v, .Err(_) => { device.resetTo(mark); return .Err(.Gfx); } };
-    target: Target = { texture,view,w,h };
-    return .Ok(target);
+    var usage = sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc|sys.WGPUTextureUsage_TextureBinding
+    var mark = device.mark()
+    var texture = match device.texture(w,h,gpu.FORMAT,1,usage) { .Ok(v) => v, .Err(_) => { return .Err(.Gfx) } }
+    var view = match device.textureView(texture) { .Ok(v) => v, .Err(_) => { device.resetTo(mark)
+      return .Err(.Gfx) } }
+    var target: Target = { texture,view,w,h }
+    return .Ok(target)
   }
 
   pub fn recycle(self: &mut Self, target: Target) {
-    if (target.view.present()) { _ := self.pool.push(target); }
+    if (target.view.present()) { _ = self.pool.push(target) }
   }
 
   pub fn parseAndRecordDisplayList(self: &mut Self, source: str, mode: SvgSecurityMode, w: u32, h: u32,
       epoch: u64, faces: &[fonts.Font], assets: &HostAssetStore) -> Result<svg.DisplayList,SvgHostError> {
-    self.epoch = epoch;
-    return record(self.a,source,mode,w,h,0.0,faces,assets);
+    self.epoch = epoch
+    return record(self.a,source,mode,w,h,0.0,faces,assets,&mut self.scratch)
   }
 
   pub fn bakeSvg(self: &mut Self, device: &mut Device, source: str, w: u32, h: u32,
       epoch: u64, faces: &[fonts.Font]) -> Result<Target,SvgHostError> {
-    try validate(source,w,h);
-    self.epoch = epoch;
-    self.tick++;
-    at := self.cache.len();
-    oldest: usize = 0;
-    for (i: usize = 0; i < self.cache.len(); i++) {
-      e := &self.cache.asSlice()[i];
-      if (e.scene.width() == w && e.scene.height() == h && e.epoch == epoch) { at = i; break; }
-      if (e.tick < self.cache.asSlice()[oldest].tick) oldest = i;
+    try validate(source,w,h)
+    self.epoch = epoch
+    self.tick++
+    var at = self.cache.len()
+    var oldest: usize = 0
+    for (var i: usize = 0; i < self.cache.len(); i++) {
+      var e = &self.cache.asSlice()[i]
+      if (e.scene.width() == w && e.scene.height() == h && e.epoch == epoch) { at = i
+        break }
+      if (e.tick < self.cache.asSlice()[oldest].tick) oldest = i
     }
     if (at == self.cache.len() || !self.cache.asSlice()[at].source.eqStr(source)) {
-      list := match svg.record(self.a,source,w,h,faces) { .Some(v) => v, .None => { return .Err(.Render); } };
-      bytes := match ByteBuf.fromStr(self.a,source) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); } };
+      var list = match svg.recordWith(&mut self.scratch,self.a,source,w,h,faces) { .Some(v) => v, .None => { return .Err(.Render) } }
+      var bytes = match ByteBuf.fromStr(self.a,source) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation) } }
       // Keep coverage runs and paint ramps. A cache hit skips XML parsing,
       // font shaping, flattening, scan conversion and GPU scene encoding.
-      scene := Scene.make(self.a,w,h);
-      match svg_gpu.record(&list,&mut scene) { .Ok(_) => {}, .Err(_) => { return .Err(.Render); } };
-      entry: CacheEntry = { bytes,scene,epoch,self.tick };
-      if (at == 8) at = oldest;
+      var scene = Scene.make(self.a,w,h)
+      match svg_gpu.recordWith(&list,&mut scene,&mut self.scratch) { .Ok(_) => {}, .Err(_) => { return .Err(.Render) } }
+      var entry: CacheEntry = { bytes,scene,epoch,self.tick }
+      if (at == 8) at = oldest
       if (at == self.cache.len()) {
-        match self.cache.push(entry) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); } };
-      } else self.cache.asMutSlice()[at] = entry;
+        match self.cache.push(entry) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation) } }
+      } else self.cache.asMutSlice()[at] = entry
     }
-    self.cache.asMutSlice()[at].tick = self.tick;
-    target := try self.allocate(device,w,h);
+    self.cache.asMutSlice()[at].tick = self.tick
+    var target = try self.allocate(device,w,h)
     match self.renderer.asMutSlice()[0].render(device,&self.cache.asSlice()[at].scene,target.view,0) {
-      .Ok(_) => {}, .Err(_) => { self.recycle(target); return .Err(.Gfx); },
-    };
-    return .Ok(target);
+      .Ok(_) => {}, .Err(_) => { self.recycle(target)
+        return .Err(.Gfx) },
+    }
+    return .Ok(target)
   }
 
   pub fn createDocument(self: &mut Self, source: str, mode: SvgSecurityMode, w: u32, h: u32,
       epoch: u64, faces: &[fonts.Font], assets: &HostAssetStore) -> Result<u32,SvgHostError> {
-    try validate(source,w,h);
-    tags := Vec<svg.Tag>.new(self.a);
-    if (!svg.parse(source,&mut tags) || self.nextId == 0) return .Err(.InvalidDocument);
-    self.epoch = epoch;
-    bytes := match ByteBuf.fromStr(self.a,source) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation); } };
-    id := self.nextId;
-    doc: Document = { .id = id, .source = bytes, .mode = mode, .w = w, .h = h, .dirty = true,
-      .anim = animated(mode) && animationHint(source), .last = Vec<svg.DisplayList>.new(self.a) };
-    match self.docs.push(doc) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); } };
-    self.nextId++;
-    return .Ok(id);
+    try validate(source,w,h)
+    var tags = Vec<svg.Tag>.new(self.a)
+    if (!svg.parse(source,&mut tags) || self.nextId == 0) return .Err(.InvalidDocument)
+    self.epoch = epoch
+    var bytes = match ByteBuf.fromStr(self.a,source) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation) } }
+    var id = self.nextId
+    var doc: Document = { .id = id, .source = bytes, .mode = mode, .w = w, .h = h, .dirty = true,
+      .anim = animated(mode) && animationHint(source), .last = Vec<svg.DisplayList>.new(self.a) }
+    match self.docs.push(doc) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation) } }
+    self.nextId++
+    return .Ok(id)
   }
 
   pub fn destroyDocument(self: &mut Self, id: u32) -> Result<bool,SvgHostError> {
-    at := try self.index(id);
-    target := self.docs.asSlice()[at].target;
-    self.recycle(target);
-    _ := self.docs.swapRemove(at);
-    return .Ok(true);
+    var at = try self.index(id)
+    var target = self.docs.asSlice()[at].target
+    self.recycle(target)
+    _ = self.docs.swapRemove(at)
+    return .Ok(true)
   }
 
   pub fn resizeDocument(self: &mut Self, id: u32, w: u32, h: u32) -> Result<bool,SvgHostError> {
-    at := try self.index(id);
-    doc := &mut self.docs.asMutSlice()[at];
-    try validate(doc.source.asStr(),w,h);
-    if (doc.w != w || doc.h != h) { doc.w = w; doc.h = h; doc.dirty = true; }
-    return .Ok(true);
+    var at = try self.index(id)
+    var doc = &mut self.docs.asMutSlice()[at]
+    try validate(doc.source.asStr(),w,h)
+    if (doc.w != w || doc.h != h) { doc.w = w
+      doc.h = h
+      doc.dirty = true }
+    return .Ok(true)
   }
 
   pub fn markDocumentDirty(self: &mut Self, id: u32) -> Result<bool,SvgHostError> {
-    at := try self.index(id);
-    self.docs.asMutSlice()[at].dirty = true;
-    return .Ok(true);
+    var at = try self.index(id)
+    self.docs.asMutSlice()[at].dirty = true
+    return .Ok(true)
   }
 
   pub fn isDocumentDirty(self: &Self, id: u32) -> Result<bool,SvgHostError> {
-    at := try self.index(id);
-    return .Ok(self.docs.asSlice()[at].dirty);
+    var at = try self.index(id)
+    return .Ok(self.docs.asSlice()[at].dirty)
   }
 
   pub fn needsBakeDocument(self: &Self, id: u32, time: f64, epoch: u64, assets: &HostAssetStore) -> Result<bool,SvgHostError> {
-    if (!f64IsFinite(time)) return .Err(.InvalidTime);
-    at := try self.index(id);
-    return .Ok(stale(&self.docs.asSlice()[at],time,epoch,assets));
+    if (!f64IsFinite(time)) return .Err(.InvalidTime)
+    var at = try self.index(id)
+    return .Ok(stale(&self.docs.asSlice()[at],time,epoch,assets))
   }
 
   pub fn bakeDocumentIfDirty(self: &mut Self, device: &mut Device, id: u32, time: f64, epoch: u64,
       faces: &[fonts.Font], assets: &HostAssetStore) -> Result<Target,SvgHostError> {
-    if (!f64IsFinite(time)) return .Err(.InvalidTime);
-    at := try self.index(id);
-    self.epoch = epoch;
-    doc := &self.docs.asSlice()[at];
-    target := doc.target;
-    if (!stale(doc,time,epoch,assets) && device.live(target.view)) return .Ok(target);
-    w := doc.w;
-    h := doc.h;
-    list := try record(self.a,doc.source.asStr(),doc.mode,w,h,time,faces,assets);
+    if (!f64IsFinite(time)) return .Err(.InvalidTime)
+    var at = try self.index(id)
+    self.epoch = epoch
+    var doc = &self.docs.asSlice()[at]
+    var target = doc.target
+    if (!stale(doc,time,epoch,assets) && device.live(target.view)) return .Ok(target)
+    var w = doc.w
+    var h = doc.h
+    var list = try record(self.a,doc.source.asStr(),doc.mode,w,h,time,faces,assets,&mut self.scratch)
     if (self.docs.asSlice()[at].last.len() == 0) {
-      match self.docs.asMutSlice()[at].last.reserve(1) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); } };
+      match self.docs.asMutSlice()[at].last.reserve(1) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation) } }
     }
-    replace := !device.live(target.view) || target.width != w || target.height != h;
-    if (replace) target = try self.allocate(device,w,h);
-    match svg_gpu.render(&mut self.renderer.asMutSlice()[0],device,&list,target.view) {
-      .Ok(_) => {}, .Err(_) => { if (replace) self.recycle(target); return .Err(.Gfx); },
-    };
+    var replace = !device.live(target.view) || target.width != w || target.height != h
+    if (replace) target = try self.allocate(device,w,h)
+    match svg_gpu.renderWith(&mut self.renderer.asMutSlice()[0],device,&list,target.view,&mut self.scratch) {
+      .Ok(_) => {}, .Err(_) => { if (replace) self.recycle(target)
+        return .Err(.Gfx) },
+    }
     if (replace) {
-      old := self.docs.asSlice()[at].target;
-      if (device.live(old.view)) self.recycle(old);
+      var old = self.docs.asSlice()[at].target
+      if (device.live(old.view)) self.recycle(old)
     }
-    slot := &mut self.docs.asMutSlice()[at];
-    slot.last.clear();
-    match slot.last.push(list) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation); } };
-    slot.target = target;
-    slot.dirty = false;
-    slot.fonts = epoch;
-    slot.assets = assets.assetEpoch();
-    slot.time = time;
-    return .Ok(target);
+    var slot = &mut self.docs.asMutSlice()[at]
+    slot.last.clear()
+    match slot.last.push(list) { .Ok(_) => {}, .Err(_) => { return .Err(.Allocation) } }
+    slot.target = target
+    slot.dirty = false
+    slot.fonts = epoch
+    slot.assets = assets.assetEpoch()
+    slot.time = time
+    return .Ok(target)
+  }
+
+  // Destroys every retained document texture and pooled target, then
+  // forgets the documents, as Silk's destroy does.
+  pub fn destroy(self: &mut Self, device: &mut Device) {
+    for (var i: usize = 0; i < self.docs.len(); i++) {
+      var target = self.docs.asSlice()[i].target
+      if (target.texture.present() && device.live(target.texture)) { _ = device.destroyResource(target.texture) }
+    }
+    for (var i: usize = 0; i < self.pool.len(); i++) {
+      var target = self.pool.asSlice()[i]
+      if (target.texture.present() && device.live(target.texture)) { _ = device.destroyResource(target.texture) }
+    }
+    self.docs.clear()
+    self.pool.clear()
   }
 
   pub fn hitTestDocument(self: &Self, id: u32, x: f64, y: f64) -> Result<SvgHitResult,SvgHostError> {
-    at := try self.index(id);
-    doc := &self.docs.asSlice()[at];
-    result: SvgHitResult = {};
+    var at = try self.index(id)
+    var doc = &self.docs.asSlice()[at]
+    var result: SvgHitResult = {}
     if (doc.last.len() != 0) match doc.last.asSlice()[0].hitTest(x,y) {
       .Some(hit) => {
-        result.hit = true;
-        result.documentId = id;
-        result.nodeId = @cast<u32>(hit.node);
-        result.hasHost = hit.host != 0;
-        if (result.hasHost) { result.hostDocumentId = id; result.hostNodeId = @cast<u32>(hit.host); }
+        result.hit = true
+        result.documentId = id
+        result.nodeId = @cast<u32>(hit.node)
+        result.hasHost = hit.host != 0
+        if (result.hasHost) { result.hostDocumentId = id
+          result.hostNodeId = @cast<u32>(hit.host) }
       }, .None => {},
-    };
-    return .Ok(result);
+    }
+    return .Ok(result)
   }
 }

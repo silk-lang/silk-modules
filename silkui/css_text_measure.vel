@@ -1,0 +1,499 @@
+// css_layout's text hooks (TextMeasure and Measure.font) for silkui trees
+// whose text lays out in css_layout's inline formatting contexts. Upstream
+// Silk UI hands css-layout its ui-text system (tree/src/provider.silk over
+// text/src/system.silk); silkui's hosts shape text themselves (a browser's
+// canvas, the gfx engine's faces), so the advances and font metrics come
+// from host hooks and this module does the rest: break opportunities
+// (UAX #14, placed as the layout harness's text profile places them), bidi
+// levels (UAX #9) and the runs of a line.
+import css_layout as Css
+import css_layout {
+  List, LayoutError, Unit, USIZE_MAX, String, FontMetrics, FontRequest, BaselineSet, TextAnalysis, TextBreak,
+  TextBreakKind, TextContext, TextCursor, TextLevel, TextParagraph, TextRun, TextShapeRequest, TextToken,
+  TextTokenKind, TextJustify, UnicodeBidi, Direction, WhiteSpaceCollapse
+}
+import std.mem.allocator { AllocRef }
+import std.collections.vec { Vec }
+import std.text.line_break as lineBreaks { BreakKind, BreakOpportunity, LineOptions }
+import std.text.bidi { BidiAnalysis, ParagraphDirection }
+
+// A font's vertical metrics at one size, in CSS pixels, y down from the
+// ascent line (CSS Inline 3 §2.1, the values ui-text reads from OS/2/hhea).
+pub struct Face {
+  pub ascent: f32, pub descent: f32, pub lineGap: f32, pub capHeight: f32, pub xHeight: f32,
+}
+
+// What the host measures with. A key names a font the host knows: silkui
+// trees pass the id of the element whose font it is, or a ::first-letter
+// key (see silkui.css_inline LETTER_KEY). `advance` gives the advance of a
+// single line of UTF-8 text in that font at `size` px; `face` fills its
+// metrics and returns false for none (estimates are used then).
+// The callbacks are options so that a zeroed tree (a static one) needs no
+// unsafe initializer; `ctx` is passed back to them as is.
+pub struct TextHooks {
+  pub ctx: usize,
+  pub advance: Option<*fn(usize, u32, f32, *const u8, usize) -> f32>,
+  pub face: Option<*fn(usize, u32, f32, *Face) -> bool>,
+}
+
+// The host font of a css_layout font key (the css node id of the element
+// whose style carries it).
+pub struct FontSlot {
+  pub key: u32, pub size: f32,
+  known: bool, metrics: FontMetrics,
+}
+
+pub struct Cached { pub hash: u64, pub advance: f32, pub used: bool }
+
+const CACHE: usize = 4096
+
+pub struct Shaper {
+  pub on: bool,
+  pub hooks: TextHooks,
+  pub fonts: List<FontSlot>,
+  pub cache: List<Cached>,
+  // Host calls since the tree was made, for tests and benches.
+  pub advanceCalls: u64, pub analyzeCalls: u64, pub shapeCalls: u64,
+}
+
+fn fnv(seed: u64, bytes: &[u8]) -> u64 {
+  var h = seed ^ 0xcbf29ce484222325u64
+  for (var i: usize = 0; i < bytes.len; i++) {
+    h = h ^ @cast<u64>(bytes[i])
+    h = h * 0x100000001b3u64
+  }
+  return h
+}
+
+fn f32Round(x: f32) -> f32 {
+  if (x >= 0.0f) return @cast<f32>(@cast<i64>(x + 0.5f))
+  return -@cast<f32>(@cast<i64>(-x + 0.5f))
+}
+
+// Estimates for a host that knows no face: the proportions silkui's text
+// leaves used (a 1.2em line with the baseline at 0.9em).
+pub fn estimate(size: f32) -> Face {
+  return Face { .ascent = size * 0.9f, .descent = size * 0.3f, .lineGap = 0.0f, .capHeight = size * 0.7f, .xHeight = size * 0.5f }
+}
+
+impl Shaper {
+  pub fn make() -> Shaper {
+    var hooks: TextHooks = {}
+    return Shaper { .on = false, .hooks = hooks, .fonts = List<FontSlot>.make(), .cache = List<Cached>.make(),
+      .advanceCalls = 0, .analyzeCalls = 0, .shapeCalls = 0 }
+  }
+
+  // Forgets measured advances and metrics: a host's fonts may have changed.
+  pub fn forget(self: &mut Self) {
+    var cache = self.cache.asMutSlice()
+    for (var i: usize = 0; i < cache.len; i++) cache[i].used = false
+    var fonts = self.fonts.asMutSlice()
+    for (var i: usize = 0; i < fonts.len; i++) fonts[i].known = false
+  }
+
+  // Sets the host font behind css_layout font key `index`.
+  pub fn setFont(self: &mut Self, alloc: AllocRef, index: usize, key: u32, size: f32) -> Result<Unit, LayoutError> {
+    while (self.fonts.length() <= index) {
+      try self.fonts.append(alloc, FontSlot { .key = 0, .size = 0.0f, .known = false, .metrics = FontMetrics.zero() })
+    }
+    var fonts = self.fonts.asMutSlice()
+    if (fonts[index].key != key || fonts[index].size != size) {
+      fonts[index].key = key
+      fonts[index].size = size
+      fonts[index].known = false
+    }
+    return .Ok({})
+  }
+
+  pub fn slot(self: &Self, index: usize) -> FontSlot {
+    if (index >= self.fonts.length()) return FontSlot { .key = 0, .size = 0.0f, .known = false, .metrics = FontMetrics.zero() }
+    return self.fonts.asSlice()[index]
+  }
+
+  // The advance of `text` in font key `index`, through a small cache.
+  pub fn advance(self: &mut Self, alloc: AllocRef, index: usize, text: &[u8]) -> f32 {
+    if (text.len == 0 || !self.on) return 0.0f
+    var font = self.slot(index)
+    if (font.size <= 0.0f) return 0.0f
+    var hash = fnv((@cast<u64>(font.key) << 32) ^ @cast<u64>(@bitcast<u32>(font.size)), text)
+    if (self.cache.length() == 0) {
+      match self.cache.appendRepeated(alloc, Cached { .hash = 0, .advance = 0.0f, .used = false }, CACHE) {
+        .Ok(_) => {}, .Err(_) => {},
+      }
+    }
+    var slot = @cast<usize>(hash % @cast<u64>(CACHE))
+    if (self.cache.length() == CACHE) {
+      var c = self.cache.asSlice()[slot]
+      if (c.used && c.hash == hash) return c.advance
+    }
+    self.advanceCalls++
+    var value: f32 = 0.0f
+    if let .Some(callback) = self.hooks.advance {
+      value = unsafe { callback(self.hooks.ctx, font.key, font.size, @cast<*const u8>(&text[0]), text.len) }
+    }
+    if (!(value >= 0.0f) || value > 1.0e9f) value = 0.0f
+    if (self.cache.length() == CACHE) {
+      var cache = self.cache.asMutSlice()
+      cache[slot] = Cached { .hash = hash, .advance = value, .used = true }
+    }
+    return value
+  }
+
+  // The metrics of font key `index`, as ui-text gives them (fonts.silk
+  // metricsOf): ascent and descent rounded, baselines from the ascent line.
+  pub fn metrics(self: &mut Self, alloc: AllocRef, index: usize) -> FontMetrics {
+    if (!self.on || index >= self.fonts.length()) return FontMetrics.zero()
+    var font = self.fonts.asSlice()[index]
+    if (font.known) return font.metrics
+    var size = font.size
+    var face = estimate(size)
+    var known = false
+    if let .Some(callback) = self.hooks.face {
+      known = unsafe { callback(self.hooks.ctx, font.key, size, &mut face) }
+    }
+    if (!known) face = estimate(size)
+    var ascent = f32Round(face.ascent)
+    var descent = f32Round(face.descent)
+    var lineGap = f32Round(face.lineGap)
+    var space = self.advance(alloc, index, [1]u8{ 32 }[..])
+    var zero = self.advance(alloc, index, [1]u8{ 48 }[..])
+    var m = FontMetrics {
+      .fontSize = size, .ascent = ascent, .descent = descent, .lineGap = lineGap,
+      .xHeight = face.xHeight, .capHeight = face.capHeight, .spaceAdvance = space, .zeroAdvance = zero,
+      .subscriptOffset = size / 5.0f + 1.0f, .superscriptOffset = size / 3.0f + 1.0f,
+      .baselines = BaselineSet {
+        .alphabetic = ascent, .ideographic = ascent + descent, .central = (ascent + descent) / 2.0f,
+        .mathematical = ascent - face.xHeight / 2.0f, .xMiddle = ascent - face.xHeight / 2.0f,
+        .textOver = 0.0f, .textUnder = ascent + descent,
+      },
+    }
+    var fonts = self.fonts.asMutSlice()
+    fonts[index].metrics = m
+    fonts[index].known = true
+    return m
+  }
+}
+
+// The cursor length of a token: its text, or one unit for a space, tab,
+// segment break or atomic inline.
+fn tokenLength(token: TextToken) -> usize {
+  if (token.kind == TextTokenKind.Text || token.kind == TextTokenKind.PreservedSpace) return String.byteLength(token.text)
+  if (token.kind == TextTokenKind.Space || token.kind == TextTokenKind.Tab || token.kind == TextTokenKind.SegmentBreak ||
+      token.kind == TextTokenKind.Atomic) return 1
+  return 0
+}
+
+fn textToken(kind: TextTokenKind) -> bool {
+  return kind == TextTokenKind.Text || kind == TextTokenKind.Space || kind == TextTokenKind.PreservedSpace ||
+    kind == TextTokenKind.Tab || kind == TextTokenKind.SegmentBreak
+}
+
+fn preserved(kind: TextTokenKind) -> bool { return kind == TextTokenKind.PreservedSpace || kind == TextTokenKind.Tab }
+
+fn appendBreak(alloc: AllocRef, output: &mut List<TextBreak>, at: TextCursor, kind: TextBreakKind) -> Result<Unit, LayoutError> {
+  if (output.length() > 0) {
+    var lastIndex = output.length() - 1
+    var last = output.get(lastIndex)
+    if (last.at.equal(at)) {
+      if (kind == TextBreakKind.Forced) output.set(lastIndex, TextBreak { .at = last.at, .kind = kind })
+      return .Ok({})
+    }
+    if (at.before(last.at)) return .Ok({})
+  }
+  try output.append(alloc, TextBreak { .at = at, .kind = kind })
+  return .Ok({})
+}
+
+fn plainByte(b: u8) -> bool { return (b >= 48 && b <= 57) || ((b | 32) >= 97 && (b | 32) <= 122) }
+
+// Break opportunities inside one text token (UAX #14): after hyphens,
+// between ideographs, around punctuation. Words of ASCII letters have none.
+fn innerBreaks(alloc: AllocRef, unit: usize, text: &[u8], output: &mut List<TextBreak>) -> Result<Unit, LayoutError> {
+  var plain = true
+  for (var i: usize = 0; i < text.len && plain; i++) plain = plainByte(text[i])
+  if (plain) return .Ok({})
+  var found = Vec<BreakOpportunity>.new(alloc)
+  match lineBreaks.breaks(@cast<str>(text), LineOptions.new(), &mut found) {
+    .Ok(_) => {}, .Err(_) => { return .Err(LayoutError.OutOfMemory) },
+  }
+  var list = found.asSlice()
+  for (var i: usize = 0; i < list.len; i++) {
+    var at = list[i].offset
+    if (at == 0 || at >= text.len) continue
+    var kind = list[i].kind == BreakKind.Mandatory ? TextBreakKind.Forced :
+      (list[i].kind == BreakKind.Hyphenated ? TextBreakKind.Hyphenated : TextBreakKind.Soft)
+    try appendBreak(alloc, output, TextCursor { .unit = unit, .offset = at }, kind)
+  }
+  return .Ok({})
+}
+
+fn decode(text: &[u8], at: usize) -> u32 {
+  var b = @cast<u32>(text[at])
+  if (b < 0x80 || at + 1 >= text.len) return b
+  var c1 = @cast<u32>(text[at + 1]) & 0x3f
+  if (b < 0xe0) return (b & 0x1f) * 64 + c1
+  if (at + 2 >= text.len) return b
+  var c2 = @cast<u32>(text[at + 2]) & 0x3f
+  if (b < 0xf0) return (b & 0x0f) * 4096 + c1 * 64 + c2
+  if (at + 3 >= text.len) return b
+  return (b & 0x07) * 262144 + c1 * 4096 + c2 * 64 + (@cast<u32>(text[at + 3]) & 0x3f)
+}
+
+// Whether a character may need the bidi algorithm: right-to-left scripts
+// and explicit bidi controls.
+fn bidiSensitive(c: u32) -> bool {
+  return (c >= 0x0590 && c <= 0x08ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfeff) ||
+    (c >= 0x10800 && c <= 0x10fff) || (c >= 0x1e800 && c <= 0x1efff) || c == 0x200f || c == 0x061c ||
+    (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+fn controlBytes(alloc: AllocRef, flat: &mut List<u8>, c: u32) -> Result<Unit, LayoutError> {
+  // Every bidi control is a three-byte UTF-8 sequence (U+202A..U+2069).
+  try flat.append(alloc, @cast<u8>(0xe0 | (c >> 12)))
+  try flat.append(alloc, @cast<u8>(0x80 | ((c >> 6) & 0x3f)))
+  try flat.append(alloc, @cast<u8>(0x80 | (c & 0x3f)))
+  return .Ok({})
+}
+
+// The controls a scope of `unicode-bidi` stands for (CSS Writing Modes 4
+// §2.4), as the layout harness's text profile inserts them.
+fn scope(alloc: AllocRef, flat: &mut List<u8>, policy: UnicodeBidi, direction: Direction, open: bool) -> Result<Unit, LayoutError> {
+  if (policy == UnicodeBidi.Normal) return .Ok({})
+  var rtl = direction == Direction.Rtl
+  if (!open) {
+    if (policy == UnicodeBidi.Embed || policy == UnicodeBidi.BidiOverride || policy == UnicodeBidi.IsolateOverride) try controlBytes(alloc, flat, 0x202c)
+    if (policy == UnicodeBidi.Isolate || policy == UnicodeBidi.Plaintext || policy == UnicodeBidi.IsolateOverride) try controlBytes(alloc, flat, 0x2069)
+    return .Ok({})
+  }
+  if (policy == UnicodeBidi.Plaintext || policy == UnicodeBidi.IsolateOverride) try controlBytes(alloc, flat, 0x2068)
+  if (policy == UnicodeBidi.Isolate) try controlBytes(alloc, flat, rtl ? 0x2067u32 : 0x2066u32)
+  if (policy == UnicodeBidi.Embed) try controlBytes(alloc, flat, rtl ? 0x202bu32 : 0x202au32)
+  if (policy == UnicodeBidi.BidiOverride || policy == UnicodeBidi.IsolateOverride) try controlBytes(alloc, flat, rtl ? 0x202eu32 : 0x202du32)
+  return .Ok({})
+}
+
+fn appendLevel(alloc: AllocRef, analysis: &mut TextAnalysis, start: TextCursor, end: TextCursor, level: u8, unwrapped: u8,
+    isRemoved: bool) -> Result<Unit, LayoutError> {
+  if (level == analysis.level && unwrapped == analysis.level && !isRemoved) return .Ok({})
+  if (analysis.levels.length() > 0) {
+    var lastIndex = analysis.levels.length() - 1
+    var last = analysis.levels.get(lastIndex)
+    if (last.level == level && last.unwrappedLevel == unwrapped && last.removed == isRemoved && last.end.equal(start)) {
+      last.end = end
+      analysis.levels.set(lastIndex, last)
+      return .Ok({})
+    }
+  }
+  try analysis.levels.append(alloc, TextLevel { .start = start, .end = end, .level = level, .unwrappedLevel = unwrapped, .removed = isRemoved })
+  return .Ok({})
+}
+
+// UAX #9 over the whole context: tokens laid end to end with the controls
+// their scopes stand for, then the resolved runs mapped back to cursors.
+fn resolveBidi(alloc: AllocRef, context: TextContext) -> Result<TextAnalysis, LayoutError> {
+  var flat = List<u8>.make()
+  var starts = List<usize>.make()
+  for (var unit: usize = 0; unit < context.tokens.len; unit++) {
+    var token = context.tokens[unit]
+    if (token.kind == TextTokenKind.Open || token.kind == TextTokenKind.Close) {
+      try scope(alloc, &mut flat, token.unicodeBidi, token.direction, token.kind == TextTokenKind.Open)
+    }
+    try starts.append(alloc, flat.length())
+    if (token.kind == TextTokenKind.Text || token.kind == TextTokenKind.PreservedSpace) try flat.appendSlice(alloc, String.utf8Bytes(token.text))
+    else if (token.kind == TextTokenKind.Space) try flat.append(alloc, 32)
+    else if (token.kind == TextTokenKind.Tab) try flat.append(alloc, 9)
+    else if (token.kind == TextTokenKind.SegmentBreak) try flat.append(alloc, 10)
+    else if (token.kind == TextTokenKind.Atomic) try controlBytes(alloc, &mut flat, 0xfffc)
+  }
+  var root = context.unicodeBidi
+  var direction = context.direction == Direction.Rtl ? ParagraphDirection.Rtl : ParagraphDirection.Ltr
+  if (root == UnicodeBidi.Plaintext) direction = ParagraphDirection.Auto
+  var bidi = BidiAnalysis.new(alloc)
+  var text: str = @cast<str>(flat.asSlice())
+  match bidi.analyze(text, direction) { .Ok(_) => {}, .Err(_) => { return .Err(LayoutError.OutOfMemory) }, }
+  var paragraphs = bidi.paragraphs()
+  var base: u8 = paragraphs.len > 0 ? paragraphs[0].level : (direction == ParagraphDirection.Rtl ? 1u8 : 0u8)
+  var analysis = TextAnalysis.uniform(context.tokens.len, base, base, paragraphs.len > 0 && paragraphs[0].hasStrong)
+  // The paragraphs after the first end where their segment break ends.
+  if (paragraphs.len > 1) {
+    var p: usize = 0
+    for (var unit: usize = 0; unit < context.tokens.len && p < paragraphs.len; unit++) {
+      if (context.tokens[unit].kind != TextTokenKind.SegmentBreak) continue
+      var end = starts.get(unit) + 1
+      if (end < paragraphs[p].end) continue
+      try analysis.paragraphs.append(alloc, TextParagraph { .end = TextCursor { .unit = unit + 1, .offset = 0 }, .level = paragraphs[p].level, .hasStrong = paragraphs[p].hasStrong })
+      p++
+    }
+    while (p < paragraphs.len) {
+      try analysis.paragraphs.append(alloc, TextParagraph { .end = TextCursor { .unit = context.tokens.len, .offset = 0 }, .level = paragraphs[p].level, .hasStrong = paragraphs[p].hasStrong })
+      p++
+    }
+  }
+  var runs = bidi.runs()
+  var r: usize = 0
+  for (var unit: usize = 0; unit < context.tokens.len; unit++) {
+    var token = context.tokens[unit]
+    var length = tokenLength(token)
+    var start = starts.get(unit)
+    if (length == 0) {
+      // Empty structural units follow the next source character.
+      while (r < runs.len && runs[r].end <= start) r++
+      var at = r
+      while (at < runs.len && runs[at].removed) at++
+      if (at < runs.len) {
+        try appendLevel(alloc, &mut analysis, TextCursor { .unit = unit, .offset = 0 }, TextCursor { .unit = unit + 1, .offset = 0 },
+          runs[at].level, runs[at].unwrappedLevel, false)
+      }
+      continue
+    }
+    var flatLength = token.kind == TextTokenKind.Atomic ? 3usize : length
+    var end = start + flatLength
+    while (r < runs.len && runs[r].end <= start) r++
+    var k = r
+    while (k < runs.len && runs[k].start < end) {
+      var low = runs[k].start < start ? start : runs[k].start
+      var high = runs[k].end > end ? end : runs[k].end
+      var from = TextCursor { .unit = unit, .offset = token.kind == TextTokenKind.Atomic ? 0usize : low - start }
+      var to = high == end ? TextCursor { .unit = unit + 1, .offset = 0 } : TextCursor { .unit = unit, .offset = high - start }
+      if (token.kind == TextTokenKind.Atomic) to = TextCursor { .unit = unit + 1, .offset = 0 }
+      try appendLevel(alloc, &mut analysis, from, to, runs[k].level, runs[k].unwrappedLevel, runs[k].removed)
+      if (token.kind == TextTokenKind.Atomic) break
+      k++
+    }
+  }
+  return .Ok(analysis)
+}
+
+// Break opportunities and bidi levels of a whole inline formatting context.
+pub fn analyze(alloc: AllocRef, context: TextContext, output: &mut List<TextBreak>) -> Result<TextAnalysis, LayoutError> {
+  var pending = USIZE_MAX
+  var complex = context.direction == Direction.Rtl || context.unicodeBidi == UnicodeBidi.BidiOverride ||
+    context.unicodeBidi == UnicodeBidi.IsolateOverride
+  var hasStrong = false
+  for (var unit: usize = 0; unit < context.tokens.len; unit++) {
+    var token = context.tokens[unit]
+    if (token.kind != TextTokenKind.Open && token.kind != TextTokenKind.Close) {
+      if (pending != USIZE_MAX && !preserved(token.kind)) {
+        try appendBreak(alloc, output, TextCursor { .unit = pending, .offset = 0 }, TextBreakKind.Soft)
+        pending = USIZE_MAX
+      }
+      if (preserved(token.kind)) {
+        pending = unit + 1
+        if (token.whiteSpaceCollapse == WhiteSpaceCollapse.BreakSpaces) {
+          try appendBreak(alloc, output, TextCursor { .unit = pending, .offset = 0 }, TextBreakKind.Soft)
+          pending = USIZE_MAX
+        }
+      }
+    } else if (token.unicodeBidi != UnicodeBidi.Normal) complex = true
+    if (token.kind == TextTokenKind.Atomic && unit > 0) try appendBreak(alloc, output, TextCursor { .unit = unit, .offset = 0 }, TextBreakKind.Soft)
+    if (token.kind == TextTokenKind.Text) {
+      var bytes = String.utf8Bytes(token.text)
+      try innerBreaks(alloc, unit, bytes, output)
+      for (var i: usize = 0; i < bytes.len; i++) {
+        var b = bytes[i]
+        if (b < 0x80) {
+          if ((b | 32) >= 97 && (b | 32) <= 122) hasStrong = true
+          continue
+        }
+        if ((b & 0xc0) == 0x80) continue
+        hasStrong = true
+        if (bidiSensitive(decode(bytes, i))) complex = true
+      }
+    }
+    if (token.kind == TextTokenKind.Space || token.kind == TextTokenKind.Atomic) {
+      try appendBreak(alloc, output, TextCursor { .unit = unit + 1, .offset = 0 }, TextBreakKind.Soft)
+    }
+    if (token.kind == TextTokenKind.SegmentBreak) {
+      try appendBreak(alloc, output, TextCursor { .unit = unit + 1, .offset = 0 }, TextBreakKind.Forced)
+      complex = true
+    }
+  }
+  if (pending != USIZE_MAX) try appendBreak(alloc, output, TextCursor { .unit = pending, .offset = 0 }, TextBreakKind.Soft)
+  try appendBreak(alloc, output, TextCursor { .unit = context.tokens.len, .offset = 0 }, TextBreakKind.Soft)
+  if (!complex) return .Ok(TextAnalysis.uniform(context.tokens.len, 0, 0, hasStrong))
+  return resolveBidi(alloc, context)
+}
+
+fn includedEnd(request: TextShapeRequest, unit: usize) -> usize {
+  if (unit == request.end.unit) return request.end.offset
+  return tokenLength(request.context.tokens[unit])
+}
+
+fn wordJustification(method: TextJustify) -> bool { return method == TextJustify.Auto || method == TextJustify.InterWord }
+
+// The runs of one line, in logical order: a run per token piece between
+// bidi level boundaries, its advance from the host. A requested
+// justification goes to the line's word separators (CSS Text 3 §7.1),
+// none to its hanging trailing spaces; without any the line keeps its
+// natural advances.
+pub fn shape(shaper: &mut Shaper, alloc: AllocRef, request: TextShapeRequest, output: &mut List<TextRun>) -> Result<Unit, LayoutError> {
+  var first = output.length()
+  var tokens = request.context.tokens
+  // The last unit holding a visible character: spaces after it hang.
+  var trailing = request.start.unit
+  for (var unit = request.start.unit; unit < tokens.len && unit <= request.end.unit; unit++) {
+    var kind = tokens[unit].kind
+    var start = unit == request.start.unit ? request.start.offset : 0usize
+    if (start < includedEnd(request, unit) && (kind == TextTokenKind.Text || kind == TextTokenKind.Atomic)) trailing = unit
+  }
+  var opportunities: usize = 0
+  var lastText = USIZE_MAX
+  for (var unit = request.start.unit; unit < tokens.len && unit <= request.end.unit; unit++) {
+    var token = tokens[unit]
+    var start = unit == request.start.unit ? request.start.offset : 0usize
+    var end = includedEnd(request, unit)
+    if (start >= end) continue
+    var cursor = TextCursor { .unit = unit, .offset = start }
+    if (token.kind == TextTokenKind.Atomic) {
+      try output.append(alloc, TextRun.Object { .unit = unit, .bidiLevel = request.analysis.levelAt(cursor), .lineLeftSpacing = 0.0f, .lineRightSpacing = 0.0f })
+      continue
+    }
+    if (!textToken(token.kind)) continue
+    var bytes = String.utf8Bytes(token.text)
+    while (cursor.offset < end) {
+      var boundary = request.analysis.boundaryAfter(cursor)
+      var stop = end
+      if (boundary.unit == unit && boundary.offset > cursor.offset && boundary.offset < end) stop = boundary.offset
+      var advance: f32 = 0.0f
+      if (token.kind == TextTokenKind.Text || token.kind == TextTokenKind.PreservedSpace) {
+        if (stop <= bytes.len) advance = shaper.advance(alloc, token.fontKey, bytes[cursor.offset..stop])
+      } else if (token.kind == TextTokenKind.Space) {
+        advance = shaper.advance(alloc, token.fontKey, [1]u8{ 32 }[..])
+        if (request.justificationSpace > 0.0f && unit < trailing && wordJustification(token.textJustify)) opportunities++
+      } else if (token.kind == TextTokenKind.Tab) {
+        advance = shaper.advance(alloc, token.fontKey, [1]u8{ 32 }[..]) * 8.0f
+      }
+      if (token.kind == TextTokenKind.Text) lastText = output.length()
+      try output.append(alloc, TextRun.Text {
+        .unit = unit, .start = cursor.offset, .end = stop, .advance = advance, .fontKey = token.fontKey,
+        .bidiLevel = request.analysis.levelAt(cursor), .shapeKey = 0, .unsafeBefore = false,
+      })
+      cursor.offset = stop
+    }
+  }
+  if (request.hyphenated && lastText != USIZE_MAX) {
+    match output.get(lastText) {
+      TextRun.Text { unit, start, end, advance, fontKey, bidiLevel, shapeKey, unsafeBefore } => {
+        var extra = shaper.advance(alloc, fontKey, [1]u8{ 45 }[..])
+        output.set(lastText, TextRun.Text { .unit = unit, .start = start, .end = end, .advance = advance + extra, .fontKey = fontKey,
+          .bidiLevel = bidiLevel, .shapeKey = shapeKey, .unsafeBefore = unsafeBefore })
+      },
+      _ => {},
+    }
+  }
+  if (opportunities == 0) return .Ok({})
+  var share = request.justificationSpace / @cast<f32>(opportunities)
+  for (var i = first; i < output.length(); i++) {
+    match output.get(i) {
+      TextRun.Text { unit, start, end, advance, fontKey, bidiLevel, shapeKey, unsafeBefore } => {
+        var token = tokens[unit]
+        if (token.kind == TextTokenKind.Space && unit < trailing && wordJustification(token.textJustify)) {
+          output.set(i, TextRun.Text { .unit = unit, .start = start, .end = end, .advance = advance + share, .fontKey = fontKey,
+            .bidiLevel = bidiLevel, .shapeKey = shapeKey, .unsafeBefore = unsafeBefore })
+        }
+      },
+      _ => {},
+    }
+  }
+  return .Ok({})
+}

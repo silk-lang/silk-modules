@@ -55,10 +55,24 @@ for(const name of ['gfx-scene.wasm','gfx-full.wasm']){
     header.push(size,tag.length)
     wasm=Buffer.concat([wasm,Buffer.from(header),tag,ui])
   }
+  // The Studio frame pipeline guest rides along in a custom section of the
+  // full profile. It does not fit the 1 MiB budget of the core profile yet.
+  const studioPath=resolve(repo,'build/wasm',process.env.GFX_BACKEND??'direct','gfx-studio.wasm')
+  let studio
+  try{studio=readFileSync(studioPath)}catch{}
+  if(studio&&name==='gfx-full.wasm'){
+    const tag=Buffer.from('vel.studio')
+    let size=studio.length+1+tag.length
+    const header=[0]
+    while(size>=128){header.push((size&127)|128);size>>>=7}
+    header.push(size,tag.length)
+    wasm=Buffer.concat([wasm,Buffer.from(header),tag,studio])
+  }
   writeFileSync(resolve(target,name),wasm)
   copyFileSync(resolve(target,name),resolve(output,name))
 }
-for(const name of ['engine.mjs','host.mjs','heap.mjs','shaders.mjs']){
-  copyFileSync(resolve(repo,'gfx/wasm/web',name),resolve(target,name))
+for(const [name,from] of [['engine.mjs'],['host.mjs'],['heap.mjs'],['shaders.mjs'],['studio.mjs'],
+  ['webgpu-host.mjs','gpu/browser/host.mjs'],['generated_schema.mjs','gpu/browser/generated_schema.mjs']]){
+  copyFileSync(resolve(repo,from??'gfx/wasm/web/'+name),resolve(target,name))
   copyFileSync(resolve(target,name),resolve(output,name))
 }

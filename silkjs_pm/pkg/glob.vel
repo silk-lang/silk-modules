@@ -1,0 +1,737 @@
+// Port of the matching part of silk.text.glob (the Silk standard library):
+// compile a pattern such as `src/**/*.{silk,toml}` and test paths against it.
+// npm/workspace.silk calls Pattern.makeBytes and Pattern.matchesBytes; the
+// inspection functions (isGlob, globParent) are not ported. std.text.glob is
+// a subset of this language, so it is not used.
+//
+// A pattern is a list of segments separated by `/`:
+//
+// - `*` matches any characters within one segment, and `?` matches one character that is not a
+//   separator.
+// - `**` as a whole segment matches any number of segments, including none, so `a/**/b` matches
+//   `a/b` and `a/x/y/b`.
+// - `[abc]`, `[a-z]`, `[!abc]` and `[^abc]` match one character from, or not from, a set. A class
+//   can name `/` explicitly. POSIX named classes such as `[:alpha:]` are not expanded.
+// - `{a,b}` matches one of its alternatives, which can nest. `{1..9}`, `{01..10}`, `{9..1..2}` and
+//   `{a..g}` match one value of a numeric or letter range, with padding and a step.
+// - `?(a|b)`, `*(a|b)`, `+(a|b)`, `@(a|b)` and `!(a|b)` match zero or one, any number, one or
+//   more, exactly one, or none of the alternatives.
+// - A leading `!` inverts the result, and `\` escapes the next character.
+//
+// An unclosed class, brace or group, and a bare parenthesis, are literal text. The rules follow
+// the `picomatch` package. Matching never normalizes a path.
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import pkg.fail { Fail, ok }
+
+/// How wildcards treat path segments that start with `.`.
+///
+/// Only wildcards (`*`, `?`, `**`, classes and groups) are restricted. A pattern that spells a
+/// leading `.` literally, such as `.github/*`, matches such segments in every mode.
+pub enum Dots {
+  /// Wildcards match every segment, including hidden names and `.` and `..`.
+  Match,
+  /// Wildcards do not match the segments `.` and `..`, but do match other hidden names.
+  SkipTraversal,
+  /// Wildcards match no segment that starts with `.`, so `.` and `..` are excluded too.
+  Hide,
+}
+
+/// The outcome of matching one path against a pattern.
+pub struct MatchResult {
+  /// Whether the path matches. A leading `!` negation in the pattern is already applied.
+  pub matches: bool,
+  /// Whether the pattern starts with an odd number of `!`, so `matches` is the inverted result.
+  pub negated: bool,
+}
+
+/// Which bytes of a candidate path separate its segments.
+pub enum Separators {
+  /// Only `/` separates segments, as on POSIX hosts.
+  Slash,
+  /// Both `/` and `\` separate segments, as in Windows paths. The pattern itself still uses
+  /// `/` between segments and `\` as its escape.
+  SlashOrBackslash,
+}
+
+enum Op {
+  Byte,
+  Never,
+  End,
+  Any,
+  Star,
+  Class,
+  Group,
+  Negative,
+  AlternativeEnd,
+  Globstar,
+  Skip,
+  Sequence,
+  Digit,
+}
+
+struct Node {
+  op: Op,
+  byte: u8,
+  next: usize,
+  close: usize,
+  alternative: usize,
+  owner: usize,
+  auxiliary: usize,
+  segment: bool,
+  wildcard: bool,
+}
+
+struct Frame {
+  open: usize,
+  last: usize,
+}
+
+struct Rune {
+  value: u32,
+  length: usize,
+}
+
+struct ClassSpan {
+  low: u32,
+  high: u32,
+}
+
+struct Number {
+  valid: bool,
+  value: i64,
+}
+
+struct Sequence {
+  valid: bool,
+  from: i64,
+  to: i64,
+  step: u64,
+  width: usize,
+  longest: usize,
+  letters: bool,
+}
+
+const I64_MIN: i64 = -9223372036854775807 - 1
+
+/// A compiled glob pattern that can be matched against many paths.
+///
+/// A `Pattern` owns a copy of its source and its compiled program, so the source can be dropped
+/// after [`Pattern.makeBytes`] returns. Matching runs in time proportional to the pattern size
+/// times the path length: groups and braces are compiled into one program, never expanded into
+/// every alternative.
+pub owned struct Pattern {
+  written: ByteBuf,
+  nodes: Vec<Node>,
+  spans: Vec<ClassSpan>,
+  sequences: Vec<Sequence>,
+  start: usize,
+  negated: bool,
+  repeats: bool,
+}
+
+fn separator(byte: u8, windows: bool) -> bool {
+  return byte == 47 || (windows && byte == 92)
+}
+
+fn extglob(byte: u8) -> bool {
+  return byte == 63 || byte == 42 || byte == 43 || byte == 64 || byte == 33
+}
+
+fn escaped(byte: u8) -> u8 {
+  if (byte == 98) return 8
+  if (byte == 110) return 10
+  if (byte == 114) return 13
+  if (byte == 116) return 9
+  return byte
+}
+
+fn announced(byte: u8) -> usize {
+  if (byte < 192) return 1
+  if (byte < 224) return 2
+  if (byte < 240) return 3
+  if (byte < 248) return 4
+  return 1
+}
+
+fn runeOf(value: u32, length: usize) -> Rune {
+  var made: Rune = { value, length }
+  return made
+}
+
+// Directory entries need not be UTF-8. Invalid units become U+FFFD one byte at a time.
+fn rune(bytes: str, at: usize) -> Rune {
+  var first = bytes[at]
+  if (first < 128) return runeOf(@cast<u32>(first), 1)
+  var length = announced(first)
+  if (first < 194 || first > 244 || at + length > bytes.len) return runeOf(65533, 1)
+  var value = @cast<u32>(first)
+  if (length == 2) value = value - 192
+  if (length == 3) value = value - 224
+  if (length == 4) value = value - 240
+  for (var i: usize = 1; i < length; i++) {
+    var byte = bytes[at + i]
+    if (byte < 128 || byte > 191) return runeOf(65533, 1)
+    value = value * 64 + @cast<u32>(byte - 128)
+  }
+  if ((length == 3 && value < 2048) || (length == 4 && value < 65536) || value > 1114111 ||
+      (value >= 55296 && value <= 57343)) {
+    return runeOf(65533, 1)
+  }
+  return runeOf(value, length)
+}
+
+fn classRune(bytes: str, at: usize) -> Rune {
+  if (bytes[at] == 92) {
+    if (at + 1 == bytes.len) return runeOf(0, 0)
+    var read = rune(bytes, at + 1)
+    if (bytes[at + 1] < 128) return runeOf(@cast<u32>(escaped(bytes[at + 1])), 2)
+    return runeOf(read.value, read.length + 1)
+  }
+  return rune(bytes, at)
+}
+
+fn classEnd(bytes: str, open: usize) -> usize {
+  var at = open + 1
+  if (at < bytes.len && (bytes[at] == 33 || bytes[at] == 94)) at = at + 1
+  var first = true
+  while (at < bytes.len && (first || bytes[at] != 93)) {
+    var low = classRune(bytes, at)
+    if (low.length == 0) return 0
+    at = at + low.length
+    if (at + 1 < bytes.len && bytes[at] == 45 && bytes[at + 1] != 93) {
+      var high = classRune(bytes, at + 1)
+      if (high.length == 0) return 0
+      at = at + 1 + high.length
+    }
+    first = false
+  }
+  if (at == bytes.len) return 0
+  return at + 1
+}
+
+fn numberOf(valid: bool, value: i64) -> Number {
+  var made: Number = { valid, value }
+  return made
+}
+
+fn number(bytes: str, start: usize, end: usize) -> Number {
+  var at = start
+  var negative = at < end && bytes[at] == 45
+  if (negative) at = at + 1
+  if (at == end) return numberOf(false, 0)
+  // Accumulate negatively so the minimum i64 is representable without overflowing.
+  var value: i64 = 0
+  while (at < end) {
+    var byte = bytes[at]
+    if (byte < 48 || byte > 57) return numberOf(false, 0)
+    var digit = @cast<i64>(byte - 48)
+    if (value < -922337203685477580 || (value == -922337203685477580 && digit > 8)) return numberOf(false, 0)
+    value = value * 10 - digit
+    at = at + 1
+  }
+  if (!negative) {
+    if (value == I64_MIN) return numberOf(false, 0)
+    value = 0 - value
+  }
+  return numberOf(true, value)
+}
+
+fn padded(bytes: str, start: usize, end: usize) -> bool {
+  var at = start
+  if (at < end && bytes[at] == 45) at = at + 1
+  return at + 1 < end && bytes[at] == 48
+}
+
+fn letter(byte: u8) -> bool {
+  return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+fn sequenceOf(valid: bool, from: i64, to: i64, step: u64, width: usize, longest: usize, letters: bool) -> Sequence {
+  var made: Sequence = { valid, from, to, step, width, longest, letters }
+  return made
+}
+
+fn sequence(bytes: str, start: usize, end: usize) -> Sequence {
+  var invalid = sequenceOf(false, 0, 0, 1, 0, 0, false)
+  var split = end
+  var second = end
+  var at = start
+  while (at + 1 < end) {
+    if (bytes[at] == 46 && bytes[at + 1] == 46) {
+      if (split == end) {
+        split = at
+      } else {
+        if (second != end) return invalid
+        second = at
+      }
+      at = at + 2
+    } else {
+      at = at + 1
+    }
+  }
+  if (split == end) return invalid
+  var step: u64 = 1
+  if (second != end) {
+    var read = number(bytes, second + 2, end)
+    if (!read.valid || read.value == I64_MIN) return invalid
+    var value = read.value
+    if (value < 0) value = 0 - value
+    if (value > 0) step = @cast<u64>(value)
+  }
+  var from = number(bytes, start, split)
+  var to = number(bytes, split + 2, second)
+  if (split == start + 1 && second == split + 3 && letter(bytes[start]) && letter(bytes[split + 2])) {
+    return sequenceOf(true, @cast<i64>(bytes[start]), @cast<i64>(bytes[split + 2]), step, 0, 1, true)
+  }
+  if (!from.valid || !to.valid) return invalid
+  var longest = split - start
+  if (second - split - 2 > longest) longest = second - split - 2
+  var width: usize = 0
+  if (padded(bytes, start, split) || padded(bytes, split + 2, second)) width = longest
+  return sequenceOf(true, from.value, to.value, step, width, longest, false)
+}
+
+fn magnitude(value: i64) -> u64 {
+  if (value >= 0) return @cast<u64>(value)
+  return @cast<u64>(0 - (value + 1)) + 1
+}
+
+fn inSequence(seq: Sequence, value: i64) -> bool {
+  if (seq.from <= seq.to) {
+    if (value < seq.from || value > seq.to) return false
+  } else {
+    if (value > seq.from || value < seq.to) return false
+  }
+  var distance: u64 = 0
+  if ((value < 0) != (seq.from < 0)) {
+    distance = magnitude(value) + magnitude(seq.from)
+  } else {
+    var x = magnitude(value)
+    var y = magnitude(seq.from)
+    if (x >= y) distance = x - y
+    else distance = y - x
+  }
+  return distance % seq.step == 0
+}
+
+fn sequenceHas(seq: Sequence, path: str, start: usize, length: usize) -> bool {
+  if (seq.letters) return length == 1 && path[start] != 92 && inSequence(seq, @cast<i64>(path[start]))
+  var end = start + length
+  var digits = start
+  if (digits < end && path[digits] == 45) digits = digits + 1
+  if (digits == end) return false
+  if (path[digits] == 48 && digits + 1 < end && length != seq.width) return false
+  var zeros: usize = 0
+  while (digits + zeros + 1 < end && path[digits + zeros] == 48) zeros = zeros + 1
+  var read = number(path, start, end)
+  if (!read.valid || !inSequence(seq, read.value) || (read.value == 0 && digits != start)) return false
+  if (zeros == 0) return length >= seq.width
+  return length == seq.width
+}
+
+fn blank(byte: u8, next: usize) -> Node {
+  var made: Node = { Op.Byte, byte, next, 0, 0, 0, 0, false, false }
+  return made
+}
+
+fn frameOf(open: usize, last: usize) -> Frame {
+  var made: Frame = { open, last }
+  return made
+}
+
+fn closedAt(path: str, index: usize, dots: Dots, windows: bool) -> bool {
+  if (dots == Dots.Match) return false
+  if (dots == Dots.Hide && index < path.len && path[index] == 46 && (index == 0 || separator(path[index - 1], windows))) {
+    return true
+  }
+  var start = index
+  var before: usize = 0
+  while (start > 0 && before < 2 && path[start - 1] == 46) {
+    start = start - 1
+    before = before + 1
+  }
+  var length: usize = 0
+  while (start + length < path.len && length < 3 && path[start + length] == 46) length = length + 1
+  return (start == 0 || separator(path[start - 1], windows)) && (length == 1 || length == 2) &&
+    (start + length == path.len || separator(path[start + length], windows))
+}
+
+fn evaluate(pattern: &Pattern, node: Node, index: usize, path: str, position: usize, windows: bool,
+    rows: &[u8], base: usize, count: usize, idle: bool) -> bool {
+  var atEnd = position == path.len
+  var nextByte = ((position + 1) % 5) * count
+  if (node.op == Op.End) return atEnd
+  if (node.op == Op.Never) return false
+  if (node.op == Op.Byte) {
+    if (atEnd) return false
+    var equal = path[position] == node.byte
+    if (node.byte == 47) equal = separator(path[position], windows)
+    return equal && rows[nextByte + node.next] != 0
+  }
+  if (node.op == Op.AlternativeEnd) {
+    return rows[base + node.next] != 0 || (!idle && node.auxiliary != 0 && rows[count * 5 + node.auxiliary - 1] != 0)
+  }
+  if (node.op == Op.Group || node.op == Op.Negative) {
+    var answer = rows[base + node.next] != 0
+    var alternative = node.alternative
+    while (!answer && alternative != node.close) {
+      answer = rows[base + alternative + 1] != 0
+      alternative = pattern.nodes.asSlice()[alternative].alternative
+    }
+    if (node.op == Op.Negative) return !answer && rows[base + index + 1] != 0
+    return answer || ((node.byte == 63 || node.byte == 42) && rows[base + node.auxiliary] != 0)
+  }
+  if (node.op == Op.Globstar) {
+    return !(node.segment && atEnd) && (rows[base + node.next] != 0 || rows[base + node.auxiliary] != 0)
+  }
+  if (node.op == Op.Skip) {
+    if (atEnd) return node.segment && rows[base + node.auxiliary] != 0
+    if (separator(path[position], windows)) return rows[nextByte + node.next] != 0
+    return rows[nextByte + index] != 0
+  }
+  if (node.op == Op.Sequence) {
+    var seq = pattern.sequences.asSlice()[node.auxiliary]
+    if (seq.letters && inSequence(seq, 92) && rows[base + node.next] != 0) return true
+    var length: usize = 1
+    while (length <= seq.longest && position + length <= path.len) {
+      if (rows[base + node.next - length] != 0 && sequenceHas(seq, path, position, length)) return true
+      length = length + 1
+    }
+    return false
+  }
+  if (node.op == Op.Digit) {
+    if (atEnd) return false
+    var byte = path[position]
+    return ((byte >= 48 && byte <= 57) || byte == 45 || (byte >= 65 && byte <= 122)) && rows[nextByte + node.next] != 0
+  }
+  if (node.op == Op.Star && rows[base + node.next] != 0) return true
+  if (atEnd) return false
+  var read = rune(path, position)
+  var after = ((position + read.length) % 5) * count
+  if (node.op == Op.Star) return !separator(path[position], windows) && rows[after + index] != 0
+  if (node.op == Op.Any) return !separator(path[position], windows) && rows[after + node.next] != 0
+  if (node.op == Op.Class) {
+    var span = node.auxiliary
+    var found = false
+    while (span < node.close) {
+      var interval = pattern.spans.asSlice()[span]
+      if (read.value >= interval.low && read.value <= interval.high) found = true
+      span = span + 1
+    }
+    return found != node.segment && rows[after + node.next] != 0
+  }
+  return false
+}
+
+impl Pattern {
+  /// Compiles the pattern `pattern`, given as host bytes that need not be UTF-8.
+  ///
+  /// Every pattern compiles. An unclosed class, brace or group is matched as literal text, as
+  /// is a bare parenthesis. Bytes that are not UTF-8 match themselves. `?` and classes consume
+  /// one Unicode scalar of the candidate.
+  pub fn makeBytes(a: AllocRef, pattern: str) -> Result<Pattern, Fail> {
+    var nodes = Vec<Node>.new(a)
+    try ok(a, nodes.reserveExact(pattern.len + 1))
+    for (var i: usize = 0; i < pattern.len; i++) try ok(a, nodes.push(blank(pattern[i], i + 1)))
+    var terminal = blank(0, pattern.len)
+    terminal.op = Op.End
+    try ok(a, nodes.push(terminal))
+    var start: usize = 0
+    while (start < pattern.len && pattern[start] == 33) {
+      if (start + 1 < pattern.len && pattern[start + 1] == 40) break
+      start = start + 1
+    }
+
+    // Pair delimiters iteratively. A close abandons intervening unclosed groups of the other kind.
+    var stack = Vec<Frame>.new(a)
+    var at = start
+    var segment = true
+    var noClassFrom = pattern.len
+    while (at < pattern.len) {
+      var byte = pattern[at]
+      var node = nodes.asSlice()[at]
+      node.segment = segment
+      nodes.asMutSlice()[at] = node
+      if (byte == 92 && at + 1 < pattern.len) {
+        at = at + 1 + announced(pattern[at + 1])
+        segment = false
+        continue
+      }
+      var end: usize = 0
+      if (byte == 91 && at < noClassFrom) end = classEnd(pattern, at)
+      if (byte == 91 && end == 0 && at < noClassFrom) noClassFrom = at
+      if (end != 0) {
+        at = end
+        segment = false
+        continue
+      }
+      var isExt = extglob(byte) && at + 1 < pattern.len && pattern[at + 1] == 40
+      if (byte == 123 || isExt) {
+        if (stack.len() != 0) {
+          var parent = stack.asSlice()[stack.len() - 1]
+          var outer = nodes.asSlice()[parent.open]
+          outer.auxiliary = 1
+          nodes.asMutSlice()[parent.open] = outer
+        }
+        try ok(a, stack.push(frameOf(at, at)))
+        segment = true
+        at = at + (isExt ? 2 : 1)
+        continue
+      }
+      var count = stack.len()
+      if ((byte == 44 || byte == 124) && count != 0) {
+        var frame = stack.asSlice()[count - 1]
+        if ((pattern[frame.open] == 123) == (byte == 44)) {
+          var previous = nodes.asSlice()[frame.last]
+          previous.alternative = at
+          nodes.asMutSlice()[frame.last] = previous
+          node.owner = frame.open + 1
+          nodes.asMutSlice()[at] = node
+          frame.last = at
+          stack.asMutSlice()[count - 1] = frame
+          segment = true
+        } else {
+          segment = false
+        }
+      } else if ((byte == 125 || byte == 41) && count != 0) {
+        var depth = count
+        while (depth > 0) {
+          var frame = stack.asSlice()[depth - 1]
+          if ((pattern[frame.open] == 123) == (byte == 125)) break
+          depth = depth - 1
+        }
+        if (depth > 0) {
+          var frame = stack.asSlice()[depth - 1]
+          var previous = nodes.asSlice()[frame.last]
+          previous.alternative = at
+          nodes.asMutSlice()[frame.last] = previous
+          var opener = nodes.asSlice()[frame.open]
+          opener.close = at
+          nodes.asMutSlice()[frame.open] = opener
+          node.owner = frame.open + 1
+          nodes.asMutSlice()[at] = node
+          stack.truncate(depth - 1)
+        }
+        segment = false
+      } else {
+        segment = byte == 47
+      }
+      at = at + 1
+    }
+    var spans = Vec<ClassSpan>.new(a)
+    var sequences = Vec<Sequence>.new(a)
+    var repeats = false
+    at = start
+    while (at < pattern.len) {
+      var node = nodes.asSlice()[at]
+      var byte = node.byte
+      if (node.owner != 0 && nodes.asSlice()[node.owner - 1].close != 0) {
+        var opener = nodes.asSlice()[node.owner - 1]
+        node.op = Op.AlternativeEnd
+        node.next = opener.close + 1
+        if (opener.byte == 42 || opener.byte == 43) node.auxiliary = node.owner
+        nodes.asMutSlice()[at] = node
+        at = at + 1
+        continue
+      }
+      if (node.close != 0) {
+        if (byte == 42 || byte == 43) repeats = true
+        var first = at + 2
+        if (byte == 123) first = at + 1
+        var seq = sequence(pattern, 0, 0)
+        if (byte == 123 && node.auxiliary == 0 && node.alternative == node.close) {
+          seq = sequence(pattern, first, node.close)
+        }
+        if (seq.valid) {
+          node.op = Op.Sequence
+          node.auxiliary = sequences.len()
+          try ok(a, sequences.push(seq))
+          node.next = node.close + 1
+          nodes.asMutSlice()[at] = node
+          for (var i = at + 1; i <= node.close; i++) {
+            var digit = nodes.asSlice()[i]
+            digit.op = Op.Never
+            if (i + seq.longest > node.close) digit.op = Op.Digit
+            nodes.asMutSlice()[i] = digit
+          }
+          at = node.close + 1
+        } else {
+          node.op = Op.Group
+          if (byte == 33) node.op = Op.Negative
+          node.next = first
+          node.auxiliary = node.close + 1
+          node.wildcard = byte == 33
+          nodes.asMutSlice()[at] = node
+          if (byte != 123) {
+            var inner = nodes.asSlice()[at + 1]
+            inner.op = Op.Never
+            if (byte == 33) inner.op = Op.Star
+            inner.next = node.close + 1
+            nodes.asMutSlice()[at + 1] = inner
+          }
+          at = first
+        }
+        continue
+      }
+      if (byte == 42) {
+        var doubled = at + 1 < pattern.len && pattern[at + 1] == 42 &&
+          !(at + 2 < pattern.len && pattern[at + 2] == 40)
+        var after = at + 1
+        if (doubled) after = at + 2
+
+        // Like upstream skip_globstars, consecutive **/ segments collapse before classification.
+        var lastStar = at
+        if (doubled) {
+          while (after + 3 < pattern.len && pattern[after] == 47 && pattern[after + 1] == 42 &&
+              pattern[after + 2] == 42 && pattern[after + 3] == 47) {
+            lastStar = after + 1
+            after = after + 3
+          }
+          if (after + 3 == pattern.len && pattern[after] == 47 && pattern[after + 1] == 42 &&
+              pattern[after + 2] == 42) {
+            lastStar = after + 1
+            after = after + 3
+          }
+        }
+        var startsSegment = node.segment || lastStar > at
+        var outside = after
+        if (doubled && startsSegment) {
+          while (outside < pattern.len) {
+            var end = nodes.asSlice()[outside]
+            if (end.owner == 0) break
+            var owner = nodes.asSlice()[end.owner - 1]
+            if (owner.close == 0) break
+            outside = owner.close + 1
+          }
+        }
+        var globstar = doubled && startsSegment && (outside == pattern.len || pattern[outside] == 47)
+        node.wildcard = true
+        if (globstar) {
+          node.op = Op.Globstar
+          node.wildcard = false
+          node.next = after
+          if (outside < pattern.len) node.next = outside + 1
+          node.auxiliary = at + 1
+
+          // **/* does not match the empty path.
+          node.segment = outside + 2 == pattern.len && outside < pattern.len && pattern[outside + 1] == 42
+          var skip = nodes.asSlice()[at + 1]
+          skip.op = Op.Skip
+          skip.next = at
+          skip.auxiliary = after
+          skip.wildcard = true
+          skip.segment = outside == pattern.len
+          nodes.asMutSlice()[at + 1] = skip
+          if (outside == after && outside < pattern.len) after = after + 1
+        } else {
+          node.op = Op.Star
+          node.next = after
+          if (doubled) {
+            var skipped = nodes.asSlice()[at + 1]
+            skipped.op = Op.Never
+            nodes.asMutSlice()[at + 1] = skipped
+          }
+        }
+        nodes.asMutSlice()[at] = node
+        at = after
+        continue
+      }
+      if (byte == 63) {
+        node.op = Op.Any
+        node.wildcard = !(at + 1 < pattern.len && pattern[at + 1] == 40)
+      }
+      var end: usize = 0
+      if (byte == 91 && at < noClassFrom) end = classEnd(pattern, at)
+      if (end != 0) {
+        node.op = Op.Class
+        node.auxiliary = spans.len()
+        node.next = end
+        node.wildcard = pattern[at + 1] != 40
+        var i = at + 1
+        node.segment = pattern[i] == 33 || pattern[i] == 94
+        if (node.segment) i = i + 1
+        while (i < end - 1) {
+          var low = classRune(pattern, i)
+          i = i + low.length
+          var high = low.value
+          if (i + 1 < end - 1 && pattern[i] == 45) {
+            var read = classRune(pattern, i + 1)
+            high = read.value
+            i = i + 1 + read.length
+          }
+          var span: ClassSpan = { low.value, high }
+          try ok(a, spans.push(span))
+        }
+        node.close = spans.len()
+        nodes.asMutSlice()[at] = node
+        at = end
+      } else if (byte == 92 && at + 1 < pattern.len) {
+        node.byte = escaped(pattern[at + 1])
+        node.next = at + 2
+        if (at + 1 + announced(pattern[at + 1]) > pattern.len) node.op = Op.Never
+        nodes.asMutSlice()[at] = node
+        at = at + 1 + announced(pattern[at + 1])
+      } else {
+        if (byte >= 128 && at + announced(byte) > pattern.len) node.op = Op.Never
+        nodes.asMutSlice()[at] = node
+        at = at + announced(byte)
+      }
+    }
+    var written = try ok(a, ByteBuf.fromStr(a, pattern))
+    var compiled: Pattern = { written, nodes, spans, sequences, start, start % 2 == 1, repeats }
+    return .Ok(compiled)
+  }
+
+  /// Borrows the bytes the pattern was compiled from.
+  pub fn sourceBytes(self: &Self) -> str {
+    return self.written.asStr()
+  }
+
+  /// Matches the host path `path`, which need not be UTF-8, with `/` as the only separator.
+  ///
+  /// A byte that is not part of valid UTF-8 counts as one character for `?` and classes.
+  pub fn matchesBytes(self: &Self, a: AllocRef, path: str, dots: Dots) -> Result<MatchResult, Fail> {
+    return self.matchesWithBytes(a, path, dots, Separators.Slash)
+  }
+
+  /// Matches the host path `path` against the pattern with the segment separators `separators`.
+  pub fn matchesWithBytes(self: &Self, a: AllocRef, path: str, dots: Dots, separators: Separators) -> Result<MatchResult, Fail> {
+    var windows = separators == Separators.SlashOrBackslash
+    var count = self.nodes.len()
+
+    // Four future byte positions, the current row, and one idle row suffice even for UTF-8.
+    var rowCount: usize = 5
+    if (self.repeats) rowCount = 6
+    var rows = ByteBuf.new(a)
+    try ok(a, rows.pushRepeated(0, count * rowCount))
+    var nodes = self.nodes.asSlice()
+    var position = path.len + 1
+    while (position > 0) {
+      position = position - 1
+      var current = (position % 5) * count
+      var closed = closedAt(path, position, dots, windows)
+      var pass: usize = 1
+      if (self.repeats) pass = 0
+      while (pass < 2) {
+        var base = current
+        if (pass == 0) base = count * 5
+        var index = count
+        while (index > self.start) {
+          index = index - 1
+          var node = nodes[index]
+          var value = false
+          if (!(closed && node.wildcard)) {
+            value = evaluate(self, node, index, path, position, windows, rows.asBytes(), base, count, pass == 0)
+          }
+          rows.asMutBytes()[base + index] = value ? 1 : 0
+        }
+        pass = pass + 1
+      }
+    }
+    var matched = rows.asBytes()[self.start] != 0
+    var result: MatchResult = { matched != self.negated, self.negated }
+    return .Ok(result)
+  }
+}

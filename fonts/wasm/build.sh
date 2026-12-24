@@ -20,20 +20,23 @@ case "$backend" in
     # Link only units emitted by this build, excluding stale cache objects.
     dir=$(mktemp -d "$out/$guest.XXXXXX")
     trap 'rm -rf "$dir"' EXIT
-    "$vel" --root . --backend=llvm --target wasm32-unknown-unknown -O3 -c \
+    "$vel" --root . --backend=llvm --no-cache --target wasm32-unknown-unknown -O3 -c \
       -o "$dir/entry.o" "$entry"
     "${WASM_LD:-wasm-ld}" --no-entry $exports --allow-undefined-file=fonts/wasm/imports.txt \
       --strip-all -z stack-size=16777216 "$dir"/entry.o.units/*.o -o "$out/$guest.wasm"
     ;;
   *) echo 'expected direct or llvm' >&2; exit 2 ;;
 esac
-cp fonts/wasm/runtime.mjs "$out"
+cp fonts/wasm/src/runtime.mjs "$out"
 if [ "$guest" = harfrust ]; then
   node --input-type=module -e '
     import { readFileSync, writeFileSync } from "node:fs"
     import { stripTypeScriptTypes } from "node:module"
-    writeFileSync(process.argv[1], stripTypeScriptTypes(readFileSync("fonts/wasm/harfrust.ts", "utf8")))
+    writeFileSync(process.argv[1], stripTypeScriptTypes(readFileSync("fonts/wasm/src/harfrust.ts", "utf8")))
   ' "$out/harfrust.mjs"
+  # The npm package serves the most recent build as harfrust-wasm/harfrust.wasm.
+  mkdir -p fonts/wasm/dist
+  cp "$out/$guest.wasm" fonts/wasm/dist/harfrust.wasm
 else
   sed 's@../../fonts/wasm/runtime.mjs@./runtime.mjs@' svg/wasm/svg.mjs >"$out/svg.mjs"
 fi

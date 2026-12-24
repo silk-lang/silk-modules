@@ -1,0 +1,735 @@
+// The typed host from gfx/modules/loom/src/host.silk. It owns one
+// component, turns `Host3dMsg` into component messages, and drives the
+// engine host underneath. The embedding program passes its services in
+// `Host3dEnv` on every call, the way Silk passes a `Cx`.
+import modules { runtime, loomCompute }
+import engine
+import host
+import scene { Scene3dArena, SceneError, EVENT3D_SVG_HIT, NO_NODE3D }
+import reconciler { PickResult }
+import pointer { Rect, PointerAction, Dispatch3dItem, CanvasDragEvent, viewportToLocalAndNdc }
+import component { Wheel3dEvent }
+import view3d { NO_VARIATIONS, View3d, Node3d, ViewPass, SvgHitEvent, buildScene3d, dispatchScene3d, dispatchSvgScene3d }
+import subscriptions3d { Event3d, Host3dMsg, Subscriptions3d, ShaderStatus, ShaderStatusEvent, NativeEvent,
+  FrameTick, PointerInput }
+import component3d { Component3d, Cx3d, Cx3dActions, PendingEngineOp, Work3d }
+import ui_host_bridge { HostedUiManager }
+import std.collections.vec { Vec }
+import std.collections.bytes { ByteBuf }
+import std.mem { AllocRef }
+import std.mem.allocator { SyncAllocRef }
+import std.mem.layout { AllocError }
+import std.mem.ops { take }
+import std.sync { Arc, Mutex }
+
+pub enum Host3dPhase { AwaitLayoutAndPresenter, Initializing, Ready, Lost, Failed }
+
+pub struct HeadlessState {
+  pub nextHostId: u64, pub activeHost: u64, pub loseHost: u64,
+  pub created: u64, pub disposed: u64, pub renders: u64, pub reconciles: u64,
+  pub physWidth: u32, pub physHeight: u32, pub cssWidth: f32, pub cssHeight: f32, pub scale: f32,
+  pub fontAddr: usize, pub disposedSurfaces: usize, pub disposedCustomMeshes: usize,
+  pub capturePixels: bool, pub readbackBytes: usize, pub readbackSum: u64,
+}
+
+// Counters shared between a test and the hosts it mounts. Clones refer
+// to the same record.
+pub owned struct HeadlessHost3d { state: Arc<Mutex<HeadlessState>>, pub sync: SyncAllocRef }
+
+impl HeadlessHost3d {
+  pub fn make(sync: SyncAllocRef) -> Result<Self,AllocError> {
+    var s: HeadlessState = { .nextHostId = 1, .scale = 1 }
+    var h: Self = { try Arc<Mutex<HeadlessState>>.new(sync,Mutex<HeadlessState>.new(s)), sync }
+    return .Ok(h)
+  }
+  pub fn clone(self: &Self) -> Self {
+    var h: Self = { self.state.clone(), self.sync }
+    return h
+  }
+  pub fn snapshot(self: &Self) -> HeadlessState {
+    var g = self.state.get().lock()
+    return *g.get()
+  }
+  pub fn allocHostId(self: &Self) -> u64 {
+    var g = self.state.get().lock()
+    var id = g.get().nextHostId
+    g.getMut().nextHostId = id+1
+    return id
+  }
+  pub fn setCapturePixels(self: &Self, enabled: bool) {
+    var g = self.state.get().lock()
+    g.getMut().capturePixels = enabled
+  }
+  pub fn capturePixelsEnabled(self: &Self) -> bool { return self.snapshot().capturePixels }
+  // Keeps the size and a checksum. The pixels stay with the canvas.
+  pub fn onReadback(self: &Self, rgba: &[u32]) {
+    var sum: u64 = 0
+    for (var i: usize = 0; i < rgba.len; i++) sum = sum*31+@cast<u64>(rgba[i])
+    var g = self.state.get().lock()
+    g.getMut().readbackBytes = rgba.len*4
+    g.getMut().readbackSum = sum
+  }
+  pub fn lastReadbackBytes(self: &Self) -> usize { return self.snapshot().readbackBytes }
+  pub fn onEngineCreated(self: &Self, hostId: u64, physWidth: u32, physHeight: u32, cssWidth: f32,
+      cssHeight: f32, scale: f32, fontAddr: usize) {
+    var g = self.state.get().lock()
+    var s = g.getMut()
+    s.created++
+    s.activeHost = hostId
+    s.physWidth = physWidth
+    s.physHeight = physHeight
+    s.cssWidth = cssWidth
+    s.cssHeight = cssHeight
+    s.scale = scale
+    s.fontAddr = fontAddr
+  }
+  pub fn clearActiveDevice(self: &Self, hostId: u64) {
+    var g = self.state.get().lock()
+    if (g.get().activeHost == hostId) g.getMut().activeHost = 0
+  }
+  pub fn onResize(self: &Self, physWidth: u32, physHeight: u32, cssWidth: f32, cssHeight: f32, scale: f32) {
+    var g = self.state.get().lock()
+    var s = g.getMut()
+    s.physWidth = physWidth
+    s.physHeight = physHeight
+    s.cssWidth = cssWidth
+    s.cssHeight = cssHeight
+    s.scale = scale
+  }
+  pub fn onRender(self: &Self) {
+    var g = self.state.get().lock()
+    g.getMut().renders++
+  }
+  pub fn onReconcile(self: &Self) {
+    var g = self.state.get().lock()
+    g.getMut().reconciles++
+  }
+  pub fn onDisposed(self: &Self, hostId: u64, surfCount: usize, meshCount: usize) {
+    var g = self.state.get().lock()
+    var s = g.getMut()
+    s.disposed++
+    s.disposedSurfaces = surfCount
+    s.disposedCustomMeshes = meshCount
+    if (s.activeHost == hostId) s.activeHost = 0
+  }
+  // Ask the live host to lose its device. The host raises the real
+  // asynchronous loss the next time it polls.
+  pub fn simulateDeviceLoss(self: &Self) -> bool {
+    var g = self.state.get().lock()
+    if (g.get().activeHost == 0) return false
+    var active = g.get().activeHost
+    g.getMut().loseHost = active
+    return true
+  }
+  pub fn takeLossRequest(self: &Self, hostId: u64) -> bool {
+    var g = self.state.get().lock()
+    if (g.get().loseHost != hostId || hostId == 0) return false
+    g.getMut().loseHost = 0
+    return true
+  }
+  pub fn createdCount(self: &Self) -> u64 { return self.snapshot().created }
+  pub fn disposedCount(self: &Self) -> u64 { return self.snapshot().disposed }
+  pub fn liveCount(self: &Self) -> u64 { var s = self.snapshot()
+    return s.created-s.disposed }
+  pub fn renderCount(self: &Self) -> u64 { return self.snapshot().renders }
+  pub fn reconcileCount(self: &Self) -> u64 { return self.snapshot().reconciles }
+  pub fn lastPhysWidth(self: &Self) -> u32 { return self.snapshot().physWidth }
+  pub fn lastPhysHeight(self: &Self) -> u32 { return self.snapshot().physHeight }
+  pub fn lastCssWidth(self: &Self) -> f32 { return self.snapshot().cssWidth }
+  pub fn lastCssHeight(self: &Self) -> f32 { return self.snapshot().cssHeight }
+  pub fn lastScale(self: &Self) -> f32 { return self.snapshot().scale }
+  pub fn lastFontAddr(self: &Self) -> usize { return self.snapshot().fontAddr }
+  pub fn lastDisposedSurfaceCount(self: &Self) -> usize { return self.snapshot().disposedSurfaces }
+  pub fn lastDisposedCustomMeshCount(self: &Self) -> usize { return self.snapshot().disposedCustomMeshes }
+}
+
+// Services of the embedding program. `fonts` is shared with every host
+// and survives device recreation. `headless` records test counters.
+pub struct Host3dEnv<'a> {
+  pub alloc: AllocRef, pub library: str<'a>, pub backend: u32, pub surfaceId: u32, pub shared: bool,
+  pub scale: f32, pub fonts: Option<&'a engine.HostFonts>, pub headless: Option<&'a HeadlessHost3d>,
+}
+
+pub fn fontCollectionAddress(fonts: &engine.HostFonts) -> usize { return @cast<usize>(fonts.bytes().ptr) }
+
+pub owned struct Host3d<C,P,M,O> {
+  pub component: Component3d<C,P,M,O>, pub model: C, pub phase: Host3dPhase, pub lostReason: u32,
+  pub hostId: u64, pub base: Option<host.Host3d>, pub alloc: AllocRef,
+  pub pendingOps: Vec<PendingEngineOp>, pub outs: Vec<O>, pub queue: Vec<M>, pub scratch: Vec<M>,
+  pub items: Vec<Dispatch3dItem>, pub work: Vec<Work3d<M>>,
+  pub layoutBounds: Rect, pub hasLayout: bool, pub scale: f32,
+  pub lastReportedViewport: host.ViewportInfo, pub hasReportedViewport: bool,
+  pub sceneDirty: bool, pub viewportDirty: bool, pub surfaceNeedsFrame: bool, pub awaitingDevice: bool,
+  pub passId: u64, pub pass: ViewPass, pub replayPass: ViewPass, pub replay: Scene3dArena,
+  pub hasLastTickNanos: bool, pub lastTickNanos: u64, pub elapsedSec: f32, pub failed: bool,
+  pub hostedUi: HostedUiManager,
+  // Scratch for the text runs of hosted `uiText3d` roots.
+  hostedText: ByteBuf,
+}
+
+impl<C,P,M,O> Host3d<C,P,M,O> {
+  pub fn currentViewport(self: &Self) -> host.ViewportInfo {
+    var empty: host.ViewportInfo = {}
+    if (!self.hasLayout) return empty
+    return match host.computeViewport(self.layoutBounds,self.scale) { .Ok(v) => v, .Err(_) => empty }
+  }
+
+  pub fn init(component: Component3d<C,P,M,O>, props: &P, env: &Host3dEnv) -> Self {
+    var a = env.alloc
+    var actions = Cx3dActions.make(a)
+    var outs = Vec<O>.new(a)
+    var queue = Vec<M>.new(a)
+    var work = Vec<Work3d<M>>.new(a)
+    var empty: host.ViewportInfo = {}
+    var cx = Cx3d<M,O>.withWork(a,&mut actions,&mut outs,&mut queue,empty,&mut work)
+    var model = (component.init)(props,&mut cx)
+    var id: u64 = 0
+    if let .Some(hook) = env.headless { id = hook.allocHostId() }
+    var h: Self = { .component = component, .model = model, .phase = .AwaitLayoutAndPresenter, .hostId = id,
+      .base = .None, .alloc = a, .pendingOps = Vec<PendingEngineOp>.new(a), .outs = outs, .queue = queue,
+      .scratch = Vec<M>.new(a), .items = Vec<Dispatch3dItem>.new(a), .work = work,
+      .scale = env.scale > 0 ? env.scale : 1, .sceneDirty = true,
+      .pass = ViewPass.make(a), .replayPass = ViewPass.make(a), .replay = Scene3dArena.make(a),
+      .hostedUi = HostedUiManager.make(a), .hostedText = ByteBuf.new(a) }
+    h.keepOps(&mut actions)
+    h.failed = actions.failed
+    return h
+  }
+
+  pub fn keepOps(self: &mut Self, actions: &mut Cx3dActions) {
+    while (actions.pendingOps.len() > 0) {
+      if let .Some(op) = actions.pendingOps.remove(0) {
+        if let .Err(_) = self.pendingOps.push(op) { self.failed = true }
+      }
+    }
+    if (actions.failed) self.failed = true
+  }
+
+  pub fn flushOps(self: &mut Self) -> Result<bool,SceneError> {
+    var any = false
+    if let .Some(base) = &mut self.base {
+      while (self.pendingOps.len() > 0) {
+        var op = match self.pendingOps.remove(0) { .Some(v) => v, .None => { break } }
+        any = true
+        match &op {
+          .LoadFontBytes(b) => { _ = try base.loadFontBytes(b.asBytes()) },
+          .RegisterFont(b) => { _ = try base.loadFontBytes(b.asBytes()) },
+          .RegisterSvgAsset(asset) => {
+            if let .Err(_) = base.assets.registerAsset(asset.url.asStr(),asset.data.asBytes(),asset.mime.asStr()) {
+              return .Err(.Allocation)
+            }
+          },
+        }
+      }
+    }
+    return .Ok(any)
+  }
+
+  pub fn applyCx3dActions(self: &mut Self, props: &P, env: &Host3dEnv, actions: &mut Cx3dActions) {
+    self.keepOps(actions)
+    if (actions.requestRender) self.sceneDirty = true
+    if (actions.requestRecreate && (self.phase == .Lost || self.phase == .Failed)) {
+      self.phase = .Initializing
+      self.sceneDirty = true
+    }
+    if (self.phase == .Ready && self.pendingOps.len() > 0) {
+      match self.flushOps() {
+        .Ok(_) => { self.sceneDirty = true },
+        .Err(e) => {
+          if (e == .DeviceLost) self.noteLost(props,env)
+          else self.deliverEvent3d(props,env,.Error(.ReconcileFailed))
+        },
+      }
+    }
+  }
+
+  // Run one component message and every follow-up it queued with `send`.
+  pub fn runUpdate(self: &mut Self, props: &P, env: &Host3dEnv, message: M) {
+    if let .Err(_) = self.queue.push(message) { self.failed = true
+      return }
+    self.drainQueue(props,env)
+  }
+
+  pub fn drainQueue(self: &mut Self, props: &P, env: &Host3dEnv) {
+    while (self.queue.len() > 0) {
+      var m = match self.queue.remove(0) { .Some(v) => v, .None => { break } }
+      var actions = Cx3dActions.make(self.alloc)
+      var vp = self.currentViewport()
+      {
+        var cx = Cx3d<M,O>.withWork(self.alloc,&mut actions,&mut self.outs,&mut self.queue,vp,&mut self.work)
+        (self.component.update)(&mut self.model,props,m,&mut cx)
+      }
+      self.sceneDirty = true
+      self.applyCx3dActions(props,env,&mut actions)
+    }
+  }
+
+  pub fn deliverEvent3d(self: &mut Self, props: &P, env: &Host3dEnv, event: Event3d) {
+    var subs = Subscriptions3d<M>.makeDeliver(self.alloc,event)
+    (self.component.subscriptions)(&self.model,props,&mut subs)
+    if (subs.failed) self.failed = true
+    while (subs.messages.len() > 0) {
+      if let .Some(m) = subs.messages.remove(0) { self.runUpdate(props,env,m) }
+    }
+  }
+
+  pub fn probe(self: &Self, props: &P) -> Subscriptions3d<M> {
+    var subs = Subscriptions3d<M>.makeProbe(self.alloc)
+    (self.component.subscriptions)(&self.model,props,&mut subs)
+    return subs
+  }
+
+  // The engine below has already released its device. Report it and
+  // wait for the component to ask for a new one.
+  pub fn noteLost(self: &mut Self, props: &P, env: &Host3dEnv) {
+    var reason: u32 = 0
+    var left: usize = 0
+    if let .Some(base) = &mut self.base {
+      reason = base.lastLossReason
+      left = base.canvas.resourceCount()
+      base.gestures.reset()
+    }
+    self.hostedUi.closeHostedOnDeviceLoss()
+    if let .Some(hook) = env.headless { hook.onDisposed(self.hostId,left,0) }
+    self.phase = .Lost
+    self.lostReason = reason
+    self.sceneDirty = false
+    self.viewportDirty = false
+    self.surfaceNeedsFrame = false
+    self.awaitingDevice = true
+    self.deliverEvent3d(props,env,.DeviceLost(reason))
+  }
+
+  // Check the device without rendering. True when it was lost.
+  pub fn pollLostIfReady(self: &mut Self, props: &P, env: &Host3dEnv) -> bool {
+    if (self.phase != .Ready) return false
+    var lost = false
+    if let .Some(base) = &mut self.base {
+      if let .Some(hook) = env.headless {
+        if (hook.takeLossRequest(self.hostId)) {
+          _ = base.canvas.device().simulateUnexpectedLossForTest(1,"loom3d test loss")
+        }
+      }
+      if let .Err(e) = base.canvas.device().checkErrors() {
+        if (e == .DeviceLost) {
+          base.lastLossReason = base.canvas.device().deviceLostReason()
+          base.canvas.device().destroy()
+          base.deviceLosses++
+          base.sharedFrame = .None
+          base.requestRecreate()
+          lost = true
+        }
+      }
+    }
+    if (lost) self.noteLost(props,env)
+    return lost
+  }
+
+  pub fn fontAddress(self: &Self) -> usize {
+    if let .Some(base) = &self.base { return @cast<usize>(base.canvas.fontBytes().ptr) }
+    return 0
+  }
+
+  pub fn tryInitializeEngine(self: &mut Self, props: &P, env: &Host3dEnv) {
+    if (!self.hasLayout) return
+    var vp = self.currentViewport()
+    if (vp.physWidth == 0 || vp.physHeight == 0) return
+    if let .None = &self.base {
+      var created = host.Host3d.mount(env.alloc,env.library,env.backend,env.surfaceId,self.layoutBounds,self.scale,env.shared)
+      match created {
+        .Ok(base) => {
+          if let .Some(fonts) = env.fonts { _ = base.shareFont(fonts) }
+          if let .Some(hook) = env.headless { base.capturePixels = base.capturePixels || hook.capturePixelsEnabled() }
+          self.base = .Some(base)
+        },
+        .Err(_) => {
+          self.phase = .Failed
+          self.deliverEvent3d(props,env,.Error(.GpuInitFailed))
+          return
+        },
+      }
+      if let .Some(hook) = env.headless {
+        hook.onEngineCreated(self.hostId,vp.physWidth,vp.physHeight,vp.cssWidth,vp.cssHeight,vp.scale,self.fontAddress())
+      }
+      self.awaitingDevice = false
+    } else {
+      // A lost host keeps its fonts, assets and scene. The engine host
+      // builds the new device at the start of the next render.
+      if let .Some(base) = &mut self.base {
+        base.requestRecreate()
+        _ = base.layout(self.layoutBounds,self.scale)
+      }
+    }
+    self.phase = .Ready
+    self.sceneDirty = true
+    self.viewportDirty = false
+    self.lastReportedViewport = vp
+    self.hasReportedViewport = true
+    if let .Err(e) = self.flushOps() {
+      if (e == .DeviceLost) { self.noteLost(props,env)
+        return }
+      self.deliverEvent3d(props,env,.Error(.ReconcileFailed))
+    }
+    self.deliverEvent3d(props,env,.Resize(vp))
+  }
+
+  // Build the scene and render it. False when the frame was not shown.
+  pub fn reconcileAndRender(self: &mut Self, props: &P, env: &Host3dEnv, timeSec: f32) -> bool {
+    self.passId++
+    var passId = self.passId
+    var built: Result<u32,SceneError> = .Err(.Gpu)
+    if let .Some(base) = &mut self.base {
+      var model = &self.model
+      var scene = self.component.scene
+      built = buildScene3d<M>(&mut base.tree,&mut self.pass,passId,|s: &View3d<M>| -> Node3d<M> { return scene(model,props,s) })
+    }
+    if let .Err(_) = built {
+      self.deliverEvent3d(props,env,.Error(.ReconcileFailed))
+      return false
+    }
+    if let .Err(_) = self.syncHostedUi(env,timeSec) {
+      self.deliverEvent3d(props,env,.Error(.ReconcileFailed))
+      return false
+    }
+    if let .Some(hook) = env.headless { hook.onReconcile() }
+    var lost = false
+    var recreated = false
+    var rendered = false
+    var stage: Option<host.Host3dError> = .None
+    var statuses: [8]ShaderStatus = {}
+    var statusCount: usize = 0
+    if let .Some(base) = &mut self.base {
+      var losses = base.deviceLosses
+      var generation = base.deviceGeneration
+      if let .Some(hook) = env.headless { base.capturePixels = base.capturePixels || hook.capturePixelsEnabled() }
+      base.requestRender()
+      match base.stepFrame(timeSec) {
+        .Ok(v) => { rendered = v },
+        .Err(_) => { stage = .Some(base.errorStage()) },
+      }
+      lost = base.deviceLosses != losses
+      recreated = base.deviceGeneration != generation
+      for (var i: usize = 0; i < base.shaderEvents.len() && statusCount < 8; i++) {
+        statuses[statusCount] = base.shaderEvents.asSlice()[i].result == .Applied ? ShaderStatus.Applied : ShaderStatus.Failed
+        statusCount++
+      }
+      if (rendered) {
+        self.surfaceNeedsFrame = base.needsRender()
+        if let .Some(hook) = env.headless {
+          if (base.capturePixels) hook.onReadback(base.canvas.target.image().pixels)
+        }
+      }
+    }
+    if (recreated) {
+      self.awaitingDevice = false
+      if let .Some(hook) = env.headless {
+        var vp = self.currentViewport()
+        hook.onEngineCreated(self.hostId,vp.physWidth,vp.physHeight,vp.cssWidth,vp.cssHeight,vp.scale,self.fontAddress())
+      }
+    }
+    if (lost) { self.noteLost(props,env)
+      return false }
+    for (var i: usize = 0; i < statusCount; i++) {
+      var e: ShaderStatusEvent = { statuses[i] }
+      self.deliverEvent3d(props,env,.ShaderStatus(e))
+    }
+    if let .Some(s) = stage {
+      if (s == .GpuInitFailed) self.phase = .Failed
+      self.deliverEvent3d(props,env,.Error(s))
+      return false
+    }
+    if (rendered) {
+      self.sceneDirty = false
+      self.viewportDirty = false
+      if let .Some(hook) = env.headless { hook.onRender() }
+    }
+    return rendered
+  }
+
+  // Mount, keep or close the hosted Loom roots the build asked for, paint
+  // the ones with work and write their pixels into the placed planes.
+  pub fn syncHostedUi(self: &mut Self, env: &Host3dEnv, timeSec: f32) -> Result<bool,SceneError> {
+    self.hostedUi.beginPass()
+    var hook = match env.headless { .Some(h) => h, .None => {
+      self.hostedUi.closeAllWithoutEngine()
+      return .Ok(false)
+    } }
+    var now = @cast<u64>((timeSec < 0 ? 0 : timeSec)*1000000000)
+    if let .Some(base) = &mut self.base {
+      for (var i: usize = 0; i < self.pass.hosted.len(); i++) {
+        var req = self.pass.hosted.asSlice()[i]
+        var placed = self.pass.placedOf(req.staged)
+        if (placed == NO_NODE3D || @cast<usize>(placed) >= base.tree.len()) continue
+        var record = base.tree.node(@cast<usize>(placed)).record
+        if (!record.hasKey) return .Err(.Data)
+        var idx = try self.hostedUi.syncEntry(hook.sync,record.key,&req.factory,req.width,req.height,self.scale)
+        _ = try self.hostedUi.driveBySurface(record.key,now)
+        var entry = &mut self.hostedUi.entries.asMutSlice()[idx]
+        var patched = record
+        if (req.text) {
+          self.hostedText.clear()
+          var t = entry.text(req.height,&mut self.hostedText)
+          if (t.found) {
+            var options: engine.ShapedTextOptions = { self.hostedText.asStr(),req.family,t.fontSizePx,@cast<f32>(req.width),false,400,NO_VARIATIONS[..] }
+            var shaped = try base.tree.shapedText(&options)
+            patched.tag = shaped.tag
+            patched.data = shaped.data
+            patched.textStyle = shaped.textStyle
+            patched.weight = shaped.weight
+            patched.active = true
+          }
+        } else patched = try entry.plane(&mut base.tree,record)
+        *base.tree.recordMut(@cast<usize>(placed)) = patched
+      }
+    }
+    _ = self.hostedUi.sweepExpired()
+    return .Ok(true)
+  }
+
+  pub fn layoutChanged(self: &mut Self, props: &P, env: &Host3dEnv, scaleEvent: Option<f32>) {
+    var vp = self.currentViewport()
+    if (vp.physWidth == 0 || vp.physHeight == 0) return
+    var physChanged = !self.hasReportedViewport || vp.physWidth != self.lastReportedViewport.physWidth ||
+      vp.physHeight != self.lastReportedViewport.physHeight
+    var cssChanged = !self.hasReportedViewport || vp.cssWidth != self.lastReportedViewport.cssWidth ||
+      vp.cssHeight != self.lastReportedViewport.cssHeight || vp.originX != self.lastReportedViewport.originX ||
+      vp.originY != self.lastReportedViewport.originY
+    var failed = false
+    if let .Some(base) = &mut self.base {
+      if let .Err(_) = base.layout(self.layoutBounds,self.scale) { failed = true }
+    }
+    if (failed) { self.deliverEvent3d(props,env,.Error(.ResizeFailed))
+      return }
+    var scaled = match scaleEvent { .Some(_) => true, .None => false }
+    if (physChanged || scaled) {
+      if let .Some(hook) = env.headless { hook.onResize(vp.physWidth,vp.physHeight,vp.cssWidth,vp.cssHeight,vp.scale) }
+      self.viewportDirty = true
+      self.sceneDirty = true
+    }
+    if (physChanged || cssChanged || scaled) {
+      self.lastReportedViewport = vp
+      self.hasReportedViewport = true
+    }
+    if let .Some(s) = scaleEvent {
+      self.deliverEvent3d(props,env,.ScaleChanged(s))
+      if (physChanged) self.deliverEvent3d(props,env,.Resize(vp))
+    } else if (physChanged || cssChanged) self.deliverEvent3d(props,env,.Resize(vp))
+  }
+
+  pub fn pointerInput(self: &mut Self, props: &P, env: &Host3dEnv, action: PointerAction, p: PointerInput) {
+    if (self.phase != .Ready) return
+    if (self.pollLostIfReady(props,env)) return
+    if (self.sceneDirty) {
+      // Picking reads the presented frame, so bring it up to date first.
+      var now = self.elapsedSec
+      _ = self.reconcileAndRender(props,env,now)
+      if (self.phase != .Ready) return
+    }
+    self.items.clear()
+    var drag: Option<CanvasDragEvent> = .None
+    if let .Some(base) = &mut self.base {
+      if let .Err(_) = base.pointer(action,p.x,p.y,p.button,p.modifiers) { return }
+      if let .Err(_) = self.items.pushSlice(base.events.dispatches.asSlice()) { self.failed = true }
+      drag = base.events.drag
+    }
+    if (self.hostedUi.len() > 0) {
+      var hit: Option<PickResult> = .None
+      if let .Some(base) = &self.base { hit = base.pick(p.x,p.y) }
+      match self.hostedUi.routePointer(hit,action,p.modifiers) {
+        .Ok(used) => { if (used) self.sceneDirty = true },
+        .Err(_) => { self.deliverEvent3d(props,env,.Error(.ReconcileFailed)) },
+      }
+      // Silk drives the plane's root right after world-plane input so the
+      // next presented frame already shows the reply.
+      if let .Some(h) = hit {
+        if (h.isWorldPlane || h.isOverlay) {
+          var now = @cast<u64>((self.elapsedSec < 0 ? 0 : self.elapsedSec)*1000000000)
+          if let .Err(_) = self.hostedUi.driveBySurface(h.nodeKey,now) { self.deliverEvent3d(props,env,.Error(.ReconcileFailed)) }
+        }
+      }
+    }
+    var passId = self.passId
+    for (var i: usize = 0; i < self.items.len(); i++) {
+      var item = self.items.asSlice()[i]
+      var target = self.pass.stagedOf(item.nodeIndex)
+      if (target == NO_NODE3D) continue
+      var model = &self.model
+      var scene = self.component.scene
+      var build = |s: &View3d<M>| -> Node3d<M> { return scene(model,props,s) }
+      if (item.kind == EVENT3D_SVG_HIT) {
+        var e = item.event
+        var w: f32 = 0
+        var h: f32 = 0
+        if let .Some(base) = &self.base {
+          if (item.nodeIndex < base.tree.len()) {
+            var r = &base.tree.node(item.nodeIndex).record
+            w = @cast<f32>(r.surfWidth)
+            h = @cast<f32>(r.surfHeight)
+          }
+        }
+        var ev: SvgHitEvent = { e.nodeKey,e.uvX*w,e.uvY*h,e.uvX,e.uvY,e.svgHit,e.svgNode,e }
+        _ = dispatchSvgScene3d<M>(&mut self.replay,&mut self.replayPass,passId,target,ev,&mut self.queue,build)
+      } else {
+        _ = dispatchScene3d<M>(&mut self.replay,&mut self.replayPass,passId,target,item.kind,item.event,&mut self.queue,build)
+      }
+    }
+    self.drainQueue(props,env)
+    if let .Some(d) = drag { self.deliverEvent3d(props,env,.CanvasDrag(d)) }
+  }
+
+  pub fn update(self: &mut Self, props: &P, message: Host3dMsg<M>, env: &Host3dEnv) {
+    match message {
+      .Child(m) => { self.runUpdate(props,env,m) },
+      .Laid(bounds) => {
+        self.layoutBounds = bounds
+        self.hasLayout = true
+        if (self.phase == .AwaitLayoutAndPresenter || self.phase == .Initializing) self.tryInitializeEngine(props,env)
+        else if (self.phase == .Ready) self.layoutChanged(props,env,.None)
+      },
+      .ScaleChanged(scale) => {
+        if (!(scale > 0)) return
+        var changed = scale != self.scale
+        self.scale = scale
+        if (!changed) return
+        if (self.phase == .AwaitLayoutAndPresenter || self.phase == .Initializing) self.tryInitializeEngine(props,env)
+        else if (self.phase == .Ready && self.hasLayout) self.layoutChanged(props,env,.Some(scale))
+      },
+      .PollDeviceLost => { _ = self.pollLostIfReady(props,env) },
+      .DriveTick(nanos) => {
+        var dt: f32 = 0
+        if (self.hasLastTickNanos && nanos >= self.lastTickNanos) dt = @cast<f32>(nanos-self.lastTickNanos)/1000000000.0
+        var time = self.elapsedSec+dt
+        self.hasLastTickNanos = true
+        self.lastTickNanos = nanos
+        self.elapsedSec = time
+        if (self.phase == .Initializing) self.tryInitializeEngine(props,env)
+        self.runWork(props,env)
+        if (self.phase != .Ready) return
+        if (!self.awaitingDevice && self.pollLostIfReady(props,env)) return
+        var frame = self.probe(props).hasUserFrameSub
+        if (frame) {
+          var t: FrameTick = { dt,time }
+          self.deliverEvent3d(props,env,.FrameTick(t))
+        }
+        if (self.phase != .Ready) return
+        if (self.sceneDirty || self.viewportDirty || frame || self.surfaceNeedsFrame || self.awaitingDevice ||
+            self.hostedUi.hasWantsFrames() || self.hostedUi.hasRunnableWork()) {
+          _ = self.reconcileAndRender(props,env,time)
+        }
+      },
+      .PointerMove(p) => { self.pointerInput(props,env,.Move,p) },
+      .PointerDown(p) => { self.pointerInput(props,env,.Down,p) },
+      .PointerUp(p) => { self.pointerInput(props,env,.Up,p) },
+      .PointerLeave => { var z: PointerInput = {}
+      self.pointerInput(props,env,.Leave,z) },
+      .PointerCancel => { var z: PointerInput = {}
+      self.pointerInput(props,env,.Cancel,z) },
+      .Wheel(w) => {
+        if (self.phase != .Ready) return
+        var pt = viewportToLocalAndNdc(w.x,w.y,self.layoutBounds)
+        if (!pt.valid) return
+        var e: Wheel3dEvent = { pt.localX,pt.localY,w.deltaX,w.deltaY,w.modifiers }
+        self.deliverEvent3d(props,env,.Wheel(e))
+      },
+      .Native(e) => { self.deliverEvent3d(props,env,.Native(e)) },
+    }
+  }
+
+  pub fn propsChanged(self: &mut Self, old: &P, props: &P, env: &Host3dEnv) {
+    var actions = Cx3dActions.make(self.alloc)
+    var vp = self.currentViewport()
+    {
+      var cx = Cx3d<M,O>.withWork(self.alloc,&mut actions,&mut self.outs,&mut self.queue,vp,&mut self.work)
+      (self.component.propsChanged)(&mut self.model,old,props,&mut cx)
+    }
+    self.sceneDirty = true
+    self.applyCx3dActions(props,env,&mut actions)
+    self.drainQueue(props,env)
+  }
+
+  // Apply a finished worker reply once, on the host's thread.
+  pub fn deliver<R: Send>(self: &mut Self, props: &P, env: &Host3dEnv, job: &mut loomCompute.Compute<R>,
+      map: *fn(R) -> M) -> bool {
+    if let .Some(reply) = job.poll() {
+      self.runUpdate(props,env,map(reply))
+      return true
+    }
+    return false
+  }
+
+  // Run the work queued before this frame. Work queued while it runs
+  // waits for the next frame.
+  pub fn runWork(self: &mut Self, props: &P, env: &Host3dEnv) {
+    var n = self.work.len()
+    for (var i: usize = 0; i < n && self.work.len() > 0; i++) {
+      var item = match self.work.remove(0) { .Some(v) => v, .None => { break } }
+      self.runUpdate(props,env,item.call())
+    }
+  }
+  pub fn hasPendingWork(self: &Self) -> bool { return self.work.len() > 0 }
+
+  pub fn wantsFrames(self: &Self, props: &P) -> bool {
+    if (self.phase == .Initializing) return true
+    if (self.work.len() > 0) return true
+    if (self.phase != .Ready) return false
+    return self.sceneDirty || self.viewportDirty || self.surfaceNeedsFrame || self.awaitingDevice ||
+      self.hostedUi.hasWantsFrames() || self.hostedUi.hasRunnableWork() || self.probe(props).hasUserFrameSub
+  }
+  pub fn wantsLossPoll(self: &Self, props: &P) -> bool {
+    return self.phase == .Ready && self.probe(props).hasDeviceLostSub
+  }
+
+  // Register with native Loom: resize and scale always, animation frames
+  // only while something will change, and a 250 ms poll for device loss
+  // when the component listens for it.
+  pub fn subscriptions(self: &Self, props: &P, native: &mut runtime.Subscriptions, token: u64) {
+    native.listen(.Scale,token)
+    native.listen(.Resize,token)
+    var subs = Subscriptions3d<M>.makeCollect(self.alloc,native,token)
+    (self.component.subscriptions)(&self.model,props,&mut subs)
+    var frames = self.phase == .Initializing || self.work.len() > 0 || (self.phase == .Ready && (subs.hasUserFrameSub || self.sceneDirty ||
+      self.hostedUi.hasWantsFrames() || self.hostedUi.hasRunnableWork() ||
+      self.viewportDirty || self.surfaceNeedsFrame || self.awaitingDevice))
+    if (frames) native.listen(.AnimationFrame,token)
+    if (self.phase == .Ready && subs.hasDeviceLostSub) {
+      var key: [24]u8 = { 'l','o','s','s','3','d',':','/' }
+      var digits = "0123456789abcdef"
+      for (var i: usize = 0; i < 16; i++) key[8+i] = digits[@cast<usize>((token>>(4*i))&15)]
+      native.every(@cast<str>(key),250000000,token)
+    }
+  }
+
+  pub fn takeOutputs(self: &mut Self, into: &mut Vec<O>) -> Result<usize,AllocError> {
+    var n = self.outs.len()
+    try into.append(&mut self.outs)
+    return .Ok(n)
+  }
+
+  pub fn renderCount(self: &Self) -> u64 {
+    if let .Some(base) = &self.base { return base.renderCount }
+    return 0
+  }
+
+  // Release the engine and report what it still held.
+  pub fn teardown(self: &mut Self, env: &Host3dEnv) -> usize {
+    var left: usize = 0
+    var live = self.phase == .Ready || self.phase == .Initializing && !self.awaitingDevice
+    self.hostedUi.disposeAll()
+    if let .Some(base) = take<host.Host3d>(&mut self.base) {
+      left = base.unmount()
+      if (live && !self.awaitingDevice) {
+        if let .Some(hook) = env.headless { hook.onDisposed(self.hostId,left,0) }
+      }
+    }
+    self.phase = .AwaitLayoutAndPresenter
+    self.sceneDirty = false
+    self.viewportDirty = false
+    self.surfaceNeedsFrame = false
+    return left
+  }
+}
+
+// Defaults for the optional parts of a component.
+pub fn noUpdate<C,P,M,O>(model: &mut C, props: &P, message: M, cx: &mut Cx3d<M,O>) {}
+pub fn noSubscriptions<C,P,M>(model: &C, props: &P, subs: &mut Subscriptions3d<M>) {}
+pub fn noPropsChanged<C,P,M,O>(model: &mut C, old: &P, props: &P, cx: &mut Cx3d<M,O>) {}

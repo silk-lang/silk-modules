@@ -1,6 +1,6 @@
 const path = require("node:path");
-const types = { ".wasm": "application/wasm", ".mjs": "text/javascript", ".css": "text/css",
-  ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".png": "image/png", ".ttf": "font/ttf", ".html": "text/html" };
+const types = { ".wasm": "application/wasm", ".mjs": "text/javascript", ".js": "text/javascript", ".css": "text/css",
+  ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".png": "image/png", ".ttf": "font/ttf", ".woff2": "font/woff2", ".html": "text/html" };
 
 exports.mount = async function mount(context, dir) {
   await context.route("**/*", route => {

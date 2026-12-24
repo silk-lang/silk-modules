@@ -1,0 +1,515 @@
+// Temporal.Duration arithmetic for the native Duration methods in
+// runtime.vel. Fields are kept as the spec's Numbers in slot order (years,
+// months, weeks, days, hours, minutes, seconds, milliseconds, microseconds,
+// nanoseconds). Time spans are exact i128 nanosecond counts, which hold every
+// valid duration (at most 2^53 seconds) with room to spare.
+import std.collections.bytes { ByteBuf }
+import std.num { clz64, f64FromBits }
+import std.mem.layout { AllocError }
+
+// Units, in slot order.
+pub const YEAR: i32 = 0
+pub const MONTH: i32 = 1
+pub const WEEK: i32 = 2
+pub const DAY: i32 = 3
+pub const HOUR: i32 = 4
+pub const MINUTE: i32 = 5
+pub const SECOND: i32 = 6
+pub const MILLISECOND: i32 = 7
+pub const MICROSECOND: i32 = 8
+pub const NANOSECOND: i32 = 9
+
+// Rounding modes, as the shared options reader numbers them.
+pub const CEIL: i32 = 0
+pub const FLOOR: i32 = 1
+pub const EXPAND: i32 = 2
+pub const TRUNC: i32 = 3
+pub const HALF_CEIL: i32 = 4
+pub const HALF_FLOOR: i32 = 5
+pub const HALF_EXPAND: i32 = 6
+pub const HALF_TRUNC: i32 = 7
+pub const HALF_EVEN: i32 = 8
+
+// Results of validation.
+pub const VALID: i32 = 0
+pub const MIXED_SIGNS: i32 = 1
+pub const CALENDAR_TOO_LARGE: i32 = 2
+pub const TIME_TOO_LARGE: i32 = 3
+
+// The largest time span of a duration: 2^53 seconds less one nanosecond.
+pub const MAX_TIME: i128 = @cast<i128>(9007199254740991) * 1000000000 + 999999999
+pub const DAY_NS: i128 = 86400000000000
+
+const UNIT_NS: [10]i64 = { 0, 0, 0, 86400000000000, 3600000000000, 60000000000, 1000000000, 1000000, 1000, 1 }
+
+// Nanoseconds in one unit of day or smaller.
+pub fn unitNs(unit: i32) -> i128 { return @cast<i128>(UNIT_NS[@cast<usize>(unit)]) }
+
+pub fn isCalendarUnit(unit: i32) -> bool { return unit >= YEAR && unit <= WEEK }
+pub fn isDateUnit(unit: i32) -> bool { return unit >= YEAR && unit <= DAY }
+pub fn larger(a: i32, b: i32) -> i32 { return a < b ? a : b }
+
+pub fn abs128(x: i128) -> i128 { return x < 0 ? -x : x }
+
+// An integral Number as i128. Values in i64 range avoid the slow wide
+// conversion.
+pub inline fn wide(x: f64) -> i128 {
+  if (x > -9e18 && x < 9e18) return @cast<i128>(@cast<i64>(x))
+  return @cast<i128>(x)
+}
+
+// An i128 as the nearest Number.
+pub inline fn toNumber(x: i128) -> f64 {
+  if (x > -9000000000000000000 && x < 9000000000000000000) return @cast<f64>(@cast<i64>(x))
+  return @cast<f64>(x)
+}
+
+fn fitsI64(x: i128) -> bool { return x > -9000000000000000000 && x < 9000000000000000000 }
+pub fn sign128(x: i128) -> i32 { return x < 0 ? -1 : x > 0 ? 1 : 0 }
+
+// The sign of the first nonzero field.
+pub fn sign(f: &[10]f64) -> i32 {
+  for (var i: usize = 0; i < 10; i++) {
+    if (f[i] < 0.0) return -1
+    if (f[i] > 0.0) return 1
+  }
+  return 0
+}
+
+// DefaultTemporalLargestUnit: the first nonzero field, or nanoseconds.
+pub fn largest(f: &[10]f64) -> i32 {
+  for (var i: usize = 0; i < 9; i++) if (f[i] != 0.0) return @cast<i32>(i)
+  return NANOSECOND
+}
+
+// The time units of valid fields f as nanoseconds, with days counted as 24
+// hours when withDays.
+pub fn timeNs(f: &[10]f64, withDays: bool) -> i128 {
+  var first: usize = withDays ? 3 : 4
+  // When the magnitude bound fits an i64 every product and sum does too.
+  // (LLVM folds wide()'s i64 path back into a slow f64 -> i128 call.)
+  var bound = 0.0
+  for (var i: usize = first; i < 10; i++) bound = bound + (f[i] < 0.0 ? -f[i] : f[i]) * @cast<f64>(UNIT_NS[i])
+  if (bound < 4e18) {
+    var small: i64 = 0
+    for (var i: usize = first; i < 10; i++) small = small + @cast<i64>(f[i]) * UNIT_NS[i]
+    return @cast<i128>(small)
+  }
+  var total: i128 = 0
+  for (var i: usize = first; i < 10; i++) {
+    if (f[i] != 0.0) total = total + wide(f[i]) * @cast<i128>(UNIT_NS[i])
+  }
+  return total
+}
+
+// Whether integral fields f make a valid duration (RejectDuration).
+pub fn validate(f: &[10]f64) -> i32 {
+  var s: i32 = 0
+  for (var i: usize = 0; i < 10; i++) {
+    if (f[i] == 0.0) continue
+    var t: i32 = f[i] < 0.0 ? -1 : 1
+    if (s != 0 && t != s) return MIXED_SIGNS
+    s = t
+  }
+  for (var i: usize = 0; i < 3; i++) if (!(f[i] < 4294967296.0 && f[i] > -4294967296.0)) return CALENDAR_TOO_LARGE
+  for (var i: usize = 3; i < 10; i++) {
+    var unit = @cast<f64>(UNIT_NS[i])
+    if (!(f[i] * unit < 1e26 && f[i] * unit > -1e26)) return TIME_TOO_LARGE
+  }
+  if (abs128(timeNs(f, true)) > MAX_TIME) return TIME_TOO_LARGE
+  return VALID
+}
+
+// TemporalDurationFromInternal for the time part: balance nanoseconds t up
+// to unit largest into out[3..10], adding whole days to out[3].
+pub fn balance(t: i128, largestUnit: i32, out: &mut [10]f64) {
+  var negative = t < 0
+  var units: [10]i64 = {}
+  if (fitsI64(t)) {
+    var a: i64 = @cast<i64>(abs128(t))
+    if (largestUnit <= SECOND) {
+      var seconds = a / 1000000000
+      var sub = a % 1000000000
+      units[9] = sub % 1000
+      units[8] = sub / 1000 % 1000
+      units[7] = sub / 1000000
+      if (largestUnit <= DAY) {
+        units[3] = seconds / 86400
+        seconds = seconds % 86400
+      }
+      if (largestUnit <= HOUR) {
+        units[4] = seconds / 3600
+        seconds = seconds % 3600
+      }
+      if (largestUnit <= MINUTE) {
+        units[5] = seconds / 60
+        seconds = seconds % 60
+      }
+      units[6] = seconds
+    } else if (largestUnit == MILLISECOND) {
+      units[9] = a % 1000
+      units[8] = a / 1000 % 1000
+      units[7] = a / 1000000
+    } else if (largestUnit == MICROSECOND) {
+      units[9] = a % 1000
+      units[8] = a / 1000
+    } else units[9] = a
+    for (var i: usize = 3; i < 10; i++) {
+      var v = @cast<f64>(units[i])
+      if (negative) v = -v
+      out[i] = (i == 3 ? out[3] + v : v) + 0.0
+    }
+    return
+  }
+  var a = abs128(t)
+  var big: [10]i128 = {}
+  if (largestUnit <= SECOND) {
+    // Whole seconds of a valid duration fit in i64.
+    var seconds: i64 = @cast<i64>(a / 1000000000)
+    var sub: i64 = @cast<i64>(a % 1000000000)
+    big[9] = @cast<i128>(sub % 1000)
+    big[8] = @cast<i128>(sub / 1000 % 1000)
+    big[7] = @cast<i128>(sub / 1000000)
+    if (largestUnit <= DAY) {
+      big[3] = @cast<i128>(seconds / 86400)
+      seconds = seconds % 86400
+    }
+    if (largestUnit <= HOUR) {
+      big[4] = @cast<i128>(seconds / 3600)
+      seconds = seconds % 3600
+    }
+    if (largestUnit <= MINUTE) {
+      big[5] = @cast<i128>(seconds / 60)
+      seconds = seconds % 60
+    }
+    big[6] = @cast<i128>(seconds)
+  } else if (largestUnit == MILLISECOND) {
+    big[9] = a % 1000
+    big[8] = a / 1000 % 1000
+    big[7] = a / 1000000
+  } else if (largestUnit == MICROSECOND) {
+    big[9] = a % 1000
+    big[8] = a / 1000
+  } else big[9] = a
+  for (var i: usize = 3; i < 10; i++) {
+    var v = toNumber(big[i])
+    if (negative) v = -v
+    out[i] = (i == 3 ? out[3] + v : v) + 0.0
+  }
+}
+
+// The unsigned rounding mode of mode for a negative or positive quantity:
+// 0 zero, 1 infinity, 2 half zero, 3 half infinity, 4 half even.
+fn unsignedMode(mode: i32, negative: bool) -> i32 {
+  if (mode == CEIL) return negative ? 0 : 1
+  if (mode == FLOOR) return negative ? 1 : 0
+  if (mode == EXPAND) return 1
+  if (mode == TRUNC) return 0
+  if (mode == HALF_CEIL) return negative ? 2 : 3
+  if (mode == HALF_FLOOR) return negative ? 3 : 2
+  if (mode == HALF_EXPAND) return 3
+  if (mode == HALF_TRUNC) return 2
+  return 4
+}
+
+// ApplyUnsignedRoundingMode: whether to take the upper candidate.
+fn takeUpper(cmp: i32, even: bool, rule: i32) -> bool {
+  if (rule == 0) return false
+  if (rule == 1) return true
+  if (cmp < 0) return false
+  if (cmp > 0) return true
+  if (rule == 2) return false
+  if (rule == 3) return true
+  return !even
+}
+
+// x rounded to a multiple of increment (TimeDuration.prototype.round).
+pub fn round(x: i128, increment: i128, mode: i32) -> i128 {
+  if (fitsI64(x) && fitsI64(increment)) {
+    var xs: i64 = @cast<i64>(x)
+    var inc: i64 = @cast<i64>(increment)
+    var qs = xs / inc
+    var rs = xs % inc
+    if (rs == 0) return x
+    var low = (qs < 0 ? -qs : qs) * inc
+    var twiceSmall = (rs < 0 ? -rs : rs) * 2
+    var c: i32 = twiceSmall < inc ? -1 : twiceSmall > inc ? 1 : 0
+    var up = takeUpper(c, (qs < 0 ? -qs : qs) % 2 == 0, unsignedMode(mode, xs < 0))
+    var roundedSmall = up ? low + inc : low
+    return @cast<i128>(xs < 0 ? -roundedSmall : roundedSmall)
+  }
+  var q = x / increment
+  var r = x % increment
+  if (r == 0) return x
+  var negative = x < 0
+  var r1 = abs128(q) * increment
+  var twice = abs128(r) * 2
+  var cmp: i32 = twice < increment ? -1 : twice > increment ? 1 : 0
+  var rounded = takeUpper(cmp, abs128(q) % 2 == 0, unsignedMode(mode, negative)) ? r1 + increment : r1
+  return negative ? -rounded : rounded
+}
+
+// RoundNumberToIncrement with mode trunc for integral quantities.
+pub fn truncate(x: i64, increment: i64) -> i64 { return x / increment * increment }
+
+// NudgeToCalendarUnit's choice between |r1| and |r2| for a numerator that is
+// neither zero nor the whole window.
+pub fn roundUnit(r1: i64, r2: i64, numerator: i128, denominator: i128, increment: i64, mode: i32, negative: bool) -> i64 {
+  var a1 = r1 < 0 ? -r1 : r1
+  var a2 = r2 < 0 ? -r2 : r2
+  if (numerator == 0) return a1
+  if (numerator == denominator) return a2
+  var twice = abs128(numerator * 2)
+  var d = abs128(denominator)
+  var cmp: i32 = twice < d ? -1 : twice > d ? 1 : 0
+  var even = (a1 / increment) % 2 == 0
+  return takeUpper(cmp, even, unsignedMode(mode, negative)) ? a2 : a1
+}
+
+fn bitLength(x: u128) -> i32 {
+  var high = @cast<u64>(x >> 64)
+  if (high != 0) return 128 - @cast<i32>(clz64(high))
+  var low = @cast<u64>(x)
+  if (low == 0) return 0
+  return 64 - @cast<i32>(clz64(low))
+}
+
+// a / b as the nearest Number, ties to even.
+pub fn divide(a: i128, b: i128) -> f64 {
+  var limit: i128 = 9007199254740992
+  if (a > -limit && a < limit && b > -limit && b < limit) return @cast<f64>(@cast<i64>(a)) / @cast<f64>(@cast<i64>(b))
+  if (a == 0) return 0.0
+  var negative = (a < 0) != (b < 0)
+  var n: u128 = @cast<u128>(abs128(a))
+  var d: u128 = @cast<u128>(abs128(b))
+  // Scale n so the quotient has at least 55 bits, keeping a sticky bit for
+  // the remainder.
+  var shift: i32 = 55 - (bitLength(n) - bitLength(d))
+  if (shift < 0) shift = 0
+  if (bitLength(n) + shift > 127) {
+    // Shift the divisor down instead; it only happens for tiny divisors
+    // relative to n, where the dropped bits go to the sticky bit.
+    return @cast<f64>(a) / @cast<f64>(b)
+  }
+  n = n << @cast<u32>(shift)
+  var q = n / d
+  if (n % d != 0) q = q | 1
+  var bits = bitLength(q)
+  var drop = bits - 53
+  var exponent = bits - 1 - shift
+  // Round to 53 bits, ties to even.
+  var half: u128 = (@cast<u128>(1) << @cast<u32>(drop - 1))
+  var rest = q & ((half << 1) - 1)
+  var m = q >> @cast<u32>(drop)
+  if (rest > half || (rest == half && (m & 1) == 1)) m = m + 1
+  if (m == (@cast<u128>(1) << 53)) {
+    m = m >> 1
+    exponent = exponent + 1
+  }
+  var bits64: u64 = (@cast<u64>(exponent + 1023) << 52) | (@cast<u64>(m) & 0xfffffffffffff)
+  if (negative) bits64 = bits64 | (@cast<u64>(1) << 63)
+  return f64FromBits(bits64)
+}
+
+// Text is built in a local buffer and copied once: each ByteBuf push
+// checks capacity, and a long duration string has dozens of bytes.
+
+fn digits(buf: &mut [192]u8, at: &mut usize, n: i128) {
+  var scratch: [40]u8 = {}
+  var count: usize = 0
+  var v = n
+  while (!fitsI64(v)) {
+    scratch[count] = @cast<u8>(48 + @cast<i32>(v % 10))
+    count++
+    v = v / 10
+  }
+  var small: i64 = @cast<i64>(v)
+  while (true) {
+    scratch[count] = @cast<u8>(48 + small % 10)
+    count++
+    small = small / 10
+    if (small == 0) break
+  }
+  var i = *at
+  while (count > 0) {
+    count--
+    buf[i] = scratch[count]
+    i++
+  }
+  *at = i
+}
+
+fn byte(buf: &mut [192]u8, at: &mut usize, c: u8) {
+  buf[*at] = c
+  *at = *at + 1
+}
+
+// TemporalDurationToString of valid fields f with precision -1 (auto) or a
+// count of fractional second digits.
+pub fn format(out: &mut ByteBuf, f: &[10]f64, precision: i32) -> Result<bool, AllocError> {
+  var buf: [192]u8 = {}
+  var at: usize = 0
+  var s = sign(f)
+  if (s < 0) byte(&mut buf, &mut at, 45)
+  byte(&mut buf, &mut at, 80)
+  var letters: [6]u8 = { 89, 77, 87, 68, 72, 77 }
+  for (var i: usize = 0; i < 4; i++) {
+    if (f[i] == 0.0) continue
+    digits(&mut buf, &mut at, abs128(wide(f[i])))
+    byte(&mut buf, &mut at, letters[i])
+  }
+  var seconds: i128 = 0
+  if (f[6] != 0.0) seconds = wide(f[6]) * 1000000000
+  if (f[7] != 0.0) seconds = seconds + wide(f[7]) * 1000000
+  if (f[8] != 0.0) seconds = seconds + wide(f[8]) * 1000
+  if (f[9] != 0.0) seconds = seconds + wide(f[9])
+  var showSeconds = seconds != 0 || largest(f) >= SECOND || precision != -1
+  if (f[4] == 0.0 && f[5] == 0.0 && !showSeconds) return out.pushBytes(buf[..at])
+  byte(&mut buf, &mut at, 84)
+  for (var i: usize = 4; i < 6; i++) {
+    if (f[i] == 0.0) continue
+    digits(&mut buf, &mut at, abs128(wide(f[i])))
+    byte(&mut buf, &mut at, letters[i])
+  }
+  if (showSeconds) {
+    var a = abs128(seconds)
+    var sub: i64 = 0
+    if (fitsI64(a)) {
+      var small: i64 = @cast<i64>(a)
+      digits(&mut buf, &mut at, @cast<i128>(small / 1000000000))
+      sub = small % 1000000000
+    } else {
+      digits(&mut buf, &mut at, a / 1000000000)
+      sub = @cast<i64>(a % 1000000000)
+    }
+    var count: i64 = precision
+    if (precision == -1) {
+      count = 9
+      if (sub == 0) count = 0
+      else {
+        var rest = sub
+        while (rest % 10 == 0) { rest = rest / 10
+          count = count - 1 }
+      }
+    }
+    if (count > 0) {
+      byte(&mut buf, &mut at, 46)
+      var scale: i64 = 100000000
+      for (var k: i64 = 0; k < count; k++) {
+        byte(&mut buf, &mut at, @cast<u8>(48 + sub / scale % 10))
+        scale = scale / 10
+      }
+    }
+    byte(&mut buf, &mut at, 83)
+  }
+  return out.pushBytes(buf[..at])
+}
+
+fn upper(c: u8) -> u8 { return c >= 97 && c <= 122 ? c - 32 : c }
+fn isDigit(c: u8) -> bool { return c >= 48 && c <= 57 }
+
+// ParseTemporalDurationString: fields of an ISO 8601 duration into out.
+// Returns false for text that is not a valid duration (a RangeError).
+pub fn parse(text: str, out: &mut [10]f64) -> bool {
+  var n = text.len
+  var i: usize = 0
+  var negative = false
+  if (i < n && (text[i] == 43 || text[i] == 45)) {
+    negative = text[i] == 45
+    i++
+  }
+  if (i >= n || upper(text[i]) != 80) return false
+  i++
+  var values: [10]i64 = {}
+  var any = false
+  // Date part: Y, M, W, D in order.
+  var dateLetters: [4]u8 = { 89, 77, 87, 68 }
+  var next: usize = 0
+  var inTime = false
+  var timeLetters: [3]u8 = { 72, 77, 83 }
+  var fraction: i64 = 0
+  var fractionUnit: i32 = -1
+  while (i < n) {
+    var c = upper(text[i])
+    if (c == 84) {
+      if (inTime || i + 1 >= n) return false
+      inTime = true
+      next = 0
+      i++
+      continue
+    }
+    if (!isDigit(text[i])) return false
+    var value: i64 = 0
+    var big = false
+    while (i < n && isDigit(text[i])) {
+      if (value > 900719925474099) big = true
+      else value = value * 10 + @cast<i64>(text[i] - 48)
+      i++
+    }
+    if (big || value > 9007199254740991) return false
+    var hasFraction = false
+    var frac: i64 = 0
+    if (inTime && i < n && (text[i] == 46 || text[i] == 44)) {
+      i++
+      var count: i32 = 0
+      while (i < n && isDigit(text[i])) {
+        if (count == 9) return false
+        frac = frac * 10 + @cast<i64>(text[i] - 48)
+        count++
+        i++
+      }
+      if (count == 0) return false
+      while (count < 9) { frac = frac * 10
+        count++ }
+      hasFraction = true
+    }
+    if (i >= n) return false
+    var letter = upper(text[i])
+    i++
+    var found = false
+    if (!inTime) {
+      while (next < 4) {
+        var k = next
+        next++
+        if (dateLetters[k] == letter) {
+          values[k] = value
+          found = true
+          break
+        }
+      }
+    } else {
+      while (next < 3) {
+        var k = next
+        next++
+        if (timeLetters[k] == letter) {
+          // Only the smallest unit present may have a fraction.
+          if (fractionUnit >= 0) return false
+          values[4 + k] = value
+          if (hasFraction) {
+            fraction = frac
+            fractionUnit = @cast<i32>(4 + k)
+          }
+          found = true
+          break
+        }
+      }
+    }
+    if (!found) return false
+    any = true
+  }
+  if (!any) return false
+  var excess: i64 = 0
+  if (fractionUnit == HOUR) excess = fraction * 3600
+  else if (fractionUnit == MINUTE) excess = fraction * 60
+  else if (fractionUnit == SECOND) excess = fraction
+  values[9] = excess % 1000
+  values[8] = excess / 1000 % 1000
+  values[7] = excess / 1000000 % 1000
+  values[6] = values[6] + excess / 1000000000 % 60
+  values[5] = values[5] + excess / 60000000000
+  for (var k: usize = 0; k < 10; k++) {
+    var v = @cast<f64>(values[k])
+    out[k] = (negative ? -v : v) + 0.0
+  }
+  return validate(out) == VALID
+}

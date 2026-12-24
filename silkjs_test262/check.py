@@ -21,6 +21,19 @@ print($262.evalScript('3 + 4'), Function('x','return x*2')(6));
 $262.gc();
 """
 
+# Changes to one realm's intrinsics must not be visible from another.
+REALM = """
+const other = $262.createRealm(), g = other.global, run = s => other.evalScript(s);
+print(g.Array !== Array, Object.getPrototypeOf(run('[]')) === g.Array.prototype);
+run('Object.prototype.x = 1; String.prototype.y = 2; Math.max = () => 3');
+print({}.x, 'x' in {}, ''.y, Math.max(1, 2), run('[{}.x, "".y, Math.max(1, 2)].join()'));
+Object.prototype.z = 4;
+print(run('({}).z'), run('"z" in {}'));
+try { run('null.x') } catch (e) { print(e instanceof g.TypeError, e instanceof TypeError) }
+const own = []; own.constructor = g.Array;
+print(Object.getPrototypeOf(own.map(x => x)) === Array.prototype);
+"""
+
 
 def invoke(binary, root, args, status=0, ledger=False):
     env = dict(os.environ)
@@ -48,6 +61,9 @@ def local(binary, root):
     put("host.js", HOST)
     expect(invoke(binary, root, ["-N", "host.js"]),
            ("true 7\n0 0\n8 ABC\n7 12\n", ""))
+    put("realm.js", REALM)
+    expect(invoke(binary, root, ["-N", "realm.js"]),
+           ("true true\nundefined false undefined 2 1,2,3\nundefined false\ntrue false\ntrue\n", ""))
     put("harness/sta.js", "var state = 's';")
     put("harness/assert.js", "function assert(x) { if (!x) throw 'failed'; } state += 'a';")
     put("harness/extra.js", "state += 'x';")

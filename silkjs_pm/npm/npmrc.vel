@@ -1,0 +1,192 @@
+// Port of src/npm/npmrc.silk.
+//
+// Reads `.npmrc` files for the two things they are still used for: where a
+// registry is, and how to sign in to it. Every other setting lives in
+// `package.json`.
+//
+// An `Npmrc` holds the settings of any number of files. Add the files from the
+// least specific to the most specific (the user's file, then the project's),
+// because the last setting of a name wins. `${NAME}` in a key or a value is
+// replaced with that environment variable when the file is added, and is left
+// as written when the variable is not set.
+import pkg.fail { Fail, ok }
+import pkg.text { same, startsWith }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.encoding.base64 { encode, decode, Encoding, decodedLength, encodedLength }
+import std.env
+
+/// The registry used when no file names one.
+pub const DEFAULT_REGISTRY: str<'static> = "https://registry.npmjs.org/"
+
+struct Setting {
+  keyStart: usize,
+  keyLength: usize,
+  valueStart: usize,
+  valueLength: usize,
+}
+
+/// The settings of the `.npmrc` files that were added.
+pub owned struct Npmrc {
+  text: ByteBuf,
+  settings: Vec<Setting>,
+}
+
+fn isBlank(byte: u8) -> bool { return byte == 32 || byte == 9 || byte == 13 }
+
+fn trim(text: str) -> str {
+  var start: usize = 0
+  var end = text.len
+  while (start < end && isBlank(text[start])) start++
+  while (end > start && isBlank(text[end - 1])) end--
+  return text[start..end]
+}
+
+fn unquote(text: str) -> str {
+  if (text.len >= 2) {
+    var first = text[0]
+    if ((first == 34 || first == 39) && text[text.len - 1] == first) return text[1..text.len - 1]
+  }
+  return text
+}
+
+// Appends `raw` to `out` with each `${NAME}` replaced by the environment variable.
+fn expand(a: AllocRef, out: &mut ByteBuf, raw: str) -> Result<bool, Fail> {
+  var index: usize = 0
+  var plain: usize = 0
+  while (index + 1 < raw.len) {
+    if (raw[index] == 36 && raw[index + 1] == 123) {
+      var close = index + 2
+      while (close < raw.len && raw[close] != 125) close++
+      if (close < raw.len) {
+        var found = try ok(a, env.get(a, raw[index + 2..close]))
+        if let .Some(value) = found {
+          try ok(a, out.pushStr(raw[plain..index]))
+          try ok(a, out.pushStr(value.asStr()))
+          plain = close + 1
+        }
+        index = close + 1
+        continue
+      }
+    }
+    index++
+  }
+  try ok(a, out.pushStr(raw[plain..]))
+  return .Ok(true)
+}
+
+// `Basic` credentials from a user name and a base64 password, the way npm stores them.
+fn basic(a: AllocRef, user: str, encoded: str) -> Result<Option<ByteBuf>, Fail> {
+  var passwordLength = match decodedLength(encoded, Encoding.Standard) { .Ok(v) => v, .Err(_) => { return .Ok(.None) }, }
+  var password = ByteBuf.new(a)
+  try ok(a, password.pushRepeated(0, passwordLength))
+  if let .Err(_) = decode(encoded, password.asMutBytes(), Encoding.Standard) { return .Ok(.None) }
+  var pair = try ok(a, ByteBuf.fromStr(a, user))
+  try ok(a, pair.push(58))
+  try ok(a, pair.pushBytes(password.asBytes()))
+  var size = match encodedLength(pair.len(), Encoding.Standard) { .Ok(v) => v, .Err(_) => { return .Ok(.None) }, }
+  var header = try ok(a, ByteBuf.fromStr(a, "Basic "))
+  var text = ByteBuf.new(a)
+  try ok(a, text.pushRepeated(0, size))
+  if let .Err(_) = encode(pair.asBytes(), text.asMutBytes(), Encoding.Standard) { return .Ok(.None) }
+  try ok(a, header.pushStr(text.asStr()))
+  return .Ok(.Some(header))
+}
+
+impl Npmrc {
+  /// Settings with nothing in them.
+  pub fn make(a: AllocRef) -> Npmrc {
+    var made: Npmrc = { ByteBuf.new(a), Vec<Setting>.new(a) }
+    return made
+  }
+
+  /// Adds the settings of one file. They take precedence over the ones added before.
+  pub fn add(self: &mut Self, a: AllocRef, source: str) -> Result<bool, Fail> {
+    var index: usize = 0
+    while (index < source.len) {
+      var start = index
+      while (index < source.len && source[index] != 10) index++
+      var line = trim(source[start..index])
+      index++
+      // Comments, and the section headers of the ini format, which npm settings never use.
+      if (line.len == 0 || line[0] == 59 || line[0] == 35 || line[0] == 91) continue
+      var split: usize = 0
+      while (split < line.len && line[split] != 61) split++
+      var key = unquote(trim(line[..split]))
+      var value: str = "true"
+      if (split < line.len) value = unquote(trim(line[split + 1..]))
+      if (key.len == 0) continue
+      var keyStart = self.text.len()
+      try expand(a, &mut self.text, key)
+      var valueStart = self.text.len()
+      try expand(a, &mut self.text, value)
+      var setting: Setting = { keyStart, valueStart - keyStart, valueStart, self.text.len() - valueStart }
+      try ok(a, self.settings.push(setting))
+    }
+    return .Ok(true)
+  }
+
+  // The value of the setting named `prefix` followed by `suffix`.
+  fn find(self: &Self, prefix: str, suffix: str) -> Option<str> {
+    var text = self.text.asStr()
+    var settings = self.settings.asSlice()
+    var index = settings.len
+    while (index > 0) {
+      index--
+      var setting = settings[index]
+      if (setting.keyLength == prefix.len + suffix.len) {
+        var key = text[setting.keyStart..setting.keyStart + setting.keyLength]
+        if (startsWith(key, prefix) && same(key[prefix.len..], suffix)) {
+          return .Some(text[setting.valueStart..setting.valueStart + setting.valueLength])
+        }
+      }
+    }
+    return .None
+  }
+
+  /// The value of a setting, or none when no file sets it.
+  pub fn value(self: &Self, key: str) -> Option<str> { return self.find(key, "") }
+
+  /// The registry URL for the package `name`: the registry of its scope when one is set, else the
+  /// `registry` setting, else the public npm registry.
+  pub fn registryFor(self: &Self, name: str) -> str {
+    if (name.len > 0 && name[0] == 64) {
+      var slash: usize = 0
+      while (slash < name.len && name[slash] != 47) slash++
+      if let .Some(value) = self.find(name[..slash], ":registry") { return value }
+    }
+    return match self.find("registry", "") { .Some(value) => value, .None => DEFAULT_REGISTRY }
+  }
+
+  /// The `Authorization` header value for a request to `url`, or none when no credentials are
+  /// set for it. Credentials are keyed by `//host/path/` and apply to every URL below that path;
+  /// the longest matching path wins.
+  pub fn authorization(self: &Self, a: AllocRef, url: str) -> Result<Option<ByteBuf>, Fail> {
+    var start: usize = 0
+    while (start + 1 < url.len && (url[start] != 47 || url[start + 1] != 47)) start++
+    if (start + 1 >= url.len) return .Ok(.None)
+    var end = url.len
+    while (end > start + 2) {
+      // Shorten to the previous `/`, which ends a candidate path.
+      while (end > start + 2 && url[end - 1] != 47) end--
+      if (end <= start + 2) break
+      var scope = url[start..end]
+      if let .Some(token) = self.find(scope, ":_authToken") {
+        var header = try ok(a, ByteBuf.fromStr(a, "Bearer "))
+        try ok(a, header.pushStr(token))
+        return .Ok(.Some(header))
+      }
+      if let .Some(credentials) = self.find(scope, ":_auth") {
+        var header = try ok(a, ByteBuf.fromStr(a, "Basic "))
+        try ok(a, header.pushStr(credentials))
+        return .Ok(.Some(header))
+      }
+      if let .Some(user) = self.find(scope, ":username") {
+        if let .Some(encoded) = self.find(scope, ":_password") { return basic(a, user, encoded) }
+      }
+      end--
+    }
+    return .Ok(.None)
+  }
+}

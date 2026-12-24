@@ -8,18 +8,18 @@ import webgpu_sys as sys
 import std.mem.allocator { AllocRef }
 
 fn clear(a: AllocRef, library: str) -> Result<bool, GpuError> {
-  gpu := try Device.open(a,library,sys.WGPUBackendType_Vulkan);
-  gpu.pushValidation();
-  image := try gpu.texture(64,64,sys.WGPUTextureFormat_RGBA8Unorm,1,
-    sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc);
-  view := try gpu.textureView(image);
-  pass: Pass = { .color = view, .clear = { 0.25,0.5,0.75,1 } };
-  empty: [1]Draw = {};
-  try gpu.begin();
-  try gpu.render(pass,empty[..0]);
-  try gpu.submit();
-  try gpu.popValidation();
-  return gpu.finishWork();
+  var gpu = try Device.open(a,library,sys.WGPUBackendType_Vulkan)
+  gpu.pushValidation()
+  var image = try gpu.texture(64,64,sys.WGPUTextureFormat_RGBA8Unorm,1,
+    sys.WGPUTextureUsage_RenderAttachment|sys.WGPUTextureUsage_CopySrc)
+  var view = try gpu.textureView(image)
+  var pass: Pass = { .color = view, .clear = { 0.25,0.5,0.75,1 } }
+  var empty: [1]Draw = {}
+  try gpu.begin()
+  try gpu.render(pass,empty[..0])
+  try gpu.submit()
+  try gpu.popValidation()
+  return gpu.finishWork()
 }
 ```
 
@@ -28,13 +28,13 @@ fn clear(a: AllocRef, library: str) -> Result<bool, GpuError> {
 `Device.open` and `Device.openConfigured` wait for the requested device. To do other work during selection, start a `DeviceRequest`. Adapter options include the backend, power preference, fallback requirement and feature level. The default level is Core.
 
 ```vel
-request := try DeviceRequest.start(a,library,{ .backendType=sys.WGPUBackendType_Vulkan });
-try request.wait();
-features: [1]u32 = { sys.WGPUFeatureName_DepthClipControl };
-count: usize = request.hasFeature(features[0]) ? 1 : 0;
-try request.startDevice(features[..count],"");
-try request.wait();
-gpu := try request.finish();
+var request = try DeviceRequest.start(a,library,{ .backendType=sys.WGPUBackendType_Vulkan })
+try request.wait()
+var features: [1]u32 = { sys.WGPUFeatureName_DepthClipControl }
+var count: usize = request.hasFeature(features[0]) ? 1 : 0
+try request.startDevice(features[..count],"")
+try request.wait()
+var gpu = try request.finish()
 ```
 
 Replace each `wait()` with `poll()` in an event loop. A false result means the current phase is pending. When `state()` reaches `.AdapterReady`, inspect `adapterInfo()`, `adapterLimits()` and `adapterFeatures()` before calling `startDevice`. When the state reaches `.Ready`, acquire the device once with `finish()`. Dropping an outstanding request drains its callback before releasing host memory.
@@ -126,6 +126,8 @@ For automatic RGBA8 or BGRA8 selection, use `configureSurface`. Call it on creat
 For command streams, use `beginRenderPass(pass)` inside an encoder instead of prebuilding a draw list. The returned `RenderPassEncoder` exclusively borrows the device. Call `setPipeline`, `setBindGroup`, `setVertexBuffer`, `setIndexBuffer`, `setViewport` or `setScissorRect`, then `draw`, `drawIndexed` or `drawIndirect`. Leaving scope ends and releases the pass, including on early return. Submit the encoder after the pass scope ends. A `writer(buffer, offset, size)` validates a fixed CopyDst range once, accepts repeated writes of that exact length, and borrows the device until the writer leaves scope. Use `submitWrites()` for an empty queue submission. See [the benchmark](../bench/main.vel).
 
 Use `mapAsync(buffer, mode, offset, size)` for a nonempty MapRead or MapWrite range. The returned `BufferMap` holds an exclusive device borrow while pending and while mapped. Poll with `poll()` or block with `wait()`. Once ready, use `read` or `write` with absolute offsets within that range. The wrapper checks transfer direction, alignment and bounds. Dropping the owner unmaps the buffer. Dropping an unfinished request cancels the map and drains its callback before returning the device borrow. `readBuffer` remains the synchronous convenience API.
+
+A browser host must return to its event loop before a mapping resolves, so a borrowed `BufferMap` cannot span host turns. `startMapRead(buffer, offset, size)` returns a `MapRequest` token instead. Poll it with `pollMap` (or `waitMap` natively), then `finishMapRead(request, dst)` copies `dst.len` bytes from the start of the range and unmaps. `releaseMap` aborts a pending read. The buffer must stay alive until the request finishes or is released.
 
 For other native window systems, `waylandSurface(display,surface)`,
 `metalSurface(layer)` and `win32Surface(hwnd,instance)` accept borrowed

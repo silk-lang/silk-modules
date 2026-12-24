@@ -1,5 +1,9 @@
 # Vel module benchmarks
 
+For the current Vel against Silk comparison of every subsystem, see the
+[differential suite](differential/) and its [results](differential/RESULTS.md).
+The sections below are earlier one-off measurements, mostly between Vel revisions.
+
 ## CPU time at Vel modules 13ac8dd
 
 The [latest comparison](cpu-13ac8dd.csv) ran the same seven programs

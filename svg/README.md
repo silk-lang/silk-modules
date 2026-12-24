@@ -16,11 +16,11 @@ From the repository root, run `vel task render svg` to turn [illustration.svg](i
 import svg
 
 fn main() -> i32 {
-  pixels: [4096]u32 = {};
-  doc: str = "<svg viewBox='0 0 16 16'><circle cx='8' cy='8' r='7' fill='#236bc8'/></svg>";
-  if (!svg.render(doc, 64, 64, pixels[..])) return 1;
-  if (pixels[32*64+32] != 0x236bc8ff) return 2;
-  return 0;
+  var pixels: [4096]u32 = {}
+  var doc: str = "<svg viewBox='0 0 16 16'><circle cx='8' cy='8' r='7' fill='#236bc8'/></svg>"
+  if (!svg.render(doc, 64, 64, pixels[..])) return 1
+  if (pixels[32*64+32] != 0x236bc8ff) return 2
+  return 0
 }
 ```
 
@@ -88,12 +88,12 @@ import fonts
 import std.mem.allocator { AllocRef }
 
 fn label(a: AllocRef, bytes: str, pixels: &mut [u32]) -> bool {
-  font := match fonts.parse(bytes, 0) {
-    .Some(f) => f, .None => { return false; },
-  };
-  faces: [1]fonts.Font = { font };
-  source: str = "<svg><text x='64' y='32' font-size='24' text-anchor='middle'>AVA</text></svg>";
-  return svg.renderWithFonts(a, source, 128, 48, pixels, faces[..]);
+  var font = match fonts.parse(bytes, 0) {
+    .Some(f) => f, .None => { return false },
+  }
+  var faces: [1]fonts.Font = { font }
+  var source: str = "<svg><text x='64' y='32' font-size='24' text-anchor='middle'>AVA</text></svg>"
+  return svg.renderWithFonts(a, source, 128, 48, pixels, faces[..])
 }
 ```
 
@@ -173,6 +173,36 @@ vel task render svg both
 After `vel task svg install-lexbor`, run `vel task svg corpus both` to check the corpus tools using local fixtures. [Corpus validation](corpus.vel) compares straight-alpha RGBA, including RGB under transparent pixels. Lexbor 2.5 supplies HTML tree construction and strict XML byte decoding. The archive checks link libarchive 13 on Linux or the system libarchive on macOS.
 
 [Reference runs](corpus_runner.vel) check complete own-fixture manifests, renderer exits, malformed rejection contracts and the combination of alternative equalities with every inequality. Pass `validateOnly` to skip renderer calls and count no pixel passes. [Specification downloads](corpus_download.vel) require explicit whole-catalog updates to change pins. [Suite caches](corpus_suites.vel) stage content in a fresh directory, verify download hashes, compare the pinned inventory with the receipt and rehash extracted resources before reuse. Tests use a local provider and temporary fixtures only.
+
+### Silk oracle and timing
+
+[differential.py](render_harness/differential.py) renders the same files with the original Silk harness and with `build/svg-render-test-harness-direct`, then classes each case as same, near, aa, diff, size or status. Build the original harness once in a modules checkout with `silk build --manifest-path lib/svg/svg-render-test-harness/silk.toml --release`. The script finds the checkout at `../modules`, or at `../../modules` from a worktree. Pass `--checkout` and `--silk` to use another one. Without `--corpus` it checks the local manifests from the checkout.
+
+The external corpora are pinned in the modules file `lib/svg/modules/tests/suites.lock.json`. resvg is pinned at revision `91455ee06d08ac2bfeab2b035ed2cfbfd0a68614`. Fetch only that commit with `git init resvg && git -C resvg fetch --depth 1 https://github.com/linebender/resvg 91455ee06d08ac2bfeab2b035ed2cfbfd0a68614 && git -C resvg checkout FETCH_HEAD`. The W3C SVG 1.1 suite is the `20110816` archive `W3C_SVG_11_TestSuite.tar.gz`, with SHA-256 `b5f46cca1ad79b670f9179770b2366c57efd5c671d084144090feab4b7ff1030`. Pass `--corpus resvg/crates/resvg/tests/tests --depth 2` or `--corpus w3c/svg`.
+
+| Corpus | same | near | aa | diff | size or status |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Local manifests | 1,074 | 4 | 210 | 22 | 0 |
+| resvg | 26 | 0 | 1,626 | 99 | 0 |
+| W3C SVG 1.1 | 1 | 0 | 458 | 66 | 0 |
+
+The resvg diff cases are 5 in filters, 0 in masking, 25 in paint servers, 46 in painting, 11 in shapes, 8 in structure and 4 in text. [compare.py](render_harness/compare.py) passes all 663 reviewed manifest images.
+
+[bench_compare.py](render_harness/bench_compare.py) times one document per workload inside the process for the Silk `svg-bench` and both Vel backends, and reports whether the pixels match. Build `svg-bench` in the checkout with `silk build --manifest-path lib/svg/modules/bench/silk.toml --release`, then build `build/svg-bench-direct` and `build/svg-bench-llvm` from [bench.vel](render_harness/bench.vel). These are the medians in milliseconds per document from `--samples 3 --iterations 3` on a 4-core Linux machine:
+
+| Workload | Silk | Vel direct | Vel LLVM | LLVM / Silk |
+| --- | ---: | ---: | ---: | ---: |
+| iconset | 0.073 | 0.103 | 0.075 | 1.03 |
+| tiger | 13.1 | 26.7 | 21.0 | 1.60 |
+| largemap | 20.2 | 36.9 | 28.0 | 1.39 |
+| mixedcurves | 10.6 | 17.0 | 12.0 | 1.13 |
+| stylesheets | 26.0 | 38.9 | 28.3 | 1.09 |
+| instances | 16.3 | 24.6 | 17.4 | 1.06 |
+| paintservers | 9.6 | 26.6 | 21.0 | 2.20 |
+| compositing | 11.5 | 22.1 | 12.1 | 1.06 |
+| clipping | 9.6 | 17.5 | 12.9 | 1.34 |
+| masking | 11.0 | 24.7 | 19.4 | 1.76 |
+| filters | 13.8 | 18.7 | 14.2 | 1.03 |
 
 ## Sources
 

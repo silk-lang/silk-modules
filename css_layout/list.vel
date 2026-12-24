@@ -1,0 +1,592 @@
+//! `silk.collections.list.List`: a growable list that owns its elements in one contiguous
+//! allocation.
+//!
+//! This is a port of the Silk list, not `std.collections.vec.Vec`, for three reasons.
+//! `List.make()` takes no allocator, as upstream, so constructors keep their signatures.
+//! The capacity follows the Silk policy (four on first growth, then doubling), so the
+//! `capacity()` values the engine reads and reports match. And the fallible methods return
+//! `LayoutError`, so a caller writes `try list.append(alloc, value)` with no conversion.
+//!
+//! A Silk method with `? &mut Allocator` takes the allocator as its first argument after
+//! `self`. The list remembers the allocator of its storage and releases through it on drop;
+//! one list must always be given the same allocator.
+import std.mem.allocator { AllocRef }
+import std.mem.layout { Layout }
+import css_layout.errors { LayoutError, Unit }
+
+pub owned struct List<T> {
+  // Valid for `limit` elements, of which the first `count` are live. Null while `limit` is 0.
+  ptr: *T,
+  count: usize,
+  limit: usize,
+  // The allocator of the storage; unset while `limit` is 0.
+  alloc: Option<AllocRef>,
+}
+
+impl<T> Drop for List<T> {
+  fn drop(self: &mut Self) {
+    dropRange<T>(self.ptr, 0, self.count)
+    self.count = 0
+    release<T>(self)
+  }
+}
+
+impl<T> List<T> {
+  /// Returns an empty list. This function does not allocate.
+  [[gnu::always_inline]]
+  pub fn make() -> List<T> {
+    return List<T> { .ptr = nullptr, .count = 0, .limit = 0, .alloc = .None }
+  }
+
+  /// Returns an empty list with storage for exactly `capacity` elements.
+  pub fn makeWithCapacity(alloc: AllocRef, capacity: usize) -> Result<List<T>, LayoutError> {
+    var list = List<T>.make()
+    if (capacity != 0) {
+      try grow<T>(&mut list, alloc, capacity)
+    }
+    return .Ok(list)
+  }
+
+  [[gnu::always_inline]]
+  pub fn length(self: &Self) -> usize {
+    return self.count
+  }
+
+  [[gnu::always_inline]]
+  pub fn capacity(self: &Self) -> usize {
+    return self.limit
+  }
+
+  [[gnu::always_inline]]
+  pub fn asSlice(self: &Self) -> &[T] {
+    var items: &[T] = { .ptr = @cast<*const T>(self.ptr), .len = self.count }
+    return items
+  }
+
+  [[gnu::always_inline]]
+  pub fn asMutSlice(self: &mut Self) -> &mut [T] {
+    var items: &mut [T] = { .ptr = self.ptr, .len = self.count }
+    return items
+  }
+
+  /// Appends `value`. The first growth allocates four elements and each later one doubles.
+  [[gnu::always_inline]]
+  pub fn append(self: &mut Self, alloc: AllocRef, value: T) -> Result<Unit, LayoutError> {
+    if (self.count == self.limit) {
+      try growForAppend<T>(self, alloc)
+    }
+    unsafe { *(self.ptr + self.count) = value }
+    self.count = self.count + 1
+    return .Ok({})
+  }
+
+  /// Appends `value` when the capacity has room for it, else drops it and returns false.
+  [[gnu::always_inline]]
+  pub fn appendWithinCapacity(self: &mut Self, value: T) -> bool {
+    if (self.count == self.limit) {
+      return false
+    }
+    unsafe { *(self.ptr + self.count) = value }
+    self.count = self.count + 1
+    return true
+  }
+
+  /// Inserts `value` before the element at `index`. Traps if `index` is more than the length.
+  pub fn insert(self: &mut Self, alloc: AllocRef, index: usize, value: T) -> Result<Unit, LayoutError> {
+    if (self.count < index) {
+      unsafe { @trap() }
+    }
+    if (self.count == self.limit) {
+      var next = grownCapacity(self.limit, self.count + 1)
+      try grow<T>(self, alloc, next)
+    }
+    unsafe {
+      var at = self.ptr + index
+      _ = @memmove(@cast<*void>(at + 1), @cast<*const void>(at), (self.count - index) * Type.sizeOf<T>())
+      *at = value
+    }
+    self.count = self.count + 1
+    return .Ok({})
+  }
+
+  pub fn pop(self: &mut Self) -> Option<T> {
+    if (self.count == 0) {
+      return .None
+    }
+    var index = self.count - 1
+    self.count = index
+    return .Some(take<T>(self.ptr, index))
+  }
+
+  /// Silk's `let last = list.pop()` followed, when `index` is below the new length, by
+  /// `Intrinsic.replace(&mut list.asMutSlice()[index], last)`: returns `.None` on an empty
+  /// list, the popped element when `index` was the last, and otherwise the element at `index`,
+  /// which the popped one replaces. Traps if `index` is past the last element. One call,
+  /// because Vel keeps the list borrowed while a popped element whose type has a lifetime
+  /// lives (compiler-bugs/pop_keeps_lifetime_receiver_borrowed).
+  pub fn popReplace(self: &mut Self, index: usize) -> Option<T> {
+    if (self.count == 0) {
+      return .None
+    }
+    var last = self.count - 1
+    self.count = last
+    if (index == last) {
+      return .Some(take<T>(self.ptr, last))
+    }
+    if (last < index) {
+      unsafe { @trap() }
+    }
+    var popped = take<T>(self.ptr, last)
+    var value = take<T>(self.ptr, index)
+    // A write through the raw pointer does not drop the slot's old bits, moved out above.
+    unsafe {
+      var at = self.ptr + index
+      *at = popped
+    }
+    return .Some(value)
+  }
+
+  /// Removes the element at `index` and returns it. Traps if `index` is not less than the
+  /// length.
+  pub fn remove(self: &mut Self, index: usize) -> T {
+    if (self.count <= index) {
+      unsafe { @trap() }
+    }
+    var value = take<T>(self.ptr, index)
+    self.count = self.count - 1
+    unsafe {
+      var at = self.ptr + index
+      _ = @memmove(@cast<*void>(at), @cast<*const void>(at + 1), (self.count - index) * Type.sizeOf<T>())
+    }
+    return value
+  }
+
+  /// Drops every element and keeps the capacity.
+  [[gnu::always_inline]]
+  pub fn clear(self: &mut Self) {
+    self.truncate(0)
+  }
+
+  /// Drops every element and releases the storage.
+  pub fn clearAndFree(self: &mut Self) {
+    dropRange<T>(self.ptr, 0, self.count)
+    self.count = 0
+    release<T>(self)
+  }
+
+  /// Drops the elements from `length` on. A `length` at or past the end changes nothing.
+  [[gnu::always_inline]]
+  pub fn truncate(self: &mut Self, length: usize) {
+    if (self.count <= length) {
+      return
+    }
+    dropRange<T>(self.ptr, length, self.count)
+    self.count = length
+  }
+
+  /// Replaces the element at `index`. Traps if `index` is not less than the length.
+  [[gnu::always_inline]]
+  pub fn set(self: &mut Self, index: usize, value: T) {
+    if (self.count <= index) {
+      unsafe { @trap() }
+    }
+    // The assignment drops the old element.
+    unsafe { *(&mut *(self.ptr + index)) = value }
+  }
+
+  /// Copies the element at `index` out. Traps if `index` is not less than the length. The
+  /// element type must be `Copy`; borrow other elements through `asSlice`.
+  [[gnu::always_inline]]
+  pub fn get(self: &Self, index: usize) -> T {
+    static if (!Type.isCopy<T>()) {
+      @compileError("List.get requires Copy elements. Borrow through asSlice")
+    }
+    if (self.count <= index) {
+      unsafe { @trap() }
+    }
+    return unsafe { *(self.ptr + index) }
+  }
+
+  /// Makes room for `additional` more elements, growing geometrically.
+  [[gnu::always_inline]]
+  pub fn reserve(self: &mut Self, alloc: AllocRef, additional: usize) -> Result<Unit, LayoutError> {
+    if (additional <= self.limit - self.count) {
+      return .Ok({})
+    }
+    var next = grownCapacity(self.limit, try checkedNeeded(self.count, additional))
+    try grow<T>(self, alloc, next)
+    return .Ok({})
+  }
+
+  /// Makes room for `additional` more elements with no spare capacity beyond them.
+  [[gnu::always_inline]]
+  pub fn reserveExact(self: &mut Self, alloc: AllocRef, additional: usize) -> Result<Unit, LayoutError> {
+    if (additional <= self.limit - self.count) {
+      return .Ok({})
+    }
+    var next = try checkedNeeded(self.count, additional)
+    try grow<T>(self, alloc, next)
+    return .Ok({})
+  }
+
+  /// Releases the capacity beyond the length.
+  pub fn shrinkToFit(self: &mut Self, alloc: AllocRef) -> Result<Unit, LayoutError> {
+    if (self.count == self.limit) {
+      return .Ok({})
+    }
+    if (self.count == 0) {
+      self.clearAndFree()
+      return .Ok({})
+    }
+    var count = self.count
+    try grow<T>(self, alloc, count)
+    return .Ok({})
+  }
+
+  /// Appends a copy of every element of `values`. The element type must be `Copy`.
+  [[gnu::always_inline]]
+  pub fn appendSlice(self: &mut Self, alloc: AllocRef, values: &[T]) -> Result<Unit, LayoutError> {
+    static if (!Type.isCopy<T>()) {
+      @compileError("List.appendSlice requires Copy elements")
+    }
+    var count = values.len
+    if (count == 0) {
+      return .Ok({})
+    }
+    var offset = self.count
+    var needed = offset + count
+    if (self.limit < needed) {
+      var next = grownCapacity(self.limit, needed)
+      try grow<T>(self, alloc, next)
+    }
+    unsafe {
+      _ = @memcpy(@cast<*void>(self.ptr + offset), @cast<*const void>(values.ptr), count * Type.sizeOf<T>())
+    }
+    self.count = needed
+    return .Ok({})
+  }
+
+  /// Appends `count` copies of `value`. The element type must be `Copy`.
+  [[gnu::always_inline]]
+  pub fn appendRepeated(self: &mut Self, alloc: AllocRef, value: T, count: usize) -> Result<Unit, LayoutError> {
+    static if (!Type.isCopy<T>()) {
+      @compileError("List.appendRepeated requires Copy elements")
+    }
+    if (count == 0) {
+      return .Ok({})
+    }
+    var offset = self.count
+    var needed = try checkedNeeded(offset, count)
+    if (self.limit < needed) {
+      var next = grownCapacity(self.limit, needed)
+      try grow<T>(self, alloc, next)
+    }
+    unsafe {
+      var at = self.ptr + offset
+      var index: usize = 0
+      while (index < count) {
+        *(at + index) = value
+        index = index + 1
+      }
+    }
+    self.count = needed
+    return .Ok({})
+  }
+
+  /// Inserts a copy of every element of `values` before the element at `index`. Traps if
+  /// `index` is more than the length.
+  pub fn insertSlice(self: &mut Self, alloc: AllocRef, index: usize, values: &[T]) -> Result<Unit, LayoutError> {
+    static if (!Type.isCopy<T>()) {
+      @compileError("List.insertSlice requires Copy elements")
+    }
+    if (self.count < index) {
+      unsafe { @trap() }
+    }
+    var count = values.len
+    if (count == 0) {
+      return .Ok({})
+    }
+    var length = self.count
+    var needed = try checkedNeeded(length, count)
+    if (self.limit < needed) {
+      var next = grownCapacity(self.limit, needed)
+      try grow<T>(self, alloc, next)
+    }
+    unsafe {
+      var at = self.ptr + index
+      _ = @memmove(@cast<*void>(at + count), @cast<*const void>(at), (length - index) * Type.sizeOf<T>())
+      _ = @memcpy(@cast<*void>(at), @cast<*const void>(values.ptr), count * Type.sizeOf<T>())
+    }
+    self.count = needed
+    return .Ok({})
+  }
+
+  /// Inserts `count` copies of `value` before the element at `index`. Traps if `index` is
+  /// more than the length.
+  pub fn insertRepeated(self: &mut Self, alloc: AllocRef, index: usize, value: T, count: usize) -> Result<Unit, LayoutError> {
+    static if (!Type.isCopy<T>()) {
+      @compileError("List.insertRepeated requires Copy elements")
+    }
+    if (self.count < index) {
+      unsafe { @trap() }
+    }
+    if (count == 0) {
+      return .Ok({})
+    }
+    var length = self.count
+    var needed = try checkedNeeded(length, count)
+    if (self.limit < needed) {
+      var next = grownCapacity(self.limit, needed)
+      try grow<T>(self, alloc, next)
+    }
+    unsafe {
+      var at = self.ptr + index
+      _ = @memmove(@cast<*void>(at + count), @cast<*const void>(at), (length - index) * Type.sizeOf<T>())
+      var fill: usize = 0
+      while (fill < count) {
+        *(at + fill) = value
+        fill = fill + 1
+      }
+    }
+    self.count = needed
+    return .Ok({})
+  }
+}
+
+impl<T> List<T> {
+  /// Sorts the elements in place, in ascending order of `<` on `T`: Silk's `List.sort`.
+  ///
+  /// The sort is stable: equal elements keep their order. Runs of 24 are sorted by insertion,
+  /// then merged in passes that move the elements between the list's storage and scratch
+  /// storage from `alloc`, each pass doubling the run length. A failed allocation leaves the
+  /// list unchanged.
+  pub fn sort(self: &mut Self, alloc: AllocRef) -> Result<Unit, LayoutError> {
+    var count = self.count
+    if (count <= 1) {
+      return .Ok({})
+    }
+    var runLength: usize = 24
+    if (count <= runLength) {
+      insertionSort<T>(self.ptr, 0, count)
+      return .Ok({})
+    }
+    var bytes: usize = 0
+    if (@mulOverflow(Type.sizeOf<T>(), count, &mut bytes)) return .Err(LayoutError.OutOfMemory)
+    var layout: Layout = { .size = bytes, .align = Type.alignOf<T>() }
+    var fresh: *void = match alloc.alloc(layout) {
+      .Ok(p) => p,
+      .Err(_) => { return .Err(LayoutError.OutOfMemory) },
+    }
+    var scratch = @cast<*T>(fresh)
+    var storage = self.ptr
+    var low: usize = 0
+    while (low < count) {
+      var high = low + runLength
+      if (count < high) {
+        high = count
+      }
+      insertionSort<T>(storage, low, high)
+      low = high
+    }
+    var width = runLength
+    var inScratch = false
+    while (width < count) {
+      if (inScratch) {
+        mergePass<T>(scratch, storage, width, count)
+      } else {
+        mergePass<T>(storage, scratch, width, count)
+      }
+      inScratch = !inScratch
+      width = width + width
+    }
+    // Every element is in exactly one of the two buffers: move them back when the last pass
+    // left them in the scratch storage.
+    if (inScratch) {
+      unsafe {
+        _ = @memcpy(@cast<*void>(storage), @cast<*const void>(scratch), count * Type.sizeOf<T>())
+      }
+    }
+    unsafe {
+      alloc.free(@cast<*void>(scratch), layout)
+    }
+    return .Ok({})
+  }
+}
+
+// The full-list path of `append`, kept out of line so the inlined fast path is only the
+// capacity check, the element write and the count update.
+[[gnu::noinline]]
+pub fn growForAppend<T>(self: &mut List<T>, alloc: AllocRef) -> Result<Unit, LayoutError> {
+  // The capacity is read before `self` is lent to `grow`.
+  var next = grownCapacity(self.limit, self.count + 1)
+  return grow<T>(self, alloc, next)
+}
+
+// Moves the list to storage for `next` elements. A failed allocation leaves it unchanged.
+pub fn grow<T>(self: &mut List<T>, alloc: AllocRef, next: usize) -> Result<Unit, LayoutError> {
+  var size = Type.sizeOf<T>()
+  static if (Type.sizeOf<T>() == 0) {
+    @compileError("List does not hold zero-sized elements")
+  }
+  var bytes: usize = 0
+  if (@mulOverflow(size, next, &mut bytes)) return .Err(LayoutError.OutOfMemory)
+  var align = Type.alignOf<T>()
+  var layout: Layout = { .size = bytes, .align = align }
+  var fresh: *void = nullptr
+  if (self.limit == 0) {
+    fresh = match alloc.alloc(layout) {
+      .Ok(p) => p,
+      .Err(_) => { return .Err(LayoutError.OutOfMemory) },
+    }
+    self.alloc = .Some(alloc)
+  } else {
+    // The storage belongs to the allocator that made it.
+    var owner = match self.alloc { .Some(a) => a, .None => alloc, }
+    var old: Layout = { .size = self.limit * size, .align = align }
+    fresh = match unsafe { owner.realloc(@cast<*void>(self.ptr), old, layout) } {
+      .Ok(p) => p,
+      .Err(_) => { return .Err(LayoutError.OutOfMemory) },
+    }
+  }
+  self.ptr = @cast<*T>(fresh)
+  self.limit = next
+  return .Ok({})
+}
+
+pub fn release<T>(self: &mut List<T>) {
+  if (self.limit == 0) return
+  match self.alloc {
+    .Some(owner) => {
+      unsafe {
+        owner.free(@cast<*void>(self.ptr), { .size = self.limit * Type.sizeOf<T>(), .align = Type.alignOf<T>() })
+      }
+    },
+    .None => {},
+  }
+  self.ptr = nullptr
+  self.limit = 0
+  self.alloc = .None
+}
+
+[[gnu::always_inline]]
+pub fn dropRange<T>(ptr: *T, from: usize, to: usize) {
+  static if (Type.hasDrop<T>()) {
+    var index = from
+    while (index < to) {
+      unsafe { @dropInPlace<T>(ptr + index) }
+      index = index + 1
+    }
+  }
+}
+
+// Moves the element at `index` out of the storage, which no longer owns it.
+[[gnu::always_inline]]
+pub fn take<T>(ptr: *T, index: usize) -> T {
+  var result: Option<T> = .None
+  unsafe {
+    Type.initVariant(&mut result, .Some)
+    _ = @memcpy(@cast<*void>(&mut Type.payload(&mut result, .Some)), @cast<*const void>(ptr + index), Type.sizeOf<T>())
+  }
+  match result {
+    .Some(value) => { return value },
+    .None => {},
+  }
+  unsafe { @unreachable() }
+}
+
+pub fn checkedNeeded(count: usize, additional: usize) -> Result<usize, LayoutError> {
+  var needed: usize = 0
+  if (@addOverflow(count, additional, &mut needed)) return .Err(LayoutError.OutOfMemory)
+  return .Ok(needed)
+}
+
+// Twice `capacity`, or `needed` when that overflows `usize`.
+pub fn doubled(capacity: usize, needed: usize) -> usize {
+  var twice: usize = 0
+  if (@addOverflow(capacity, capacity, &mut twice)) return needed
+  return twice
+}
+
+// The geometric capacity that holds `needed` elements: four on first growth, then doubling.
+// When doubling would overflow `usize`, the capacity is exactly `needed`, so the allocation
+// reports the shortage as an error instead of trapping.
+pub fn grownCapacity(limit: usize, needed: usize) -> usize {
+  var next: usize = 4
+  if (limit != 0) {
+    next = doubled(limit, needed)
+  }
+  while (next < needed) {
+    next = doubled(next, needed)
+  }
+  return next
+}
+
+// Sorts the initialized elements `low..high` of `ptr` by insertion; only the element being
+// placed is ever taken out, and it is written back into the one vacated slot.
+pub fn insertionSort<T>(ptr: *T, low: usize, high: usize) {
+  var index = low + 1
+  while (index < high) {
+    unsafe {
+      if (*(ptr + index) < *(ptr + (index - 1))) {
+        var placed = take<T>(ptr, index)
+        var hole = index
+        while (hole > low) {
+          if (!(placed < *(ptr + (hole - 1)))) {
+            break
+          }
+          *(ptr + hole) = take<T>(ptr, hole - 1)
+          hole = hole - 1
+        }
+        *(ptr + hole) = placed
+      }
+    }
+    index = index + 1
+  }
+}
+
+// Merges the sorted runs of `width` of `source` into `destination`, both of `count` slots.
+// The source slots are initialized and the destination's vacant; each element moves once.
+pub fn mergePass<T>(source: *T, destination: *T, width: usize, count: usize) {
+  var size = Type.sizeOf<T>()
+  var low: usize = 0
+  while (low < count) {
+    var middle = low + width
+    if (count < middle) {
+      middle = count
+    }
+    var high = middle + width
+    if (count < high) {
+      high = count
+    }
+    unsafe {
+      var ordered = middle == high
+      if (!ordered) {
+        ordered = !(*(source + middle) < *(source + (middle - 1)))
+      }
+      if (ordered) {
+        _ = @memcpy(@cast<*void>(destination + low), @cast<*const void>(source + low), (high - low) * size)
+      } else {
+        var left = low
+        var right = middle
+        var cursor = low
+        while (left < middle && right < high) {
+          // The right run wins a position only when it compares strictly less, so equal
+          // elements leave the left run first and the merge is stable.
+          var rightFirst = *(source + right) < *(source + left)
+          var step: usize = rightFirst ? 1 : 0
+          var taken = rightFirst ? right : left
+          _ = @memcpy(@cast<*void>(destination + cursor), @cast<*const void>(source + taken), size)
+          right = right + step
+          left = left + (1 - step)
+          cursor = cursor + 1
+        }
+        if (left < middle) {
+          _ = @memcpy(@cast<*void>(destination + cursor), @cast<*const void>(source + left), (middle - left) * size)
+        } else if (right < high) {
+          _ = @memcpy(@cast<*void>(destination + cursor), @cast<*const void>(source + right), (high - right) * size)
+        }
+      }
+    }
+    low = high
+  }
+}

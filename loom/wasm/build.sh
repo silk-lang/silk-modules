@@ -19,7 +19,7 @@ case "$backend" in
   llvm)
     dir=$(mktemp -d "$out/loom-dom.XXXXXX")
     trap 'rm -rf "$dir"' EXIT
-    "$vel" --root . --backend=llvm --target wasm32-unknown-unknown -O3 -c \
+    "$vel" --root . --backend=llvm --no-cache --target wasm32-unknown-unknown -O3 -c \
       -o "$dir/entry.o" "$src/$entry.vel"
     printf 'apply\nmeasure\nnavigate\n' >"$dir/imports.txt"
     "${WASM_LD:-wasm-ld}" --no-entry --export=silk_ui_open --export=silk_ui_call \

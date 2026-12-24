@@ -95,26 +95,22 @@ signal and `--watch-preserve-output` retains the previous terminal output.
 
 ## Package commands
 
-The CLI integrates [silkjs_pm](../silkjs_pm/). From a directory with a package.json, these commands install project dependencies or work with the shared workspace. The examples below assume the workspace contains a package named `app`.
+The CLI integrates [silkjs_pm](../silkjs_pm/), the Vel translation of the Silk package manager. From a directory with a package.json, these commands install dependencies, change them, and run scripts and commands. The examples below assume a workspace with a package named `app`.
 
 ```sh
 "$exe" install
-"$exe" ci --offline
+"$exe" ci
 "$exe" install --filter app...
 "$exe" add --filter app left-pad@1.3.0
 "$exe" update left-pad
 "$exe" remove --filter app left-pad
-"$exe" run --filter app build -- 'two words'
+"$exe" run --filter app build 'two words'
 "$exe" run -r test
 "$exe" exec --filter app sh -c 'echo "$npm_package_name"'
+"$exe" dlx cowsay hello
 ```
 
-- `install` or `i` reuses a matching sjs.lock, keeping compatible pins during re-resolution. `ci` or `install --frozen-lockfile` requires a matching lockfile. With `--offline`, metadata and verified archives must already be cached. A current lockfile skips metadata requests. Set `SILKJS_STORE` to override `$HOME/.silkjs/store`. The user, workspace root and current directory .npmrc files supply HTTPS registry, offline and save-exact settings, in increasing precedence.
-- `add` accepts package names and explicit ranges. A bare name saves a caret range from latest. Use `-E` for the exact release, `-D` for development, `-O` for optional or `-P` for production. `remove` also accepts the aliases `rm`, `un` and `uninstall`. `update`, `up` and `upgrade` refresh all pins or just the named packages.
-- The CLI discovers the enclosing workspace from package.json and uses its root lockfile. `-w` selects the root for edits and scripts. `--filter name` or `-F name` selects a member. Repeat filters for an install. Append `...` to include workspace dependencies. Unselected workspace links survive filtered installs.
-- `dlx [--offline] package[@range] [args...]` installs into the store and runs the selected binary in the calling directory. An exact version reuses its lock. Tags and ranges are resolved again. Only use packages you trust.
-- `run` or `run-script` lists project scripts or executes one with its pre/post hooks. `-r` runs the named scripts of workspace members in dependency order, excluding the root. `exec` invokes a command directly. Both propagate the child status. Local and root node_modules/.bin precede PATH. The CLI provides a temporary fallback for `node` when it is absent from PATH.
-- Only use trusted scripts and project directories. `run` and `exec` launch processes with the caller's OS permissions. Install commands run project lifecycle scripts and dependency scripts explicitly approved in the root manifest’s `allowBuilds`. Use `--ignore-scripts` to skip both. The installer refuses unmanaged node_modules directories. It replaces managed trees, so edits inside them can be lost. See [installation limits](../silkjs_pm/README.md#installing-on-posix).
+[The package manager README](../silkjs_pm/README.md) describes the commands, the store, `sjs.lock`, workspaces, catalogs, peer contexts and `allowBuilds`. Only use trusted scripts and project directories: `run`, `exec` and `dlx` launch processes with the caller's OS permissions, and installs run the lifecycle scripts of the project and of the dependencies that `allowBuilds` names.
 
 ## Embedding
 
@@ -317,11 +313,10 @@ Set `VEL` to an absolute compiler path or use a `vel` on PATH. The CLI script bu
 
 ```sh
 bash cli_tests.sh
-bash pm_tests.sh
 (cd example && vel run --backend=direct && vel run --backend=llvm)
 ```
 
-[pm_tests.sh](pm_tests.sh) takes an optional absolute path to the executable. It uses Python 3 to generate a temporary offline cache and trusted package fixtures adapted from [package-manager-smoke.cjs](https://github.com/silk-lang/modules/blob/f87d6157f4d38a09894a14c2003acfd984765eb7/silkjs/modules/runtime/tests/package-manager-smoke.cjs). It checks exact manifest edits, lockfile reuse without metadata, stale and missing lock failures, failed adds, isolated dependency loading, nested workspaces, filtered installs, script ordering, node fallback and child exit status. It never requests a registry.
+The package manager has its own tests and a side-by-side harness against the Silk original. See [silkjs_pm](../silkjs_pm/README.md#tests).
 
 For an optional differential run with the pinned checkout and Node installed, use the following command. The script executes the trusted files in [the engine fixture list](../silkjs/runtime-fixtures.txt) and [the host fixture list](host-fixtures.txt). The lists contain 252 scripts. The longest number conversion workload uses an explicit budget of 100 million VM instructions. The embedded runtime and CLI smoke checks passed on both backends at `-O0` and `-O3`.
 
@@ -517,20 +512,16 @@ entry beforehand. Snapshot serialization and signed Mach-O packaging are unavail
 
 ### Runtime internationalization
 
-The native runtime installs a separate lazy `Intl` namespace in each VM context.
-On Linux, the first locale-sensitive operation tries the versioned ICU4C
-libraries `libicui18n.so.80` down through `.70` using their corresponding
-versioned C symbols. The provider requires a complete compatible symbol set.
-It closes the library with the host. No ICU headers or link flags are needed.
-
-Set `SILKJS_NO_ICU=1` to exercise the built-in path. Hosts without environment
-access, hosts without ICU and other platforms use that path automatically.
-The built-in CLDR data covers decimal formatting, calendar patterns, plural
-rules and segmentation. Its extra display names, time-zone offsets, list
-patterns and relative-time vocabulary cover fewer locales than ICU. In
-particular, built-in named zone offsets do not track historical daylight
-saving changes. The runtime's `supportedValuesOf` lists, part splitting and
-duration options are subsets of ECMA-402.
+Every runtime uses the engine's ECMA-402 implementation, as the original
+runtime does. The bootstrap installs [the Intl prelude](../silkjs/prelude/intl/)
+with its CLDR tables, so `Intl` and the locale methods of `Number`, `BigInt`,
+`Date`, `String`, `Array` and typed arrays share one set of formatters. No ICU
+library is loaded. Each `vm` context gets its own `Intl` namespace object over
+the same constructors. Temporal's `toLocaleString` methods format through the
+same `Intl.DateTimeFormat` when Temporal loads on first use.
 
 Run `NODE=/path/to/node sh intl_tests.sh .vel-cache/out/silkjs-native` with
-Node 24 to compare both paths against the upstream 48-report test in UTC.
+Node 24 to compare the upstream 48-report test in UTC. The script compares
+only the class of thrown errors and treats U+2009 as a space, because the
+engine's messages and its date range separator follow the original SilkJS
+engine rather than ICU.

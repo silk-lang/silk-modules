@@ -12,7 +12,7 @@ vel run --target compression-job-tests --backend=llvm -O3 --cfg allocChecks
 ## Synchronous writes
 
 1. Open a stream with `Stream.open(mode, Config.defaults(), dictionary, parameters)`. An empty string and empty parameter slice select no dictionary or extra options. The parameter keys are the upstream codec identifiers. For example, Zstandard uses 100 for compression level.
-2. Pass disjoint buffers to `stream.write(input, output, flush)`. Use a nonempty destination. Flush 0 continues a stream. Obtain the final operation with `finish := stream.finish()` before calling `write`. This yields 4 for the zlib family and 2 for Brotli and Zstandard.
+2. Pass disjoint buffers to `stream.write(input, output, flush)`. Use a nonempty destination. Flush 0 continues a stream. Obtain the final operation with `var finish = stream.finish()` before calling `write`. This yields 4 for the zlib family and 2 for Brotli and Zstandard.
 3. Check `step.status` for zero. Read the first `step.written` bytes of output and advance the input by `step.consumed`. When `step.again` is set, resubmit the unconsumed suffix with fresh output space and the same flush. A finished stream can have trailing input. Set `Config.strict` to reject trailing data. Gunzip and Unzip support concatenated gzip members in permissive mode. Zstandard recognizes additional frames and skippable headers.
 4. Use `reset()` for a new stream. The original options and any Zstandard size pledge are restored. Dropping a stream releases its resources. Explicit `close()` is idempotent.
 
