@@ -50,6 +50,21 @@ pub struct Window {
   last: Point,
 }
 
+// The pointer while it is captured. It is put back into the middle of the window whenever it moved, so it never
+// reaches an edge, and `at` adds up all the way that it went.
+struct Capture {
+  // The window that wants the pointer, and whether the server gave it.
+  window: u32,
+  held: bool,
+  at: Point,
+  last: Point,
+  // Where it goes back to when it is released.
+  home: Point,
+  // The request that put it back, until its motion arrives. 0 when there is none.
+  warp: usize,
+  middle: Point,
+}
+
 pub owned struct X11Platform {
   alloc: AllocRef,
   library: DynamicLib,
@@ -72,6 +87,7 @@ pub owned struct X11Platform {
   drag: Drag,
   cursors: Cursors,
   method: Method,
+  capture: Capture,
   windows: Vec<Window>,
   pixels: Vec<u32>,
   pressed: [256]bool,
@@ -243,6 +259,10 @@ impl X11Platform {
     var xid = self.xid(id)
     if (xid == 0) return
     self.drag.close(id)
+    if (self.capture.window == id) {
+      self.releasePointer()
+      self.capture.window = 0
+    }
     // A delayed selection may have queued the drop behind FileDragEntered.
     if let .Some(e) = &self.followup {
       var discard = match e { .FileDropped(target, _, _) => *target == id, _ => false }
@@ -311,6 +331,89 @@ impl X11Platform {
     if (xid == 0) return
     var handle = self.cursors.named(self.alloc, &self.api, self.display, self.root, cursor)
     if (handle != 0) unsafe { _ = self.api.XDefineCursor(self.display, xid, handle) }
+  }
+
+  // Hides the pointer and holds it in the window. Until it is released, MouseMoved tells a position that goes on
+  // without limits, so the difference between two of them is how far the mouse was moved. The capture pauses
+  // while the window has no focus. False when there is no such window.
+  pub fn capturePointer(self: &mut Self, id: u32, on: bool) -> bool {
+    var xid = self.xid(id)
+    if (xid == 0) return false
+    if (on == (self.capture.window == id)) return true
+    if (self.capture.window != 0) {
+      var other = self.capture.window
+      if (self.capture.held) unsafe {
+        _ = self.api.XWarpPointer(self.display, 0, self.xid(other), 0, 0, 0, 0,
+          @cast<i32>(self.capture.home.x), @cast<i32>(self.capture.home.y))
+      }
+      self.releasePointer()
+      self.capture.window = 0
+      if (other != id) self.setCursor(other, .Arrow)
+    }
+    self.setCursor(id, on ? .None : .Arrow)
+    if (on) {
+      var here = self.queryPointer(id)
+      self.capture = { .window = id, .at = here, .home = here }
+      self.holdPointer()
+    }
+    self.flush()
+    return true
+  }
+
+  fn releasePointer(self: &mut Self) {
+    if (!self.capture.held) return
+    self.capture.held = false
+    unsafe { _ = self.api.XUngrabPointer(self.display, 0) }
+  }
+
+  // Where the pointer is, in the coordinates of the window. It can be outside. While it is captured, this is the
+  // position without limits.
+  pub fn pointerPosition(self: &Self, id: u32) -> Point {
+    var p: Point = {}
+    if (self.xid(id) == 0) return p
+    if (self.capture.window == id) return self.capture.at
+    return self.queryPointer(id)
+  }
+
+  fn queryPointer(self: &Self, id: u32) -> Point {
+    var root: usize = 0
+    var child: usize = 0
+    var x: i32 = 0
+    var y: i32 = 0
+    var rootX: i32 = 0
+    var rootY: i32 = 0
+    var mask: u32 = 0
+    unsafe { _ = self.api.XQueryPointer(self.display, self.xid(id), &mut root, &mut child, &mut rootX, &mut rootY, &mut x, &mut y, &mut mask) }
+    var p: Point = { @cast<f64>(x), @cast<f64>(y) }
+    return p
+  }
+
+  fn holdPointer(self: &mut Self) {
+    var id = self.capture.window
+    var xid = self.xid(id)
+    if (xid == 0 || self.capture.held || !self.windows.asSlice()[id - 1].mapped) return
+    // Buttons and motion, without waiting, confined to the window.
+    if (unsafe { self.api.XGrabPointer(self.display, xid, 1, 0x4c, 1, 1, xid, 0, 0) } != 0) return
+    self.capture.held = true
+    self.capture.last = self.queryPointer(id)
+    self.capture.warp = 0
+    self.centerPointer()
+  }
+
+  fn centerPointer(self: &mut Self) {
+    var id = self.capture.window
+    if (!self.capture.held || self.capture.warp != 0) return
+    var size = self.windows.asSlice()[id - 1].size
+    var x = @cast<i32>(size.width / 2)
+    var y = @cast<i32>(size.height / 2)
+    var middle: Point = { @cast<f64>(x), @cast<f64>(y) }
+    if (self.capture.last.x == middle.x && self.capture.last.y == middle.y) return
+    self.capture.middle = middle
+    unsafe {
+      self.capture.warp = self.api.XNextRequest(self.display)
+      _ = self.api.XWarpPointer(self.display, 0, self.xid(id), 0, 0, 0, 0, x, y)
+    }
+    self.flush()
   }
 
   pub fn setCursorImage(self: &mut Self, id: u32, width: u32, height: u32,
@@ -624,9 +727,29 @@ impl X11Platform {
     return .Some(Event.KeyDown { .window = id, .key = key, .code = code, .modifiers = mods, .repeat = repeat, .imeHandled = filtered })
   }
 
+  // Where the mouse would be without any edges.
+  fn capturedMotion(self: &mut Self, e: &RawEvent, point: Point, mods: Modifiers) -> Option<Event> {
+    var c = &mut self.capture
+    if (c.warp != 0 && e.serial >= c.warp) {
+      c.last = c.middle
+      c.warp = 0
+    }
+    var dx = point.x - c.last.x
+    var dy = point.y - c.last.y
+    c.last = point
+    if (dx == 0 && dy == 0) return .None
+    c.at = { c.at.x + dx, c.at.y + dy }
+    return .Some(Event.MouseMoved(c.window, c.at, mods))
+  }
+
   fn translate(self: &mut Self, index: usize, e: &mut RawEvent, filtered: bool) -> Option<Event> {
     var id = @cast<u32>(index) + 1
     var kind = e.kind
+    if (kind == 6 && self.capture.held && self.capture.window == id) {
+      var where_: Point = { @cast<f64>(low(e.payload[3])), @cast<f64>(high(e.payload[3])) }
+      return self.capturedMotion(e, where_, modifiers(@cast<u32>(e.payload[5])))
+    }
+    if (kind == 10 && self.capture.window == id && low(e.payload[0]) != 1 && low(e.payload[0]) != 2) self.releasePointer()
     if (kind == 28 && e.payload[0] == self.state) {
       var full = self.readFullScreen(e.window)
       if (self.windows.asSlice()[index].fullScreen == full) return .None
@@ -727,6 +850,10 @@ impl X11Platform {
       }
     }
     self.drag.expire(&self.api, self.display)
+    if (self.capture.window != 0 && self.xid(self.capture.window) != 0) {
+      if (self.capture.held) self.centerPointer()
+      else if (self.windows.asSlice()[self.capture.window - 1].focused) self.holdPointer()
+    }
     var now = self.start.elapsed().asNs()
     for (var i: usize = 0; i < self.windows.len(); i++) {
       var w = &mut self.windows.asMutSlice()[i]

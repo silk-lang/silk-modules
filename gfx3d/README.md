@@ -24,9 +24,10 @@ silk run --target hello                # writes hello.png
 silk run --target film -- preview      # writes film00000.png and so on, small and quick
 silk run --target gallery -- street neon street.png 1280 720 24
 silk run --target model -- fox.glb fox.png Run 0.3
+silk run --target viewer -- fox.glb    # opens a window: drag to turn, scroll to come closer
 ```
 
-No window or screen is needed. On a machine without a GPU, point `VK_DRIVER_FILES` at a software Vulkan driver such as lavapipe or SwiftShader.
+Pictures and films need no window or screen. On a machine without a GPU, point `VK_DRIVER_FILES` at a software Vulkan driver such as lavapipe or SwiftShader.
 
 ## Rules that never change
 
@@ -61,6 +62,7 @@ No window or screen is needed. On a machine without a GPU, point `VK_DRIVER_FILE
 | `scene.pick(x, y, aspect)`, `scene.raycast(ray)` | What is under a point of the picture, 0 to 1, or along a ray: node, tag, point, normal, distance |
 | `scene.find("door")`, `scene.world(node)`, `scene.bounds(node)`, `scene.remove(node)` | Finds, measures and removes |
 | `scene.line(from, to, "#ff0000")`, `scene.lines(segments)` | Lines for one frame, for helpers and debugging |
+| `scene.overlay(texture, quads)` | Flat rectangles over the next frame, see [menus and scores](#menus-and-scores) |
 | `scene.advance(dt)` | Lets time pass. The only call that does |
 
 **Shapes** stand on their centre, and a plane faces up: `box cube roundedBox sphere icosphere plane panel circle ring cylinder taperedCylinder cone prism pyramid capsule torus torusKnot tetrahedron octahedron dodecahedron icosahedron`. The same shape added a thousand times is one mesh and one draw.
@@ -122,9 +124,49 @@ scene.play(one, "Wave").layer(1).from("Spine").once() // only the upper body, on
 
 Names of animations match without regard to upper and lower case, and `"Run"` finds `"Armature|Run"`. Files with Draco or meshopt compression, or with WebP or KTX2 pictures, give an error that says so.
 
-## In a loop
+## In a window
 
-`g.savePng` opens a renderer for each picture. For many pictures or a live view keep one:
+```silk
+var w = try g.Window.open(a, "Hello", 1280, 720)
+var orbit = g.Orbit.around(&scene.camera, { 0.0, 1.0, 0.0 })
+while (w.next()) {
+  if (w.pressed(.Escape)) w.close()
+  w.steerOrbit(&mut orbit, &mut scene.camera)
+  scene.advance(w.dt)
+  try w.draw(&mut scene)
+}
+```
+
+| Call | What it does |
+| --- | --- |
+| `w.next()` | Starts a frame. False when the window should close |
+| `w.dt`, `w.time`, `w.width`, `w.height` | Seconds since the last frame and since the start, and the size in pixels, which `draw` follows by itself |
+| `w.held(.KeyW)`, `w.pressed(.Space)`, `w.released(.Space)` | Keys, by their place on a US keyboard: is down, went down, went up in this frame |
+| `w.buttonHeld(.Left)`, `w.buttonPressed(.Left)`, `w.buttonReleased(.Left)` | The same for the mouse |
+| `w.mouse`, `w.mouseMove`, `w.wheel` | Where the mouse is in pixels, how far it moved and how many notches the wheel turned in this frame |
+| `w.grabMouse(true)` | Hides the mouse and holds it in the window. Then only `mouseMove` goes on, without an edge |
+| `w.events()` | Everything that happened in this frame, in order: `KeyDown KeyUp Text MouseMove MouseDown MouseUp Wheel Focus Resize Close` |
+| `w.cursor(.PointingHand)`, `w.setTitle(text)`, `w.fullScreen(true)`, `w.resize(w, h)`, `w.close()` | The window itself. `w.stay()` answers `Close` with no |
+| `w.steerOrbit(&mut orbit, &mut camera)`, `w.steerFly(&mut fly, &mut camera)` | Ready-made cameras. `Orbit.around(&camera, target)` circles a thing, with `spin nearest farthest lowest highest smooth`. `Fly.with(&camera)` moves with W, A, S, D, E and Q |
+
+`Orbit` and `Fly` know nothing about windows. Call their `turn`, `slide`, `zoom` and `apply` with your own numbers for touch screens or recorded paths. What is under the mouse: `scene.pick(w.mouse.x / width, w.mouse.y / height, width / height)`.
+
+Windows open on Linux, with X11 or with Wayland through XWayland. macOS is next.
+
+## Menus and scores
+
+`scene.overlay(texture, quads)` draws rectangles over the finished picture, in pixels from the top left and in the order of the calls. Like lines they last for one frame, and they are also in what `savePng` writes. Their colours come out exactly as given, because exposure, bloom and grading are done before.
+
+```silk
+var panel: [1]g.Quad = { { .x = 24.0, .y = 24.0, .width = 300.0, .height = 80.0, .rgba = 0x101418c0, .radius = 14.0 } }
+scene.overlay(g.Texture.none(), panel)
+```
+
+A `Quad` has `x y width height`, the part of the texture `uMin vMin uMax vMax` from 0 to 1, where all zeros mean all of it, `rgba` as 0xRRGGBBAA, which multiplies the texture, and the `radius` of its corners.
+
+## In a loop of your own
+
+`g.savePng` opens a renderer for each picture. For many pictures, or to show them somewhere else, keep one:
 
 ```silk
 var renderer = try g.Renderer.open(a, 1280, 720, {})
@@ -133,17 +175,17 @@ try renderer.render(&mut scene, false)  // false for live frames, true to averag
 var picture = try renderer.read()        // RGBA pixels, when you need them
 ```
 
-`renderer.cut()` forgets the frames before, after a jump of the camera. `renderer.stats` counts draws, copies, triangles and lights.
+`renderer.cut()` forgets the frames before, after a jump of the camera. `renderer.stats` counts draws, copies, triangles, lights and views. A shadow is drawn again only when something in it changed, so lamps over things that stand still cost little. `scene.effects.quality` decides how many lamps can have shadows: 1, 2, 4 or 10 point lights, or six times as many spots.
 
 ## What the renderer does
 
-Clustered lights without a fixed limit, sun shadows in four cascades, soft shadows for lamps, image based light from the sky, screen-space reflections with a fallback to the sky, ambient occlusion with one bounce of light, volumetric fog, refraction through rough and tinted glass, temporal antialiasing, depth of field, motion blur, bloom, automatic exposure and film-like tone mapping (AgX, ACES or neutral).
+Clustered lights without a fixed limit, sun shadows in four cascades, soft shadows for the lamps that matter most in the picture, image based light from the sky, screen-space reflections with a fallback to the sky, ambient occlusion with one bounce of light, volumetric fog, refraction through rough and tinted glass, temporal antialiasing, depth of field, motion blur, bloom, automatic exposure and film-like tone mapping (AgX, ACES or neutral).
 
 ![A temple at golden hour](pictures/golden-temple.jpg)
 
 ## Not there yet
 
-Particles, decals, text and SVG shapes, and a window with camera controls are being added. Until then use [gfx](../gfx/) for those. The pictures above were drawn by a software GPU, and frame times on real graphics cards have not been measured.
+Particles, decals, text and SVG shapes are being added. Until then use [gfx](../gfx/) for those. The pictures above were drawn by a software GPU, and frame times on real graphics cards have not been measured.
 
 ## Checks
 
