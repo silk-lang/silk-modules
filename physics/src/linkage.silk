@@ -7,17 +7,28 @@
 // with the iterative solver.
 import gfx_math { Vec3, Quat }
 import std.math as wide
-import math { vec, madd, neg, len, Mat3 }
+import math { vec, max, madd, neg, len, Mat3 }
 import wide as lanes { State }
 import tree { NIL }
+import core { BodyRow }
 import joints { Inert, Work, RowKind, JointRow }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
 
+/// Mass, mass times place, mass times distance squared, and the mean moment of
+/// inertia of some bodies. These simply add up.
+struct Heft { m: f32, s: Vec3, q: f32, t: f32, }
+
+impl Heft {
+  fn add(self: Self, b: Heft, k: f32) -> Heft { return Heft { self.m + b.m * k, madd(self.s, b.s, k), self.q + b.q * k, self.t + b.t * k } }
+  /// Mean moment of inertia around a point.
+  fn about(self: Self, p: Vec3) -> f32 { return max(self.q - 2.0f * self.s.dot(p) + self.m * p.dot(p), 0.0f) * 2.0f / 3.0f + self.t }
+}
+
 /// One moving body of a tree. `d` is its mass, with everything that hangs
 /// from it folded in, as a symmetric matrix over (velocity, spin).
-struct Limb { slot: u32, d: [36]f64, p: [6]f64, dv: [6]f64, }
+struct Limb { slot: u32, d: [36]f64, p: [6]f64, dv: [6]f64, heft: Heft, }
 
 /// A joint between a limb and the one nearer the root.
 struct Link {
@@ -34,6 +45,8 @@ struct Link {
   /// Inverse mass of the child times jc, and the factor of the joint's own block.
   x: [36]f64, s: [36]f64,
   z: [6]f64,
+  /// How much each row gives, 0 for rigid ones.
+  give: [6]f64,
 }
 
 /// Ranges of one group in the lists of work items, links, limbs and roots.
@@ -117,21 +130,26 @@ fn brace(b: &mut Limb, stiffness: f32) {
 }
 
 /// The locked rows of a joint, with what they still lack as `z`.
-unsafe fn gatherRows(l: &mut Link, w: &Work, states: *const State, rate: f32) {
+unsafe fn gatherRows(l: &mut Link, w: &Work, j: &JointRow, states: *const State, rate: f32) {
   var a = &*(states + w.sa)
   var b = &*(states + w.sb)
   var mc = &mut l.jc
   var mp = &mut l.jp
   var side: f32 = l.second ? 1.0f : -1.0f
   var n: usize = 0
+  l.give = {}
   const E: [3]Vec3 = { { 1.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0 }, { 0.0, 0.0, 1.0 } }
   for (var i: usize = 0; i < w.count && n < 6; i++) {
     var r = &w.rows[i]
-    if (r.kind != .Lock) continue
+    if (r.kind != .Lock && !r.tied) continue
     row(mc, n, r.u.scale(side), l.second ? r.lb : neg(r.la))
     row(mp, n, r.u.scale(-side), l.second ? neg(r.la) : r.lb)
     l.slots[n] = r.slot
-    l.z[n] = -(r.u.dot(b.v.sub(a.v)) + r.lb.dot(b.w) - r.la.dot(a.w) + rate * r.c)
+    var speed = r.u.dot(b.v.sub(a.v)) + r.lb.dot(b.w) - r.la.dot(a.w)
+    if (r.tied) {
+      l.give[n] = r.give
+      l.z[n] = -(speed + r.soft.rate * r.c + r.give * j.impulse[r.slot])
+    } else l.z[n] = -(speed + rate * r.c)
     n++
   }
   if (w.turned) {
@@ -288,6 +306,34 @@ impl Linkage {
     return .Ok(true)
   }
 
+  /// Tell the springs of one group how much hangs on them. Without it a
+  /// muscle would be as strong as its own bone needs, not the whole limb.
+  pub fn weigh(self: &mut Self, group: usize, works: &mut [Work], centers: &[BodyRow], awake: &[u32], inerts: &[Inert]) {
+    var tree = self.trees.asSlice()[group]
+    var limbs = self.limbs.asMutSlice()
+    if (tree.linkFrom == tree.linkTo) return
+    var from = centers[awake[limbs[tree.limbFrom].slot]].center
+    var total = Heft {}
+    for (var i = tree.limbFrom; i < tree.limbTo; i++) {
+      var e = &inerts[limbs[i].slot]
+      var p = centers[awake[limbs[i].slot]].center.sub(from)
+      var m = 1.0f / e.m.x
+      var t = e.i.inverse()
+      limbs[i].heft = Heft { m, p.scale(m), m * p.dot(p), (t.x.x + t.y.y + t.z.z) / 3.0f }
+      total = total.add(limbs[i].heft, 1.0f)
+    }
+    for (var i = tree.linkFrom; i < tree.linkTo; i++) {
+      var l = &self.links.asSlice()[i]
+      var w = &mut works[l.work]
+      var branch = limbs[l.child].heft
+      var body = &centers[awake[limbs[l.child].slot]]
+      var at = body.center.sub(from).add(w.anchorFrom(body.q, l.second))
+      var inner = branch.about(at)
+      // What hangs from the ground has all of the ground on the other side.
+      w.weight = l.parent == NIL || tree.rootFrom == tree.rootTo ? inner : 1.0f / (1.0f / inner + 1.0f / max(total.add(branch, -1.0f).about(at), 1e-9f))
+      if (l.parent != NIL) limbs[l.parent].heft = limbs[l.parent].heft.add(branch, 1.0f)
+    }
+  }
   /// Bring one group to rest at its joints. `rate` pulls drift back in.
   pub unsafe fn solve(self: *Self, group: usize, works: *Work, joints: *JointRow, states: *State, inerts: *const Inert, h: f32, rate: f32) {
     var tree = (*self).trees.asSlice()[group]
@@ -320,7 +366,8 @@ impl Linkage {
     for (var i = tree.linkFrom; i < tree.linkTo; i++) {
       var l = &mut links[i]
       var item = l.work
-      gatherRows(l, &*(works + item), states, rate)
+      var work = &*(works + item)
+      gatherRows(l, work, &*(joints + work.row), states, rate)
       var c = &mut limbs[l.child]
       var n = l.rows
       factor(&mut c.d, 6)
@@ -337,6 +384,7 @@ impl Linkage {
           for (var k: usize = 0; k < 6; k++) v += l.jc[r * 6 + k] * l.x[q * 6 + k]
           l.s[r * 6 + q] = v
         }
+        l.s[r * 6 + r] += l.give[r]
         var z = l.z[r]
         for (var k: usize = 0; k < 6; k++) z -= l.x[r * 6 + k] * c.p[k]
         l.z[r] = z
