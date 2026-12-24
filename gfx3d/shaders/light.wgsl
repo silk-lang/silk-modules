@@ -19,6 +19,7 @@ struct Light {
 @group(2) @binding(10) var bounceMap: texture_2d<f32>;
 @group(2) @binding(11) var mirrorMap: texture_2d<f32>;
 @group(2) @binding(12) var behindMap: texture_2d<f32>;
+@group(2) @binding(13) var facingMap: texture_2d<f32>;
 
 fn viewDepth(world: vec3f) -> f32 { return -(frame.view * vec4f(world, 1.0)).z; }
 
@@ -299,17 +300,11 @@ fn fogLight(dir: vec3f) -> vec3f {
   return frame.fogColor.rgb * (air + select(frame.sunColor.rgb * glow, vec3f(0.0), frame.fog.y > 0.0));
 }
 
-fn litColor(in: Point, front: bool, solid: bool) -> vec4f {
-  let o = objects[in.id];
-  let m = materials[o.material];
-  let s = surfaceAt(in, front);
-  if (m.mode == 1u && s.alpha < m.cutoff) { discard; }
-  let pixel = in.position.xy;
+fn litSurface(s: Surface, m: Material, pixel: vec2f, receives: bool, solid: bool) -> vec4f {
   if ((m.bits & 32u) != 0u) { return vec4f(s.color + s.glow, s.alpha); }
   var v = normalize(frame.eye.xyz - s.world);
   if (frame.clusters.w > 0.5) { v = vec3f(frame.view[0].z, frame.view[1].z, frame.view[2].z); }
   let depth = viewDepth(s.world);
-  let receives = (o.flags & 4u) != 0u;
   var k: Shade;
   k.n = s.normal;
   k.v = v;
@@ -321,6 +316,14 @@ fn litColor(in: Point, front: bool, solid: bool) -> vec4f {
   if (m.film > 0.0) { k.f0 = mix(k.f0, film(k.nv, m.filmThickness, k.f0), m.film); }
   k.f90 = saturate1(50.0 * max(k.f0.r, max(k.f0.g, k.f0.b)));
   k.diffuse = s.color * (1.0 - s.metal) * (1.0 - s.transmit) * (1.0 - max(k.f0.r, max(k.f0.g, k.f0.b)) * (1.0 - s.metal));
+  // What comes through from the other side: only soft light, so everything else stays empty.
+  var through: Shade;
+  if (m.thin > 0.0) {
+    through.n = -s.normal; through.v = v; through.r = -s.normal; through.nv = 1.0; through.a = 1.0; through.ax = 1.0; through.ay = 1.0;
+    through.x = s.tangent; through.y = s.tangent; through.coatN = -s.smoothNormal; through.coatA = 1.0; through.energy = vec3f(1.0);
+    through.diffuse = k.diffuse * m.thin;
+    k.diffuse *= 1.0 - m.thin;
+  }
   k.ax = k.a; k.ay = k.a;
   if (m.brushed != 0.0) {
     let t = s.tangent * cos(m.brushedTurn) + cross(s.normal, s.tangent) * sin(m.brushedTurn);
@@ -357,12 +360,20 @@ fn litColor(in: Point, front: bool, solid: bool) -> vec4f {
     var plain = k; plain.f0 = vec3f(0.0); plain.f90 = 0.0; plain.coat = 0.0; plain.sheen = vec4f(0.0);
     light += shadeLight(plain, frame.sunDir.xyz, frame.sunColor.rgb, lit, k.a, 1.0);
     light += shadeLight(gloss, disc, frame.sunColor.rgb, lit, k.a, (k.a / wide) * (k.a / wide));
+    if (m.thin > 0.0 && dot(through.n, frame.sunDir.xyz) > 0.0) {
+      var behind = 1.0;
+      if (receives) { behind = sunShadow(s.world, -s.smoothNormal, depth, pixel); }
+      light += shadeLight(through, frame.sunDir.xyz, frame.sunColor.rgb, behind, 1.0, 1.0);
+    }
   }
   if (frame.clusters.z > 0.0) {
     let c = clusterOf(pixel, depth);
     let start0 = clusters[c * 2u];
     let count = clusters[c * 2u + 1u];
     for (var i = 0u; i < count; i++) { light += shadeLamp(k, lights[clusters[start0 + i]], s.world, s.smoothNormal, receives, pixel); }
+    if (m.thin > 0.0) {
+      for (var i = 0u; i < count; i++) { light += shadeLamp(through, lights[clusters[start0 + i]], s.world, -s.smoothNormal, receives, pixel); }
+    }
   }
 
   // Light of the surroundings.
@@ -379,6 +390,7 @@ fn litColor(in: Point, front: bool, solid: bool) -> vec4f {
   // Bright surfaces light their own corners.
   let many = max(vec3f(open), ((open * (2.0404 * s.color - 0.3324) + (-4.7951 * s.color + 0.6417)) * open + (2.7552 * s.color + 0.6903)) * open);
   light += k.diffuse * (around * many + bounce);
+  if (m.thin > 0.0) { light += through.diffuse * textureSampleLevel(diffuseCube, smooth_, through.n, 0.0).rgb * open; }
   if (m.scatter.w > 0.0) { light += k.diffuse * m.scatter.rgb * m.scatter.w * 0.35 * textureSampleLevel(diffuseCube, smooth_, -s.normal, 0.0).rgb * open; }
   var glossy = textureSampleLevel(glossyCube, smooth_, k.r, s.rough * 6.0).rgb;
   // Rays that would go into the surface see less.
@@ -413,6 +425,13 @@ fn litColor(in: Point, front: bool, solid: bool) -> vec4f {
   }
   return vec4f(light + s.glow, s.alpha);
 }
+fn litColor(in: Point, front: bool, solid: bool) -> vec4f {
+  let o = objects[in.id];
+  let m = materials[o.material];
+  let s = surfaceAt(in, front);
+  if (m.mode == 1u && s.alpha < m.cutoff) { discard; }
+  return litSurface(s, m, in.position.xy, (o.flags & 4u) != 0u, solid);
+}
 
 @fragment fn solidMain(in: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f {
   return vec4f(min(litColor(in, front, true).rgb, vec3f(2000.0)), 1.0);
@@ -429,4 +448,69 @@ fn litColor(in: Point, front: bool, solid: bool) -> vec4f {
   // What is behind glass already has its fog.
   let own = select(fog, fog * 0.0, m.transmit > 0.0);
   return vec4f(mix(c.rgb, fogLight(normalize(ray)), own) * a, a);
+}
+
+// Decals: the far sides of a box. The surface comes from the depth behind them.
+@vertex fn decalVertex(in: Corner, @builtin(instance_index) instance: u32) -> Point {
+  let id = ids[instance];
+  let o = objects[id];
+  var out: Point;
+  out.world = place(o.now0, o.now1, o.now2, in.position);
+  out.position = eyeView.viewProj * vec4f(out.world, 1.0);
+  // The size of the box.
+  out.tangent = vec4f(abs(in.position) * 2.0, 1.0);
+  out.color = unpack4x8unorm(o.tint);
+  out.id = id;
+  return out;
+}
+fn behindAt(at: vec2i) -> vec3f {
+  let uv = (vec2f(at) + 0.5) * frame.size.zw;
+  let q = frame.invViewProj * vec4f(uv * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0), max(textureLoad(depthMap, at, 0), 1e-7), 1.0);
+  return q.xyz / q.w;
+}
+// The way to the neighbour that is on the same surface.
+fn stepTo(at: vec2i, side: vec2i, here: vec3f) -> vec3f {
+  let a = behindAt(at + side) - here;
+  let b = here - behindAt(at - side);
+  return select(b, a, dot(a, a) < dot(b, b));
+}
+@fragment fn decalMain(in: Point) -> @location(0) vec4f {
+  let o = objects[in.id];
+  let m = materials[o.material];
+  let at = vec2i(in.position.xy);
+  let here = behindAt(at);
+  let away = here - vec3f(o.now0.w, o.now1.w, o.now2.w);
+  let x = vec3f(o.now0.x, o.now1.x, o.now2.x);
+  let y = vec3f(o.now0.y, o.now1.y, o.now2.y);
+  let z = vec3f(o.now0.z, o.now1.z, o.now2.z);
+  let toBox = array<vec3f, 3>(x / (dot(x, x) * in.tangent.x), y / (dot(y, y) * in.tangent.y), z / (dot(z, z) * in.tangent.z));
+  let p = vec3f(dot(away, toBox[0]), dot(away, toBox[1]), dot(away, toBox[2]));
+  let n = normalize(textureLoad(facingMap, at, 0).xyz);
+  // Not on the sides of things.
+  let facing = smoothstep(0.15, 0.45, dot(n, normalize(y)));
+  if (textureLoad(depthMap, at, 0) <= 0.0 || any(abs(p) > vec3f(0.5)) || facing <= 0.0) { discard; }
+  let across = stepTo(at, vec2i(1, 0), here);
+  let down = stepTo(at, vec2i(0, 1), here);
+  let dx = vec2f(dot(across, toBox[0]), dot(across, toBox[2])) * m.uv.xy;
+  let dy = vec2f(dot(down, toBox[0]), dot(down, toBox[2])) * m.uv.xy;
+  let t = sampleAll(m, (p.xz + 0.5) * m.uv.xy + m.uv.zw, dx, dy);
+  var s: Surface;
+  s.world = here;
+  s.smoothNormal = n;
+  s.tangent = normalize(x - n * dot(x, n));
+  s.normal = normalize(s.tangent * t.normal.x - cross(n, s.tangent) * t.normal.y + n * max(t.normal.z, 0.05));
+  s.color = m.color.rgb * in.color.rgb * t.color.rgb;
+  s.alpha = m.color.a * t.color.a;
+  s.metal = saturate1(m.metal * t.orm.b);
+  s.rough = clamp(m.rough * t.orm.g, 0.03, 1.0);
+  s.occlusion = t.orm.r;
+  s.glow = m.glow * t.glow;
+  s.coat = m.coat;
+  //CUSTOM custom(&s, m.custom);
+  s.alpha *= facing * saturate1((0.5 - abs(p.y)) * 8.0);
+  if (s.alpha <= 0.002) { discard; }
+  let c = litSurface(s, m, in.position.xy, (o.flags & 4u) != 0u, true);
+  let lit = min(c.rgb, vec3f(2000.0));
+  if (m.mode == 3u) { return vec4f(lit * c.a * (1.0 - fogAmount(here, 1e6)), 0.0); }
+  return vec4f(mix(lit, fogLight(normalize(here - frame.eye.xyz)), fogAmount(here, 1e6)) * c.a, c.a);
 }
