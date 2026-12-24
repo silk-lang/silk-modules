@@ -1,0 +1,575 @@
+// Plays many sounds at once into one stereo stream. The mixer never waits and never takes memory
+// while it renders, so it can run on the thread of a sound card.
+import filter { Filter }
+import reverb { Reverb }
+import sound { RATE, Sound }
+import std.collections.vec { Vec }
+import std.math
+import std.mem.allocator { AllocRef }
+
+/// How many sounds play at once. When all are taken the quietest makes room.
+pub const VOICES: usize = 64
+/// Samples that are mixed with one set of settings. Changes glide over this many.
+const BLOCK: usize = 128
+const NONE: u32 = 0xffffffff
+const SPEED_OF_SOUND: f32 = 343.0
+/// Half the way around a head, in seconds of sound.
+const EAR: f32 = 0.00033
+
+/// Groups of sounds with a volume of their own.
+pub enum Bus { Effects, Music, Voice, Ambience, Interface }
+const BUSES: usize = 5
+
+/// A point in space, in metres. Y is up and -Z is ahead, as in the 3D library.
+pub struct Spot { pub x: f32, pub y: f32, pub z: f32 }
+
+/// A sound and how to play it. Every method returns a changed copy, so a sound can carry its usual
+/// settings around: `const step = audio.add(...).volume(0.3).near(2.0)`.
+pub struct Cue {
+  sound: u32,
+  gain: f32,
+  speed: f32,
+  side: f32,
+  loops: bool,
+  bus: Bus,
+  placed: bool,
+  spot: Spot,
+  nearest: f32,
+  farthest: f32,
+  rise: f32,
+  wait: f32,
+  room: f32,
+  cutoff: f32,
+}
+
+impl Cue {
+  /// A cue that plays nothing.
+  pub fn none() -> Self { return Cue.of(NONE) }
+  pub fn of(sound: u32) -> Self {
+    return {
+      .sound = sound, .gain = 1.0, .speed = 1.0, .side = 0.0, .loops = false, .bus = .Effects, .placed = false,
+      .spot = { 0.0, 0.0, 0.0 }, .nearest = 2.0, .farthest = 120.0, .rise = 0.0, .wait = 0.0, .room = 1.0, .cutoff = 0.0
+    }
+  }
+  /// 1 is as loud as the recording.
+  pub fn volume(self: Self, gain: f32) -> Self {
+    var c = self
+    c.gain = self.gain * (gain > 0.0 ? gain : 0.0)
+    return c
+  }
+  /// 2 is twice as fast and an octave higher.
+  pub fn pitch(self: Self, speed: f32) -> Self {
+    var c = self
+    c.speed = self.speed * (speed > 0.01 ? speed : 0.01)
+    return c
+  }
+  /// -1 is left and 1 is right. Only for sounds without a place.
+  pub fn pan(self: Self, side: f32) -> Self {
+    var c = self
+    c.side = side < -1.0 ? -1.0 : side > 1.0 ? 1.0 : side
+    return c
+  }
+  pub fn looped(self: Self) -> Self {
+    var c = self
+    c.loops = true
+    return c
+  }
+  pub fn on(self: Self, bus: Bus) -> Self {
+    var c = self
+    c.bus = bus
+    return c
+  }
+  /// Comes from a point in the world.
+  pub fn at(self: Self, x: f32, y: f32, z: f32) -> Self {
+    var c = self
+    c.placed = true
+    c.spot = { x, y, z }
+    return c
+  }
+  /// How far away a placed sound is still at full volume. Large things have a large `metres`.
+  pub fn near(self: Self, metres: f32) -> Self {
+    var c = self
+    c.nearest = metres > 0.01 ? metres : 0.01
+    return c
+  }
+  /// Where a placed sound can no longer be heard.
+  pub fn far(self: Self, metres: f32) -> Self {
+    var c = self
+    c.farthest = metres
+    return c
+  }
+  /// Fades in over some seconds.
+  pub fn fadeIn(self: Self, seconds: f32) -> Self {
+    var c = self
+    c.rise = seconds
+    return c
+  }
+  /// Starts after some seconds.
+  pub fn after(self: Self, seconds: f32) -> Self {
+    var c = self
+    c.wait = seconds > 0.0 ? seconds : 0.0
+    return c
+  }
+  /// How much of it goes into the room, next to what the others do. 0 keeps it dry.
+  pub fn echo(self: Self, amount: f32) -> Self {
+    var c = self
+    c.room = amount
+    return c
+  }
+  /// Removes what is above `hz`, as a wall does.
+  pub fn muffled(self: Self, hz: f32) -> Self {
+    var c = self
+    c.cutoff = hz
+    return c
+  }
+}
+
+/// A sound that is playing. It is safe to keep after the sound has ended.
+pub struct Playing { index: u32, generation: u32 }
+
+impl Playing {
+  pub fn none() -> Self { return { NONE, 0 } }
+  pub fn isNone(self: Self) -> bool { return self.index == NONE }
+}
+
+struct Voice {
+  busy: bool,
+  generation: u32,
+  cue: Cue,
+  // Where it is in the recording, in frames.
+  at: f64,
+  // Fades: the level now, where it goes and how much it moves in a second.
+  level: f32,
+  goal: f32,
+  pace: f32,
+  ends: bool,
+  paused: bool,
+  // What the last block ended with.
+  left: f32,
+  right: f32,
+  send: f32,
+  distance: f32,
+  earLeft: f32,
+  earRight: f32,
+  fresh: bool,
+  dullLeft: Filter,
+  dullRight: Filter,
+}
+
+struct Group {
+  gain: f32,
+  goal: f32,
+  pace: f32,
+  now: f32,
+  cutoff: f32,
+  paused: bool,
+  dullLeft: Filter,
+  dullRight: Filter,
+}
+
+pub owned struct Mixer {
+  sounds: Vec<Sound>,
+  voices: Vec<Voice>,
+  groups: [5]Group,
+  master: f32,
+  masterNow: f32,
+  ears: Spot,
+  // Which way the right ear points, and ahead.
+  rightward: Spot,
+  forward: Spot,
+  room: Reverb,
+  // One block of every bus, then of the sound that goes to the room.
+  mix: Vec<f32>,
+  limit: f32,
+  time: f64,
+  pub trouble: str<'static>,
+}
+
+inline fn dot(a: Spot, b: Spot) -> f32 { return a.x * b.x + a.y * b.y + a.z * b.z }
+fn length(a: Spot) -> f32 { return @cast<f32>(math.sqrt(@cast<f64>(dot(a, a)))) }
+
+// A curve through four samples, so that a changed pitch adds no harshness.
+inline fn curve(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 {
+  const half: f32 = 0.5
+  const c1: f32 = half * (c - a)
+  const c2: f32 = a - 2.5f32 * b + 2.0f32 * c - half * d
+  const c3: f32 = half * (d - a) + 1.5f32 * (b - c)
+  return ((c3 * t + c2) * t + c1) * t + b
+}
+
+// One frame of a recording. Outside it there is silence, or the other end when it loops.
+inline fn frame(samples: &[f32], frames: i64, stride: i64, channel: i64, at: i64, loops: bool) -> f32 {
+  var i = at
+  if (i < 0) {
+    if (!loops) return 0.0
+    i += frames
+  } else if (i >= frames) {
+    if (!loops) return 0.0
+    i -= frames
+  }
+  if (i < 0 || i >= frames) return 0.0
+  return samples[i * stride + channel]
+}
+
+inline fn read(samples: &[f32], frames: i64, stride: i64, channel: i64, at: f64, loops: bool) -> f32 {
+  const floor = math.floor(at)
+  const i = @cast<i64>(floor)
+  const t = @cast<f32>(at - floor)
+  if (i >= 1 && i + 2 < frames) {
+    const p = i * stride + channel
+    return curve(samples[p - stride], samples[p], samples[p + stride], samples[p + stride * 2], t)
+  }
+  return curve(frame(samples, frames, stride, channel, i - 1, loops), frame(samples, frames, stride, channel, i, loops),
+    frame(samples, frames, stride, channel, i + 1, loops), frame(samples, frames, stride, channel, i + 2, loops), t)
+}
+
+fn slide(now: f32, goal: f32, pace: f32, seconds: f32) -> f32 {
+  if (pace <= 0.0) return goal
+  const step = pace * seconds
+  if (now < goal) return now + step > goal ? goal : now + step
+  return now - step < goal ? goal : now - step
+}
+
+fn renderVoice(v: &mut Voice, sound: &Sound, ears: Spot, rightward: Spot, forward: Spot, mix: &mut [f32], frames: usize,
+  seconds: f32) {
+  var skip: usize = 0
+  if (v.cue.wait > 0.0) {
+    v.cue.wait -= seconds
+    if (v.cue.wait > 0.0) return
+    skip = frames - @cast<usize>(-v.cue.wait * @cast<f32>(RATE))
+    if (skip > frames) skip = 0
+    v.cue.wait = 0.0
+  }
+  v.level = slide(v.level, v.goal, v.pace, seconds)
+  const loudness = v.cue.gain * v.level
+  var left = loudness
+  var right = loudness
+  var send = v.cue.room * loudness
+  var speed = @cast<f64>(v.cue.speed) * @cast<f64>(sound.rate) / @cast<f64>(RATE)
+  var cutoff = v.cue.cutoff
+  var earLeft: f32 = 0.0
+  var earRight: f32 = 0.0
+  if (v.cue.placed) {
+    const way: Spot = { v.cue.spot.x - ears.x, v.cue.spot.y - ears.y, v.cue.spot.z - ears.z }
+    const distance = length(way)
+    const apart = distance > 0.0001 ? distance : 0.0001f32
+    // From the middle of the head to one side as something passes through it.
+    const real = distance < 0.3 ? distance / 0.3 : 1.0f32
+    const side = dot(way, rightward) / apart * real
+    const ahead = dot(way, forward) / apart * real
+    // Coming closer raises the pitch and going away lowers it. A jump is not a movement.
+    const gone = distance - v.distance
+    if (v.fresh || gone > 5.0 || gone < -5.0) {
+      v.distance = distance
+    } else {
+      // Positions arrive in steps of a frame, so follow them smoothly.
+      const moved = gone * (1.0f32 - @cast<f32>(math.exp(@cast<f64>(-seconds * 20.0))))
+      v.distance += moved
+      var shift = 1.0f32 - moved / seconds / SPEED_OF_SOUND
+      if (shift < 0.5) shift = 0.5
+      if (shift > 2.0) shift = 2.0
+      speed *= @cast<f64>(shift)
+    }
+    var fall: f32 = distance <= v.cue.nearest ? 1.0f32 : v.cue.nearest / distance
+    if (v.cue.farthest > v.cue.nearest && distance > v.cue.nearest) {
+      const rest = 1.0f32 - (distance - v.cue.nearest) / (v.cue.farthest - v.cue.nearest)
+      fall *= rest > 0.0 ? rest : 0.0
+    }
+    const turn = @cast<f64>(side + 1.0) * 0.7853981633974483
+    // The far ear hears a little less, never nothing.
+    left *= fall * (0.25f32 + 0.75f32 * @cast<f32>(math.cos(turn)) * 1.2f32)
+    right *= fall * (0.25f32 + 0.75f32 * @cast<f32>(math.sin(turn)) * 1.2f32)
+    // A room answers distant sounds almost as much as near ones, which is how they sound distant.
+    send *= @cast<f32>(math.sqrt(@cast<f64>(fall)))
+    // Air takes the high part away, and so does the back of the head.
+    var air = 22000.0f32 / (1.0f32 + distance * 0.02f32)
+    if (ahead < 0.0) air *= 1.0f32 + ahead * 0.55f32
+    if (cutoff <= 0.0 || air < cutoff) cutoff = air
+    earLeft = side > 0.0 ? side * EAR : 0.0f32
+    earRight = side < 0.0 ? -side * EAR : 0.0f32
+  } else {
+    if (v.cue.side > 0.0) left *= 1.0f32 - v.cue.side
+    if (v.cue.side < 0.0) right *= 1.0f32 + v.cue.side
+  }
+  if (v.fresh) {
+    v.left = v.cue.rise > 0.0 ? 0.0 : left
+    v.right = v.cue.rise > 0.0 ? 0.0 : right
+    v.send = send
+    v.earLeft = earLeft
+    v.earRight = earRight
+    v.fresh = false
+  }
+  const dull = cutoff > 0.0 && cutoff < 20000.0
+  if (dull) {
+    v.dullLeft.tune(cutoff, 0.0, @cast<f32>(RATE))
+    v.dullRight.tune(cutoff, 0.0, @cast<f32>(RATE))
+  }
+  const samples = sound.samples.asSlice()
+  const count = @cast<i64>(sound.frames())
+  const stride = @cast<i64>(sound.channels)
+  const second: i64 = stride - 1
+  const start = @cast<usize>(v.cue.bus) * BLOCK * 2
+  const room = BUSES * BLOCK * 2
+  const each: f32 = 1.0 / @cast<f32>(frames)
+  const stepL: f32 = (left - v.left) * each
+  const stepR: f32 = (right - v.right) * each
+  const stepS: f32 = (send - v.send) * each
+  const rate = @cast<f64>(sound.rate)
+  const lateL = @cast<f64>(v.earLeft) * rate
+  const lateR = @cast<f64>(v.earRight) * rate
+  const lateStepL = (@cast<f64>(earLeft) * rate - lateL) * @cast<f64>(each)
+  const lateStepR = (@cast<f64>(earRight) * rate - lateR) * @cast<f64>(each)
+  const length = @cast<f64>(count)
+  var at = v.at
+  for (var i = skip; i < frames; i++) {
+    const n = @cast<f32>(i)
+    var l = read(samples, count, stride, 0, at - (lateL + lateStepL * @cast<f64>(n)), v.cue.loops)
+    var r = read(samples, count, stride, second, at - (lateR + lateStepR * @cast<f64>(n)), v.cue.loops)
+    if (dull) {
+      l = v.dullLeft.lowpass(l)
+      r = v.dullRight.lowpass(r)
+    }
+    mix[start + i * 2] += l * (v.left + stepL * n)
+    mix[start + i * 2 + 1] += r * (v.right + stepR * n)
+    mix[room + i] += (l + r) * 0.5f32 * (v.send + stepS * n)
+    at += speed
+    if (at >= length) {
+      if (v.cue.loops) {
+        at -= length * math.floor(at / length)
+      } else if (at >= length + 32.0) {
+        // Past the end, and past what the far ear still had to hear.
+        v.busy = false
+        break
+      }
+    }
+  }
+  v.at = at
+  v.left = left
+  v.right = right
+  v.send = send
+  v.earLeft = earLeft
+  v.earRight = earRight
+  if (v.ends && v.level <= 0.0) v.busy = false
+}
+
+impl Mixer {
+  pub fn new(a: AllocRef) -> Self {
+    const dull = Filter.new()
+    const group: Group = {
+      .gain = 1.0, .goal = 1.0, .pace = 0.0, .now = 1.0, .cutoff = 0.0, .paused = false, .dullLeft = dull, .dullRight = dull
+    }
+    var m: Mixer = {
+      .sounds = Vec<Sound>.new(a), .voices = Vec<Voice>.new(a), .groups = { group, group, group, group, group },
+      .master = 1.0, .masterNow = 1.0, .ears = { 0.0, 0.0, 0.0 }, .rightward = { 1.0, 0.0, 0.0 },
+      .forward = { 0.0, 0.0, -1.0 }, .room = Reverb.new(a), .mix = Vec<f32>.new(a), .limit = 1.0, .time = 0.0, .trouble = ""
+    }
+    const voice: Voice = {
+      .busy = false, .generation = 1, .cue = Cue.none(), .at = 0.0, .level = 0.0, .goal = 0.0, .pace = 0.0, .ends = false,
+      .paused = false, .left = 0.0, .right = 0.0, .send = 0.0, .distance = 0.0, .earLeft = 0.0, .earRight = 0.0,
+      .fresh = true, .dullLeft = dull, .dullRight = dull
+    }
+    var ok = true
+    if let .Err(_) = m.voices.pushRepeated(voice, VOICES) { ok = false }
+    if let .Err(_) = m.mix.pushRepeated(0.0, BLOCK * 2 * (BUSES + 1)) { ok = false }
+    if (!ok) m.trouble = "not enough memory for the mixer"
+    return m
+  }
+
+  /// Keeps a sound and returns what plays it.
+  pub fn add(self: &mut Self, sound: Sound) -> Cue {
+    if (sound.trouble.len > 0) {
+      if (self.trouble.len == 0) self.trouble = sound.trouble
+      return Cue.none()
+    }
+    if let .Err(_) = self.sounds.push(sound) {
+      self.trouble = "not enough memory for the sound"
+      return Cue.none()
+    }
+    return Cue.of(@cast<u32>(self.sounds.len() - 1))
+  }
+
+  pub fn play(self: &mut Self, cue: Cue) -> Playing {
+    if (cue.sound >= self.sounds.len() || self.voices.isEmpty() || self.mix.isEmpty()) return Playing.none()
+    if (self.sounds.asSlice()[cue.sound].frames() == 0) return Playing.none()
+    const voices = self.voices.asMutSlice()
+    var chosen: usize = 0
+    var quietest: f32 = 1000000.0
+    for (var i: usize = 0; i < voices.len; i++) {
+      if (!voices[i].busy) {
+        chosen = i
+        break
+      }
+      // Something that has not been heard yet, or goes on for ever, is worth more.
+      var worth = voices[i].fresh ? 1000.0f32 : voices[i].left + voices[i].right
+      if (voices[i].cue.loops) worth += 1.0
+      if (worth < quietest) {
+        quietest = worth
+        chosen = i
+      }
+    }
+    const v = &mut voices[chosen]
+    v.generation++
+    v.busy = true
+    v.cue = cue
+    v.at = 0.0
+    v.level = cue.rise > 0.0 ? 0.0 : 1.0
+    v.goal = 1.0
+    v.pace = cue.rise > 0.0 ? 1.0 / cue.rise : 0.0
+    v.ends = false
+    v.paused = false
+    v.fresh = true
+    v.dullLeft = Filter.new()
+    v.dullRight = Filter.new()
+    return { @cast<u32>(chosen), v.generation }
+  }
+
+  fn voice(self: &mut Self, playing: Playing) -> Option<&mut Voice> {
+    if (playing.index >= self.voices.len()) return .None
+    const v = &mut self.voices.asMutSlice()[playing.index]
+    if (!v.busy || v.generation != playing.generation) return .None
+    return .Some(v)
+  }
+
+  pub fn isPlaying(self: &mut Self, playing: Playing) -> bool {
+    return match self.voice(playing) { .Some(v) => !v.ends, .None => false }
+  }
+  /// Fades out over some seconds and is gone.
+  pub fn stop(self: &mut Self, playing: Playing, seconds: f32) {
+    if let .Some(v) = self.voice(playing) {
+      v.goal = 0.0
+      // Even a sudden end needs a few milliseconds, or it clicks.
+      v.pace = 1.0 / (seconds > 0.005 ? seconds : 0.005)
+      v.ends = true
+    }
+  }
+  pub fn pause(self: &mut Self, playing: Playing, paused: bool) {
+    if let .Some(v) = self.voice(playing) { v.paused = paused }
+  }
+  pub fn move (self: &mut Self, playing: Playing, x: f32, y: f32, z: f32) {
+    if let .Some(v) = self.voice(playing) {
+      v.cue.placed = true
+      v.cue.spot = { x, y, z }
+    }
+  }
+  pub fn setVolume(self: &mut Self, playing: Playing, gain: f32) {
+    if let .Some(v) = self.voice(playing) { v.cue.gain = gain > 0.0 ? gain : 0.0 }
+  }
+  pub fn setPitch(self: &mut Self, playing: Playing, speed: f32) {
+    if let .Some(v) = self.voice(playing) { v.cue.speed = speed > 0.01 ? speed : 0.01 }
+  }
+  pub fn setMuffled(self: &mut Self, playing: Playing, hz: f32) {
+    if let .Some(v) = self.voice(playing) { v.cue.cutoff = hz }
+  }
+
+  /// Where the listener is and which way it looks.
+  pub fn listen(self: &mut Self, at: Spot, ahead: Spot, up: Spot) {
+    self.ears = at
+    const size = length(ahead)
+    if (size < 0.000001) return
+    self.forward = { ahead.x / size, ahead.y / size, ahead.z / size }
+    const side: Spot = {
+      ahead.y * up.z - ahead.z * up.y, ahead.z * up.x - ahead.x * up.z, ahead.x * up.y - ahead.y * up.x
+    }
+    const wide = length(side)
+    if (wide > 0.000001) self.rightward = { side.x / wide, side.y / wide, side.z / wide }
+  }
+
+  pub fn setMaster(self: &mut Self, gain: f32) { self.master = gain > 0.0 ? gain : 0.0 }
+  /// Moves the volume of a bus over some seconds.
+  pub fn setBus(self: &mut Self, bus: Bus, gain: f32, seconds: f32) {
+    const g = &mut self.groups[@cast<usize>(bus)]
+    g.goal = gain > 0.0 ? gain : 0.0
+    const way = g.goal > g.gain ? g.goal - g.gain : g.gain - g.goal
+    g.pace = seconds > 0.0 ? way / seconds : 0.0
+  }
+  pub fn pauseBus(self: &mut Self, bus: Bus, paused: bool) { self.groups[@cast<usize>(bus)].paused = paused }
+  /// Removes what is above `hz` from a bus, as under water. 0 turns it off.
+  pub fn muffleBus(self: &mut Self, bus: Bus, hz: f32) { self.groups[@cast<usize>(bus)].cutoff = hz }
+  /// The room everything is in: how long it rings in seconds and how loud, from 0 to 1.
+  pub fn setRoom(self: &mut Self, seconds: f32, amount: f32) { self.room.set(seconds, amount) }
+
+  /// Seconds that have been rendered.
+  pub fn seconds(self: &Self) -> f64 { return self.time }
+
+  pub fn stopAll(self: &mut Self, seconds: f32) {
+    for (var i: u32 = 0; i < self.voices.len(); i++) {
+      const generation = self.voices.asSlice()[i].generation
+      self.stop({ i, generation }, seconds)
+    }
+  }
+
+  /// Fills `out` with the next samples, left and right taking turns.
+  pub fn render(self: &mut Self, out: &mut [f32]) {
+    if (self.mix.isEmpty()) {
+      for (var i: usize = 0; i < out.len; i++) out[i] = 0.0
+      return
+    }
+    var done: usize = 0
+    while (done < out.len / 2) {
+      var frames = out.len / 2 - done
+      if (frames > BLOCK) frames = BLOCK
+      self.block(out[done * 2..(done + frames) * 2], frames)
+      done += frames
+    }
+  }
+
+  fn block(self: &mut Self, out: &mut [f32], frames: usize) {
+    const seconds: f32 = @cast<f32>(frames) / @cast<f32>(RATE)
+    const each: f32 = 1.0 / @cast<f32>(frames)
+    const mix = self.mix.asMutSlice()
+    for (var i: usize = 0; i < mix.len; i++) mix[i] = 0.0
+    const voices = self.voices.asMutSlice()
+    for (var i: usize = 0; i < voices.len; i++) {
+      const v = &mut voices[i]
+      if (!v.busy || v.paused || self.groups[@cast<usize>(v.cue.bus)].paused) continue
+      const sound = &self.sounds.asSlice()[v.cue.sound]
+      renderVoice(v, sound, self.ears, self.rightward, self.forward, mix, frames, seconds)
+    }
+    // The buses, into the first of them.
+    const master = self.masterNow
+    self.masterNow += (self.master - self.masterNow) * 0.2f32
+    for (var b: usize = 0; b < BUSES; b++) {
+      const g = &mut self.groups[b]
+      g.gain = slide(g.gain, g.goal, g.pace, seconds)
+      const from = g.now
+      const to = g.gain
+      g.now = to
+      const start = b * BLOCK * 2
+      if (g.cutoff > 0.0) {
+        g.dullLeft.tune(g.cutoff, 0.0, @cast<f32>(RATE))
+        g.dullRight.tune(g.cutoff, 0.0, @cast<f32>(RATE))
+      }
+      for (var i: usize = 0; i < frames; i++) {
+        const gain: f32 = from + (to - from) * (@cast<f32>(i) * each)
+        var l: f32 = mix[start + i * 2] * gain
+        var r: f32 = mix[start + i * 2 + 1] * gain
+        if (g.cutoff > 0.0) {
+          l = g.dullLeft.lowpass(l)
+          r = g.dullRight.lowpass(r)
+        }
+        if (b == 0) {
+          out[i * 2] = l
+          out[i * 2 + 1] = r
+        } else {
+          out[i * 2] += l
+          out[i * 2 + 1] += r
+        }
+      }
+    }
+    self.room.process(&mix[BUSES * BLOCK * 2..BUSES * BLOCK * 2 + frames], out)
+    // Turn everything down for a moment rather than let it break up.
+    for (var i: usize = 0; i < frames; i++) {
+      const gain: f32 = master + (self.masterNow - master) * (@cast<f32>(i) * each)
+      const l: f32 = out[i * 2] * gain
+      const r: f32 = out[i * 2 + 1] * gain
+      const sizeL = l < 0.0 ? -l : l
+      const sizeR = r < 0.0 ? -r : r
+      const size = sizeL > sizeR ? sizeL : sizeR
+      const allowed: f32 = size > 0.98 ? 0.98f32 / size : 1.0f32
+      if (allowed < self.limit) { self.limit = allowed } else { self.limit += (allowed - self.limit) * 0.0002f32 }
+      out[i * 2] = l * self.limit
+      out[i * 2 + 1] = r * self.limit
+    }
+    self.time += @cast<f64>(frames) / @cast<f64>(RATE)
+  }
+}
