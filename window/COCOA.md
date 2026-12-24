@@ -18,6 +18,6 @@ while (true) {
 - While someone drags an edge of the window, AppKit keeps the thread, so drawing waits until the end of the drag.
 - `runtime()` gives an `Objc` for messages of your own.
 
-Text comes one key at a time, without dead keys or input methods. Menus, dialogs, the clipboard, input methods and drag and drop are in the [native bridge](bridge/README.md).
+Text comes one key at a time, without dead keys or input methods. `readClipboard()` and `writeClipboard(text)` copy text. Menus, dialogs, other things on the clipboard, input methods and drag and drop are in the [native bridge](bridge/README.md).
 
 The check in [gfx3d/examples](../gfx3d/examples/window_check_macos.silk) opens a window on a Mac, posts keys and the mouse to it, and runs in CI.
