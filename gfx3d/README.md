@@ -195,6 +195,16 @@ while (w.next()) {
 
 Windows open on macOS (Apple silicon) and on Linux, with X11 or with Wayland through XWayland. Programs need no extra build steps or link flags for them. On a Retina screen `Window.open` and `resize` count in points, while `w.width`, `w.height` and the mouse count in pixels. `w.scale` is the number of pixels per point.
 
+## How fast is it
+
+`renderer.measure(true)` times the parts of every frame on the GPU, and `renderer.costsOfFrame()` tells them by name: `shadows`, `depth`, `occlusion`, `surfaces`, `fog` and so on. In a window the renderer is `w.renderer`. The same table for a scene of the gallery:
+
+```sh
+silk run --target gallery -O3 -- street neon speed 1920 1080 100
+```
+
+What costs the most, and how to get it back: `scene.effects.quality` goes from `.Low` to `.Ultra`. Lamps with `.shadows(false)` are much cheaper than those with shadows. `scene.fog.shafts = 0.0` keeps fog but leaves out the light in the air.
+
 ## Menus and scores
 
 `scene.overlay(texture, quads)` draws rectangles over the finished picture, in pixels from the top left and in the order of the calls. Like lines they last for one frame, and they are also in what `savePng` writes. Their colours come out exactly as given, because exposure, bloom and grading are done before.

@@ -81,8 +81,8 @@ fn contactShadow(world: vec3f, dir: vec3f, reach: f32, pixel: vec2f) -> f32 {
   return 1.0;
 }
 
-fn lampShadow(l: Light, world: vec3f, normal: vec3f, toLight: vec3f, pixel: vec2f) -> f32 {
-  if (l.layer < 0.0) { return 1.0; }
+// Where a point is in the shadow map of a lamp: xy, depth and layer. The layer is -1 behind the lamp.
+fn lampSpot(l: Light, world: vec3f, moved: vec3f) -> vec4f {
   var layer = i32(l.layer);
   if (l.kind < 1.5) {
     let v = world - l.position;
@@ -91,11 +91,18 @@ fn lampShadow(l: Light, world: vec3f, normal: vec3f, toLight: vec3f, pixel: vec2
     else if (a.y >= a.z) { layer += select(3, 2, v.y > 0.0); }
     else { layer += select(5, 4, v.z > 0.0); }
   }
-  let dist = distance(world, l.position);
-  let c = lampViews[layer] * vec4f(world + normal * dist * 0.006 + toLight * 0.01, 1.0);
-  if (c.w <= 0.0) { return 1.0; }
+  let c = lampViews[layer] * vec4f(moved, 1.0);
+  if (c.w <= 0.0) { return vec4f(-1.0); }
   let p = c.xyz / c.w;
-  let uv = p.xy * vec2f(0.5, -0.5) + 0.5;
+  return vec4f(p.xy * vec2f(0.5, -0.5) + 0.5, p.z, f32(layer));
+}
+fn lampShadow(l: Light, world: vec3f, normal: vec3f, toLight: vec3f, pixel: vec2f) -> f32 {
+  if (l.layer < 0.0) { return 1.0; }
+  let dist = distance(world, l.position);
+  let p = lampSpot(l, world, world + normal * dist * 0.006 + toLight * 0.01);
+  if (p.w < 0.0) { return 1.0; }
+  let uv = p.xy;
+  let layer = i32(p.w);
   let noise = noiseAt(pixel + 31.0, frame.jitter.z);
   let size = f32(textureDimensions(lampMap).x);
   var found = 0.0;

@@ -54,11 +54,14 @@ fn viewAt(uv: vec2f, d: f32) -> vec3f {
 
 // How open the surroundings are (alpha), and light that nearby surfaces send back.
 @fragment fn openness(in: Screen) -> @location(0) vec4f {
-  let d = depthAt(in.uv);
+  // knobs[0].z is 2 when only every second pixel of every second line gets an answer.
+  let pixel = vec2i(in.position.xy) * i32(knobs[0].z);
+  let uv0 = (vec2f(pixel) + 0.5) * frame.size.zw;
+  let d = textureLoad(depthMap, pixel, 0);
   if (d <= 0.0) { return vec4f(0.0, 0.0, 0.0, 1.0); }
-  let p = viewAt(in.uv, d);
+  let p = viewAt(uv0, d);
   let v = select(normalize(-p), vec3f(0, 0, 1), frame.clusters.w > 0.5);
-  let n = normalize((frame.view * vec4f(textureLoad(mapA, vec2i(in.position.xy), 0).xyz, 0.0)).xyz);
+  let n = normalize((frame.view * vec4f(textureLoad(mapA, pixel, 0).xyz, 0.0)).xyz);
   let noise = noiseAt(in.position.xy, frame.jitter.z);
   let noise2 = fract(noise * 7.31 + 0.37);
   let radius = 0.14 * select(-p.z * 2.0 / frame.proj[1][1], 2.0 / frame.proj[1][1], frame.clusters.w > 0.5);
@@ -82,7 +85,7 @@ fn viewAt(uv: vec2f, d: f32) -> vec3f {
       var h = low;
       for (var j = 0; j < 6; j++) {
         let s = pow((f32(j) + noise2) / 6.0, 1.6) * 0.14 + 0.0018;
-        let uv = in.uv + vec2f(dir.x * frame.size.y * frame.size.z, -dir.y) * way * s;
+        let uv = uv0 + vec2f(dir.x * frame.size.y * frame.size.z, -dir.y) * way * s;
         if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { break; }
         let q = depthAt(uv);
         if (q <= 0.0) { continue; }
@@ -116,11 +119,14 @@ fn viewAt(uv: vec2f, d: f32) -> vec3f {
   var sum = vec4f(0.0);
   var total = 0.0;
   let last = vec2i(frame.size.xy) - 1;
-  for (var y = -2; y <= 2; y++) {
-    for (var x = -2; x <= 2; x++) {
-      let q = clamp(at + vec2i(x, y) * i32(knobs[0].x), vec2i(0), last);
-      let e = metres(textureLoad(depthMap, q, 0));
-      let m = textureLoad(mapB, q, 0).xyz;
+  let part = i32(knobs[0].z);
+  let home = (at + part / 2) / part;
+  let most = last / part;
+  for (var y = -2; y < 4 - part; y++) {
+    for (var x = -2; x < 4 - part; x++) {
+      let q = clamp(home + vec2i(x, y), vec2i(0), most);
+      let e = metres(textureLoad(depthMap, q * part, 0));
+      let m = textureLoad(mapB, q * part, 0).xyz;
       let w = exp(-abs(e - z) / (z * 0.02)) * pow(saturate1(dot(n, m)), 8.0) + 1e-5;
       sum += textureLoad(mapA, q, 0) * w;
       total += w;
