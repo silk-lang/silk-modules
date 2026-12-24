@@ -11,7 +11,7 @@ struct Flat {
   let box = quads[i][0];
   // One pixel more on every side, for soft edges between pixels.
   let at = select(vec2f(-1.0), box.zw + 1.0, vec2<bool>((v & 1u) == 1u, v >= 2u));
-  let clip = (box.xy + at) * frame.size.zw * 2.0 - 1.0;
+  let clip = (box.xy + at) * frame.whole.zw * 2.0 - 1.0;
   return Flat(vec4f(clip.x, -clip.y, 0.0, 1.0), at, i);
 }
 fn texel(p: vec2i, low: vec2i, high: vec2i, level: i32) -> vec4f {

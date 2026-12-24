@@ -82,7 +82,7 @@ fn custom(s: ptr<function, Surface>, params: vec4f) {
 }
 ```
 
-**Sky, air and lens**: `scene.sky = g.Sky.timeOfDay(17.5)`, or `.gradient(top, horizon, ground) .studio(color) .picture(hdrTexture)`. `scene.fog = g.Fog.height(0.02, 0.3).volumetric(1.0)` gives light shafts. `scene.effects` is a plain struct: `exposure autoExposure tone bloom occlusion reflections bounce motionBlur contrast saturation warmth vignette grain aberration sharpen quality`. `Effects.plain()` keeps colours exactly as given.
+**Sky, air and lens**: `scene.sky = g.Sky.timeOfDay(17.5)`, or `.gradient(top, horizon, ground) .studio(color) .picture(hdrTexture)`. `scene.fog = g.Fog.height(0.02, 0.3).volumetric(1.0)` gives light shafts. `scene.effects` is a plain struct: `exposure autoExposure tone bloom occlusion reflections bounce motionBlur contrast saturation warmth vignette grain aberration sharpen quality scale`. `Effects.plain()` keeps colours exactly as given.
 
 **Flat shapes made solid**: an `Outline` has curves and holes, and `extrude` gives it depth and round edges.
 
@@ -195,6 +195,26 @@ while (w.next()) {
 
 Windows open on macOS (Apple silicon) and on Linux, with X11 or with Wayland through XWayland. Programs need no extra build steps or link flags for them. On a Retina screen `Window.open` and `resize` count in points, while `w.width`, `w.height` and the mouse count in pixels. `w.scale` is the number of pixels per point.
 
+## How fast is it
+
+`renderer.measure(true)` times the parts of every frame on the GPU, and `renderer.costsOfFrame()` tells them by name: `shadows`, `depth`, `occlusion`, `surfaces`, `fog` and so on. In a window the renderer is `w.renderer`. The same table for a scene of the gallery:
+
+```sh
+silk run --target gallery -O3 -- street neon speed 1920 1080 100
+```
+
+Milliseconds for a live frame at 1920x1080 with everything on, on the virtual Apple GPU of GitHub's macOS runners, December 2026. A real Mac has not been measured.
+
+| Scene of the gallery | Every pixel | `scale = 0.67` |
+| --- | --- | --- |
+| `temple golden` | 17.5 | 9.9 |
+| `camp night` | 22.7 | 12.9 |
+| `materials studio` | 30.0 | 15.8 |
+| `street neon` | 43.6 | 21.7 |
+| `silk golden`, 742,000 triangles | 62.1 | 38.9 |
+
+What costs the most, and how to get it back: `scene.effects.scale = 0.67` draws live frames with less than half of the pixels, and earlier frames fill in the rest. It looks nearly the same, and on a Retina or 4K screen it is the first thing to try. Still pictures and films always draw every pixel. `scene.effects.quality` goes from `.Low` to `.Ultra`. Lamps with `.shadows(false)` are much cheaper than those with shadows. `scene.fog.shafts = 0.0` keeps fog but leaves out the light in the air.
+
 ## Menus and scores
 
 `scene.overlay(texture, quads)` draws rectangles over the finished picture, in pixels from the top left and in the order of the calls. Like lines they last for one frame, and they are also in what `savePng` writes. Their colours come out exactly as given, because exposure, bloom and grading are done before.
@@ -215,6 +235,7 @@ var renderer = try g.Renderer.open(a, 1280, 720, {})
 scene.advance(dt)
 try renderer.render(&mut scene, false)  // false for live frames, true to average a still picture
 var picture = try renderer.read()        // RGBA pixels, when you need them
+try picture.savePng(a, "frame.png")
 ```
 
 `renderer.cut()` forgets the frames before, after a jump of the camera. `renderer.stats` counts draws, copies, triangles, lights and views. A shadow is drawn again only when something in it changed, so lamps over things that stand still cost little. `scene.effects.quality` decides how many lamps can have shadows: 1, 2, 4 or 10 point lights, or six times as many spots.

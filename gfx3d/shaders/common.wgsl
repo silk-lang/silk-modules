@@ -21,6 +21,7 @@ struct Frame {
   clusters: vec4f,  // slice scale, slice bias, lights, 1 when orthographic
   wind: vec4f,      // w: where fog starts, in metres
   effects: vec4f,   // occlusion, reflections, bounce, 1 when a previous frame exists
+  whole: vec4f,     // like size, of the finished picture: larger when Effects.scale is below 1
 }
 
 struct View { viewProj: mat4x4f, eye: vec4f }

@@ -54,11 +54,14 @@ fn viewAt(uv: vec2f, d: f32) -> vec3f {
 
 // How open the surroundings are (alpha), and light that nearby surfaces send back.
 @fragment fn openness(in: Screen) -> @location(0) vec4f {
-  let d = depthAt(in.uv);
+  // knobs[0].z is 2 when only every second pixel of every second line gets an answer.
+  let pixel = vec2i(in.position.xy) * i32(knobs[0].z);
+  let uv0 = (vec2f(pixel) + 0.5) * frame.size.zw;
+  let d = textureLoad(depthMap, pixel, 0);
   if (d <= 0.0) { return vec4f(0.0, 0.0, 0.0, 1.0); }
-  let p = viewAt(in.uv, d);
+  let p = viewAt(uv0, d);
   let v = select(normalize(-p), vec3f(0, 0, 1), frame.clusters.w > 0.5);
-  let n = normalize((frame.view * vec4f(textureLoad(mapA, vec2i(in.position.xy), 0).xyz, 0.0)).xyz);
+  let n = normalize((frame.view * vec4f(textureLoad(mapA, pixel, 0).xyz, 0.0)).xyz);
   let noise = noiseAt(in.position.xy, frame.jitter.z);
   let noise2 = fract(noise * 7.31 + 0.37);
   let radius = 0.14 * select(-p.z * 2.0 / frame.proj[1][1], 2.0 / frame.proj[1][1], frame.clusters.w > 0.5);
@@ -82,7 +85,7 @@ fn viewAt(uv: vec2f, d: f32) -> vec3f {
       var h = low;
       for (var j = 0; j < 6; j++) {
         let s = pow((f32(j) + noise2) / 6.0, 1.6) * 0.14 + 0.0018;
-        let uv = in.uv + vec2f(dir.x * frame.size.y * frame.size.z, -dir.y) * way * s;
+        let uv = uv0 + vec2f(dir.x * frame.size.y * frame.size.z, -dir.y) * way * s;
         if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { break; }
         let q = depthAt(uv);
         if (q <= 0.0) { continue; }
@@ -116,11 +119,14 @@ fn viewAt(uv: vec2f, d: f32) -> vec3f {
   var sum = vec4f(0.0);
   var total = 0.0;
   let last = vec2i(frame.size.xy) - 1;
-  for (var y = -2; y <= 2; y++) {
-    for (var x = -2; x <= 2; x++) {
-      let q = clamp(at + vec2i(x, y) * i32(knobs[0].x), vec2i(0), last);
-      let e = metres(textureLoad(depthMap, q, 0));
-      let m = textureLoad(mapB, q, 0).xyz;
+  let part = i32(knobs[0].z);
+  let home = (at + part / 2) / part;
+  let most = last / part;
+  for (var y = -2; y < 4 - part; y++) {
+    for (var x = -2; x < 4 - part; x++) {
+      let q = clamp(home + vec2i(x, y), vec2i(0), most);
+      let e = metres(textureLoad(depthMap, q * part, 0));
+      let m = textureLoad(mapB, q * part, 0).xyz;
       let w = exp(-abs(e - z) / (z * 0.02)) * pow(saturate1(dot(n, m)), 8.0) + 1e-5;
       sum += textureLoad(mapA, q, 0) * w;
       total += w;
@@ -195,7 +201,7 @@ fn tame(c: vec3f) -> vec3f { return c / (1.0 + luma(c)); }
 fn untame(c: vec3f) -> vec3f { return c / max(1.0 - luma(c), 1e-3); }
 fn sharpHistory(uv: vec2f) -> vec3f {
   // Five taps of a Catmull-Rom filter keep moving pictures sharp.
-  let p = uv * frame.size.xy;
+  let p = uv * frame.whole.xy;
   let c = floor(p - 0.5) + 0.5;
   let f = p - c;
   let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
@@ -203,9 +209,9 @@ fn sharpHistory(uv: vec2f) -> vec3f {
   let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
   let w3 = f * f * (-0.5 + 0.5 * f);
   let w12 = w1 + w2;
-  let t0 = (c - 1.0) * frame.size.zw;
-  let t3 = (c + 2.0) * frame.size.zw;
-  let t12 = (c + w2 / w12) * frame.size.zw;
+  let t0 = (c - 1.0) * frame.whole.zw;
+  let t3 = (c + 2.0) * frame.whole.zw;
+  let t12 = (c + w2 / w12) * frame.whole.zw;
   var s = textureSampleLevel(mapB, smooth_, vec2f(t12.x, t0.y), 0.0).rgb * w12.x * w0.y;
   s += textureSampleLevel(mapB, smooth_, vec2f(t0.x, t12.y), 0.0).rgb * w0.x * w12.y;
   s += textureSampleLevel(mapB, smooth_, vec2f(t12.x, t12.y), 0.0).rgb * w12.x * w12.y;
@@ -257,6 +263,62 @@ fn sharpHistory(uv: vec2f) -> vec3f {
   let speed = length(moved * frame.size.xy);
   let blend = max(knobs[0].x, mix(0.06, 0.18, saturate1(speed / 20.0)));
   return vec4f(untame(fromYcc(mix(kept, toYcc(tame(now)), blend))), 1.0);
+}
+// The same for a picture with more pixels than this frame has. Every frame looks at slightly other points, so
+// a few of them together have the detail of the whole picture.
+@fragment fn grow(in: Screen) -> @location(0) vec4f {
+  // Where this pixel is in the shifted small picture.
+  let shift = frame.jitter.xy * vec2f(0.5, -0.5);
+  let p = (in.uv + shift) * frame.size.xy;
+  let last = vec2i(frame.size.xy) - 1;
+  let at = clamp(vec2i(floor(p)), vec2i(0), last);
+  let more = frame.whole.xy * frame.size.zw;
+  let rough = textureSampleLevel(mapA, smooth_, in.uv + shift, 0.0).rgb;
+  if (knobs[0].x >= 1.0) { return vec4f(rough, 1.0); }
+  var near = -1.0;
+  var best = at;
+  var mean = vec3f(0.0);
+  var square = vec3f(0.0);
+  var sum = vec3f(0.0);
+  var total = 0.0;
+  var closest = 0.0;
+  for (var y = -1; y <= 1; y++) {
+    for (var x = -1; x <= 1; x++) {
+      let q = clamp(at + vec2i(x, y), vec2i(0), last);
+      let e = textureLoad(depthMap, q, 0);
+      if (e > near) { near = e; best = q; }
+      let c = toYcc(tame(textureLoad(mapA, q, 0).rgb));
+      mean += c;
+      square += c * c;
+      // Points near the middle of this pixel tell the most about it.
+      let far = (vec2f(q) + 0.5 - p) * more;
+      let w = exp(-2.3 * dot(far, far));
+      sum += c * w;
+      total += w;
+      closest = max(closest, w);
+    }
+  }
+  mean /= 9.0;
+  let spread = sqrt(max(square / 9.0 - mean * mean, vec3f(0.0))) * 1.25;
+  var moved = textureLoad(mapC, best, 0).xy;
+  if (near <= 0.0) {
+    let w = worldAt(in.uv, 1e-6);
+    let old = frame.prevViewProj * vec4f(w, 1.0);
+    let cur = frame.steadyViewProj * vec4f(w, 1.0);
+    moved = (cur.xy / cur.w - old.xy / old.w) * vec2f(0.5, -0.5);
+  }
+  let uv = in.uv - moved;
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return vec4f(rough, 1.0); }
+  let now = mix(toYcc(tame(rough)), sum / max(total, 1e-5), saturate1(closest * 4.0));
+  let past = toYcc(tame(sharpHistory(uv)));
+  let off = past - mean;
+  let unit = abs(off / max(spread, vec3f(1e-4)));
+  let most = max(unit.x, max(unit.y, unit.z));
+  let kept = select(past, mean + off / most, most > 1.0);
+  let speed = length(moved * frame.whole.xy);
+  // A point far from this pixel says little, unless things move fast.
+  let blend = max(knobs[0].x, mix(0.1 * closest + 0.005, 0.18, saturate1(speed / 20.0)));
+  return vec4f(untame(fromYcc(mix(kept, now, blend))), 1.0);
 }
 
 @fragment fn copyMain(in: Screen) -> @location(0) vec4f { return textureSampleLevel(mapA, smooth_, in.uv, 0.0); }
@@ -322,7 +384,7 @@ fn blurOf(z: f32) -> f32 {
 }
 @fragment fn streak(in: Screen) -> @location(0) vec4f {
   let v = textureSampleLevel(mapC, smooth_, in.uv, 0.0).xy * knobs[0].x;
-  let len = length(v * frame.size.xy);
+  let len = length(v * frame.whole.xy);
   let c = textureSampleLevel(mapA, smooth_, in.uv, 0.0).rgb;
   if (len < 0.75) { return vec4f(c, 1.0); }
   let w = v * min(1.0, 60.0 / len);
@@ -386,7 +448,7 @@ fn encode(c: vec3f) -> vec3f { return select(1.055 * pow(max(c, vec3f(0.0)), vec
     c.b = textureSampleLevel(mapA, smooth_, in.uv + o, 0.0).b;
   }
   if (knobs[2].z > 0.0) {
-    let t = frame.size.zw;
+    let t = frame.whole.zw;
     let a = tame(textureSampleLevel(mapA, smooth_, in.uv + vec2f(t.x, 0.0), 0.0).rgb);
     let b = tame(textureSampleLevel(mapA, smooth_, in.uv - vec2f(t.x, 0.0), 0.0).rgb);
     let d = tame(textureSampleLevel(mapA, smooth_, in.uv + vec2f(0.0, t.y), 0.0).rgb);

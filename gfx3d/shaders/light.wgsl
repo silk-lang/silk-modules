@@ -52,6 +52,8 @@ fn sunShadow(world: vec3f, normal: vec3f, depth: f32, pixel: vec2f) -> f32 {
   if (found < 0.5) { return 1.0; }
   let gap = (sum / found - p.z) * range;
   let blur = clamp(gap * frame.sunDir.w / texel, 1.0, 40.0) / size.x;
+  // Something in the way of every ray, in a wider circle than the soft edge needs.
+  if (found > 9.5 && blur <= search && c < 3) { return 0.0; }
   var lit = 0.0;
   for (var i = 0; i < 16; i++) {
     lit += textureSampleCompareLevel(sunMap, compare, uv + vogel(f32(i), 16.0, noise) * blur, c, p.z);
@@ -81,8 +83,8 @@ fn contactShadow(world: vec3f, dir: vec3f, reach: f32, pixel: vec2f) -> f32 {
   return 1.0;
 }
 
-fn lampShadow(l: Light, world: vec3f, normal: vec3f, toLight: vec3f, pixel: vec2f) -> f32 {
-  if (l.layer < 0.0) { return 1.0; }
+// Where a point is in the shadow map of a lamp: xy, depth and layer. The layer is -1 behind the lamp.
+fn lampSpot(l: Light, world: vec3f, moved: vec3f) -> vec4f {
   var layer = i32(l.layer);
   if (l.kind < 1.5) {
     let v = world - l.position;
@@ -91,11 +93,18 @@ fn lampShadow(l: Light, world: vec3f, normal: vec3f, toLight: vec3f, pixel: vec2
     else if (a.y >= a.z) { layer += select(3, 2, v.y > 0.0); }
     else { layer += select(5, 4, v.z > 0.0); }
   }
-  let dist = distance(world, l.position);
-  let c = lampViews[layer] * vec4f(world + normal * dist * 0.006 + toLight * 0.01, 1.0);
-  if (c.w <= 0.0) { return 1.0; }
+  let c = lampViews[layer] * vec4f(moved, 1.0);
+  if (c.w <= 0.0) { return vec4f(-1.0); }
   let p = c.xyz / c.w;
-  let uv = p.xy * vec2f(0.5, -0.5) + 0.5;
+  return vec4f(p.xy * vec2f(0.5, -0.5) + 0.5, p.z, f32(layer));
+}
+fn lampShadow(l: Light, world: vec3f, normal: vec3f, toLight: vec3f, pixel: vec2f) -> f32 {
+  if (l.layer < 0.0) { return 1.0; }
+  let dist = distance(world, l.position);
+  let p = lampSpot(l, world, world + normal * dist * 0.006 + toLight * 0.01);
+  if (p.w < 0.0) { return 1.0; }
+  let uv = p.xy;
+  let layer = i32(p.w);
   let noise = noiseAt(pixel + 31.0, frame.jitter.z);
   let size = f32(textureDimensions(lampMap).x);
   var found = 0.0;
@@ -109,6 +118,7 @@ fn lampShadow(l: Light, world: vec3f, normal: vec3f, toLight: vec3f, pixel: vec2
   if (found < 0.5) { return 1.0; }
   let ratio = max(sum / found, 1e-4) * p.z;
   let blur = clamp((1.0 / max(ratio, 0.05) - 1.0) * l.size / dist * 0.6, 1.2 / size, 0.05);
+  if (found > 5.5 && blur <= search) { return 0.0; }
   var lit = 0.0;
   for (var i = 0; i < 10; i++) {
     lit += textureSampleCompareLevel(lampMap, compare, clamp(uv + vogel(f32(i), 10.0, noise) * blur, vec2f(0.0), vec2f(1.0)), layer, p.z);
@@ -132,19 +142,21 @@ fn schlick(f0: vec3f, f90: f32, c: f32) -> vec3f { let p = pow(1.0 - c, 5.0); re
 
 // Light of strength 1 that arrives straight on turns a white surface white,
 // so mirrors get the factor of pi that diffuse surfaces lose.
-fn shadeLight(s: Shade, l: vec3f, color: vec3f, lit: f32, a: f32, energy: f32) -> vec3f {
+// The two halves are apart, because lamps with a size shine into mirrors from another direction.
+fn shadeSoft(s: Shade, l: vec3f, color: vec3f, lit: f32) -> vec3f {
   let raw = dot(s.n, l);
   let nl = saturate1(raw);
-  var out = vec3f(0.0);
-  if (s.scatter.w > 0.0) {
-    // Light wraps around and bleeds through.
-    let w = s.scatter.w * 0.6;
-    let soft = saturate1((raw + w) / ((1.0 + w) * (1.0 + w)));
-    let back = pow(saturate1(dot(s.v, -normalize(l + s.n * 0.35))), 4.0) * s.scatter.w;
-    out += s.diffuse * color * mix(vec3f(nl * lit), soft * s.scatter.rgb * mix(lit, 1.0, 0.25) + nl * lit * (1.0 - s.scatter.rgb * 0.4), s.scatter.w);
-    out += color * s.scatter.rgb * back * mix(lit, 1.0, 0.3) * 0.6;
-  } else { out += s.diffuse * color * nl * lit; }
-  if (nl <= 0.0 || lit <= 0.0) { return out; }
+  if (s.scatter.w <= 0.0) { return s.diffuse * color * nl * lit; }
+  // Light wraps around and bleeds through.
+  let w = s.scatter.w * 0.6;
+  let soft = saturate1((raw + w) / ((1.0 + w) * (1.0 + w)));
+  let back = pow(saturate1(dot(s.v, -normalize(l + s.n * 0.35))), 4.0) * s.scatter.w;
+  return s.diffuse * color * mix(vec3f(nl * lit), soft * s.scatter.rgb * mix(lit, 1.0, 0.25) + nl * lit * (1.0 - s.scatter.rgb * 0.4), s.scatter.w)
+    + color * s.scatter.rgb * back * mix(lit, 1.0, 0.3) * 0.6;
+}
+fn shadeGloss(s: Shade, l: vec3f, color: vec3f, lit: f32, a: f32, energy: f32) -> vec3f {
+  let nl = saturate1(dot(s.n, l));
+  if (nl <= 0.0 || lit <= 0.0) { return vec3f(0.0); }
   let h = normalize(s.v + l);
   let nh = saturate1(dot(s.n, h));
   let vh = saturate1(dot(s.v, h));
@@ -154,15 +166,14 @@ fn shadeLight(s: Shade, l: vec3f, color: vec3f, lit: f32, a: f32, energy: f32) -
     let e = dot(q, q);
     d = 1.0 / (PI * s.ax * s.ay * e * e);
   }
-  let f = schlick(s.f0, s.f90, vh);
-  var spec = f * min(d * smith(s.nv, nl, a), 4000.0) * s.energy * energy;
+  var spec = schlick(s.f0, s.f90, vh) * min(d * smith(s.nv, nl, a), 4000.0) * s.energy * energy;
   if (s.sheen.w > 0.0) {
     let inv = 1.0 / max(s.sheen.w * s.sheen.w, 0.01);
     let sinH = sqrt(max(1.0 - nh * nh, 0.0078));
     let charlie = (2.0 + inv) * pow(sinH, inv) / (2.0 * PI);
     spec += s.sheen.rgb * charlie / (4.0 * (nl + s.nv - nl * s.nv));
   }
-  out += PI * spec * color * nl * lit;
+  var out = PI * spec * color * nl * lit;
   if (s.coat > 0.0) {
     let cn = saturate1(dot(s.coatN, l));
     let cf = (0.04 + 0.96 * pow(1.0 - vh, 5.0)) * s.coat;
@@ -201,8 +212,7 @@ fn shadeLamp(s: Shade, l: Light, world: vec3f, smoothN: vec3f, receives: bool, p
     let near = to + l.right * q.x + up * q.y;
     let nd = length(near);
     let wide = saturate1(s.a + sqrt(l.width * l.height) * 0.3 / nd);
-    let dark = Shade(s.n, s.v, s.r, s.nv, vec3f(0.0), s.f0, s.f90, s.a, s.a, s.a, s.x, s.y, s.coatN, s.coatA, s.coat, vec4f(0.0), vec4f(0.0), s.energy);
-    out += shadeLight(dark, near / nd, l.color * l.width * l.height / (nd * nd + l.width * l.height * 0.1), saturate1(dot(-near / nd, l.direction)), s.a, (s.a / wide) * (s.a / wide));
+    out += shadeGloss(s, near / nd, l.color * l.width * l.height / (nd * nd + l.width * l.height * 0.1), saturate1(dot(-near / nd, l.direction)), s.a, (s.a / wide) * (s.a / wide));
     return out * window * window;
   }
   let dir = to / dist;
@@ -218,12 +228,7 @@ fn shadeLamp(s: Shade, l: Light, world: vec3f, smoothN: vec3f, receives: bool, p
   let across = dot(to, s.r) * s.r - to;
   let near = normalize(to + across * saturate1(l.size / max(length(across), 1e-4)));
   let wide = saturate1(s.a + l.size * 0.5 / dist);
-  var bulb = s;
-  bulb.diffuse = vec3f(0.0);
-  bulb.scatter = vec4f(0.0);
-  var plain = s;
-  plain.f0 = vec3f(0.0); plain.f90 = 0.0; plain.coat = 0.0; plain.sheen = vec4f(0.0);
-  return shadeLight(plain, dir, l.color * power, lit, s.a, 1.0) + shadeLight(bulb, near, l.color * power, lit, s.a, (s.a / wide) * (s.a / wide));
+  return shadeSoft(s, dir, l.color * power, lit) + shadeGloss(s, near, l.color * power, lit, s.a, (s.a / wide) * (s.a / wide));
 }
 fn clusterOf(pixel: vec2f, depth: f32) -> u32 {
   let slice = clamp(i32(log2(max(depth, 1e-4)) * frame.clusters.x + frame.clusters.y), 0, 23);
@@ -234,6 +239,8 @@ fn clusterOf(pixel: vec2f, depth: f32) -> u32 {
 // Rough mirrors scatter their rays, so neighbours share what they found.
 // Bright finds count for less, which stops single pixels from sparkling.
 fn mirrorAt(at: vec2i, rough: f32) -> vec4f {
+  // The search for mirror images leaves rough surfaces out.
+  if (rough > 0.65 || frame.effects.y <= 0.0) { return vec4f(0.0); }
   let mine = textureLoad(mirrorMap, at, 0);
   if (rough < 0.04) { return mine; }
   let far = metres(textureLoad(depthMap, at, 0));
@@ -356,14 +363,12 @@ fn litSurface(s: Surface, m: Material, pixel: vec2f, receives: bool, solid: bool
     let off = k.r - frame.sunDir.xyz * dot(k.r, frame.sunDir.xyz);
     let disc = normalize(frame.sunDir.xyz + off * saturate1(sin(frame.sunDir.w) / max(length(off), 1e-4)));
     let wide = saturate1(k.a + frame.sunDir.w * 0.5);
-    var gloss = k; gloss.diffuse = vec3f(0.0); gloss.scatter = vec4f(0.0);
-    var plain = k; plain.f0 = vec3f(0.0); plain.f90 = 0.0; plain.coat = 0.0; plain.sheen = vec4f(0.0);
-    light += shadeLight(plain, frame.sunDir.xyz, frame.sunColor.rgb, lit, k.a, 1.0);
-    light += shadeLight(gloss, disc, frame.sunColor.rgb, lit, k.a, (k.a / wide) * (k.a / wide));
+    light += shadeSoft(k, frame.sunDir.xyz, frame.sunColor.rgb, lit);
+    light += shadeGloss(k, disc, frame.sunColor.rgb, lit, k.a, (k.a / wide) * (k.a / wide));
     if (m.thin > 0.0 && dot(through.n, frame.sunDir.xyz) > 0.0) {
       var behind = 1.0;
       if (receives) { behind = sunShadow(s.world, -s.smoothNormal, depth, pixel); }
-      light += shadeLight(through, frame.sunDir.xyz, frame.sunColor.rgb, behind, 1.0, 1.0);
+      light += shadeSoft(through, frame.sunDir.xyz, frame.sunColor.rgb, behind);
     }
   }
   if (frame.clusters.z > 0.0) {

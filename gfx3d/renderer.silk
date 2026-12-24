@@ -5,8 +5,10 @@ import std.collections.bytes { ByteBuf }
 import std.mem.allocator { AllocRef }
 import std.math.single as math
 import std.env as env
+import std.time { Instant }
+import std.encoding.endian { readU64Le }
 import webgpu { Device, DeviceRequest, AdapterOptions, NativeSurface, GpuError, Handle, ColorTarget, ColorAttachment, RenderPassOptions, RenderPipelineOptions, VertexBufferLayout,
-  BindingRange, TextureRegion, BufferImage }
+  BindingRange, TextureRegion, BufferImage, PassQueries }
 import webgpu_sys as sys
 import places { PLACES }
 import errors { Error }
@@ -47,7 +49,15 @@ const P_STREAK: usize = 10
 const P_MEASURE: usize = 11
 const P_FINISH: usize = 12
 const P_COPY8: usize = 13
-const P_COUNT: usize = 14
+const P_GROW: usize = 14
+const P_COUNT: usize = 15
+
+// The passes for the air.
+const A_PLAIN: usize = 0
+const A_FINE: usize = 1
+const A_HALF: usize = 2
+const A_OVER: usize = 3
+const A_OVER_HALF: usize = 4
 
 pub struct RendererOptions<'a> {
   // Path of the WebGPU library that gpu/prepare.sh makes. Empty looks at SILK_DAWN and the usual places.
@@ -56,11 +66,19 @@ pub struct RendererOptions<'a> {
 
 pub struct Stats { pub draws: u32, pub instances: u32, pub triangles: u64, pub lights: u32, pub views: u32 }
 
+// What one part of the last frame took. "program" is the time before the GPU gets the work.
+pub struct Cost { pub name: str<'static>, pub ms: f32 }
+
+// Passes that measure() can time in one frame.
+const TIMED: u32 = 256
+
 pub owned struct Renderer {
   pub device: Device,
   pub width: u32,
   pub height: u32,
   pub stats: Stats,
+  // Size of the picture while the scene is drawn.
+  inWidth: u32, inHeight: u32,
   frame: Frame,
   geoLayout: Handle, texLayout: Handle, lightLayout: Handle, screenLayout: Handle, skyLayout: Handle, lineLayout: Handle,
   meshPipes: Handle, depthPipes: Handle, screenPipes: Handle, skyPipes: Handle, linePipes: Handle, pictureLayout: Handle, moteLayout: Handle,
@@ -75,8 +93,8 @@ pub owned struct Renderer {
   skyMips: [8]Handle,
   skyShaders: [4]Handle,
   skyMark: u64,
-  screenShaders: [14]Handle,
-  linePipe: Handle, fogPipe: Handle, quadPipe: Handle, showPipe: Handle, showFormat: u32, motePipe: Handle,
+  screenShaders: [15]Handle,
+  linePipe: Handle, airPipes: [5]Handle, quadPipe: Handle, showPipe: Handle, showFormat: u32, motePipe: Handle,
   modules: Vec<Pipe>,
   pipes: Vec<Pipe>,
   screenGroups: Vec<Group>,
@@ -96,6 +114,12 @@ pub owned struct Renderer {
   pastView: Mat4,
   materialVersion: u32,
   hadMaterials: bool,
+  // Two times for each pass, the buffers that bring them back, and the part of the frame that each pass is in.
+  clock: Handle, clockBuffer: Handle, clockRead: Handle,
+  measuring: bool,
+  stage: str<'static>,
+  stages: Vec<str<'static>>,
+  costs: Vec<Cost>,
   alloc: AllocRef,
 }
 
@@ -131,14 +155,15 @@ fn addSource(out: &mut Vec<u8>, text: str, skin: bool, custom: bool) -> bool {
 // Opens a device for pictures, or for the window of `target`.
 fn tryDevice(a: AllocRef, path: str, target: Option<NativeSurface>) -> Result<Device, GpuError> {
   var selection: AdapterOptions = { .powerPreference = sys.WGPUPowerPreference_HighPerformance }
-  var none: [1]u32 = {}
   // The window lives as long as the caller says it does.
   var request = match target {
     .Some(t) => try unsafe { DeviceRequest.startForSurface(a, path, selection, t) },
     .None => try DeviceRequest.start(a, path, selection),
   }
   try request.wait()
-  try request.startDevice(none[..0], "")
+  // The clock is only for measure().
+  var clock: [1]u32 = { sys.WGPUFeatureName_TimestampQuery }
+  try request.startDevice(request.hasFeature(clock[0]) ? clock[..] : clock[..0], "")
   try request.wait()
   return request.finish()
 }
@@ -242,7 +267,7 @@ impl Renderer {
     for (var i: usize = 0; i < 4; i++) skyShaders[i] = try gpu.screenPipeline(&mut g, skyPipes, skyCode, names[i], HDR, .Replace)
 
     var code = try g.createShader("screen", SCREEN)
-    var screens: [14]Handle = {}
+    var screens: [15]Handle = {}
     var targets: [1]ColorTarget = { gpu.colorTarget(HDR, .Replace) }
     var sky: RenderPipelineOptions = { .label = "sky", .layout = screenPipes, .vertex = { .shader = code, .entry = "farScreen" },
       .fragment = { .shader = code, .entry = "skyMain" }, .targets = &targets,
@@ -251,6 +276,7 @@ impl Renderer {
     screens[P_OPEN] = try gpu.screenPipeline(&mut g, screenPipes, code, "openness", HDR, .Replace)
     screens[P_CALM] = try gpu.screenPipeline(&mut g, screenPipes, code, "calm", HDR, .Replace)
     screens[P_MIRROR] = try gpu.screenPipeline(&mut g, screenPipes, code, "mirrors", HDR, .Replace)
+    screens[P_GROW] = try gpu.screenPipeline(&mut g, screenPipes, code, "grow", HDR, .Replace)
     screens[P_SETTLE] = try gpu.screenPipeline(&mut g, screenPipes, code, "settle", HDR, .Replace)
     screens[P_COPY] = try gpu.screenPipeline(&mut g, screenPipes, code, "copyMain", HDR, .Replace)
     screens[P_SHRINK] = try gpu.screenPipeline(&mut g, screenPipes, code, "shrink", HDR, .Replace)
@@ -295,7 +321,7 @@ impl Renderer {
     var exposure: [2]Target = { try gpu.target(&mut g, 1, 1, HDR), try gpu.target(&mut g, 1, 1, HDR) }
     var none = Handle.none()
     var r: Renderer = {
-      .device = g, .width = 0, .height = 0, .frame = Frame.new(a),
+      .device = g, .width = 0, .height = 0, .inWidth = 0, .inHeight = 0, .frame = Frame.new(a),
       .geoLayout = geoLayout, .texLayout = texLayout, .lightLayout = lightLayout, .screenLayout = screenLayout, .skyLayout = skyLayout,
       .lineLayout = lineLayout, .meshPipes = meshPipes, .depthPipes = depthPipes, .screenPipes = screenPipes, .skyPipes = skyPipes, .linePipes = linePipes,
       .pictureLayout = pictureLayout, .moteLayout = moteLayout, .motePipe = motePipe,
@@ -308,7 +334,8 @@ impl Renderer {
       .diffuseCube = diffuseCube, .diffuseAll = diffuseAll, .skyMips = skyMips, .skyShaders = skyShaders, .screenShaders = screens,
       .linePipe = linePipe, .quadPipe = quadPipe, .modules = Vec<Pipe>.new(a), .pipes = Vec<Pipe>.new(a), .screenGroups = Vec<Group>.new(a),
       .texGroups = Vec<Group>.new(a), .meshes = Vec<GpuMesh>.new(a), .textures = Vec<GpuTexture>.new(a),
-      .behindMips = Vec<Handle>.new(a), .glowMips = Vec<Handle>.new(a), .exposure = exposure, .knobs = Vec<f32>.new(a), .alloc = a,
+      .behindMips = Vec<Handle>.new(a), .glowMips = Vec<Handle>.new(a), .exposure = exposure, .knobs = Vec<f32>.new(a), .alloc = a, .stage = "",
+      .stages = Vec<str<'static>>.new(a), .costs = Vec<Cost>.new(a),
     }
     try r.resize(width, height)
     return .Ok(r)
@@ -325,6 +352,11 @@ impl Renderer {
   pub fn resize(self: &mut Self, width: u32, height: u32) -> Result<bool, GpuError> {
     if (width == 0 || height == 0) return .Err(.InvalidRange)
     if (width == self.width && height == self.height) return .Ok(false)
+    return self.fit(width, height, width, height)
+  }
+  // Makes room for a picture of one size that is drawn at another.
+  fn fit(self: &mut Self, wholeWidth: u32, wholeHeight: u32, width: u32, height: u32) -> Result<bool, GpuError> {
+    if (wholeWidth == self.width && wholeHeight == self.height && width == self.inWidth && height == self.inHeight) return .Ok(false)
     self.dropScreenGroups()
     var g = &mut self.device
     var old: [12]Target = { self.depth, self.normal, self.motion, self.open, self.calm, self.mirror, self.hdr, self.spare, self.spare2,
@@ -344,11 +376,11 @@ impl Renderer {
     self.calm = try gpu.target(g, width, height, HDR)
     self.mirror = try gpu.target(g, width, height, HDR)
     self.hdr = try gpu.target(g, width, height, HDR)
-    self.spare = try gpu.target(g, width, height, HDR)
-    self.spare2 = try gpu.target(g, width, height, HDR)
-    self.past[0] = try gpu.target(g, width, height, HDR)
-    self.past[1] = try gpu.target(g, width, height, HDR)
-    self.output = try gpu.target(g, width, height, RGBA8)
+    self.spare = try gpu.target(g, wholeWidth, wholeHeight, HDR)
+    self.spare2 = try gpu.target(g, wholeWidth, wholeHeight, HDR)
+    self.past[0] = try gpu.target(g, wholeWidth, wholeHeight, HDR)
+    self.past[1] = try gpu.target(g, wholeWidth, wholeHeight, HDR)
+    self.output = try gpu.target(g, wholeWidth, wholeHeight, RGBA8)
     var mips: u32 = 1
     while (mips < 9 && ((width | height) >> mips) != 0) mips++
     self.behind = try gpu.texture(g, width, height, 1, mips, HDR)
@@ -356,8 +388,8 @@ impl Renderer {
     for (var i: u32 = 0; i < mips; i++) {
       if let .Err(_) = self.behindMips.push(try gpu.view(g, self.behind, FLAT, HDR, i, 1, 0, 1)) { return .Err(.Allocation) }
     }
-    var w = math.max(@cast<f32>(width) * 0.5f, 1.0f)
-    var h = math.max(@cast<f32>(height) * 0.5f, 1.0f)
+    var w = math.max(@cast<f32>(wholeWidth) * 0.5f, 1.0f)
+    var h = math.max(@cast<f32>(wholeHeight) * 0.5f, 1.0f)
     var small = @cast<u32>(math.min(w, h))
     mips = 1
     while (mips < @cast<u32>(GLOW_MIPS) && (small >> (mips + 1)) > 1) mips++
@@ -365,8 +397,10 @@ impl Renderer {
     for (var i: u32 = 0; i < mips; i++) {
       if let .Err(_) = self.glowMips.push(try gpu.view(g, self.glow, FLAT, HDR, i, 1, 0, 1)) { return .Err(.Allocation) }
     }
-    self.width = width
-    self.height = height
+    self.width = wholeWidth
+    self.height = wholeHeight
+    self.inWidth = width
+    self.inHeight = height
     self.settled = 0
     return .Ok(true)
   }
@@ -399,17 +433,70 @@ impl Renderer {
     return .Ok(h)
   }
 
+  // Times the parts of every frame from now on. Each frame then waits for the GPU, so the whole is slower than
+  // without. False when the GPU has no clock.
+  pub fn measure(self: &mut Self, on: bool) -> bool {
+    self.measuring = false
+    self.costs.clear()
+    if (!on || !self.device.enabled(sys.WGPUFeatureName_TimestampQuery)) return !on
+    if (!self.clock.present()) {
+      match self.makeClock() { .Ok(_) => {}, .Err(_) => { return false } }
+    }
+    self.measuring = true
+    return true
+  }
+  // What the last frame took, part by part, in the order of drawing. Passes can overlap on the GPU.
+  pub fn costsOfFrame(self: &Self) -> &[Cost] { return self.costs.asSlice() }
+  fn makeClock(self: &mut Self) -> Result<bool, GpuError> {
+    var size = @cast<u64>(TIMED) * 16
+    self.clockBuffer = try self.device.buffer(size, sys.WGPUBufferUsage_QueryResolve | sys.WGPUBufferUsage_CopySrc)
+    self.clockRead = try self.device.buffer(size, sys.WGPUBufferUsage_CopyDst | sys.WGPUBufferUsage_MapRead)
+    self.clock = try self.device.querySet(sys.WGPUQueryType_Timestamp, TIMED * 2)
+    return .Ok(true)
+  }
+  fn tick(self: &mut Self) -> PassQueries {
+    var at = @cast<u32>(self.stages.len())
+    if (!self.measuring || at >= TIMED || !ok(self.stages.push(self.stage))) return {}
+    return { .timestamps = self.clock, .startIndex = at * 2, .endIndex = at * 2 + 1 }
+  }
+  fn cost(self: &mut Self, name: str<'static>, ms: f32) {
+    for (var i: usize = 0; i < self.costs.len(); i++) {
+      if (self.costs.at(i).name.ptr == name.ptr) {
+        self.costs.asMutSlice()[i].ms += ms
+        return
+      }
+    }
+    _ = self.costs.push({ name, ms })
+  }
+  fn readClock(self: &mut Self) -> Result<bool, GpuError> {
+    var n = self.stages.len()
+    if (n == 0) return .Ok(false)
+    var bytes = match Vec<u8>.zeroed(self.alloc, n * 16) { .Ok(v) => v, .Err(_) => { return .Err(.Allocation) } }
+    try self.device.readBuffer(self.clockRead, 0, bytes.asMutSlice())
+    for (var i: usize = 0; i < n; i++) {
+      var from = readU64Le(bytes.asSlice(), i * 16)
+      var to = readU64Le(bytes.asSlice(), i * 16 + 8)
+      var name = *self.stages.at(i)
+      self.cost(name, to > from ? @cast<f32>(@cast<f64>(to - from) / 1e6) : 0.0)
+    }
+    return .Ok(true)
+  }
+
   // One full-screen pass from up to three pictures into another.
   fn pass(self: &mut Self, which: usize, a: Handle, b: Handle, c: Handle, depth: Handle, to: Handle, keep: bool, knobs: &[f32])
+      -> Result<bool, GpuError> { return self.passIn(1, which, a, b, c, depth, to, keep, knobs) }
+  // The same, into the top left half of the picture in both ways when `part` is 2.
+  fn passIn(self: &mut Self, part: u32, which: usize, a: Handle, b: Handle, c: Handle, depth: Handle, to: Handle, keep: bool, knobs: &[f32])
       -> Result<bool, GpuError> {
     var at = self.knob(knobs)
     var group = try self.screenGroup(a, b, c, Handle.none(), depth)
     var colors: [1]ColorAttachment = { { .view = to, .loadOp = keep ? sys.WGPULoadOp_Load : sys.WGPULoadOp_Clear } }
-    var o: RenderPassOptions = { .colors = &colors }
+    var o: RenderPassOptions = { .colors = &colors, .queries = self.tick() }
     var offset: [1]u32 = { at }
     var p = try self.device.beginRenderPassWith(&o)
     try p.setPipeline(self.screenShaders[which])
     try p.setBindGroup(0, group, offset)
+    if (part > 1) p.setViewport(0.0, 0.0, @cast<f32>((self.inWidth + 1) / part), @cast<f32>((self.inHeight + 1) / part), 0.0, 1.0)
     p.draw(3, 1, 0, 0)
     return .Ok(true)
   }
@@ -758,7 +845,7 @@ impl Renderer {
     var group = try self.device.bindGroupRanges(self.skyLayout, list)
     {
       var colors: [1]ColorAttachment = { { .view = to } }
-      var o: RenderPassOptions = { .colors = &colors }
+      var o: RenderPassOptions = { .colors = &colors, .queries = self.tick() }
       var p = try self.device.beginRenderPassWith(&o)
       try p.setPipeline(self.skyShaders[which])
       try p.setBindGroup(0, group, offset)
@@ -814,7 +901,7 @@ impl Renderer {
     var eye = s.camera.position
     for (var i: usize = 0; i < f.viewCount; i++) {
       var data: [20]f32 = {}
-      for (var k: usize = 0; k < 16; k++) data[k] = f.views[i].v[k]
+      for (var k: usize = 0; k < 16; k++) data[k] = f.views.at(i).v[k]
       data[16] = eye.x
       data[17] = eye.y
       data[18] = eye.z
@@ -912,28 +999,37 @@ impl Renderer {
     return .Ok(true)
   }
 
-  fn fogPass(self: &mut Self, s: &Scene) -> Result<bool, GpuError> {
-    if (!self.fogPipe.present()) {
+  // Which light is in the air goes into the picture that the openness no longer needs. Then the fog covers the scene.
+  fn fogPass(self: &mut Self, s: &Scene, part: u32) -> Result<bool, GpuError> {
+    var shafts = s.fog.shafts > 0.0
+    if (shafts) try self.airPass(s, part == 2 ? A_HALF : A_FINE, self.white.view, self.open.view, part)
+    return self.airPass(s, !shafts ? A_PLAIN : part == 2 ? A_OVER_HALF : A_OVER, self.open.view, self.hdr.view, 1)
+  }
+  fn airPass(self: &mut Self, s: &Scene, which: usize, from: Handle, to: Handle, part: u32) -> Result<bool, GpuError> {
+    if (!self.airPipes[which].present()) {
+      var names: [5]str = { "fogPlain", "airFine", "airHalf", "fogFine", "fogHalf" }
       var code = try self.module(s, 0)
-      self.fogPipe = try gpu.screenPipeline(&mut self.device, self.meshPipes, code, "fogMain", HDR, .Through)
+      self.airPipes[which] = try gpu.screenPipeline(&mut self.device, self.meshPipes, code, names[which], HDR, which == A_FINE || which == A_HALF ? .Replace : .Through)
     }
-    var list: [4]BindingRange = { whole(0, self.white.view), whole(1, self.white.view), whole(2, self.white.view), whole(3, self.white.view) }
-    var plain = try self.device.bindGroupRanges(self.texLayout, list)
+    var list: [4]BindingRange = { whole(0, from), whole(1, self.white.view), whole(2, self.white.view), whole(3, self.white.view) }
+    var group = try self.device.bindGroupRanges(self.texLayout, list)
     {
-      var colors: [1]ColorAttachment = { { .view = self.hdr.view, .loadOp = sys.WGPULoadOp_Load } }
-      var o: RenderPassOptions = { .colors = &colors }
+      var fresh = which == A_FINE || which == A_HALF
+      var colors: [1]ColorAttachment = { { .view = to, .loadOp = fresh ? sys.WGPULoadOp_Clear : sys.WGPULoadOp_Load } }
+      var o: RenderPassOptions = { .colors = &colors, .queries = self.tick() }
       var zero: [1]u32 = { 0 }
       var geoGroup = self.geoGroup
       var lightGroup = self.lightGroup
-      var pipe = self.fogPipe
+      var pipe = self.airPipes[which]
       var p = try self.device.beginRenderPassWith(&o)
       try p.setPipeline(pipe)
       try p.setBindGroup(0, geoGroup, zero)
-      try p.setBindGroup(1, plain, zero[..0])
+      try p.setBindGroup(1, group, zero[..0])
       try p.setBindGroup(2, lightGroup, zero[..0])
+      if (part > 1) p.setViewport(0.0, 0.0, @cast<f32>((self.inWidth + 1) / part), @cast<f32>((self.inHeight + 1) / part), 0.0, 1.0)
       p.draw(3, 1, 0, 0)
     }
-    self.device.release(plain)
+    self.device.release(group)
     return .Ok(true)
   }
 
@@ -946,7 +1042,7 @@ impl Renderer {
     }
     {
       var colors: [1]ColorAttachment = { { .view = to, .loadOp = sys.WGPULoadOp_Load } }
-      var o: RenderPassOptions = { .colors = &colors }
+      var o: RenderPassOptions = { .colors = &colors, .queries = self.tick() }
       var zero: [1]u32 = {}
       var pipe = self.quadPipe
       var quadGroup = self.quadGroup
@@ -984,15 +1080,28 @@ impl Renderer {
   pub fn message(self: &Self) -> str { return self.device.message() }
 
   fn draw(self: &mut Self, s: &mut Scene, still: bool) -> Result<bool, GpuError> {
+    var start = Instant.now()
+    self.stages.clear()
+    self.costs.clear()
     var e = s.effects
     var level: u32 = match e.quality { .Low => 0, .Medium => 1, .High => 2, .Ultra => 3 }
     var smoothing = e.antialias || still
+    // Soft light is worked out for a quarter of the pixels, and shared. Pictures and the best quality get all of it.
+    var part: u32 = still || level == 3 ? 1 : 2
+    var scale = still || !(e.scale > 0.0) ? 1.0f : math.min(math.max(e.scale, 0.25f), 1.0f)
+    var width = math.max(math.round(@cast<f32>(self.width) * scale), 1.0f)
+    var height = math.max(math.round(@cast<f32>(self.height) * scale), 1.0f)
+    var allWidth = self.width
+    var allHeight = self.height
+    try self.fit(allWidth, allHeight, @cast<u32>(width), @cast<u32>(height))
+    var grows = self.inWidth != self.width || self.inHeight != self.height
     var jitter = Vec2.zero()
     if (smoothing) {
-      var k = self.number % (still ? 1024 : 16) + 1
-      jitter = { (halton(k, 2) * 2.0f - 1.0f) / @cast<f32>(self.width), (halton(k, 3) * 2.0f - 1.0f) / @cast<f32>(self.height) }
+      // The fewer pixels, the more frames it takes to look everywhere.
+      var k = self.number % (still ? 1024 : scale > 0.8 ? 16 : scale > 0.55 ? 32 : 64) + 1
+      jitter = { (halton(k, 2) * 2.0f - 1.0f) / width, (halton(k, 3) * 2.0f - 1.0f) / height }
     }
-    var input: FrameInput = { .width = self.width, .height = self.height, .number = self.number, .jitter = jitter, .hasPast = self.settled > 0,
+    var input: FrameInput = { .width = self.inWidth, .height = self.inHeight, .wholeWidth = self.width, .wholeHeight = self.height, .number = self.number, .jitter = jitter, .hasPast = self.settled > 0,
       .past = self.pastView, .shadowSize = level == 0 ? 1024 : level == 3 ? 4096 : 2048, .lampSize = level < 2 ? 512 : 1024,
       .lampLayers = level == 0 ? 6 : level == 1 ? 12 : level == 2 ? 24 : 64,
       .cascades = level == 0 ? 2 : level == 1 ? 3 : 4, .reflections = level > 0 && e.reflections > 0.0 }
@@ -1030,6 +1139,7 @@ impl Renderer {
     var glowMips: [GLOW_MIPS]Handle = {}
     for (var i: usize = 0; i < self.glowMips.len(); i++) glowMips[i] = *self.glowMips.at(i)
 
+    self.stage = "sky light"
     try self.device.begin()
     try self.uploadTextures(s)
     try self.updateSky(s)
@@ -1044,19 +1154,21 @@ impl Renderer {
     keepDepth.depthReadOnly = 1
 
     // Shadows.
+    self.stage = "shadows"
     for (var i: usize = 1; i < self.frame.viewCount; i++) {
       if (!self.frame.stale[i]) continue
       self.stats.views++
       var to = i <= self.frame.cascades ? self.sunLayers[i - 1] : *self.lampLayers.at(i - 1 - self.frame.cascades)
       var list = self.frame.solid[i]
-      var o: RenderPassOptions = { .depth = to, .depthStencil = clearDepth }
+      var o: RenderPassOptions = { .depth = to, .depthStencil = clearDepth, .queries = self.tick() }
       try self.drawBatches(s, 2, list, i, &o, none, 0)
     }
 
     // Depth, normals and motion.
+    self.stage = "depth"
     {
       var colors: [2]ColorAttachment = { { .view = normalView }, { .view = motionView } }
-      var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = clearDepth }
+      var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = clearDepth, .queries = self.tick() }
       try self.drawBatches(s, 0, solid, 0, &o, none, 0)
     }
     var now = @cast<usize>(self.number & 1)
@@ -1065,32 +1177,37 @@ impl Renderer {
     var lightBefore = self.exposure[1 - now].view
     var lightNow = self.exposure[now].view
     var past = self.settled > 0
+    self.stage = "occlusion"
     if (e.occlusion > 0.0 || e.bounce > 0.0) {
-      var knobs: [4]f32 = { level < 2 ? 1.0 : level == 2 ? 2.0 : 4.0, past && e.bounce > 0.0 ? 1.0 : 0.0, 0.0, 0.0 }
-      try self.pass(P_OPEN, normalView, before, motionView, depthView, openView, false, knobs)
-      var wide: [4]f32 = { 1.0, 0.0, 0.0, 0.0 }
+      var knobs: [4]f32 = { level < 2 ? 1.0 : level == 2 ? 2.0 : 4.0, past && e.bounce > 0.0 ? 1.0 : 0.0, @cast<f32>(part), 0.0 }
+      try self.passIn(part, P_OPEN, normalView, before, motionView, depthView, openView, false, knobs)
+      var wide: [4]f32 = { 0.0, 0.0, @cast<f32>(part), 0.0 }
       try self.pass(P_CALM, openView, normalView, none, depthView, calmView, false, wide)
     } else {
       var colors: [1]ColorAttachment = { { .view = calmView, .clear = { 0.0, 0.0, 0.0, 1.0 } } }
       var o: RenderPassOptions = { .colors = &colors }
       _ = try self.device.beginRenderPassWith(&o)
     }
+    self.stage = "reflections"
     if (input.reflections && past) {
       var knobs: [4]f32 = { level == 1 ? 20.0 : level == 2 ? 32.0 : 56.0, 0.0, 0.0, 0.0 }
       try self.pass(P_MIRROR, normalView, before, motionView, depthView, mirrorView, false, knobs)
     }
 
     // Solid things and the sky.
+    self.stage = "surfaces"
     {
       var picture = self.textureView(s.sky.picture.index, s.sky.picture.exists(), true, self.dark.view)
       var sky = try self.screenGroup(picture, none, none, none, none)
       var colors: [1]ColorAttachment = { { .view = hdrView } }
-      var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = keepDepth }
+      var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = keepDepth, .queries = self.tick() }
       try self.drawBatches(s, 1, solid, 0, &o, sky, 0)
     }
-    if (s.fog.density > 0.0) try self.fogPass(s)
+    self.stage = "fog"
+    if (s.fog.density > 0.0) try self.fogPass(s, part)
 
     // See-through things.
+    self.stage = "glass and particles"
     var lines = @cast<u32>(s.segments.len())
     if (self.frame.clear.count != 0 || lines != 0 || self.frame.puffs.len() != 0) {
       if (self.frame.hasGlass) {
@@ -1098,17 +1215,19 @@ impl Renderer {
         for (var i: usize = 1; i < self.behindMips.len(); i++) try self.pass(P_SHRINK, behindMips[i - 1], none, none, none, behindMips[i], false, zeros)
       }
       var colors: [1]ColorAttachment = { { .view = hdrView, .loadOp = sys.WGPULoadOp_Load } }
-      var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = keepDepth }
+      var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = keepDepth, .queries = self.tick() }
       try self.drawBatches(s, 3, clear, 0, &o, none, lines)
     }
 
     // Mix with earlier frames.
+    self.stage = "antialias"
     var weight = 1.0f
     if (smoothing && past) weight = still ? 1.0f / @cast<f32>(self.settled + 1) : 1.0f / math.min(@cast<f32>(self.settled + 1), 16.0f)
     var settle: [4]f32 = { weight, still ? 1.0 : 0.0, 0.0, 0.0 }
-    try self.pass(P_SETTLE, hdrView, before, motionView, depthView, nowView, false, settle)
+    try self.pass(grows ? P_GROW : P_SETTLE, hdrView, before, motionView, depthView, nowView, false, settle)
     var picture = nowView
 
+    self.stage = "lens"
     if (s.camera.aperture > 0.0 && s.camera.orthoHeight <= 0.0) {
       // The blur of a 24 mm high sensor behind a lens with this field of view.
       var length = 0.012f / math.tan(s.camera.fov * 0.5f)
@@ -1118,12 +1237,14 @@ impl Renderer {
       try self.pass(P_LENS, picture, none, none, depthView, spareView, false, knobs)
       picture = spareView
     }
+    self.stage = "motion blur"
     if (e.motionBlur > 0.0 && past && !still) {
       var knobs: [4]f32 = { e.motionBlur, 0.0, 0.0, 0.0 }
       try self.pass(P_STREAK, picture, none, motionView, none, spare2View, false, knobs)
       picture = spare2View
     }
     var levels = self.glowMips.len()
+    self.stage = "bloom"
     if (e.bloom > 0.0 || e.autoExposure) {
       for (var i: usize = 0; i < levels; i++) {
         var knobs: [4]f32 = { i == 0 ? 1.0 : 0.0, 0.0, 0.0, 0.0 }
@@ -1138,6 +1259,7 @@ impl Renderer {
         try self.pass(P_UP, glowMips[i], none, none, none, glowMips[i - 1], true, knobs)
       }
     }
+    self.stage = "finish"
     var tone: f32 = match e.tone { .AgX => 0.0, .Aces => 1.0, .Neutral => 2.0, .None => 3.0 }
     var last: [20]f32 = {
       math.exp2(e.exposure), e.bloom, tone, e.autoExposure ? 1.0 : 0.0,
@@ -1150,7 +1272,16 @@ impl Renderer {
     if (s.quadRuns.len() != 0) try self.overlayPass(s, outputView)
 
     try self.device.writeBuffer(self.knobBuffer, 0, gpu.bytesOf(self.knobs.asSlice(), 4))
+    if (self.stages.len() != 0) {
+      var n = @cast<u32>(self.stages.len()) * 2
+      try self.device.resolveQuerySet(self.clock, 0, n, self.clockBuffer, 0)
+      try self.device.copyBuffer(self.clockBuffer, 0, self.clockRead, 0, @cast<u64>(n) * 8)
+    }
     try self.device.submit()
+    if (self.measuring) {
+      self.cost("program", @cast<f32>(@cast<f64>(start.elapsed().asNs()) / 1e6))
+      try self.readClock()
+    }
     self.number++
     self.settled++
     self.pastView = self.frame.steadyView()
@@ -1159,19 +1290,35 @@ impl Renderer {
 
   // The best picture of a scene that holds still: many slightly shifted frames, averaged.
   pub fn still(self: &mut Self, s: &mut Scene, frames: u32) -> Result<bool, Error> {
+    var scale = s.effects.scale
+    s.effects.scale = 1.0
+    var done = self.average(s, frames)
+    s.effects.scale = scale
+    try done
+    s.finishPicture()
+    return .Ok(true)
+  }
+  fn average(self: &mut Self, s: &mut Scene, frames: u32) -> Result<bool, Error> {
     self.cut()
     // Reflections and bounced light need earlier frames to settle first.
     for (var i: u32 = 0; i < 4 && frames > 1; i++) try self.moment(s, false)
     if (frames > 1) self.settled = 1
     for (var i: u32 = 0; i < frames; i++) try self.moment(s, true)
-    s.finishPicture()
     return .Ok(true)
   }
 
   // One frame of a film. Averages moments while the shutter is open, which
   // gives real motion blur, soft shadows and smooth edges.
   pub fn exposeFrame(self: &mut Self, s: &mut Scene, film: &mut Timeline, time: f32, open: f32, samples: u32) -> Result<bool, Error> {
-    var n = samples == 0 ? 1 : samples
+    var scale = s.effects.scale
+    s.effects.scale = 1.0
+    var done = self.expose(s, film, time, open, samples == 0 ? 1 : samples)
+    s.effects.scale = scale
+    try done
+    s.finishPicture()
+    return .Ok(true)
+  }
+  fn expose(self: &mut Self, s: &mut Scene, film: &mut Timeline, time: f32, open: f32, n: u32) -> Result<bool, Error> {
     self.cut()
     film.seek(s, time)
     if (n > 1) try self.moment(s, false)
@@ -1179,7 +1326,6 @@ impl Renderer {
       film.seek(s, time + open * @cast<f32>(i) / @cast<f32>(n))
       try self.moment(s, true)
     }
-    s.finishPicture()
     return .Ok(true)
   }
 
