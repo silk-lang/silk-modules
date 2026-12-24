@@ -13,7 +13,7 @@ def declaration(name, files):
 source = ('// Made by embed.py from shaders/. Do not edit.\n' +
     declaration('ENVIRONMENT', ['common', 'sky', 'env']) +
     declaration('MESH', ['common', 'mesh']) +
-    declaration('LIGHT', ['light', 'fog']) +
+    declaration('LIGHT', ['light', 'cloth', 'fog']) +
     declaration('SCREEN', ['common', 'sky', 'screen']) +
     declaration('LINES', ['common', 'lines']) +
     declaration('OVERLAY', ['common', 'overlay']) +

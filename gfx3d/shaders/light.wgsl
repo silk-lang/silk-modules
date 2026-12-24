@@ -101,7 +101,9 @@ fn lampSpot(l: Light, world: vec3f, moved: vec3f) -> vec4f {
 fn lampShadow(l: Light, world: vec3f, normal: vec3f, toLight: vec3f, pixel: vec2f) -> f32 {
   if (l.layer < 0.0) { return 1.0; }
   let dist = distance(world, l.position);
-  let p = lampSpot(l, world, world + normal * dist * 0.006 + toLight * 0.01);
+  // Panels see twice as much with the same map.
+  let texel = dist * select(2.0, 3.5, l.kind > 2.5) / f32(textureDimensions(lampMap).x);
+  let p = lampSpot(l, world, world + normal * texel * 2.5 + toLight * min(0.01, texel * 3.0));
   if (p.w < 0.0) { return 1.0; }
   let uv = p.xy;
   let layer = i32(p.w);
@@ -109,7 +111,7 @@ fn lampShadow(l: Light, world: vec3f, normal: vec3f, toLight: vec3f, pixel: vec2
   let size = f32(textureDimensions(lampMap).x);
   var found = 0.0;
   var sum = 0.0;
-  let search = clamp(l.size / dist, 0.002, 0.04);
+  let search = clamp(l.size / dist, 0.002, select(0.04, 0.1, l.kind > 2.5));
   for (var i = 0; i < 6; i++) {
     let q = clamp(uv + vogel(f32(i), 6.0, noise) * search, vec2f(0.0), vec2f(0.999));
     let d = textureLoad(lampMap, vec2i(q * size), layer, 0);
@@ -117,7 +119,7 @@ fn lampShadow(l: Light, world: vec3f, normal: vec3f, toLight: vec3f, pixel: vec2
   }
   if (found < 0.5) { return 1.0; }
   let ratio = max(sum / found, 1e-4) * p.z;
-  let blur = clamp((1.0 / max(ratio, 0.05) - 1.0) * l.size / dist * 0.6, 1.2 / size, 0.05);
+  let blur = clamp((1.0 / max(ratio, 0.05) - 1.0) * l.size / dist * 0.6, 1.2 / size, select(0.05, 0.1, l.kind > 2.5));
   if (found > 5.5 && blur <= search) { return 0.0; }
   var lit = 0.0;
   for (var i = 0; i < 10; i++) {
@@ -212,7 +214,8 @@ fn shadeLamp(s: Shade, l: Light, world: vec3f, smoothN: vec3f, receives: bool, p
     let near = to + l.right * q.x + up * q.y;
     let nd = length(near);
     let wide = saturate1(s.a + sqrt(l.width * l.height) * 0.3 / nd);
-    out += shadeGloss(s, near / nd, l.color * l.width * l.height / (nd * nd + l.width * l.height * 0.1), saturate1(dot(-near / nd, l.direction)), s.a, (s.a / wide) * (s.a / wide));
+    out += shadeGloss(s, near / nd, l.color * l.width * l.height / (PI * nd * nd + l.width * l.height * 0.1), saturate1(dot(-near / nd, l.direction)), s.a, (s.a / wide) * (s.a / wide));
+    if (receives) { out *= lampShadow(l, world, smoothN, to / dist, pixel); }
     return out * window * window;
   }
   let dir = to / dist;
@@ -311,6 +314,7 @@ fn litSurface(s: Surface, m: Material, pixel: vec2f, receives: bool, solid: bool
   if ((m.bits & 32u) != 0u) { return vec4f(s.color + s.glow, s.alpha); }
   var v = normalize(frame.eye.xyz - s.world);
   if (frame.clusters.w > 0.5) { v = vec3f(frame.view[0].z, frame.view[1].z, frame.view[2].z); }
+  if (m.cloth.x > 0.0) { return litCloth(s, m, v, pixel, receives, solid); }
   let depth = viewDepth(s.world);
   var k: Shade;
   k.n = s.normal;
@@ -434,7 +438,7 @@ fn litColor(in: Point, front: bool, solid: bool) -> vec4f {
   let o = objects[in.id];
   let m = materials[o.material];
   let s = surfaceAt(in, front);
-  if (m.mode == 1u && s.alpha < m.cutoff) { discard; }
+  if (missing(m, s, in.position.xy)) { discard; }
   return litSurface(s, m, in.position.xy, (o.flags & 4u) != 0u, solid);
 }
 
