@@ -1,0 +1,1047 @@
+// A world of entities and the components they have.
+//
+// Reading and changing components needs only a shared `&World`, so a query can be walked while
+// other entities are looked up. Whatever moves components around (`spawn`, `add`, `remove`,
+// `despawn`) needs `&mut World`, and the compiler refuses it while a query is in use. Inside a
+// loop, ask for the same things through `later()`.
+import codec { Reader, blank, isPlain, read as readValue, write as writeValue }
+import entity { Entity, NOWHERE, Slot }
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.collections.id { Id }
+import std.json { JsonBufWriter, JsonDoc, JsonId }
+import std.mem.allocator { AllocRef }
+import std.mem.intern { StringInterner }
+import std.mem.layout { AllocError, Layout }
+import std.panic
+import std.text { eq }
+import table { Kind, MAX_KINDS, Mask, Table }
+
+/// What `spawn` returns, to give the new entity its components.
+pub struct Spawn<'w> {
+  world: &'w mut World,
+  pub entity: Entity,
+}
+
+/// Changes that wait for `flush`. An entity that is spawned here has its handle right away, but
+/// no components until then.
+pub struct Later<'w> { world: &'w World }
+
+pub struct LaterSpawn<'w> { world: &'w World, pub entity: Entity }
+
+/// Walks the entities right below one.
+pub struct Children<'w> { world: &'w World, next: u32 }
+
+/// In a query row: only entities that also have a `C`.
+pub struct With<C> { nothing: [0]C }
+/// In a query row: only entities that have no `C`.
+pub struct Without<C> { nothing: [0]C }
+
+impl<C> With<C> {
+  pub fn narrow(world: &World, need: &mut Mask, avoid: &mut Mask) -> bool {
+    const kind = world.kindOf<C>()
+    if (kind == NOWHERE) return false
+    need.put(kind)
+    return true
+  }
+}
+impl<C> Without<C> {
+  pub fn narrow(world: &World, need: &mut Mask, avoid: &mut Mask) -> bool {
+    const kind = world.kindOf<C>()
+    if (kind != NOWHERE) avoid.put(kind)
+    return true
+  }
+}
+
+/// One value of a type that belongs to the world itself.
+struct Single { id: u64, place: *u8, layout: Layout, kind: u32 }
+
+/// What was sent this turn and what can be read this turn.
+pub struct Mailbox<T> { pub read: Vec<T>, pub sent: Vec<T> }
+
+struct Channel { id: u64, box: *void, turn: *fn(*void), destroy: *fn(AllocRef, *void) }
+
+/// The most fields a query row can have.
+pub const MAX_FIELDS: usize = 24
+
+/// Walks the entities that fit a row type. Made by `World.query`.
+pub struct Query<'w, R> {
+  world: &'w World,
+  need: Mask,
+  avoid: Mask,
+  possible: bool,
+  // The table to look at next, and where the walk is in the one before it.
+  table: u32,
+  row: u32,
+  len: usize,
+  // One place for every field: the start of its column, or null when the table has none.
+  columns: [MAX_FIELDS]*u8,
+}
+
+pub enum Order {
+  Build(Entity),
+  Add { entity: Entity, kind: u32, value: *u8 },
+  Remove { entity: Entity, kind: u32 },
+  Despawn(Entity),
+  Adopt { child: Entity, parent: Entity },
+}
+
+pub owned struct World {
+  alloc: AllocRef,
+  kinds: Vec<Kind>,
+  // Open addressing from a type to its kind plus one.
+  lookup: Vec<u32>,
+  slots: Vec<Slot>,
+  free: Vec<u32>,
+  living: usize,
+  tables: Vec<Table>,
+  names: StringInterner,
+  singles: Vec<Single>,
+  channels: Vec<Channel>,
+  orders: Vec<Order>,
+  trouble: ByteBuf,
+}
+
+impl Drop for World {
+  fn drop(self: &mut Self) {
+    self.dropOrders()
+    const kinds = self.kinds.asSlice()
+    for (var i: usize = 0; i < self.tables.len(); i++) self.tables.asMutSlice()[i].dispose(kinds)
+    for (var i: usize = 0; i < self.singles.len(); i++) {
+      const single = &self.singles.asSlice()[i]
+      if let .Some(destroy) = kinds[single.kind].destroy { destroy(single.place) }
+      unsafe { self.alloc.free(@cast<*void>(single.place), single.layout) }
+    }
+    for (var i: usize = 0; i < self.channels.len(); i++) {
+      const channel = &self.channels.asSlice()[i]
+      channel.destroy(self.alloc, channel.box)
+    }
+  }
+}
+
+fn note(trouble: &mut ByteBuf, what: str, about: str) {
+  if (!trouble.isEmpty()) return
+  _ = trouble.pushStr(what)
+  _ = trouble.pushStr(about)
+}
+
+/// Whether there was enough memory. The first time there was not is noted.
+pub fn took(result: Result<bool, AllocError>, trouble: &mut ByteBuf) -> bool {
+  if let .Err(_) = result {
+    note(trouble, "the world ran out of memory", "")
+    return false
+  }
+  return true
+}
+
+/// Stops the program and says what is missing.
+pub fn stop(before: str, name: str, after: str) {
+  var text: [256]u8 = { 0 }
+  var len: usize = 0
+  const parts: [3]str = { before, name, after }
+  for (var i: usize = 0; i < 3; i++) {
+    for (var j: usize = 0; j < parts[i].len && len < 256; j++) {
+      text[len] = parts[i][j]
+      len++
+    }
+  }
+  panic.die(text[..len])
+}
+
+pub fn columnOf(table: &Table, kind: u32) -> *u8 {
+  if (kind == NOWHERE) return nullptr
+  const column = table.columnOf(kind)
+  return column == NOWHERE ? nullptr : table.columns.asSlice()[column]
+}
+
+fn ok<T, E>(result: Result<T, E>) -> bool { return Type.isVariant(&result, .Ok) }
+
+fn textOf<'d>(doc: &'d JsonDoc, id: JsonId, key: str) -> str<'d> {
+  return match doc.getStr(id, key) { .Some(text) => text, .None => "" }
+}
+
+pub fn destroyValue<T>(place: *u8) {
+  unsafe { @dropInPlace<T>(@cast<*T>(place)) }
+}
+pub fn writeKind<T>(place: *const u8, w: &mut JsonBufWriter) -> bool {
+  return unsafe { writeValue<T>(&*@cast<*const T>(place), w) }
+}
+pub fn readKind<T>(r: &Reader, id: JsonId, place: *u8) -> bool {
+  var value = blank<T>(r.alloc)
+  const ok = readValue<T>(r, id, &mut value)
+  unsafe { moveInto(place, value) }
+  return ok
+}
+/// Moves a value into memory that holds nothing yet.
+pub unsafe fn moveInto<T>(place: *u8, value: T) {
+  static if (Type.sizeOf<T>() > 0) { *@cast<*T>(place) = value }
+}
+pub fn turnMailbox<T>(box: *void) {
+  const mail = unsafe { &mut *@cast<*Mailbox<T>>(box) }
+  mail.read.clear()
+  _ = mail.read.append(&mut mail.sent)
+}
+pub fn destroyMailbox<T>(a: AllocRef, box: *void) {
+  unsafe {
+    @dropInPlace<Mailbox<T>>(@cast<*Mailbox<T>>(box))
+    a.free(box, { .size = Type.sizeOf<Mailbox<T>>(), .align = Type.alignOf<Mailbox<T>>() })
+  }
+}
+
+impl World {
+  pub fn new(a: AllocRef) -> Self {
+    var world: World = {
+      .alloc = a, .kinds = Vec<Kind>.new(a), .lookup = Vec<u32>.new(a), .slots = Vec<Slot>.new(a),
+      .free = Vec<u32>.new(a), .living = 0, .tables = Vec<Table>.new(a), .names = StringInterner.new(a),
+      .singles = Vec<Single>.new(a), .channels = Vec<Channel>.new(a), .orders = Vec<Order>.new(a),
+      .trouble = ByteBuf.new(a)
+    }
+    _ = took(world.lookup.pushRepeated(0, MAX_KINDS * 2), &mut world.trouble)
+    match Table.make(a, Mask.empty(), Vec<u32>.new(a)) {
+      .Ok(table) => { _ = took(world.tables.push(table), &mut world.trouble) },
+      .Err(_) => world.complain("the world ran out of memory", ""),
+    }
+    return world
+  }
+
+  /// The first thing that went wrong, or an empty text. Calls that cannot work do nothing, so
+  /// code that builds a world needs no error handling.
+  pub fn problem(self: &Self) -> str { return self.trouble.asStr() }
+
+  /// Notes a problem, unless there already is one.
+  pub fn complain(self: &mut Self, what: str, about: str) {
+    note(&mut self.trouble, what, about)
+  }
+
+  // Changes that are safe behind a shared reference, because nothing that was handed out moves.
+  pub fn own(self: &Self) -> &mut World {
+    return unsafe { &mut *@cast<*World>(@cast<usize>(@cast<*const World>(self))) }
+  }
+
+  // Kinds.
+  /// The number of a component type here, or `NOWHERE` when the world has not met it.
+  pub fn kindOf<T>(self: &Self) -> u32 {
+    const id = Type.id<T>()
+    const table = self.lookup.asSlice()
+    if (table.len == 0) return NOWHERE
+    var at = @cast<usize>(id ^ (id >> 32)) & (table.len - 1)
+    while (table[at] != 0) {
+      const kind = table[at] - 1
+      if (self.kinds.asSlice()[kind].id == id) return kind
+      at = (at + 1) & (table.len - 1)
+    }
+    return NOWHERE
+  }
+
+  /// Makes a component type known by name, so that `load` can read it. Adding one does the same.
+  pub fn knows<T>(self: &Self) -> u32 {
+    static if (Type.isRef<T>() || Type.isPtr<T>()) {
+      @compileError("a component is a value. Give the struct itself, not a reference to it")
+    }
+    const known = self.kindOf<T>()
+    if (known != NOWHERE) return known
+    var kind: Kind = {
+      .id = Type.id<T>(), .name = Type.name<T>(), .size = Type.sizeOf<T>(), .align = Type.alignOf<T>()
+    }
+    static if (Type.hasDrop<T>()) { kind.destroy = .Some(destroyValue<T>) }
+    static if (isPlain<T>()) {
+      kind.write = .Some(writeKind<T>)
+      kind.read = .Some(readKind<T>)
+    }
+    return self.own().addKind(kind)
+  }
+
+  /// Leaves a component out of files, for things that only mean something in this run.
+  pub fn neverSave<T>(self: &mut Self) {
+    const kind = self.knows<T>()
+    if (kind == NOWHERE) return
+    self.kinds.asMutSlice()[kind].write = .None
+    self.kinds.asMutSlice()[kind].read = .None
+  }
+
+  pub fn addKind(self: &mut Self, kind: Kind) -> u32 {
+    const number = self.kinds.len()
+    if (number >= MAX_KINDS || self.lookup.len() == 0) {
+      self.complain("too many component types, at ", kind.name)
+      return NOWHERE
+    }
+    for (var i: usize = 0; i < number; i++) {
+      if (eq(self.kinds.asSlice()[i].name, kind.name)) self.complain("two component types have the name ", kind.name)
+    }
+    if (!took(self.kinds.push(kind), &mut self.trouble)) return NOWHERE
+    const mask = self.lookup.len() - 1
+    var at = @cast<usize>(kind.id ^ (kind.id >> 32)) & mask
+    while (self.lookup.asSlice()[at] != 0) at = (at + 1) & mask
+    self.lookup.asMutSlice()[at] = @cast<u32>(number) + 1
+    return @cast<u32>(number)
+  }
+
+  // Entities.
+  pub fn has(self: &Self, entity: Entity) -> bool {
+    const slots = self.slots.asSlice()
+    return entity.index < slots.len && slots[entity.index].alive && slots[entity.index].generation == entity.generation
+  }
+
+  /// How many entities there are.
+  pub fn count(self: &Self) -> usize { return self.living }
+
+  fn promise(self: &mut Self) -> Entity {
+    if let .Some(index) = self.free.pop() {
+      const slot = &mut self.slots.asMutSlice()[index]
+      slot.alive = true
+      self.living++
+      return { index, slot.generation }
+    }
+    var slot = Slot.empty(1)
+    slot.alive = true
+    if (!took(self.slots.push(slot), &mut self.trouble)) return Entity.none()
+    self.living++
+    return { @cast<u32>(self.slots.len() - 1), 1 }
+  }
+
+  fn settle(self: &mut Self, entity: Entity) {
+    if (!self.has(entity) || self.tables.isEmpty()) return
+    if (self.slots.asSlice()[entity.index].table != NOWHERE) return
+    match self.tables.asMutSlice()[0].push(self.kinds.asSlice(), entity) {
+      .Ok(row) => {
+        const slot = &mut self.slots.asMutSlice()[entity.index]
+        slot.table = 0
+        slot.row = row
+      },
+      .Err(e) => { _ = took(.Err(e), &mut self.trouble) },
+    }
+  }
+
+  /// Makes an entity. Give it components with `.with(...)`. The name is for people and for
+  /// `find`, and can be empty.
+  pub fn spawn<'w>(self: &'w mut Self, name: str) -> Spawn<'w> {
+    const entity = self.promise()
+    self.settle(entity)
+    if (name.len > 0) self.rename(entity, name)
+    return { .world = self, .entity = entity }
+  }
+
+  /// Removes an entity, everything on it and everything below it.
+  pub fn despawn(self: &mut Self, entity: Entity) -> bool {
+    if (!self.has(entity)) return false
+    while (self.slots.asSlice()[entity.index].firstChild != NOWHERE) {
+      const child = self.handle(self.slots.asSlice()[entity.index].firstChild)
+      _ = self.despawn(child)
+    }
+    self.unlink(entity.index)
+    const slot = self.slots.asSlice()[entity.index]
+    if (slot.table != NOWHERE) {
+      const all = self.kinds.asSlice()
+      const table = &mut self.tables.asMutSlice()[slot.table]
+      for (var i: u32 = 0; i < table.kinds.len(); i++) {
+        if let .Some(destroy) = all[table.kinds.asSlice()[i]].destroy { unsafe { destroy(table.at(all, i, slot.row)) } }
+      }
+      const moved = unsafe { table.close(all, slot.row) }
+      if (!moved.isNone()) self.slots.asMutSlice()[moved.index].row = slot.row
+    }
+    // Zero means nothing, so the count goes from the largest number to one.
+    const next = slot.generation + 1
+    self.slots.asMutSlice()[entity.index] = Slot.empty(next == 0 ? 1 : next)
+    self.living--
+    return took(self.free.push(entity.index), &mut self.trouble)
+  }
+
+  /// Removes every entity. States and component types stay.
+  pub fn clear(self: &mut Self) {
+    self.dropOrders()
+    for (var i: u32 = 0; i < self.slots.len(); i++) {
+      const entity = self.handle(i)
+      if (self.slots.asSlice()[i].alive) _ = self.despawn(entity)
+    }
+  }
+
+  fn handle(self: &Self, index: u32) -> Entity {
+    return index == NOWHERE ? Entity.none() : { index, self.slots.asSlice()[index].generation }
+  }
+
+  pub fn rename(self: &mut Self, entity: Entity, name: str) {
+    if (!self.has(entity)) return
+    match self.names.intern(name) {
+      .Ok(id) => { self.slots.asMutSlice()[entity.index].name = id.raw() + 1 },
+      .Err(_) => self.complain("the world ran out of memory", ""),
+    }
+  }
+
+  /// The name an entity was given, or an empty text.
+  pub fn nameOf(self: &Self, entity: Entity) -> str {
+    if (!self.has(entity)) return ""
+    const name = self.slots.asSlice()[entity.index].name
+    if (name == 0) return ""
+    return match self.names.resolve(Id<str>.fromRaw(name - 1)) { .Some(text) => text, .None => "" }
+  }
+
+  /// The first entity with this name.
+  pub fn find(self: &Self, name: str) -> Entity {
+    if let .Some(id) = self.names.lookup(name) {
+      const slots = self.slots.asSlice()
+      for (var i: usize = 0; i < slots.len; i++) {
+        if (slots[i].alive && slots[i].name == id.raw() + 1) return { @cast<u32>(i), slots[i].generation }
+      }
+    }
+    return Entity.none()
+  }
+
+  // The tree.
+  /// Puts `child` below `parent`, or on its own with `Entity.none()`. False when that would
+  /// make a circle.
+  pub fn attach(self: &mut Self, child: Entity, parent: Entity) -> bool {
+    if (!self.has(child)) return false
+    if (!parent.isNone()) {
+      if (!self.has(parent)) return false
+      var above = parent.index
+      while (above != NOWHERE) {
+        if (above == child.index) {
+          self.own().complain("an entity cannot be below itself: ", self.nameOf(child))
+          return false
+        }
+        above = self.slots.asSlice()[above].parent
+      }
+    }
+    self.unlink(child.index)
+    if (parent.isNone()) return true
+    const slots = self.slots.asMutSlice()
+    const first = slots[parent.index].firstChild
+    slots[child.index].parent = parent.index
+    slots[child.index].next = first
+    if (first != NOWHERE) slots[first].previous = child.index
+    slots[parent.index].firstChild = child.index
+    return true
+  }
+
+  fn unlink(self: &mut Self, index: u32) {
+    const slots = self.slots.asMutSlice()
+    const slot = slots[index]
+    if (slot.parent == NOWHERE) return
+    if (slot.previous != NOWHERE) {
+      slots[slot.previous].next = slot.next
+    } else {
+      slots[slot.parent].firstChild = slot.next
+    }
+    if (slot.next != NOWHERE) slots[slot.next].previous = slot.previous
+    slots[index].parent = NOWHERE
+    slots[index].next = NOWHERE
+    slots[index].previous = NOWHERE
+  }
+
+  pub fn parentOf(self: &Self, entity: Entity) -> Entity {
+    return self.has(entity) ? self.handle(self.slots.asSlice()[entity.index].parent) : Entity.none()
+  }
+
+  /// The entities right below this one, the newest first.
+  pub fn childrenOf<'w>(self: &'w Self, entity: Entity) -> Children<'w> {
+    return {
+      .world = self, .next = self.has(entity) ? self.slots.asSlice()[entity.index].firstChild : NOWHERE
+    }
+  }
+
+  // Components.
+  /// The component of type `T`, to read and to change.
+  pub fn get<'w, T>(self: &'w Self, entity: Entity) -> Option<&'w mut T> {
+    const kind = self.kindOf<T>()
+    if (kind == NOWHERE || !self.has(entity)) return .None
+    const slot = &self.slots.asSlice()[entity.index]
+    if (slot.table == NOWHERE) return .None
+    const table = &self.tables.asSlice()[slot.table]
+    const column = table.columnOf(kind)
+    if (column == NOWHERE) return .None
+    return unsafe {
+      .Some(&mut *@cast<*T>(table.at(self.kinds.asSlice(), column, slot.row)))
+    }
+  }
+
+  /// The component of type `T` of an entity that surely has one. Stops the program with the
+  /// name of the component when it does not.
+  pub fn the<'w, T>(self: &'w Self, entity: Entity) -> &'w mut T {
+    if let .Some(component) = self.get<T>(entity) { return component }
+    stop("the entity has no ", Type.name<T>(), "")
+    return unsafe { &mut *@cast<*T>(nullptr) }
+  }
+
+  /// Gives a component to an entity, in place of the one of the same type it may have.
+  pub fn add<T>(self: &mut Self, entity: Entity, value: T) -> bool {
+    const kind = self.knows<T>()
+    const place = self.room(entity, kind)
+    if (place == nullptr) return false
+    unsafe { moveInto(place, value) }
+    return true
+  }
+
+  /// Empty room for a component on an entity, or null. For code that knows a type by its number.
+  pub fn room(self: &mut Self, entity: Entity, kind: u32) -> *u8 {
+    if (kind == NOWHERE || !self.has(entity)) return nullptr
+    self.settle(entity)
+    const from = self.slots.asSlice()[entity.index].table
+    if (from == NOWHERE) return nullptr
+    const column = self.tables.asSlice()[from].columnOf(kind)
+    if (column != NOWHERE) {
+      const row = self.slots.asSlice()[entity.index].row
+      const place = unsafe { self.tables.asSlice()[from].at(self.kinds.asSlice(), column, row) }
+      if let .Some(destroy) = self.kinds.asSlice()[kind].destroy { destroy(place) }
+      return place
+    }
+    const to = self.neighbour(from, kind, true)
+    if (to == NOWHERE || !self.move (entity, to)) return nullptr
+    const table = &self.tables.asSlice()[to]
+    return unsafe {
+      table.at(self.kinds.asSlice(), table.columnOf(kind), self.slots.asSlice()[entity.index].row)
+    }
+  }
+
+  /// Takes a component away. False when the entity had none.
+  pub fn remove<T>(self: &mut Self, entity: Entity) -> bool {
+    return self.removeKind(entity, self.kindOf<T>())
+  }
+
+  pub fn removeKind(self: &mut Self, entity: Entity, kind: u32) -> bool {
+    if (kind == NOWHERE || !self.has(entity)) return false
+    const slot = self.slots.asSlice()[entity.index]
+    if (slot.table == NOWHERE) return false
+    const column = self.tables.asSlice()[slot.table].columnOf(kind)
+    if (column == NOWHERE) return false
+    const to = self.neighbour(slot.table, kind, false)
+    if (to == NOWHERE) return false
+    if let .Some(destroy) = self.kinds.asSlice()[kind].destroy {
+      unsafe {
+        destroy(self.tables.asSlice()[slot.table].at(self.kinds.asSlice(), column, slot.row))
+      }
+    }
+    return self.move (entity, to)
+  }
+
+  // The table with one kind more or less than `from`.
+  fn neighbour(self: &mut Self, from: u32, kind: u32, more: bool) -> u32 {
+    const source = &self.tables.asSlice()[from]
+    const known = more ? source.gain.asSlice() : source.lose.asSlice()
+    if (kind < known.len && known[kind] != NOWHERE) return known[kind]
+    var mask = source.mask
+    if (more) { mask.put(kind) } else { mask.take(kind) }
+    var found = NOWHERE
+    for (var i: usize = 0; i < self.tables.len(); i++) {
+      if (self.tables.asSlice()[i].mask.is(&mask)) {
+        found = @cast<u32>(i)
+        break
+      }
+    }
+    if (found == NOWHERE) {
+      var kinds = Vec<u32>.new(self.alloc)
+      for (var i: u32 = 0; i < self.kinds.len(); i++) {
+        if (mask.has(i) && !took(kinds.push(i), &mut self.trouble)) return NOWHERE
+      }
+      const made: Result<bool, AllocError> = match Table.make(self.alloc, mask, kinds) {
+        .Ok(table) => self.tables.push(table),
+        .Err(e) => .Err(e),
+      }
+      if (!took(made, &mut self.trouble)) return NOWHERE
+      found = @cast<u32>(self.tables.len() - 1)
+    }
+    const here = &mut self.tables.asMutSlice()[from]
+    _ = took(Table.link(self.alloc, more ? &mut here.gain : &mut here.lose, kind, found), &mut self.trouble)
+    const there = &mut self.tables.asMutSlice()[found]
+    _ = took(Table.link(self.alloc, more ? &mut there.lose : &mut there.gain, kind, from), &mut self.trouble)
+    return found
+  }
+
+  // Moves an entity to another table. Components the new table has no column for are gone, and
+  // columns the old one did not have are left to fill in.
+  fn move (self: &mut Self, entity: Entity, to: u32) -> bool {
+    const slot = self.slots.asSlice()[entity.index]
+    const all = self.kinds.asSlice()
+    const row = match self.tables.asMutSlice()[to].push(all, entity) {
+      .Ok(n) => n,
+      .Err(e) => { return took(.Err(e), &mut self.trouble) },
+    }
+    const target = &self.tables.asSlice()[to]
+    const source = &self.tables.asSlice()[slot.table]
+    var i: u32 = 0
+    var j: u32 = 0
+    while (i < source.kinds.len() && j < target.kinds.len()) {
+      const a = source.kinds.asSlice()[i]
+      const b = target.kinds.asSlice()[j]
+      if (a == b) {
+        const size = all[a].size
+        if (size > 0) unsafe {
+          _ = @memcpy(@cast<*void>(target.at(all, j, row)), @cast<*const void>(source.at(all, i, slot.row)), size)
+        }
+        i++
+        j++
+      } else if (a < b) { i++ } else { j++ }
+    }
+    const moved = unsafe { self.tables.asMutSlice()[slot.table].close(all, slot.row) }
+    if (!moved.isNone()) self.slots.asMutSlice()[moved.index].row = slot.row
+    const mine = &mut self.slots.asMutSlice()[entity.index]
+    mine.table = to
+    mine.row = row
+    return true
+  }
+
+  // Queries.
+  /// Every entity that fits the row type `R`, a struct whose fields say what is wanted:
+  ///
+  /// - `&C` or `&mut C`: the component, which the entity must have
+  /// - `Option<&C>` or `Option<&mut C>`: the component if there is one
+  /// - `Entity`: the entity itself
+  /// - `With<C>`, `Without<C>`: only entities that have, or do not have, a `C`
+  pub fn query<'w, R>(self: &'w Self) -> Query<'w, R> {
+    var q: Query<R> = {
+      .world = self, .need = Mask.empty(), .avoid = Mask.empty(), .possible = true, .table = 0, .row = 0, .len = 0,
+      .columns = { nullptr }
+    }
+    static for (f in Type.fields<R>()) {
+      unsafe {
+        if (!asks<Type.of(Type.field(*@cast<*R>(nullptr), f))>(self, &mut q.need, &mut q.avoid)) q.possible = false
+      }
+    }
+    return q
+  }
+
+  /// The first entity that fits, for things there is one of.
+  pub fn first<R>(self: &Self) -> Option<R> {
+    var all = self.query<R>()
+    return all.next()
+  }
+
+  /// How many entities fit.
+  pub fn countOf<R>(self: &Self) -> usize {
+    var all = self.query<R>()
+    var n: usize = 0
+    while (all.nextTable()) n += all.len
+    return n
+  }
+
+  pub fn tableCount(self: &Self) -> usize { return self.tables.len() }
+  pub fn tableAt(self: &Self, i: usize) -> &Table { return &self.tables.asSlice()[i] }
+  pub fn kindAt(self: &Self, i: usize) -> &Kind { return &self.kinds.asSlice()[i] }
+
+  // States.
+  /// The one `T` of the world, such as the score. It starts out empty the first time it is
+  /// asked for. A type that owns memory has to be given with `put` before.
+  pub fn state<'w, T>(self: &'w Self) -> &'w mut T {
+    const place = self.stateOf<T>()
+    if (place != nullptr) return unsafe { &mut *@cast<*T>(place) }
+    static if (isPlain<T>()) {
+      const made = self.own().place<T>(blank<T>(self.alloc))
+      if (made != nullptr) return unsafe { &mut *@cast<*T>(made) }
+    }
+    stop("the state ", Type.name<T>(), " was asked for before it was put into the world")
+    return unsafe { &mut *@cast<*T>(place) }
+  }
+
+  /// Gives the world its one `T`, in place of the one it may have.
+  pub fn put<T>(self: &mut Self, value: T) {
+    const place = self.stateOf<T>()
+    if (place != nullptr) {
+      unsafe { *@cast<*T>(place) = value }
+    } else {
+      _ = self.place<T>(value)
+    }
+  }
+
+  pub fn hasState<T>(self: &Self) -> bool { return self.stateOf<T>() != nullptr }
+
+  pub fn stateOf<T>(self: &Self) -> *u8 {
+    const id = Type.id<T>()
+    const singles = self.singles.asSlice()
+    for (var i: usize = 0; i < singles.len; i++) {
+      if (singles[i].id == id) return singles[i].place
+    }
+    return nullptr
+  }
+
+  pub fn place<T>(self: &mut Self, value: T) -> *u8 {
+    const kind = self.knows<T>()
+    const layout: Layout = {
+      .size = Type.sizeOf<T>() == 0 ? 1 : Type.sizeOf<T>(), .align = Type.alignOf<T>()
+    }
+    return match self.alloc.alloc(layout) {
+      .Ok(memory) => {
+        const place = @cast<*u8>(memory)
+        unsafe { moveInto(place, value) }
+        _ = self.addSingle(Type.id<T>(), place, layout, kind)
+        return place
+      },
+      .Err(e) => {
+        _ = took(.Err(e), &mut self.trouble)
+        return nullptr
+      },
+    }
+  }
+
+  pub fn addSingle(self: &mut Self, id: u64, place: *u8, layout: Layout, kind: u32) -> bool {
+    return took(self.singles.push({ .id = id, .place = place, .layout = layout, .kind = kind }), &mut self.trouble)
+  }
+
+  // Messages.
+  /// Tells everyone something. It can be read with `messages<T>()` after the next `turn`, by
+  /// all systems alike, and is gone after the one that follows.
+  pub fn send<T>(self: &Self, message: T) {
+    const box = self.own().mailbox<T>()
+    if (box != nullptr) _ = took(unsafe { (*box).sent.push(message) }, &mut self.own().trouble)
+  }
+
+  /// What was sent between the last two turns.
+  pub fn messages<'w, T>(self: &'w Self) -> &'w [T] {
+    const box = self.own().mailbox<T>()
+    if (box == nullptr) return {}
+    return unsafe { (*box).read.asSlice() }
+  }
+
+  /// Hands over the messages. Call it once for every step of the program.
+  pub fn turn(self: &mut Self) {
+    for (var i: usize = 0; i < self.channels.len(); i++) {
+      const channel = &self.channels.asSlice()[i]
+      channel.turn(channel.box)
+    }
+  }
+
+  pub fn mailbox<T>(self: &mut Self) -> *Mailbox<T> {
+    const id = Type.id<T>()
+    for (var i: usize = 0; i < self.channels.len(); i++) {
+      if (self.channels.asSlice()[i].id == id) return @cast<*Mailbox<T>>(self.channels.asSlice()[i].box)
+    }
+    const memory = match self.alloc.alloc({ .size = Type.sizeOf<Mailbox<T>>(), .align = Type.alignOf<Mailbox<T>>() }) {
+      .Ok(p) => p,
+      .Err(e) => {
+        _ = took(.Err(e), &mut self.trouble)
+        return nullptr
+      },
+    }
+    const empty: Mailbox<T> = { .read = Vec<T>.new(self.alloc), .sent = Vec<T>.new(self.alloc) }
+    unsafe { moveInto(@cast<*u8>(memory), empty) }
+    if (!self.addChannel(id, memory, turnMailbox<T>, destroyMailbox<T>)) return nullptr
+    return @cast<*Mailbox<T>>(memory)
+  }
+
+  pub fn addChannel(self: &mut Self, id: u64, box: *void, turn: *fn(*void), destroy: *fn(AllocRef, *void)) -> bool {
+    return took(self.channels.push({ .id = id, .box = box, .turn = turn, .destroy = destroy }), &mut self.trouble)
+  }
+
+  // Later.
+  /// Changes to make at the next `flush`. This is how to spawn and despawn inside a query.
+  pub fn later<'w>(self: &'w Self) -> Later<'w> { return { .world = self } }
+
+  pub fn order(self: &Self, order: Order) { _ = took(self.own().orders.push(order), &mut self.own().trouble) }
+
+  /// Does what was asked for with `later()`, in the order it was asked.
+  pub fn flush(self: &mut Self) {
+    // Nothing that runs here can add orders, so the list does not grow meanwhile.
+    for (var i: usize = 0; i < self.orders.len(); i++) {
+      match self.orders.asSlice()[i] {
+        .Build(entity) => self.settle(entity),
+        .Add { entity, kind, value } => {
+          const place = self.room(entity, kind)
+          const info = self.kinds.asSlice()[kind]
+          if (place != nullptr && info.size > 0) {
+            unsafe { _ = @memcpy(@cast<*void>(place), @cast<*const void>(value), info.size) }
+          } else if (place == nullptr) {
+            if let .Some(destroy) = info.destroy { destroy(value) }
+          }
+          self.freeValue(kind, value)
+        },
+        .Remove { entity, kind } => { _ = self.removeKind(entity, kind) },
+        .Despawn(entity) => { _ = self.despawn(entity) },
+        .Adopt { child, parent } => { _ = self.attach(child, parent) },
+      }
+    }
+    self.orders.clear()
+  }
+
+  fn dropOrders(self: &mut Self) {
+    for (var i: usize = 0; i < self.orders.len(); i++) {
+      if let .Add { entity: _, kind, value } = self.orders.asSlice()[i] {
+        if let .Some(destroy) = self.kinds.asSlice()[kind].destroy { destroy(value) }
+        self.freeValue(kind, value)
+      }
+    }
+    self.orders.clear()
+  }
+
+  fn freeValue(self: &mut Self, kind: u32, value: *u8) {
+    const info = &self.kinds.asSlice()[kind]
+    if (info.size > 0) unsafe {
+      self.alloc.free(@cast<*void>(value), { .size = info.size, .align = info.align })
+    }
+  }
+
+  pub fn addLater<T>(self: &Self, entity: Entity, value: T) {
+    const kind = self.knows<T>()
+    if (kind == NOWHERE || entity.isNone()) return
+    var place: *u8 = nullptr
+    static if (Type.sizeOf<T>() > 0) {
+      match self.alloc.alloc({ .size = Type.sizeOf<T>(), .align = Type.alignOf<T>() }) {
+        .Ok(memory) => { place = @cast<*u8>(memory) },
+        .Err(e) => {
+          _ = took(.Err(e), &mut self.own().trouble)
+          return
+        },
+      }
+      unsafe { moveInto(place, value) }
+    }
+    self.order(.Add { .entity = entity, .kind = kind, .value = place })
+  }
+
+  // Files.
+  /// Appends the entities and states as JSON. Components that hold references or pointers, or
+  /// were marked with `neverSave`, are left out.
+  pub fn save(self: &Self, out: &mut ByteBuf) -> bool {
+    var w = JsonBufWriter.new(out)
+    return self.saveTo(&mut w)
+  }
+
+  fn saveTo(self: &Self, w: &mut JsonBufWriter) -> bool {
+    if (!ok(w.beginObj()) || !ok(w.key("entities")) || !ok(w.beginArr())) return false
+    const all = self.kinds.asSlice()
+    var first = true
+    for (var i: u32 = 0; i < self.slots.len(); i++) {
+      const slot = &self.slots.asSlice()[i]
+      if (!slot.alive) continue
+      if (!first && !ok(w.comma())) return false
+      first = false
+      if (!ok(w.beginObj()) || !ok(w.key("id")) || !ok(w.u64Val(@cast<u64>(i)))) return false
+      const name = self.nameOf(self.handle(i))
+      if (name.len > 0 && !(ok(w.comma()) && ok(w.key("name")) && ok(w.strVal(name)))) return false
+      if (slot.parent != NOWHERE && !(ok(w.comma()) && ok(w.key("parent")) && ok(w.u64Val(@cast<u64>(slot.parent))))) return false
+      if (slot.table != NOWHERE) {
+        const table = &self.tables.asSlice()[slot.table]
+        for (var c: u32 = 0; c < table.kinds.len(); c++) {
+          const kind = &all[table.kinds.asSlice()[c]]
+          if let .Some(write) = kind.write {
+            if (!ok(w.comma()) || !ok(w.key(kind.name))) return false
+            if (!unsafe { write(table.at(all, c, slot.row), w) }) return false
+          }
+        }
+      }
+      if (!ok(w.endObj())) return false
+    }
+    if (!ok(w.endArr()) || !ok(w.comma()) || !ok(w.key("states")) || !ok(w.beginObj())) return false
+    first = true
+    for (var i: usize = 0; i < self.singles.len(); i++) {
+      const single = &self.singles.asSlice()[i]
+      const kind = &all[single.kind]
+      if let .Some(write) = kind.write {
+        if (!first && !ok(w.comma())) return false
+        first = false
+        if (!ok(w.key(kind.name)) || !write(single.place, w)) return false
+      }
+    }
+    return ok(w.endObj()) && ok(w.endObj())
+  }
+
+  /// Adds the entities of a file to the world and takes over its states. Call `clear` first to
+  /// replace the entities. Entities get new handles, and components that point at each other
+  /// follow. The world has to know the component types: see `knows`. Returns the entity made
+  /// first, which is the root when the file describes one thing.
+  pub fn load(self: &mut Self, text: str) -> Entity {
+    const doc = match JsonDoc.parse(self.alloc, text) {
+      .Ok(d) => d,
+      .Err(_) => {
+        self.complain("the file is not valid JSON", "")
+        return Entity.none()
+      },
+    }
+    var byId = HashMap<u32, Entity>.new(self.alloc)
+    var made = Vec<Entity>.new(self.alloc)
+    const list = doc.get(doc.root(), "entities")
+    if let .Some(entities) = list {
+      var each = doc.entries(entities)
+      while let .Some(entry) = each.next() {
+        const entity = self.spawn(textOf(&doc, entry.val, "name")).entity
+        _ = took(made.push(entity), &mut self.trouble)
+        if let .Some(id) = doc.getU64(entry.val, "id") {
+          if let .Err(_) = byId.insert(@cast<u32>(id), entity) { self.complain("the world ran out of memory", "") }
+        }
+      }
+    }
+    const reader: Reader = { .alloc = self.alloc, .doc = &doc, .entities = &byId }
+    if let .Some(entities) = list {
+      // Only now, because an entity can point at one that comes later.
+      var each = doc.entries(entities)
+      for (var i: usize = 0; i < made.len(); i++) {
+        if let .Some(entry) = each.next() { self.loadEntity(&reader, entry.val, made.asSlice()[i]) }
+      }
+    }
+    if let .Some(states) = doc.get(doc.root(), "states") {
+      var each = doc.entries(states)
+      while let .Some(entry) = each.next() { self.loadState(&reader, entry.key, entry.val) }
+    }
+    return made.isEmpty() ? Entity.none() : made.asSlice()[0]
+  }
+
+  fn loadEntity(self: &mut Self, reader: &Reader, id: JsonId, entity: Entity) {
+    var each = reader.doc.entries(id)
+    while let .Some(entry) = each.next() {
+      if (eq(entry.key, "id") || eq(entry.key, "name")) continue
+      if (eq(entry.key, "parent")) {
+        if let .Some(number) = reader.doc.asU64(entry.val) {
+          if let .Some(parent) = reader.entities.get(&@cast<u32>(number)) { _ = self.attach(entity, *parent) }
+        }
+        continue
+      }
+      const kind = self.kindNamed(entry.key)
+      var read: Option<*fn(&Reader, JsonId, *u8) -> bool> = .None
+      if (kind != NOWHERE) read = self.kinds.asSlice()[kind].read
+      if let .Some(fill) = read {
+        const place = self.room(entity, kind)
+        if (place == nullptr) return
+        if (!fill(reader, entry.val, place)) self.complain("the file has a value that does not fit in ", entry.key)
+      } else {
+        self.complain("the file has a component this world does not know: ", entry.key)
+      }
+    }
+  }
+
+  fn loadState(self: &mut Self, reader: &Reader, name: str, id: JsonId) {
+    for (var i: usize = 0; i < self.singles.len(); i++) {
+      const single = &self.singles.asSlice()[i]
+      const kind = &self.kinds.asSlice()[single.kind]
+      if (!eq(kind.name, name)) continue
+      if let .Some(fill) = kind.read {
+        if let .Some(destroy) = kind.destroy { destroy(single.place) }
+        if (!fill(reader, id, single.place)) self.complain("the file has a value that does not fit in ", name)
+      }
+      return
+    }
+    self.complain("the file has a state this world does not know: ", name)
+  }
+
+  /// The number of the component type with this name, or `NOWHERE`.
+  pub fn kindNamed(self: &Self, name: str) -> u32 {
+    for (var i: usize = 0; i < self.kinds.len(); i++) {
+      if (eq(self.kinds.asSlice()[i].name, name)) return @cast<u32>(i)
+    }
+    return NOWHERE
+  }
+}
+
+impl<'w> Spawn<'w> {
+  pub fn with<C>(self: Self, component: C) -> Self {
+    _ = self.world.add(self.entity, component)
+    return self
+  }
+  /// Puts the entity below another one, so that it is removed together with it.
+  pub fn under(self: Self, parent: Entity) -> Self {
+    _ = self.world.attach(self.entity, parent)
+    return self
+  }
+}
+
+impl<'w> Later<'w> {
+  pub fn spawn(self: Self, name: str) -> LaterSpawn<'w> {
+    const world = self.world.own()
+    const entity = world.promise()
+    if (name.len > 0) world.rename(entity, name)
+    world.order(.Build(entity))
+    return { .world = self.world, .entity = entity }
+  }
+  pub fn despawn(self: Self, entity: Entity) { self.world.order(.Despawn(entity)) }
+  pub fn add<C>(self: Self, entity: Entity, component: C) { self.world.addLater(entity, component) }
+  pub fn remove<C>(self: Self, entity: Entity) {
+    const kind = self.world.knows<C>()
+    if (kind != NOWHERE) self.world.order(.Remove { .entity = entity, .kind = kind })
+  }
+  pub fn attach(self: Self, child: Entity, parent: Entity) {
+    self.world.order(.Adopt { .child = child, .parent = parent })
+  }
+}
+
+impl<'w> LaterSpawn<'w> {
+  pub fn with<C>(self: Self, component: C) -> Self {
+    self.world.addLater(self.entity, component)
+    return self
+  }
+  pub fn under(self: Self, parent: Entity) -> Self {
+    self.world.order(.Adopt { .child = self.entity, .parent = parent })
+    return self
+  }
+}
+
+impl<'w> Children<'w> {
+  pub fn next(self: &mut Self) -> Option<Entity> {
+    if (self.next == NOWHERE) return .None
+    const entity = self.world.handle(self.next)
+    self.next = self.world.slots.asSlice()[self.next].next
+    return .Some(entity)
+  }
+}
+
+/// Adds what a field of type `F` wants from an entity. False when nothing can have it.
+pub fn asks<F>(world: &World, need: &mut Mask, avoid: &mut Mask) -> bool {
+  static if (Type.isRef<F>()) {
+    const kind = world.kindOf<Type.Elem<F>>()
+    if (kind == NOWHERE) return false
+    need.put(kind)
+    return true
+  } else static if (Type.isOptional<F>() || Type.same<F, Entity>()) {
+    return true
+  } else {
+    return F.narrow(world, need, avoid)
+  }
+}
+
+/// Where the values for a field of type `F` start in a table, or null.
+pub fn columnFor<F>(world: &World, table: &Table) -> *u8 {
+  static if (Type.isRef<F>()) {
+    return columnOf(table, world.kindOf<Type.Elem<F>>())
+  } else static if (Type.isOptional<F>()) {
+    return columnOf(table, world.kindOf<Type.Elem<Type.Elem<F>>>())
+  } else static if (Type.same<F, Entity>()) {
+    return unsafe { @cast<*u8>(@cast<usize>(table.entities.asSlice().ptr)) }
+  } else {
+    return nullptr
+  }
+}
+
+/// Fills in one field of a row.
+pub inline unsafe fn fill<F>(field: &mut F, column: *u8, row: usize) {
+  static if (Type.isRef<F>()) {
+    *@cast<**u8>(field) = column + row * Type.sizeOf<Type.Elem<F>>()
+  } else static if (Type.isOptional<F>()) {
+    if (column == nullptr) return
+    var some: Type.Elem<F> = {}
+    fill(&mut some, column, row)
+    *field = .Some(some)
+  } else static if (Type.same<F, Entity>()) {
+    *field = *(@cast<*Entity>(column) + row)
+  }
+}
+
+impl<'w, R> Query<'w, R> {
+  pub inline fn next(self: &mut Self) -> Option<R> {
+    while (@cast<usize>(self.row) >= self.len) {
+      if (!self.nextTable()) return .None
+    }
+    const row = @cast<usize>(self.row)
+    self.row++
+    unsafe {
+      var out: R = {}
+      static for (f in Type.fields<R>()) { fill(&mut Type.field(&mut out, f), self.columns[f.index], row) }
+      return .Some(out)
+    }
+  }
+
+  /// Goes to the next table that fits, whatever is left of this one.
+  pub fn nextTable(self: &mut Self) -> bool {
+    self.row = 0
+    self.len = 0
+    if (!self.possible) return false
+    const tables = self.world.tables.asSlice()
+    while (self.table < tables.len) {
+      const table = &tables[self.table]
+      self.table++
+      if (table.len() == 0 || !table.mask.holds(&self.need) || table.mask.meets(&self.avoid)) continue
+      static for (f in Type.fields<R>()) {
+        unsafe {
+          self.columns[f.index] = columnFor<Type.of(Type.field(*@cast<*R>(nullptr), f))>(self.world, table)
+        }
+      }
+      self.len = table.len()
+      return true
+    }
+    return false
+  }
+}

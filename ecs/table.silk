@@ -1,0 +1,199 @@
+// Entities with the same set of components live in one table, a column per component and a row
+// per entity. Going over them is going through arrays.
+import codec { Reader }
+import entity { Entity, NOWHERE }
+import std.collections.vec { Vec }
+import std.json { JsonBufWriter, JsonId }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+/// How many different component types a world can hold.
+pub const MAX_KINDS: usize = 512
+
+/// A set of component kinds.
+pub struct Mask { pub words: [8]u64 }
+
+impl Mask {
+  pub fn empty() -> Self { return { .words = { 0 } } }
+  pub fn has(self: &Self, kind: u32) -> bool { return (self.words[kind >> 6] >> (kind & 63) & 1) != 0 }
+  pub fn put(self: &mut Self, kind: u32) { self.words[kind >> 6] |= 1u64 << (kind & 63) }
+  pub fn take(self: &mut Self, kind: u32) { self.words[kind >> 6] &= ~(1u64 << (kind & 63)) }
+  pub fn holds(self: &Self, other: &Mask) -> bool {
+    for (var i: usize = 0; i < 8; i++) {
+      if ((self.words[i] & other.words[i]) != other.words[i]) return false
+    }
+    return true
+  }
+  pub fn meets(self: &Self, other: &Mask) -> bool {
+    for (var i: usize = 0; i < 8; i++) {
+      if ((self.words[i] & other.words[i]) != 0) return true
+    }
+    return false
+  }
+  pub fn is(self: &Self, other: &Mask) -> bool {
+    for (var i: usize = 0; i < 8; i++) {
+      if (self.words[i] != other.words[i]) return false
+    }
+    return true
+  }
+}
+
+/// What the world knows about a component type.
+pub struct Kind {
+  pub id: u64,
+  pub name: str,
+  pub size: usize,
+  pub align: usize,
+  /// Destroys one value in place.
+  pub destroy: Option<*fn(*u8)>,
+  /// `.None` when the type holds something that cannot be saved.
+  pub write: Option<*fn(*const u8, &mut JsonBufWriter) -> bool>,
+  /// Makes a value from a file. The place holds a valid value afterwards even when it fails.
+  pub read: Option<*fn(&Reader, JsonId, *u8) -> bool>,
+}
+
+pub owned struct Table {
+  alloc: AllocRef,
+  pub mask: Mask,
+  /// Sorted, one for every column.
+  pub kinds: Vec<u32>,
+  pub columns: Vec<*u8>,
+  pub entities: Vec<Entity>,
+  capacity: usize,
+  /// The table an entity goes to when it gains or loses a kind, once it is known.
+  pub gain: Vec<u32>,
+  pub lose: Vec<u32>,
+}
+
+// Whole cache lines, so that columns can also be read with vector instructions.
+fn columnAlign(kind: &Kind) -> usize { return kind.align > 64 ? kind.align : 64 }
+
+// Columns of components without fields have no memory. This is what a reference to one points at.
+const NOTHING: usize = 64
+
+impl Table {
+  /// `kinds` is sorted.
+  pub fn make(a: AllocRef, mask: Mask, kinds: Vec<u32>) -> Result<Self, AllocError> {
+    var columns = Vec<*u8>.new(a)
+    for (var i: usize = 0; i < kinds.len(); i++) try columns.push(unsafe { @cast<*u8>(NOTHING) })
+    return .Ok({
+      .alloc = a, .mask = mask, .kinds = kinds, .columns = columns, .entities = Vec<Entity>.new(a), .capacity = 0,
+      .gain = Vec<u32>.new(a), .lose = Vec<u32>.new(a)
+    })
+  }
+
+  pub fn len(self: &Self) -> usize { return self.entities.len() }
+
+  /// The column of a kind, or `NOWHERE`.
+  pub fn columnOf(self: &Self, kind: u32) -> u32 {
+    if (!self.mask.has(kind)) return NOWHERE
+    const kinds = self.kinds.asSlice()
+    var low: usize = 0
+    var high = kinds.len
+    while (low < high) {
+      const middle = (low + high) / 2
+      if (kinds[middle] < kind) { low = middle + 1 } else { high = middle }
+    }
+    return @cast<u32>(low)
+  }
+
+  /// Adds a row whose components are not filled in yet.
+  pub fn push(self: &mut Self, all: &[Kind], entity: Entity) -> Result<u32, AllocError> {
+    const row = self.entities.len()
+    if (row == self.capacity) try self.grow(all, row < 8 ? 16 : row * 2)
+    try self.entities.push(entity)
+    return .Ok(@cast<u32>(row))
+  }
+
+  pub fn reserve(self: &mut Self, all: &[Kind], more: usize) -> Result<bool, AllocError> {
+    const needed = self.entities.len() + more
+    if (needed > self.capacity) try self.grow(all, needed)
+    return self.entities.reserve(more)
+  }
+
+  fn grow(self: &mut Self, all: &[Kind], capacity: usize) -> Result<bool, AllocError> {
+    // Take all the new memory first, so that running out leaves the table as it was.
+    var fresh = Vec<*u8>.new(self.alloc)
+    const kinds = self.kinds.asSlice()
+    for (var i: usize = 0; i < kinds.len; i++) {
+      const kind = &all[kinds[i]]
+      var place = unsafe { @cast<*u8>(NOTHING) }
+      if (kind.size > 0) {
+        match self.alloc.alloc({ .size = kind.size * capacity, .align = columnAlign(kind) }) {
+          .Ok(p) => { place = @cast<*u8>(p) },
+          .Err(e) => {
+            for (var j: usize = 0; j < i; j++) unsafe { self.release(&all[kinds[j]], fresh.asSlice()[j], capacity) }
+            return .Err(e)
+          },
+        }
+      }
+      try fresh.push(place)
+    }
+    for (var i: usize = 0; i < kinds.len; i++) {
+      const kind = &all[kinds[i]]
+      const old = self.columns.asSlice()[i]
+      const next = fresh.asSlice()[i]
+      if (kind.size > 0 && self.capacity > 0) unsafe {
+        _ = @memcpy(@cast<*void>(next), @cast<*const void>(old), kind.size * self.entities.len())
+        self.release(kind, old, self.capacity)
+      }
+      self.columns.asMutSlice()[i] = next
+    }
+    self.capacity = capacity
+    return .Ok(true)
+  }
+
+  unsafe fn release(self: &Self, kind: &Kind, place: *u8, capacity: usize) {
+    if (kind.size > 0 && capacity > 0) {
+      self.alloc.free(@cast<*void>(place), { .size = kind.size * capacity, .align = columnAlign(kind) })
+    }
+  }
+
+  /// The component in a column and row.
+  pub unsafe fn at(self: &Self, all: &[Kind], column: u32, row: u32) -> *u8 {
+    const size = all[self.kinds.asSlice()[column]].size
+    return self.columns.asSlice()[column] + size * @cast<usize>(row)
+  }
+
+  /// Fills the gap at `row` with the last row and returns the entity that moved, if one did. The
+  /// components of `row` must have been moved out or destroyed.
+  pub unsafe fn close(self: &mut Self, all: &[Kind], row: u32) -> Entity {
+    const last = @cast<u32>(self.entities.len() - 1)
+    if (row != last) {
+      for (var i: u32 = 0; i < self.kinds.len(); i++) {
+        const size = all[self.kinds.asSlice()[i]].size
+        if (size > 0) {
+          _ = @memcpy(@cast<*void>(self.at(all, i, row)), @cast<*const void>(self.at(all, i, last)), size)
+        }
+      }
+    }
+    const moved = self.entities.asSlice()[last]
+    _ = self.entities.swapRemove(row)
+    return row == last ? Entity.none() : moved
+  }
+
+  /// Destroys everything in the table and gives its memory back.
+  pub fn dispose(self: &mut Self, all: &[Kind]) {
+    const kinds = self.kinds.asSlice()
+    for (var i: usize = 0; i < kinds.len; i++) {
+      const kind = &all[kinds[i]]
+      const place = self.columns.asSlice()[i]
+      if let .Some(destroy) = kind.destroy {
+        for (var row: usize = 0; row < self.entities.len(); row++) unsafe { destroy(place + row * kind.size) }
+      }
+      unsafe {
+        self.release(kind, place, self.capacity)
+        self.columns.asMutSlice()[i] = @cast<*u8>(NOTHING)
+      }
+    }
+    self.capacity = 0
+    self.entities.clear()
+  }
+
+  /// Remembers which table an entity goes to with one kind more or less.
+  pub fn link(a: AllocRef, links: &mut Vec<u32>, kind: u32, table: u32) -> Result<bool, AllocError> {
+    while (links.len() <= kind) try links.push(NOWHERE)
+    links.asMutSlice()[kind] = table
+    return .Ok(true)
+  }
+}

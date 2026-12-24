@@ -110,6 +110,7 @@ are separate from the offline suite.
 | [motion_export](motion_export/) | Frame timing, linear-light shutter blending, PNG export and pixel comparisons |
 | [motion](motion/) | Keyframe tracks, easing, analytic springs, FLIP, path trimming and OKLCH interpolation |
 | [markdown](markdown/) | Block iterator, highlighted code, excerpts and rendering through Loom |
+| [ecs](ecs/) | Entities made of components: queries, a tree, states, messages, waiting changes and saving as JSON |
 | [crdt](crdt/) | Lamport clocks, causal graphs, encoding and replicated add-wins maps |
 | [crdt_btree](crdt_btree/) | Persistent B+ tree with shared roots, summaries and seeks |
 | [crdt_text](crdt_text/) | YATA text, tombstones, stable carets, rich formatting and snapshots |
