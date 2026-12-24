@@ -23,6 +23,8 @@ while let .Some(it) = moving.next() {
 
 A component is any struct. Nothing has to be declared or registered for it.
 
+[example/main.silk](example/main.silk) is a whole program.
+
 ## Queries
 
 A query is a struct. Its fields say what an entity must have.
