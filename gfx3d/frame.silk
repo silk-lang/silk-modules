@@ -11,6 +11,7 @@ import geometry { ok, PI }
 import light { Light, LightKind }
 import look { SkyKind }
 import material { GLASS, SIDES }
+import model { NOTHING }
 import scene { Scene, NodeData, NodeKind, CASTS, RECEIVES, pointBy, directionBy, joinBounds }
 
 pub struct GpuObject {
@@ -61,6 +62,7 @@ pub struct Batch { pub mesh: u32, pub material: u32, pub look: u32, pub first: u
 pub struct Range { pub first: usize, pub count: usize }
 
 // A stretch of an instance group with its bounds, so far parts are skipped.
+struct Target { version: u32, first: u32 }
 struct Clump { first: u32, count: u32, center: Vec3, extent: Vec3 }
 struct GroupState { node: u32, item: u32, version: u32, mesh: u32, material: u32, tint: u32, world: Mat4, clumps: Range, wind: f32, flags: u32 }
 
@@ -77,6 +79,11 @@ pub owned struct Frame {
   pub copiesChanged: bool,
   pub objects: Vec<GpuObject>,
   pub ids: Vec<u32>,
+  // Bone matrices as three rows each, now and one frame ago, and the weights of morph targets.
+  pub joints: Vec<f32>,
+  // Morph targets of all meshes, and whether they must be uploaded again.
+  pub morphs: Vec<f32>,
+  pub morphsChanged: bool,
   pub batches: Vec<Batch>,
   // Batches of each view: solid for all views, clear for the main one.
   pub solid: [VIEWS]Range,
@@ -88,6 +95,10 @@ pub owned struct Frame {
   pub bounds: Aabb,
   pub failed: bool,
   items: Vec<Item>,
+  // Per skeleton and per face, where its numbers are in `joints`. Per mesh, where its targets are.
+  bonesAt: Vec<u32>,
+  facesAt: Vec<u32>,
+  targetsAt: Vec<Target>,
   clumps: Vec<Clump>,
   groups: Vec<GroupState>,
   pairs: Vec<u64>,
@@ -137,7 +148,8 @@ impl Frame {
   pub fn new(a: AllocRef) -> Self {
     return { .uniform = Vec<f32>.new(a), .copies = Vec<GpuObject>.new(a), .objects = Vec<GpuObject>.new(a), .ids = Vec<u32>.new(a),
       .batches = Vec<Batch>.new(a), .lights = Vec<GpuLight>.new(a), .lampViews = Vec<Mat4>.new(a), .clusters = Vec<u32>.new(a),
-      .items = Vec<Item>.new(a), .clumps = Vec<Clump>.new(a), .groups = Vec<GroupState>.new(a), .pairs = Vec<u64>.new(a),
+      .items = Vec<Item>.new(a), .joints = Vec<f32>.new(a), .morphs = Vec<f32>.new(a), .bonesAt = Vec<u32>.new(a),
+      .facesAt = Vec<u32>.new(a), .targetsAt = Vec<Target>.new(a), .clumps = Vec<Clump>.new(a), .groups = Vec<GroupState>.new(a), .pairs = Vec<u64>.new(a),
       .bounds = Aabb.empty(), .alloc = a }
   }
 
@@ -224,7 +236,68 @@ impl Frame {
     return (@cast<u64>(look) << 44) | (@cast<u64>(t & 0xfffff) << 24) | @cast<u64>(mesh & 0xffffff)
   }
 
+  // Where the bones of a skeleton are in `joints`, counted in rows.
+  fn bones(self: &mut Self, s: &Scene, skin: u32) -> u32 {
+    var known = *self.bonesAt.at(skin)
+    if (known != NOTHING) return known
+    var at = @cast<u32>(self.joints.len() / 4)
+    var k = s.skeletons.at(skin)
+    var fine = true
+    for (var pass: usize = 0; pass < 2; pass++) {
+      for (var i: usize = 0; fine && i < k.joints.len(); i++) {
+        var d = s.nodes.at(k.joints.at(i).index)
+        var m = mat4Mul(pass == 0 ? d.world : d.before, *k.inverse.at(i))
+        fine = ok(self.joints.pushSlice(rows(&m)))
+      }
+    }
+    self.keep(fine)
+    self.bonesAt.asMutSlice()[skin] = at
+    return at
+  }
+  fn face(self: &mut Self, s: &Scene, face: u32) -> u32 {
+    var known = *self.facesAt.at(face)
+    if (known != NOTHING) return known
+    var at = @cast<u32>(self.joints.len() / 4)
+    var w = s.faces.at(face).weights.asSlice()
+    var head: [4]f32 = { @cast<f32>(w.len), 0.0, 0.0, 0.0 }
+    var fine = ok(self.joints.pushSlice(head)) && ok(self.joints.pushSlice(w))
+    while (fine && self.joints.len() % 4 != 0) fine = ok(self.joints.push(0.0))
+    self.keep(fine)
+    self.facesAt.asMutSlice()[face] = at
+    return at
+  }
+  fn targets(self: &mut Self, s: &Scene, mesh: u32) -> u32 {
+    while (self.targetsAt.len() <= mesh) {
+      if (!ok(self.targetsAt.push({ 0, 0 }))) {
+        self.keep(false)
+        return 0
+      }
+    }
+    var e = s.meshes.at(mesh)
+    var known = *self.targetsAt.at(mesh)
+    if (known.version == e.version) return known.first
+    var first = @cast<u32>(self.morphs.len() / 4)
+    var list = e.geometry.morphs.asSlice()
+    var head: [4]f32 = { @cast<f32>(e.geometry.vertices.len()), 0.0, 0.0, 0.0 }
+    var fine = ok(self.morphs.pushSlice(head))
+    for (var i: usize = 0; fine && i < list.len; i++) {
+      var p = list[i].position
+      var n = list[i].normal
+      var one: [8]f32 = { p.x, p.y, p.z, 0.0, n.x, n.y, n.z, 0.0 }
+      fine = ok(self.morphs.pushSlice(one))
+    }
+    self.keep(fine)
+    self.morphsChanged = true
+    self.targetsAt.asMutSlice()[mesh] = { e.version, first }
+    return first
+  }
+
   fn gather(self: &mut Self, s: &Scene) {
+    self.joints.clear()
+    self.bonesAt.clear()
+    self.facesAt.clear()
+    var ready = ok(self.bonesAt.pushRepeated(NOTHING, s.skeletons.len())) && ok(self.facesAt.pushRepeated(NOTHING, s.faces.len()))
+    self.keep(ready)
     self.items.clear()
     self.objects.clear()
     var base = @cast<u32>(self.copies.len())
@@ -234,10 +307,18 @@ impl Frame {
       if (!d.shown || d.kind != .Mesh) continue
       var e = s.meshes.at(d.item)
       if (e.geometry.indices.len() == 0) continue
-      var look = self.lookOf(s, d.material, turns(&d.world), d.skin != 0)
+      var bent = d.skin != 0 && s.skeletons.at(d.skin - 1).joints.len() != 0
+      var look = self.lookOf(s, d.material, turns(bent ? &s.nodes.at(s.skeletons.at(d.skin - 1).joints.at(0).index).world : &d.world), bent)
       var center = pointBy(&d.world, e.bounds.center())
+      var extent = extentBy(&d.world, e.bounds.extents())
+      if (bent) {
+        var box = s.itemBounds(d)
+        if (box.isEmpty()) continue
+        center = box.center()
+        extent = box.extents()
+      }
       var item: Item = { .key = self.keyOf(s, look, d.material, d.item), .mesh = d.item, .material = d.material, .look = look, .count = 1,
-        .flags = d.flags, .layers = d.layers, .center = center, .extent = extentBy(&d.world, e.bounds.extents()), .node = @cast<u32>(i),
+        .flags = d.flags, .layers = d.layers, .center = center, .extent = extent, .node = @cast<u32>(i),
         .distance = center.distance(eye) }
       var fine = ok(self.items.push(item))
       self.keep(fine)
@@ -246,6 +327,18 @@ impl Frame {
     for (var i: usize = 0; i < self.items.len(); i++) {
       var d = s.nodes.at(self.items.at(i).node)
       var o: GpuObject = { .now = rows(&d.world), .old = rows(&d.before), .tint = d.tint, .material = d.material, .flags = d.flags & RECEIVES }
+      if ((self.items.at(i).look & SKINNED) != 0) {
+        // Bones bring vertices straight to the world.
+        var still = mat4Identity()
+        o.now = rows(&still)
+        o.old = o.now
+        o.joints = self.bones(s, d.skin - 1)
+        o.oldJoints = o.joints + @cast<u32>(s.skeletons.at(d.skin - 1).joints.len()) * 3
+      }
+      if (d.face != 0 && s.meshes.at(d.item).geometry.morphCount != 0) {
+        o.morphs = self.targets(s, d.item) + 1
+        o.weights = self.face(s, d.face - 1)
+      }
       self.items.asMutSlice()[i].first = base + @cast<u32>(i)
       var fine = ok(self.objects.push(o))
       self.keep(fine)

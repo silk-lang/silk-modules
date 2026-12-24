@@ -9,10 +9,14 @@ import std.math.single as math
 import camera { Camera }
 import color { Color }
 import geometry { Geometry, ok, packColor }
+import errors { Error }
 import image { Image }
 import light { Light }
 import look { Look, Sky, Fog, Effects, mood }
 import material { Material, Texture, ShaderId, WORDS }
+import model { ModelFile, Clip, Track, Cue, Channel, NOTHING }
+import gltf
+import std.fs as fs
 import shape { Shape }
 
 pub struct Node { pub index: u32, pub generation: u32 }
@@ -32,6 +36,7 @@ const DIRTY: u32 = 8
 // The next frame shows no motion from the last position.
 const JUMP: u32 = 16
 const MOVED: u32 = 32
+const JUMPED: u32 = 64
 
 pub struct NodeData {
   pub kind: NodeKind,
@@ -46,6 +51,10 @@ pub struct NodeData {
   pub tint: u32,
   // 0, or an index into the skeletons plus 1.
   pub skin: u32,
+  // 0, or an index plus 1 into the faces, which hold morph weights.
+  pub face: u32,
+  // 0, or an index plus 1 into the players, for the top node of a spawned model.
+  pub player: u32,
   pub parent: u32,
   pub first: u32,
   pub next: u32,
@@ -64,7 +73,61 @@ pub owned struct MeshEntry {
   pub generation: u32,
   // Counts changes, so the renderer knows when to upload.
   pub version: u32,
+  // For a mesh on bones: what each bone moves, in the space of the bone.
+  pub boxes: Vec<Aabb>,
 }
+
+pub owned struct Skeleton { pub joints: Vec<Node>, pub inverse: Vec<Mat4>, refs: u32 }
+
+pub owned struct Face {
+  // What is drawn, what was set by hand, and the sum of the clips that play.
+  pub weights: Vec<f32>,
+  base: Vec<f32>,
+  sum: Vec<f32>,
+  total: f32,
+  model: u32,
+  body: u32,
+  refs: u32,
+}
+
+// A loaded file. Copy it freely and spawn() it as often as you like.
+pub struct Model { pub index: u32, pub generation: u32 }
+impl Model {
+  pub fn exists(self: Self) -> bool { return self.generation != 0 }
+}
+
+owned struct ModelEntry { file: ModelFile, shapes: Vec<Shape>, painted: Vec<u32> }
+
+// One clip on one model.
+struct Play {
+  clip: u32,
+  time: f32,
+  speed: f32,
+  // The share it was given, and how far it is faded in.
+  weight: f32,
+  level: f32,
+  // Seconds, and the direction: 1 in, -1 out, 0 steady.
+  fade: f32,
+  way: f32,
+  layer: u32,
+  // The node from which on it counts, or NOTHING.
+  mask: u32,
+  // A clip plus 1 to go on with.
+  then: u32,
+  looping: bool,
+  additive: bool,
+  motion: bool,
+  fresh: bool,
+  over: bool,
+}
+
+owned struct Player { node: Node, model: u32, nodes: Vec<Node>, plays: Vec<Play>, motion: Vec3, alive: bool }
+
+// Something that happened in the last advance(): a cue of a clip, or its end.
+struct Event { player: u32, clip: u32, cue: u32 }
+
+// What the clips of a layer want for one node.
+struct Mix { move: Vec3, moves: f32, turn: Quat, turns: f32, size: Vec3, sizes: f32 }
 
 pub struct MaterialEntry { pub words: [WORDS]u32, pub hash: u64, pub refs: u32, pub source: Material }
 
@@ -112,6 +175,18 @@ pub owned struct Scene {
   pub groups: Vec<InstanceGroup>,
   pub segments: Vec<Segment>,
   pub shaders: Vec<Vec<u8>>,
+  pub skeletons: Vec<Skeleton>,
+  pub faces: Vec<Face>,
+  models: Vec<ModelEntry>,
+  players: Vec<Player>,
+  events: Vec<Event>,
+  mixes: Vec<Mix>,
+  pose: Vec<Transform>,
+  posed: Vec<bool>,
+  freeSkeletons: Vec<u32>,
+  freeFaces: Vec<u32>,
+  freePlayers: Vec<u32>,
+  freeNames: Vec<u32>,
   names: Vec<Vec<u8>>,
   freeNodes: Vec<u32>,
   freeMaterials: Vec<u32>,
@@ -125,6 +200,8 @@ pub owned struct Scene {
 
 // A chain of settings on one node. End with `.node` to keep the handle.
 pub struct Edit<'a> { scene: &'a mut Scene, pub node: Node }
+// A chain of settings on a clip that plays.
+pub struct Playing<'a> { scene: &'a mut Scene, player: u32, index: usize }
 
 fn mix(h: u64, v: u32) -> u64 { return ((h ^ @cast<u64>(v)) * 0x100000001b3u64) ^ (h >> 29) }
 
@@ -235,6 +312,38 @@ fn sameText(a: &[u8], b: str) -> bool {
   return true
 }
 
+fn lower(c: u8) -> u8 { return c >= 'A' && c <= 'Z' ? c + 32 : c }
+fn alike(a: &[u8], b: &[u8]) -> bool {
+  if (a.len != b.len) return false
+  for (var i: usize = 0; i < a.len; i++) if (lower(a[i]) != lower(b[i])) return false
+  return true
+}
+// How well a name fits: 3 exactly, 2 but for upper and lower case, 1 after a "|" as Blender and Mixamo write it.
+fn fit(name: &[u8], want: str) -> u32 {
+  if (sameText(name, want)) return 3
+  var w = @cast<&[u8]>(want)
+  if (alike(name, w)) return 2
+  if (name.len > w.len && name[name.len - w.len - 1] == '|' && alike(name[name.len - w.len..], w)) return 1
+  return 0
+}
+fn inverseApply(t: &Transform, p: Vec3) -> Vec3 {
+  var q = t.rotation.rotateInverse(p.sub(t.translation))
+  return { q.x / t.scale.x, q.y / t.scale.y, q.z / t.scale.z }
+}
+fn lerpPose(a: &Transform, m: &Mix, share: f32) -> Transform {
+  var out = *a
+  if (m.moves > 0.0) out.translation = Vec3.lerp(a.translation, m.move.scale(1.0f / m.moves), math.min(m.moves, 1.0f) * share)
+  if (m.sizes > 0.0) out.scale = Vec3.lerp(a.scale, m.size.scale(1.0f / m.sizes), math.min(m.sizes, 1.0f) * share)
+  if (m.turns > 0.0) out.rotation = Quat.slerp(a.rotation, m.turn.normalized(), math.min(m.turns, 1.0f) * share)
+  return out
+}
+fn addTurn(m: &mut Mix, q: Quat, w: f32) {
+  // The same turn has two signs. Take the nearer one.
+  var k = m.turn.dot(q) < 0.0 ? -w : w
+  m.turn = Quat.new(m.turn.x + q.x * k, m.turn.y + q.y * k, m.turn.z + q.z * k, m.turn.w + q.w * k)
+  m.turns += w
+}
+
 fn blank(kind: NodeKind) -> NodeData {
   return { .kind = kind, .flags = VISIBLE | CASTS | RECEIVES | DIRTY | JUMP, .generation = 1, .layers = 1, .tint = 0xffffffff,
     .local = Transform.identity(), .world = mat4Identity(), .before = mat4Identity() }
@@ -254,6 +363,51 @@ pub fn joinBounds(a: Aabb, b: Aabb) -> Aabb {
   return a.expandPoint(b.min).expandPoint(b.max)
 }
 
+// Whether a clip that starts at bone `mask` moves a node.
+fn allows(m: &ModelEntry, mask: u32, node: u32) -> bool {
+  if (mask == NOTHING) return true
+  var at = node
+  while (at != NOTHING && at != mask) at = m.file.nodes.at(at).parent
+  return at == mask
+}
+// The topmost node that a clip moves about: the hips.
+fn walker(m: &ModelEntry, clip: &Clip) -> u32 {
+  var best = NOTHING
+  var list = clip.tracks.asSlice()
+  for (var i: usize = 0; i < list.len; i++) if (list[i].channel == .Move && (best == NOTHING || list[i].node < best)) best = list[i].node
+  return best
+}
+fn above(m: &ModelEntry, node: u32) -> Transform {
+  var t = Transform.identity()
+  var at = m.file.nodes.at(node).parent
+  while (at != NOTHING) {
+    t = m.file.nodes.at(at).local.mul(t)
+    at = m.file.nodes.at(at).parent
+  }
+  return t
+}
+// How far over the ground a clip walks between two moments, in the space of the model.
+fn walk(m: &ModelEntry, clip: &Clip, was: f32, now: f32, ahead: bool) -> Vec3 {
+  var node = walker(m, clip)
+  var list = clip.tracks.asSlice()
+  for (var i: usize = 0; i < list.len; i++) {
+    if (list[i].channel != .Move || list[i].node != node) continue
+    var up = above(m, node)
+    var step = up.apply(list[i].vector(now)).sub(up.apply(list[i].vector(was)))
+    var lap = up.apply(list[i].vector(clip.duration)).sub(up.apply(list[i].vector(0.0)))
+    if (ahead && now < was) step = step.add(lap)
+    if (!ahead && now > was) step = step.sub(lap)
+    return { step.x, 0.0, step.z }
+  }
+  return Vec3.zero()
+}
+// The place of the hips without the walking.
+fn held(m: &ModelEntry, track: &Track, v: Vec3) -> Vec3 {
+  var up = above(m, track.node)
+  var first = up.apply(track.vector(0.0))
+  return inverseApply(&up, { first.x, up.apply(v).y, first.z })
+}
+
 impl Scene {
   // An empty scene in a photo studio. See look() for other moods.
   pub fn new(a: AllocRef) -> Self {
@@ -266,6 +420,9 @@ impl Scene {
       .segments = Vec<Segment>.new(a), .shaders = Vec<Vec<u8>>.new(a), .names = Vec<Vec<u8>>.new(a),
       .freeNodes = Vec<u32>.new(a), .freeMaterials = Vec<u32>.new(a), .freeLights = Vec<u32>.new(a),
       .freeGroups = Vec<u32>.new(a), .shapeIndex = HashMap<u64, u32>.new(a), .materialIndex = HashMap<u64, u32>.new(a),
+      .skeletons = Vec<Skeleton>.new(a), .faces = Vec<Face>.new(a), .models = Vec<ModelEntry>.new(a), .players = Vec<Player>.new(a),
+      .events = Vec<Event>.new(a), .mixes = Vec<Mix>.new(a), .pose = Vec<Transform>.new(a), .posed = Vec<bool>.new(a),
+      .freeSkeletons = Vec<u32>.new(a), .freeFaces = Vec<u32>.new(a), .freePlayers = Vec<u32>.new(a), .freeNames = Vec<u32>.new(a),
       .alloc = a,
     }
     // Node 0 is the root and never handed out.
@@ -325,7 +482,7 @@ impl Scene {
       }
       index = @cast<u32>(self.nodes.len() - 1)
     }
-    self.link(index, 0)
+    self.link(index, d.parent)
     return { index, d.generation }
   }
 
@@ -358,7 +515,7 @@ impl Scene {
     }
     var bounds = g.bounds()
     var i = @cast<u32>(self.meshes.len())
-    if (!ok(self.meshes.push({ .None, g, bounds, 1, 1 }))) {
+    if (!ok(self.meshes.push({ .None, g, bounds, 1, 1, Vec<Aabb>.new(self.alloc) }))) {
       self.report("out of memory")
       return .None
     }
@@ -520,7 +677,26 @@ impl Scene {
       g.version++
       fine = ok(self.freeGroups.push(d.item))
     }
+    if (d.skin != 0) {
+      var k = &mut self.skeletons.asMutSlice()[d.skin - 1]
+      k.refs--
+      if (k.refs == 0) fine = fine && ok(self.freeSkeletons.push(d.skin - 1))
+    }
+    if (d.face != 0) {
+      var k = &mut self.faces.asMutSlice()[d.face - 1]
+      k.refs--
+      if (k.refs == 0) fine = fine && ok(self.freeFaces.push(d.face - 1))
+    }
+    if (d.player != 0) {
+      self.players.asMutSlice()[d.player - 1].alive = false
+      fine = fine && ok(self.freePlayers.push(d.player - 1))
+    }
+    if (d.name != 0) fine = fine && ok(self.freeNames.push(d.name - 1))
     var n = &mut self.nodes.asMutSlice()[i]
+    n.skin = 0
+    n.face = 0
+    n.player = 0
+    n.name = 0
     // The high bit marks a free slot, so no handle can match it.
     n.generation = (d.generation + 1) | 0x80000000
     n.kind = .Group
@@ -561,6 +737,38 @@ impl Scene {
         return { @cast<u32>(i), n.generation }
     }
     return Node.none()
+  }
+
+  // The same, but only at or below a node.
+  pub fn findIn(self: &Self, top: Node, name: str) -> Node {
+    if (!self.isAlive(top)) return Node.none()
+    for (var i: usize = 1; i < self.nodes.len(); i++) {
+      var n = self.nodes.at(i)
+      if (n.name == 0 || n.generation >= 0x80000000 || !sameText(self.names.at(n.name - 1).asSlice(), name)) continue
+      if (self.isInside(@cast<u32>(i), top.index)) return { @cast<u32>(i), n.generation }
+    }
+    return Node.none()
+  }
+  fn isInside(self: &Self, node: u32, top: u32) -> bool {
+    var at = node
+    while (at != 0 && at != top) at = self.nodes.at(at).parent
+    return at == top
+  }
+  // The name of a node, or an empty text.
+  pub fn nameOf(self: &Self, node: Node) -> str {
+    if (!self.isAlive(node)) return ""
+    var n = self.nodes.at(node.index).name
+    if (n == 0) return ""
+    return unsafe { @cast<str>(self.names.at(n - 1).asSlice()) }
+  }
+  fn setName(self: &mut Self, node: u32, text: Vec<u8>) {
+    var id: u32 = 0
+    if let .Some(i) = self.freeNames.pop() {
+      self.names.asMutSlice()[i] = text
+      id = i + 1
+    } else if (ok(self.names.push(text))) id = @cast<u32>(self.names.len())
+    else self.report("out of memory")
+    self.nodes.asMutSlice()[node].name = id
   }
 
   fn touch(self: &mut Self, node: Node) -> Option<&mut NodeData> {
@@ -632,8 +840,7 @@ impl Scene {
       var d = self.nodes.at(i)
       if (d.generation >= 0x80000000 || (d.kind != .Mesh && d.kind != .Instances)) continue
       var at = @cast<u32>(i)
-      while (at != 0 && at != node.index) at = self.nodes.at(at).parent
-      if (at == node.index) box = joinBounds(box, self.itemBounds(d))
+      if (self.isInside(at, node.index)) box = joinBounds(box, self.itemBounds(d))
     }
     return box
   }
@@ -648,6 +855,15 @@ impl Scene {
     return box
   }
   pub fn itemBounds(self: &Self, d: &NodeData) -> Aabb {
+    if (d.kind == .Mesh && d.skin != 0) {
+      var k = self.skeletons.at(d.skin - 1)
+      var boxes = self.meshes.at(d.item).boxes.asSlice()
+      var all = Aabb.empty()
+      for (var i: usize = 0; i < boxes.len && i < k.joints.len(); i++) {
+        if (!boxes[i].isEmpty()) all = joinBounds(all, boxes[i].transformByMat4(self.nodes.at(k.joints.at(i).index).world))
+      }
+      return all
+    }
     if (d.kind == .Mesh) return self.meshes.at(d.item).bounds.transformByMat4(d.world)
     var box = Aabb.empty()
     if (d.kind != .Instances) return box
@@ -665,7 +881,15 @@ impl Scene {
   pub fn lines(self: &mut Self, list: &[Segment]) { if (!ok(self.segments.pushSlice(list))) self.report("out of memory") }
 
   // Moves animations, particles and wind. The only call that knows about time.
-  pub fn advance(self: &mut Self, dt: f32) { self.time += @cast<f64>(dt) }
+  pub fn advance(self: &mut Self, dt: f32) {
+    self.time += @cast<f64>(dt)
+    self.events.clear()
+    for (var i: usize = 0; i < self.players.len(); i++) {
+      if (!self.players.at(i).alive || self.players.at(i).plays.len() == 0) continue
+      self.step(@cast<u32>(i), dt)
+      self.applyPose(@cast<u32>(i), false)
+    }
+  }
 
   // Brings world matrices up to date. The renderer calls it.
   pub fn update(self: &mut Self) {
@@ -677,6 +901,7 @@ impl Scene {
       var up = &list[list[at].parent]
       var upWorld = up.world
       var moved = (up.flags & MOVED) != 0
+      var jumped = (up.flags & JUMPED) != 0
       var shown = up.shown
       var top = list[at].parent == 0
       var d = &mut list[at]
@@ -684,9 +909,11 @@ impl Scene {
       if (moved || (d.flags & DIRTY) != 0) {
         var m = d.local.toMat4()
         d.world = top ? m : mat4Mul(upWorld, m)
-        if ((d.flags & JUMP) != 0) d.before = d.world
-        d.flags = (d.flags & ~(DIRTY | JUMP)) | MOVED
-      } else d.flags &= ~MOVED
+        // Whatever hangs on a thing that jumps, jumps along.
+        jumped = jumped || (d.flags & JUMP) != 0
+        if (jumped) d.before = d.world
+        d.flags = (d.flags & ~(DIRTY | JUMP | JUMPED)) | MOVED | (jumped ? JUMPED : 0)
+      } else d.flags &= ~(MOVED | JUMPED)
       if (d.first != 0) {
         at = d.first
         continue
@@ -709,7 +936,8 @@ impl Scene {
     for (var i: usize = 1; i < self.nodes.len(); i++) {
       var d = self.nodes.at(i)
       if (!d.shown) continue
-      if (d.kind == .Mesh) self.hitMesh(&ray, @cast<u32>(i), d.item, &d.world, 0, &mut best)
+      if (d.kind == .Mesh && d.skin != 0) self.hitBody(&ray, @cast<u32>(i), &mut best)
+      else if (d.kind == .Mesh) self.hitMesh(&ray, @cast<u32>(i), d.item, &d.world, 0, &mut best)
       else if (d.kind == .Instances) {
         var g = self.groups.at(d.item)
         for (var k: usize = 0; k < g.copies.len(); k++) {
@@ -763,6 +991,760 @@ impl Scene {
       var d = self.nodes.at(node)
       *best = { { node, d.generation }, d.tag, ray.at(t), turned, a.uv.scale(w).add(b.uv.scale(u)).add(c.uv.scale(v)), t, instance }
     }
+  }
+}
+
+// Models and their animations.
+impl Scene {
+  // Reads a glTF or GLB file with its meshes, materials, skeletons and animations.
+  pub fn load(self: &mut Self, path: str) -> Result<Model, Error> {
+    var file = match fs.readFile(self.alloc, path) { .Ok(v) => v, .Err(_) => { return .Err(.File("the model file could not be read")) } }
+    var cut = path.len
+    while (cut > 0 && path[cut - 1] != '/') cut--
+    var parsed = try gltf.parse(self.alloc, file.asBytes(), cut == 0 ? "./" : path[..cut])
+    return self.adopt(parsed)
+  }
+  // The same from memory. The file must hold everything it needs.
+  pub fn loadBytes(self: &mut Self, data: &[u8]) -> Result<Model, Error> {
+    var parsed = try gltf.parse(self.alloc, data, "")
+    return self.adopt(parsed)
+  }
+
+  fn adopt(self: &mut Self, parsed: ModelFile) -> Result<Model, Error> {
+    var file = parsed
+    var a = self.alloc
+    // Only pictures that a material uses go to the GPU.
+    var many = file.images.len()
+    var used = match Vec<bool>.zeroed(a, many) { .Ok(v) => v, .Err(_) => { return .Err(.OutOfMemory) } }
+    var textures = Vec<Texture>.new(a)
+    if (!ok(textures.pushRepeated(Texture.none(), many))) return .Err(.OutOfMemory)
+    for (var i: usize = 0; i < file.materials.len(); i++) {
+      var m = file.materials.at(i)
+      var list: [4]Texture = { m.colorTex, m.normalTex, m.ormTex, m.glowTex }
+      for (var k: usize = 0; k < 4; k++) if (list[k].exists()) used.asMutSlice()[list[k].index] = true
+    }
+    while (true) {
+      match file.images.pop() {
+        .Some(image) => {
+          var i = file.images.len()
+          if (*used.at(i)) {
+            var t = self.texture(image)
+            textures.asMutSlice()[i] = t
+          }
+        },
+        .None => { break },
+      }
+    }
+    for (var i: usize = 0; i < file.materials.len(); i++) {
+      var m = &mut file.materials.asMutSlice()[i]
+      if (m.colorTex.exists()) m.colorTex = *textures.at(m.colorTex.index)
+      if (m.normalTex.exists()) m.normalTex = *textures.at(m.normalTex.index)
+      if (m.ormTex.exists()) m.ormTex = *textures.at(m.ormTex.index)
+      if (m.glowTex.exists()) m.glowTex = *textures.at(m.glowTex.index)
+    }
+
+    // What each bone moves, so bounds follow the pose.
+    var boxes = Vec<Vec<Aabb>>.new(a)
+    for (var i: usize = 0; i < file.parts.len(); i++) if (!ok(boxes.push(Vec<Aabb>.new(a)))) return .Err(.OutOfMemory)
+    for (var i: usize = 0; i < file.nodes.len(); i++) {
+      var n = file.nodes.at(i)
+      if (n.body == NOTHING || n.bones == NOTHING) continue
+      var body = file.bodies.at(n.body)
+      var inverse = file.bones.at(n.bones).inverse.asSlice()
+      for (var k = body.first; k < body.first + body.count; k++) {
+        var list = &mut boxes.asMutSlice()[k]
+        list.clear()
+        for (var j: usize = 0; j < inverse.len; j++) if (!ok(list.push(Aabb.empty()))) return .Err(.OutOfMemory)
+        var box = list.asMutSlice()
+        var g = &file.parts.at(k).geometry
+        for (var v: usize = 0; v < g.influences.len(); v++) {
+          var one = g.influences.at(v)
+          for (var c: usize = 0; c < 4; c++) {
+            if (one.weights[c] < 0.001) continue
+            var j = @cast<usize>(one.joints[c])
+            var p = g.vertices.at(v).position
+            box[j] = box[j].expandPoint(pointBy(&inverse[j], p))
+            for (var t: usize = 0; t < g.morphCount; t++) {
+              box[j] = box[j].expandPoint(pointBy(&inverse[j], p.add(g.morphs.at(t * g.vertices.len() + v).position)))
+            }
+          }
+        }
+      }
+    }
+
+    var shapes = Vec<Shape>.new(a)
+    var painted = Vec<u32>.new(a)
+    if (!ok(shapes.pushRepeated(.None, file.parts.len())) || !ok(painted.pushRepeated(0, file.parts.len()))) return .Err(.OutOfMemory)
+    while (true) {
+      match file.parts.pop() {
+        .Some(part) => {
+          var i = file.parts.len()
+          painted.asMutSlice()[i] = part.material
+          var shape = self.mesh(part.geometry)
+          shapes.asMutSlice()[i] = shape
+          if let .Some(list) = boxes.pop() {
+            if let .Mesh(m, _) = shape { self.meshes.asMutSlice()[m].boxes = list }
+          }
+        },
+        .None => { break },
+      }
+    }
+    if (!ok(self.models.push({ file, shapes, painted }))) return .Err(.OutOfMemory)
+    return .Ok({ @cast<u32>(self.models.len() - 1), 1 })
+  }
+
+  fn modelAt(self: &Self, m: Model) -> Option<&ModelEntry> {
+    if (!m.exists() || @cast<usize>(m.index) >= self.models.len()) return .None
+    return .Some(self.models.at(m.index))
+  }
+
+  // Puts a copy of a model into the scene. Every part and every bone is a node: see findIn().
+  pub fn spawn<'a>(self: &'a mut Self, model: Model) -> Edit<'a> {
+    if (!model.exists() || @cast<usize>(model.index) >= self.models.len()) {
+      self.report("spawn() got a model that was not loaded")
+      return { self, Node.none() }
+    }
+    var top = self.insert(blank(.Group))
+    var made = Vec<Node>.new(self.alloc)
+    var many = self.models.at(model.index).file.nodes.len()
+    var bones = Vec<u32>.new(self.alloc)
+    var fine = ok(bones.pushRepeated(0, self.models.at(model.index).file.bones.len()))
+    for (var i: usize = 0; fine && i < many; i++) {
+      var from = self.models.at(model.index).file.nodes.at(i)
+      var d = blank(.Group)
+      d.local = from.local
+      d.parent = from.parent == NOTHING ? top.index : made.at(from.parent).index
+      var name = from.name.asSlice()
+      var body = from.body
+      var light = from.light
+      if (light != NOTHING) {
+        var lamp = *self.models.at(model.index).file.lights.at(light)
+        var node = self.light(lamp).node
+        fine = node.exists()
+        if (fine) {
+          self.unlink(node.index)
+          self.link(node.index, d.parent)
+          self.nodes.asMutSlice()[node.index].local = d.local
+          fine = ok(made.push(node))
+        }
+      } else {
+        // One material: the node itself is the mesh. More: a node below for each.
+        var parts: [2]u32 = { 0, 0 }
+        if (body != NOTHING) {
+          var b = self.models.at(model.index).file.bodies.at(body)
+          parts = { b.first, b.count }
+        }
+        if (parts[1] == 1) fine = self.dress(&mut d, model.index, parts[0])
+        if (parts[1] != 0 && self.models.at(model.index).file.bodies.at(body).weights.len() != 0) d.face = self.newFace(model.index, body)
+        var node = self.insert(d)
+        fine = fine && node.exists() && ok(made.push(node))
+        if (parts[1] > 1) {
+          for (var k: u32 = 0; fine && k < parts[1]; k++) {
+            var p = blank(.Group)
+            p.parent = node.index
+            fine = self.dress(&mut p, model.index, parts[0] + k)
+            p.face = d.face
+            if (p.face != 0) self.faces.asMutSlice()[p.face - 1].refs++
+            fine = fine && self.insert(p).exists()
+          }
+        }
+      }
+      if (fine && name.len != 0) {
+        var text = Vec<u8>.new(self.alloc)
+        fine = ok(text.pushSlice(name))
+        self.setName(made.at(i).index, text)
+      }
+    }
+    // Bones may come after the meshes they move, so meshes get them last.
+    for (var i: usize = 0; fine && i < many; i++) {
+      var from = self.models.at(model.index).file.nodes.at(i)
+      if (from.bones == NOTHING || from.body == NOTHING) continue
+      var set = from.bones
+      if (*bones.at(set) == 0) {
+        var made0 = self.newSkeleton(model.index, set, made.asSlice())
+        bones.asMutSlice()[set] = made0
+      }
+      var skin = *bones.at(set)
+      fine = skin != 0
+      if (!fine) break
+      var at = made.at(i).index
+      if (self.nodes.at(at).kind == .Mesh) self.wear(at, skin)
+      else {
+        var child = self.nodes.at(at).first
+        while (child != 0) {
+          if (self.nodes.at(child).kind == .Mesh) self.wear(child, skin)
+          child = self.nodes.at(child).next
+        }
+      }
+    }
+    if (fine) {
+      var p: Player = { top, model.index, made, Vec<Play>.new(self.alloc), Vec3.zero(), true }
+      var id: u32 = 0
+      if let .Some(i) = self.freePlayers.pop() {
+        self.players.asMutSlice()[i] = p
+        id = i + 1
+      } else if (ok(self.players.push(p))) id = @cast<u32>(self.players.len())
+      if (id != 0) self.nodes.asMutSlice()[top.index].player = id
+      else fine = false
+    }
+    if (!fine) self.report("out of memory")
+    return { self, top }
+  }
+  fn wear(self: &mut Self, node: u32, skin: u32) {
+    self.nodes.asMutSlice()[node].skin = skin
+    self.skeletons.asMutSlice()[skin - 1].refs++
+  }
+  fn dress(self: &mut Self, d: &mut NodeData, model: u32, part: u32) -> bool {
+    var m = self.models.at(model)
+    var material = *m.file.materials.at(*m.painted.at(part))
+    if let .Mesh(i, _) = *m.shapes.at(part) {
+      d.kind = .Mesh
+      d.item = i
+      var held = self.holdMaterial(material)
+      d.material = held
+    }
+    return true
+  }
+  fn newFace(self: &mut Self, model: u32, body: u32) -> u32 {
+    var a = self.alloc
+    var from = self.models.at(model).file.bodies.at(body).weights.asSlice()
+    var f: Face = { Vec<f32>.new(a), Vec<f32>.new(a), Vec<f32>.new(a), 0.0, model, body, 1 }
+    var fine = ok(f.weights.pushSlice(from)) && ok(f.base.pushSlice(from)) && ok(f.sum.pushRepeated(0.0, from.len))
+    if (fine) {
+      if let .Some(i) = self.freeFaces.pop() {
+        self.faces.asMutSlice()[i] = f
+        return i + 1
+      }
+      if (ok(self.faces.push(f))) return @cast<u32>(self.faces.len())
+    }
+    self.report("out of memory")
+    return 0
+  }
+  fn newSkeleton(self: &mut Self, model: u32, set: u32, made: &[Node]) -> u32 {
+    var a = self.alloc
+    var from = self.models.at(model).file.bones.at(set)
+    var k: Skeleton = { Vec<Node>.new(a), Vec<Mat4>.new(a), 0 }
+    var fine = ok(k.inverse.pushSlice(from.inverse.asSlice()))
+    for (var i: usize = 0; fine && i < from.nodes.len(); i++) fine = ok(k.joints.push(made[*from.nodes.at(i)]))
+    if (!fine) return 0
+    if let .Some(i) = self.freeSkeletons.pop() {
+      self.skeletons.asMutSlice()[i] = k
+      return i + 1
+    }
+    return ok(self.skeletons.push(k)) ? @cast<u32>(self.skeletons.len()) : 0
+  }
+
+  // How many animations a model has, their names, and how long they are in seconds.
+  pub fn clipCount(self: &Self, model: Model) -> usize {
+    return match self.modelAt(model) { .Some(m) => m.file.clips.len(), .None => 0 }
+  }
+  pub fn clipName(self: &Self, model: Model, index: usize) -> str {
+    if (index >= self.clipCount(model)) return ""
+    return unsafe { @cast<str>(self.models.at(model.index).file.clips.at(index).name.asSlice()) }
+  }
+  pub fn clipLength(self: &Self, model: Model, name: str) -> f32 {
+    if (!model.exists()) return 0.0
+    var i = self.clipNamed(model.index, name)
+    return i == NOTHING ? 0.0 : self.models.at(model.index).file.clips.at(i).duration
+  }
+  // Marks a moment of an animation. When it plays past that moment, happened() says so.
+  pub fn cue(self: &mut Self, model: Model, clip: str, seconds: f32, name: str) {
+    var i = model.exists() ? self.clipNamed(model.index, clip) : NOTHING
+    if (i == NOTHING) {
+      self.report("cue() got an animation that the model does not have")
+      return
+    }
+    var text = Vec<u8>.new(self.alloc)
+    if (!ok(text.pushSlice(@cast<&[u8]>(name))) || !ok(self.models.asMutSlice()[model.index].file.clips.asMutSlice()[i].cues.push({ seconds, text })))
+      self.report("out of memory")
+  }
+
+  fn clipNamed(self: &Self, model: u32, name: str) -> u32 {
+    if (@cast<usize>(model) >= self.models.len()) return NOTHING
+    var best: u32 = 0
+    var found = NOTHING
+    var list = self.models.at(model).file.clips.asSlice()
+    for (var i: usize = 0; i < list.len; i++) {
+      var f = fit(list[i].name.asSlice(), name)
+      if (f > best) {
+        best = f
+        found = @cast<u32>(i)
+      }
+    }
+    return found
+  }
+  // The player of a node, or 0. Any node of a spawned model will do.
+  fn playerOf(self: &Self, node: Node) -> u32 {
+    if (!self.isAlive(node)) return 0
+    var at = node.index
+    while (at != 0) {
+      if (self.nodes.at(at).player != 0) return self.nodes.at(at).player
+      at = self.nodes.at(at).parent
+    }
+    return 0
+  }
+
+  // Plays an animation of a spawned model, blending over from what played before.
+  // Asking again for one that already plays changes nothing, so this may run every frame.
+  pub fn play<'a>(self: &'a mut Self, node: Node, name: str) -> Playing<'a> {
+    var id = self.playerOf(node)
+    if (id == 0) {
+      self.report("play() needs a node that spawn() made")
+      return { self, 0, 0 }
+    }
+    var clip = self.clipNamed(self.players.at(id - 1).model, name)
+    if (clip == NOTHING) {
+      self.report("play() got an animation that the model does not have")
+      return { self, 0, 0 }
+    }
+    var index = self.start(id, clip)
+    return { self, id, index }
+  }
+  fn start(self: &mut Self, id: u32, clip: u32) -> usize {
+    var p = &mut self.players.asMutSlice()[id - 1]
+    var list = p.plays.asMutSlice()
+    for (var i: usize = 0; i < list.len; i++) {
+      if (list[i].clip != clip || list[i].way < 0.0 || list[i].over) continue
+      return i
+    }
+    var first = list.len == 0
+    var play: Play = { .clip = clip, .speed = 1.0, .weight = 1.0, .level = first ? 1.0 : 0.0, .fade = first ? 0.0 : 0.2, .way = first ? 0.0 : 1.0,
+      .mask = NOTHING, .looping = true, .fresh = true }
+    if (!ok(p.plays.push(play))) self.report("out of memory")
+    return self.players.at(id - 1).plays.len() - 1
+  }
+  // Fades every animation of a node out over some seconds, back to the pose it was made in.
+  pub fn stop(self: &mut Self, node: Node, fade: f32) {
+    var id = self.playerOf(node)
+    if (id == 0) return
+    var list = self.players.asMutSlice()[id - 1].plays.asMutSlice()
+    for (var i: usize = 0; i < list.len; i++) {
+      list[i].way = -1.0
+      list[i].fade = math.max(fade, 0.0f)
+    }
+  }
+  pub fn isPlaying(self: &Self, node: Node, name: str) -> bool {
+    var id = self.playerOf(node)
+    if (id == 0) return false
+    var clip = self.clipNamed(self.players.at(id - 1).model, name)
+    var list = self.players.at(id - 1).plays.asSlice()
+    for (var i: usize = 0; i < list.len; i++) if (list[i].clip == clip && list[i].way >= 0.0 && !list[i].over) return true
+    return false
+  }
+  // Whether an animation passed one of its cues in the last advance().
+  pub fn happened(self: &Self, node: Node, cue: str) -> bool {
+    var id = self.playerOf(node)
+    for (var i: usize = 0; id != 0 && i < self.events.len(); i++) {
+      var e = self.events.at(i)
+      if (e.player != id || e.cue == NOTHING) continue
+      if (sameText(self.models.at(self.players.at(id - 1).model).file.clips.at(e.clip).cues.at(e.cue).name.asSlice(), cue)) return true
+    }
+    return false
+  }
+  // Whether an animation that plays once came to its end in the last advance().
+  pub fn finished(self: &Self, node: Node, name: str) -> bool {
+    var id = self.playerOf(node)
+    if (id == 0) return false
+    var clip = self.clipNamed(self.players.at(id - 1).model, name)
+    for (var i: usize = 0; i < self.events.len(); i++) {
+      var e = self.events.at(i)
+      if (e.player == id && e.cue == NOTHING && e.clip == clip) return true
+    }
+    return false
+  }
+  // How far the animations wanted to walk since the last call, in the world. See Playing.rootMotion().
+  pub fn takeMotion(self: &mut Self, node: Node) -> Vec3 {
+    var id = self.playerOf(node)
+    if (id == 0) return Vec3.zero()
+    var move = self.players.at(id - 1).motion
+    self.players.asMutSlice()[id - 1].motion = Vec3.zero()
+    var t = self.world(self.players.at(id - 1).node)
+    return t.rotation.rotate(move.mul(t.scale))
+  }
+
+  // Moves the clocks, fades and cues of one player.
+  fn step(self: &mut Self, player: u32, dt: f32) {
+    var fine = true
+    var p = &mut self.players.asMutSlice()[player]
+    var clips = self.models.at(p.model).file.clips.asSlice()
+    var list = p.plays.asMutSlice()
+    // New ones push out what plays in their layer.
+    for (var i: usize = 0; i < list.len; i++) {
+      if (!list[i].fresh) continue
+      list[i].fresh = false
+      if (list[i].additive) continue
+      for (var k: usize = 0; k < list.len; k++) {
+        if (k == i || list[k].layer != list[i].layer || list[k].additive || (list[k].fresh && k > i)) continue
+        list[k].way = -1.0
+        list[k].fade = list[i].fade
+      }
+    }
+    var next: u32 = 0
+    for (var i: usize = 0; i < list.len; i++) {
+      var one = &mut list[i]
+      var clip = &clips[one.clip]
+      if (one.way != 0.0) {
+        one.level = one.fade <= 0.0 ? (one.way > 0.0 ? 1.0f : 0.0f) : one.level + one.way * dt / one.fade
+        if (one.level >= 1.0 && one.way > 0.0) {
+          one.level = 1.0
+          one.way = 0.0
+        }
+        one.level = math.max(one.level, 0.0f)
+      }
+      if (one.over || clip.duration <= 0.0) continue
+      var was = one.time
+      var now = was + dt * one.speed
+      var ended = !one.looping && (now >= clip.duration || now < 0.0)
+      if (ended) now = math.min(math.max(now, 0.0f), clip.duration)
+      for (var c: usize = 0; c < clip.cues.len(); c++) {
+        var t = clip.cues.at(c).time
+        // Loops may pass a cue again after the end.
+        var hit = dt * one.speed >= 0.0 ? (t >= was && t < now) || (one.looping && t + clip.duration < now) || (ended && t == now)
+          : (t <= was && t > now) || (one.looping && t - clip.duration > now)
+        if (hit) fine = fine && ok(self.events.push({ player + 1, one.clip, @cast<u32>(c) }))
+      }
+      if (one.looping) now = now - math.floor(now / clip.duration) * clip.duration
+      if (one.motion) {
+        var walked = walk(self.models.at(p.model), clip, was, now, dt * one.speed >= 0.0)
+        p.motion = p.motion.addScaled(walked, one.weight * one.level)
+      }
+      one.time = now
+      if (ended) {
+        one.over = true
+        fine = fine && ok(self.events.push({ player + 1, one.clip, NOTHING }))
+        if (one.then != 0 && one.way >= 0.0) next = one.then
+      }
+    }
+    if (next != 0) _ = self.start(player + 1, next - 1)
+    if (!fine) self.report("out of memory")
+  }
+
+  // Writes the blend of all animations of a player into its nodes, and drops those that faded out.
+  // `whole` also resets what only other animations of the model move.
+  fn applyPose(self: &mut Self, player: u32, whole: bool) {
+    var p = &mut self.players.asMutSlice()[player]
+    var m = self.models.at(p.model)
+    var many = m.file.nodes.len()
+    var none: Mix = {}
+    self.mixes.clear()
+    self.pose.clear()
+    self.posed.clear()
+    var fine = ok(self.mixes.pushRepeated(none, many)) && ok(self.posed.pushRepeated(false, many))
+    for (var i: usize = 0; fine && i < many; i++) fine = ok(self.pose.push(m.file.nodes.at(i).local))
+    if (!fine) {
+      self.report("out of memory")
+      return
+    }
+    var mixes = self.mixes.asMutSlice()
+    var pose = self.pose.asMutSlice()
+    var posed = self.posed.asMutSlice()
+    var plays = p.plays.asMutSlice()
+    for (var i: usize = 0; whole && i < m.file.clips.len(); i++) {
+      var tracks = m.file.clips.at(i).tracks.asSlice()
+      for (var k: usize = 0; k < tracks.len; k++) posed[tracks[k].node] = true
+    }
+    var layer: u32 = 0
+    while (true) {
+      var above = NOTHING
+      for (var pass: usize = 0; pass < 2; pass++) {
+        for (var i: usize = 0; i < plays.len; i++) {
+          var one = &plays[i]
+          if (one.layer > layer && one.layer < above) above = one.layer
+          if (one.layer != layer || one.additive != (pass == 1)) continue
+          var w = one.weight * one.level
+          var tracks = m.file.clips.at(one.clip).tracks.asSlice()
+          for (var k: usize = 0; k < tracks.len; k++) {
+            var t = &tracks[k]
+            if (!allows(m, one.mask, t.node)) continue
+            posed[t.node] = true
+            if (t.channel == .Weights) {
+              var face = self.nodes.at(p.nodes.at(t.node).index).face
+              if (face != 0) {
+                var f = &mut self.faces.asMutSlice()[face - 1]
+                t.addWeights(one.time, w, f.sum.asMutSlice())
+                f.total += w
+              }
+            } else if (pass == 1) {
+              // Adds the difference to the first moment of the clip.
+              var at = &mut pose[t.node]
+              if (t.channel == .Turn) at.rotation = at.rotation.mul(Quat.slerp(Quat.identity(), t.turn(0.0).conjugate().mul(t.turn(one.time)), w)).normalized()
+              else if (t.channel == .Move) at.translation = at.translation.addScaled(t.vector(one.time).sub(t.vector(0.0)), w)
+              else at.scale = at.scale.addScaled(t.vector(one.time).sub(t.vector(0.0)), w)
+            } else {
+              var x = &mut mixes[t.node]
+              if (t.channel == .Turn) addTurn(x, t.turn(one.time), w)
+              else if (t.channel == .Scale) {
+                x.size = x.size.addScaled(t.vector(one.time), w)
+                x.sizes += w
+              } else {
+                var v = t.vector(one.time)
+                if (one.motion && t.node == walker(m, m.file.clips.at(one.clip))) v = held(m, t, v)
+                x.move = x.move.addScaled(v, w)
+                x.moves += w
+              }
+            }
+          }
+        }
+        if (pass == 0) for (var i: usize = 0; i < many; i++) {
+          pose[i] = lerpPose(&pose[i], &mixes[i], 1.0)
+          mixes[i] = none
+        }
+      }
+      if (above == NOTHING) break
+      layer = above
+    }
+    for (var i: usize = 0; i < many; i++) {
+      if (!posed[i]) continue
+      var node = *p.nodes.at(i)
+      if (@cast<usize>(node.index) >= self.nodes.len() || self.nodes.at(node.index).generation != node.generation) continue
+      var d = &mut self.nodes.asMutSlice()[node.index]
+      d.local = pose[i]
+      d.flags |= DIRTY
+      if (d.face == 0) continue
+      var f = &mut self.faces.asMutSlice()[d.face - 1]
+      var share = math.min(f.total, 1.0f)
+      for (var k: usize = 0; k < f.weights.len(); k++) {
+        var from = *f.base.at(k)
+        f.weights.asMutSlice()[k] = f.total > 0.0 ? from + (*f.sum.at(k) / f.total - from) * share : from
+        f.sum.asMutSlice()[k] = 0.0
+      }
+      f.total = 0.0
+    }
+    var kept: usize = 0
+    for (var i: usize = 0; i < plays.len; i++) {
+      if (plays[i].way < 0.0 && plays[i].level <= 0.0) continue
+      plays[kept] = plays[i]
+      kept++
+    }
+    while (p.plays.len() > kept) _ = p.plays.pop()
+  }
+
+  // Puts a model into an animation at a moment in seconds, for films and still pictures. Loops.
+  pub fn setClip(self: &mut Self, node: Node, name: str, seconds: f32) {
+    var id = self.playerOf(node)
+    var clip = id == 0 ? NOTHING : self.clipNamed(self.players.at(id - 1).model, name)
+    if (clip == NOTHING) {
+      self.report("setClip() got an animation that the model does not have")
+      return
+    }
+    var length = self.models.at(self.players.at(id - 1).model).file.clips.at(clip).duration
+    var one: Play = { .clip = clip, .time = length > 0.0 ? seconds - math.floor(seconds / length) * length : 0.0, .speed = 1.0, .weight = 1.0, .level = 1.0,
+      .mask = NOTHING, .looping = true }
+    self.players.asMutSlice()[id - 1].plays.clear()
+    if (!ok(self.players.asMutSlice()[id - 1].plays.push(one))) self.report("out of memory")
+    self.applyPose(id - 1, true)
+    self.players.asMutSlice()[id - 1].plays.clear()
+  }
+
+  // Sets a morph target by name, from 0 to 1: a smile, a blink. Looks at the node and everything below it.
+  pub fn morph(self: &mut Self, node: Node, target: str, amount: f32) {
+    if (!self.isAlive(node)) return
+    var found = false
+    for (var i: usize = 1; i < self.nodes.len(); i++) {
+      var d = self.nodes.at(i)
+      if (d.face == 0 || d.generation >= 0x80000000 || !self.isInside(@cast<u32>(i), node.index)) continue
+      var f = &mut self.faces.asMutSlice()[d.face - 1]
+      var names = self.models.at(f.model).file.bodies.at(f.body).targets.asSlice()
+      for (var k: usize = 0; k < names.len; k++) {
+        if (!sameText(names[k].asSlice(), target)) continue
+        f.base.asMutSlice()[k] = amount
+        f.weights.asMutSlice()[k] = amount
+        found = true
+      }
+    }
+    if (!found) self.report("morph() got a name that the model does not have")
+  }
+
+  fn turnWorld(self: &mut Self, node: Node, rotation: Quat) {
+    var up = self.nodes.at(node.index).parent
+    var above = up == 0 ? Quat.identity() : self.world({ up, self.nodes.at(up).generation }).rotation
+    if let .Some(d) = self.touch(node) { d.local.rotation = above.conjugate().mul(rotation).normalized() }
+  }
+  // Bends an arm or a leg so that its end, a hand or a foot, reaches a point in
+  // the world. The elbow or knee goes towards `bend`, a direction. Call it after advance().
+  pub fn reach(self: &mut Self, end: Node, target: Vec3, bend: Vec3) {
+    if (!self.isAlive(end)) return
+    var bi = self.nodes.at(end.index).parent
+    var ai = bi == 0 ? 0 : self.nodes.at(bi).parent
+    if (ai == 0) {
+      self.report("reach() needs a node with two bones above it")
+      return
+    }
+    var b: Node = { bi, self.nodes.at(bi).generation }
+    var a: Node = { ai, self.nodes.at(ai).generation }
+    var ta = self.world(a)
+    var tb = self.world(b)
+    var pa = ta.translation
+    var pb = tb.translation
+    var pc = self.world(end).translation
+    var upper = pa.distance(pb)
+    var lower = pb.distance(pc)
+    var way = target.sub(pa)
+    var far = math.min(math.max(way.length(), math.abs(upper - lower) + 0.0001f), upper + lower - 0.0001f)
+    way = way.normalized()
+    if (upper < 1.0e-6f || lower < 1.0e-6f || way.lengthSquared() == 0.0) return
+    var side = bend.sub(way.scale(bend.dot(way)))
+    if (side.lengthSquared() < 1.0e-8f) {
+      var arm = pb.sub(pa)
+      side = arm.sub(way.scale(arm.dot(way)))
+    }
+    side = side.lengthSquared() < 1.0e-10f ? way.anyPerpendicular() : side.normalized()
+    var along = (upper * upper + far * far - lower * lower) / (2.0f * far)
+    var knee = pa.add(way.scale(along)).add(side.scale(math.sqrt(math.max(upper * upper - along * along, 0.0f))))
+    self.turnWorld(a, Quat.between(pb.sub(pa).normalized(), knee.sub(pa).normalized()).mul(ta.rotation))
+    tb = self.world(b)
+    pc = self.world(end).translation
+    var goal = pa.add(way.scale(far))
+    self.turnWorld(b, Quat.between(pc.sub(tb.translation).normalized(), goal.sub(tb.translation).normalized()).mul(tb.rotation))
+  }
+  // Turns a bone, such as a head, so that the direction `forward` of it points at a place
+  // in the world. `share` goes from 0 to 1. Call it after advance().
+  pub fn aim(self: &mut Self, bone: Node, target: Vec3, forward: Vec3, share: f32) {
+    if (!self.isAlive(bone)) return
+    var t = self.world(bone)
+    var to = target.sub(t.translation).normalized()
+    if (to.lengthSquared() == 0.0) return
+    var turn = Quat.between(t.rotation.rotate(forward).normalized(), to)
+    self.turnWorld(bone, Quat.slerp(Quat.identity(), turn, share).mul(t.rotation))
+  }
+
+  // Like hitMesh, with the vertices where the bones put them.
+  fn hitBody(self: &Self, ray: &Ray, node: u32, best: &mut Hit) {
+    var d = self.nodes.at(node)
+    var box = self.itemBounds(d)
+    if (box.isEmpty()) return
+    var near = match ray.intersectAabb(box) { .Some(t) => t, .None => { return } }
+    if (near > best.distance) return
+    var k = self.skeletons.at(d.skin - 1)
+    var g = &self.meshes.at(d.item).geometry
+    var bones = Vec<Mat4>.new(self.alloc)
+    var points = Vec<Vec3>.new(self.alloc)
+    var fine = true
+    for (var i: usize = 0; fine && i < k.joints.len(); i++) fine = ok(bones.push(mat4Mul(self.nodes.at(k.joints.at(i).index).world, *k.inverse.at(i))))
+    for (var i: usize = 0; fine && i < g.influences.len(); i++) {
+      var one = g.influences.at(i)
+      var sum = Vec3.zero()
+      for (var c: usize = 0; c < 4; c++) if (one.weights[c] > 0.0) sum = sum.addScaled(pointBy(bones.at(one.joints[c]), g.vertices.at(i).position), one.weights[c])
+      fine = ok(points.push(sum))
+    }
+    if (!fine) return
+    var ps = points.asSlice()
+    var ix = g.indices.asSlice()
+    for (var i: usize = 0; i + 2 < ix.len; i += 3) {
+      var a = ps[ix[i]]
+      var ab = ps[ix[i + 1]].sub(a)
+      var ac = ps[ix[i + 2]].sub(a)
+      var p = ray.dir.cross(ac)
+      var det = ab.dot(p)
+      if (math.abs(det) < 1.0e-12f) continue
+      var s = ray.origin.sub(a)
+      var u = s.dot(p) / det
+      var q = s.cross(ab)
+      var v = ray.dir.dot(q) / det
+      var t = ac.dot(q) / det
+      if (u < 0.0 || v < 0.0 || u + v > 1.0 || t <= 0.0 || t >= best.distance) continue
+      var n = ab.cross(ac).normalized()
+      if (n.dot(ray.dir) > 0.0) n = n.neg()
+      var uv = g.vertices.at(ix[i]).uv.scale(1.0f - u - v).add(g.vertices.at(ix[i + 1]).uv.scale(u)).add(g.vertices.at(ix[i + 2]).uv.scale(v))
+      *best = { { node, d.generation }, d.tag, ray.at(t), n, uv, t, 0 }
+    }
+  }
+}
+
+impl<'a> Playing<'a> {
+  fn one(self: &mut Self) -> Option<&mut Play> {
+    if (self.player == 0) return .None
+    return self.scene.players.asMutSlice()[self.player - 1].plays.getMut(self.index)
+  }
+  // How long it takes to blend over from what played before. 0.2 when not given.
+  pub fn fade(self: Self, seconds: f32) -> Self {
+    var p = self
+    if let .Some(c) = p.one() {
+      if (c.fresh) {
+        c.fade = seconds
+        c.way = 1.0
+        c.level = 0.0
+      }
+    }
+    return p
+  }
+  // 2 is twice as fast, and -1 plays backwards.
+  pub fn speed(self: Self, times: f32) -> Self {
+    var p = self
+    if let .Some(c) = p.one() {
+      c.speed = times
+    }
+    return p
+  }
+  // Its share against others in the same layer, for a mix of walk and run.
+  pub fn weight(self: Self, share: f32) -> Self {
+    var p = self
+    if let .Some(c) = p.one() {
+      c.weight = share
+    }
+    return p
+  }
+  // Stops at the last pose instead of starting over.
+  pub fn once(self: Self) -> Self {
+    var p = self
+    if let .Some(c) = p.one() {
+      c.looping = false
+    }
+    return p
+  }
+  pub fn startAt(self: Self, seconds: f32) -> Self {
+    var p = self
+    if let .Some(c) = p.one() {
+      if (c.fresh) c.time = seconds
+    }
+    return p
+  }
+  // Higher layers cover lower ones. Animations in one layer replace each other.
+  pub fn layer(self: Self, layer: u32) -> Self {
+    var p = self
+    if let .Some(c) = p.one() {
+      c.layer = layer
+    }
+    return p
+  }
+  // Adds its movement on top, for breathing, recoil and leaning.
+  pub fn additive(self: Self) -> Self {
+    var p = self
+    if let .Some(c) = p.one() {
+      c.additive = true
+    }
+    return p
+  }
+  // Keeps the model in place and counts its steps instead. See scene.takeMotion().
+  pub fn rootMotion(self: Self) -> Self {
+    var p = self
+    if let .Some(c) = p.one() {
+      c.motion = true
+    }
+    return p
+  }
+  // Only moves this bone and everything below it, such as "Spine" for the upper body.
+  pub fn from(self: Self, bone: str) -> Self {
+    var p = self
+    if (p.player == 0) return p
+    var nodes = p.scene.models.at(p.scene.players.at(p.player - 1).model).file.nodes.asSlice()
+    var at = NOTHING
+    for (var i: usize = 0; i < nodes.len; i++) if (sameText(nodes[i].name.asSlice(), bone)) at = @cast<u32>(i)
+    if (at == NOTHING) p.scene.report("from() got a bone that the model does not have")
+    if let .Some(c) = p.one() { c.mask = at }
+    return p
+  }
+  // Plays once, then goes on with another animation.
+  pub fn then(self: Self, name: str) -> Self {
+    var p = self
+    if (p.player == 0) return p
+    var clip = p.scene.clipNamed(p.scene.players.at(p.player - 1).model, name)
+    if (clip == NOTHING) p.scene.report("then() got an animation that the model does not have")
+    if let .Some(c) = p.one() {
+      c.looping = false
+      c.then = clip == NOTHING ? 0 : clip + 1
+    }
+    return p
   }
 }
 
@@ -826,12 +1808,7 @@ impl<'a> Edit<'a> {
       self.scene.names.asMutSlice()[old - 1] = text
       return self
     }
-    if (!ok(self.scene.names.push(text))) {
-      self.scene.report("out of memory")
-      return self
-    }
-    var id = @cast<u32>(self.scene.names.len())
-    self.scene.nodes.asMutSlice()[self.node.index].name = id
+    self.scene.setName(self.node.index, text)
     return self
   }
   // Any number of yours. raycast() gives it back.
