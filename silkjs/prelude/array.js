@@ -6,7 +6,8 @@
 const MAX=9007199254740991;
 const reflectApply=Reflect.apply,reflectConstruct=Reflect.construct,reflectSet=Reflect.set;
 const reflectDelete=Reflect.deleteProperty,defineProperty=Object.defineProperty,isArray=Array.isArray;
-const ArrayCtor=Array;
+// The %Array% of the calling method's realm, and those of the other realms.
+let realmArray=Array,otherArrays;
 const optionalArg=(args,i)=>i<args.length?args[i]:undefined;
 const toObject=v=>{if(v===undefined||v===null)throw new TypeError('Cannot convert '+v+' to object');return Object(v)};
 const toInteger=v=>{v=+v;return v!==v?0:Math.trunc(v)+0};
@@ -23,10 +24,12 @@ const put=(O,k,v)=>{
 };
 const remove=(O,k)=>{if(!reflectDelete(O,k))throw new TypeError('Cannot delete property '+String(k))};
 const create=(A,k,v)=>{defineProperty(A,k,{value:v,writable:true,enumerable:true,configurable:true})};
-function arrayCreate(n){if(n>4294967295)throw new RangeError('Invalid array length');return new ArrayCtor(n)}
+function arrayCreate(n){if(n>4294967295)throw new RangeError('Invalid array length');return new realmArray(n)}
 function speciesCreate(O,n){
  if(!isArray(O))return arrayCreate(n);
  let C=O.constructor;
+ // Another realm's %Array% is replaced by this realm's default.
+ if(otherArrays!==undefined)for(let i=0;i<otherArrays.length;i++)if(C===otherArrays[i])C=undefined;
  if(C!==null&&(typeof C==='object'||typeof C==='function')){C=C[Symbol.species];if(C===null)C=undefined}
  if(C===undefined)return arrayCreate(n);
  if(!isConstructor(C))throw new TypeError('Symbol.species is not a constructor');
@@ -256,7 +259,12 @@ generic.of=function(){
  for(let k=0;k<len;k++)create(A,k,arguments[k]);
  put(A,'length',len);return A
 };
-defineProperty(globalThis,'__silkArrayGeneric',{value:(name,receiver,args)=>reflectApply(generic[name],receiver,args)});
+defineProperty(globalThis,'__silkArrayGeneric',{value:(name,receiver,args,current,others)=>{
+ if(current===undefined)return reflectApply(generic[name],receiver,args);
+ const priorArray=realmArray,priorOthers=otherArrays;
+ realmArray=current;otherArrays=others;
+ try{return reflectApply(generic[name],receiver,args)}finally{realmArray=priorArray;otherArrays=priorOthers}
+}});
 async function closeAsync(it){const ret=it.return;if(ret!==undefined&&ret!==null)await reflectApply(ret,it,[])}
 const statics={
  fromAsync(items){return fromAsync(this,items,optionalArg(arguments,1),optionalArg(arguments,2))}

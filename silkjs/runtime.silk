@@ -184,23 +184,34 @@ impl Drop for Store {
 
 // These links can only target references, native functions or
 // null. A native callback's marker is the only numeric payload they need.
+// A native intrinsic also carries the index of the realm that owns it.
 struct Link {
   tag: Tag,
   callback: bool,
+  realm: u16,
   id: u32,
 }
 
 impl Link {
   inline fn value(self: &Self) -> Value {
-    var v: Value = { self.tag, self.id, self.callback ? 1.0 : 0.0 }
+    var v: Value = { self.tag, self.id, @cast<f64>((self.callback ? 1u32 : 0u32) + 2u32*@cast<u32>(self.realm)) }
     return v
   }
 }
 
+// Native values keep the callback marker in bit 0 of their numeric
+// payload. The remaining bits select the realm (0 is the main realm).
+inline fn nativeCallback(v: Value) -> bool { return v.tag == .Native && (@cast<u32>(v.number) & 1u32) != 0 }
+inline fn nativeRealmOf(v: Value) -> u32 { return v.tag == .Native ? @cast<u32>(v.number) >> 1 : 0 }
+
 inline fn link(v: Value) -> Link {
-  var result: Link = { v.tag, v.tag == .Native && v.number == 1.0, v.id }
+  var result: Link = { v.tag, nativeCallback(v), @cast<u16>(nativeRealmOf(v)), v.id }
   return result
 }
+
+// A realm created through VM.createRealm owns a copy of every native
+// intrinsic. The tables cache the materialized prototype objects.
+struct RealmRecord { global: u32, objectTable: u32, functionTable: u32, arrayTable: u32 }
 
 // Share the existing aligned word with host flags. The low bits contain
 // a one-based realm index. The common allocation path copies one word
@@ -277,6 +288,11 @@ pub owned struct VM {
   pub program: Bytecode,
   objects: Vec<Object>,
   natives: Vec<NativeFields>,
+  realms: Vec<RealmRecord>,
+  // One more than the native realm that raised the pending fault.
+  faultRealm: u32,
+  // Realm index used for native intrinsics synthesized right now.
+  nativeRealm: u32,
   patterns: patterns.Cache,
   patternPrototype: u32, patternTable: u32,
   patternKeys: [21]u32, patternMethods: [21]u32,
@@ -631,6 +647,8 @@ fn writeDate(vm: &mut VM, object: Value, time: f64) -> Value {
 fn isBox(vm: &VM, obj: Value) -> bool
 fn constructible(vm: &VM, callable: Value) -> bool
 fn kindPrototype(vm: &mut VM, kind: usize) -> Result<Value,AllocError>
+fn generatorBase(vm: &mut VM) -> Result<Value,AllocError>
+fn asyncGeneratorBase(vm: &mut VM) -> Result<Value,AllocError>
 fn functionKind(vm: &VM, f: Value) -> usize
 fn objectPrototype(vm: &mut VM) -> Result<Value,AllocError>
 fn toPrimitiveHint(vm: &mut VM, value: Value, hint: str) -> Result<Value,AllocError>
@@ -640,6 +658,7 @@ fn installDate(vm: &mut VM, table: Value, ctor: Value) -> Result<bool,AllocError
 fn trap(vm: &mut VM, object: Value, name: str, extra: &[Value]) -> Result<Option<Value>,AllocError>
 fn constructWithTarget(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, target: Value, baseCall: bool) -> Result<Value,AllocError>
 fn defaultPrototype(vm: &mut VM,newTarget: Value,constructor: Value) -> Result<Value,AllocError>
+fn nativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError>
 fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool, baseCall: bool) -> Result<Value, AllocError>
 fn invoke(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError>
 
@@ -767,7 +786,7 @@ impl VM {
       .a = a, .program = program, .pinnedStrings = pinned, .prelude = NO_NODE, .protoKey = NO_NODE, .prototypeKey = NO_NODE, .tierRounds = ~0usize,
       .weakRoots = Vec<Value>.new(a), .weakMarks = Vec<u8>.new(a),
       .patterns = patterns.Cache.new(a),
-      .objects = Vec<Object>.new(a), .natives = Vec<NativeFields>.new(a), .symbols = Vec<u32>.new(a),
+      .objects = Vec<Object>.new(a), .natives = Vec<NativeFields>.new(a), .realms = Vec<RealmRecord>.new(a), .symbols = Vec<u32>.new(a),
       .pinnedValues = Registry.new(), .pendingOwner = .None,
       .survivors = Vec<u8>.new(a), .freeObjects = Vec<u32>.new(a), .cleanupJobs = Vec<Value>.new(a), .pendingBodies = Vec<Waiting>.new(a), .images = Vec<img.Layout>.new(a),
       .elementLists = Vec<Vec<Value>>.new(a), .freeLists = Vec<u32>.new(a),
@@ -795,7 +814,75 @@ impl VM {
     self.realm=realm.tag==.Undefined ? 0 : realm.id+1
     var active=self.allocationRealm()
     self.recordingId=self.recording(active) ? active.id+1 : 0
+    self.nativeRealm=self.realm==0 ? 0 : self.realmIndex(self.realm-1)
     return true
+  }
+  // A native intrinsic of the realm whose natives are selected now.
+  pub fn native(self: &Self, id: u32) -> Value {
+    var v: Value = { Tag.Native, id, @cast<f64>(2u32*self.nativeRealm) }
+    return v
+  }
+  // The index of the intrinsic realm with this global object, or 0.
+  fn realmIndex(self: &Self, global: u32) -> u32 {
+    var items=self.realms.asSlice()
+    for (var i: usize=0;i<items.len;i++) if (items[i].global==global) return @cast<u32>(i)+1
+    return 0
+  }
+  // The intrinsic realm an object was allocated in, or 0.
+  fn objectRealm(self: &Self, value: Value) -> u32 {
+    if (self.realms.isEmpty() || !reference(value) || value.id>=self.objects.len()) return 0
+    var id=self.objects.asSlice()[value.id].identity&REALM_MASK
+    return id==0 ? 0 : self.realmIndex(id-1)
+  }
+  pub fn isRealm(self: &Self, value: Value) -> bool {
+    return value.tag==.Object && self.realmIndex(value.id)!=0
+  }
+  fn realmGlobal(self: &Self, index: u32) -> Value {
+    if (index==0 || index>self.realms.len()) return self.global
+    return item(.Object,self.realms.asSlice()[index-1].global)
+  }
+  // The same intrinsic in the realm with this global object. Values that
+  // are not native intrinsics are returned unchanged.
+  pub fn intrinsicIn(self: &Self, value: Value, global: Value) -> Value {
+    if (value.tag!=.Native || nativeCallback(value) || global.tag!=.Object) return value
+    var v: Value = { Tag.Native, value.id, @cast<f64>(2u32*self.realmIndex(global.id)) }
+    return v
+  }
+  // Create a realm with its own global object and native intrinsics.
+  // Its scripts and functions allocate while recording into it.
+  pub fn createRealm(self: &mut Self) -> Result<Value,AllocError> {
+    if (self.realms.len()>=0xfffe) return .Ok(self.fail(.Limit))
+    var prior=self.realm
+    _ = self.setAllocationRealm(undefined())
+    // The main realm's lazily created intrinsics must exist first; some
+    // caches are only filled from the main realm.
+    var mains: [8]str = { "Object.prototype","Function.prototype","Array","RegExp","String","Number","Boolean","BigInt" }
+    for (var i: usize=0;i<8;i++) {
+      var id=try self.program.strings.intern(mains[i])
+      var nv=self.native(id)
+      _ = try nativeProperties(self,nv)
+    }
+    // Every realm shares the iterator and generator prototypes.
+    _ = try generatorBase(self)
+    _ = try asyncGeneratorBase(self)
+    for (var kind: usize=1;kind<4;kind++) _ = try kindPrototype(self,kind)
+    var g=try self.object(8)
+    var record: RealmRecord = { g.id, 0, 0, 0 }
+    try self.realms.push(record)
+    _ = self.setRecording(g,true)
+    // Its prototypes are recorded in it like every later object.
+    _ = self.setAllocationRealm(g)
+    for (var i: usize=0;i<3;i++) {
+      var name=i==0 ? "Object.prototype" : i==1 ? "Function.prototype" : "Array"
+      var id=try self.program.strings.intern(name)
+      var nv = self.native(id)
+      _ = try nativeProperties(self,nv)
+    }
+    var proto=try objectPrototype(self)
+    self.objects.asMutSlice()[g.id].proto=link(proto)
+    _ = self.setAllocationRealm(prior==0 ? undefined() : item(.Object,prior-1))
+    self.objects.asMutSlice()[g.id].identity|=g.id+1
+    return .Ok(g)
   }
   pub fn setRecording(self: &mut Self,realm: Value,enabled: bool) -> bool {
     if (realm.tag!=.Object || realm.id>=self.objects.len() || realm.id>=REALM_MASK) return false
@@ -833,6 +920,7 @@ impl VM {
   inline fn fail(self: &mut Self, error: RuntimeError) -> Value {
     if (self.fault == .None) {
       self.fault = error
+      self.faultRealm = self.nativeRealm+1
       self.faultDepth = self.depth
       self.sites[self.depth].offset=self.offset
     }
@@ -1439,7 +1527,7 @@ impl VM {
   pub fn typedLengthAccessor(self: &mut Self) -> Result<Value,AllocError> {
     var id = try self.program.strings.intern("TypedArray.length")
     self.typedLengthGetter = id | 0x80000000u32
-    return .Ok(item(.Native,id))
+    return .Ok(self.native(id))
   }
 
   // Mark the intrinsic class once. A custom new.target prototype getter
@@ -2093,7 +2181,8 @@ fn nativeArity(method: str) -> u32 {
 fn nativeFields(vm: &VM, value: Value) -> Value {
   var items = vm.natives.asSlice()
   for (var i: usize = 0; i < items.len; i++) {
-    if (items[i].key.id == value.id && items[i].key.callback == (value.number == 1.0))
+    if (items[i].key.id == value.id && items[i].key.callback == nativeCallback(value) &&
+        @cast<u32>(items[i].key.realm) == nativeRealmOf(value))
       return item(.Object,items[i].object)
   }
   return undefined()
@@ -2127,6 +2216,13 @@ fn nativeParent(vm: &VM, native: Value) -> Value {
   return lookupParent(vm,table)
 }
 
+// A native accessor stored on an intrinsic of a created realm belongs to
+// that realm. Field handles do not record it, the holder does.
+fn accessorOf(vm: &VM, holder: Value, handle: u32) -> Value {
+  var v = accessorValue(handle)
+  if (v.tag == .Native && !vm.realms.isEmpty()) v.number = @cast<f64>(2u32*vm.objectRealm(holder))
+  return v
+}
 fn installPattern(vm: &mut VM, table: Value, proto: Value) -> Result<bool,AllocError>
 fn symbolDescription(vm: &mut VM, obj: Value) -> Result<Value,AllocError> {
   if (obj.id >= FIRST_WELL_KNOWN) {
@@ -2142,13 +2238,20 @@ fn symbolDescription(vm: &mut VM, obj: Value) -> Result<Value,AllocError> {
   return .Ok(undefined())
 }
 
+// Installs an intrinsic of the current realm by its label.
+fn nativeField(vm: &mut VM, target: Value, key: Value, label: u32, flags: u8) -> Result<bool,AllocError> {
+  var value = vm.native(label)
+  try intrinsicField(vm,target,key,value,flags)
+  return .Ok(true)
+}
+
 // Installs a method under its spec name with a dispatch label. Fields that
 // a host already defined keep their value.
 fn intrinsicMethod(vm: &mut VM, target: Value, name: str, label: str) -> Result<bool,AllocError> {
   var key = try vm.string(name)
   if (vm.field(target,key) < vm.objects.asSlice()[target.id].fields.len()) return .Ok(false)
   var id = try vm.program.strings.intern(label)
-  try intrinsicField(vm,target,key,item(.Native,id),HIDDEN)
+  try nativeField(vm,target,key,id,HIDDEN)
   return .Ok(true)
 }
 fn intrinsicGetter(vm: &mut VM, target: Value, key: Value, label: str) -> Result<bool,AllocError> {
@@ -2167,6 +2270,26 @@ inline fn prototypeName(vm: &mut VM) -> Result<Value, AllocError> {
   return .Ok(key)
 }
 
+// Select the intrinsic realm with this index for allocation and native
+// lookups. Returns the previous allocation realm for leaveRealm.
+fn enterRealm(vm: &mut VM, index: u32) -> u32 {
+  var prior = vm.realm
+  var target = index == 0 || index > vm.realms.len() ? undefined() : item(.Object,vm.realms.asSlice()[index-1].global)
+  _ = vm.setAllocationRealm(target)
+  return prior
+}
+fn takeException(vm: &mut VM) -> Result<Value,AllocError>
+// Leave a realm. An error the realm raised becomes an object of that
+// realm now, before the caller's realm is selected again.
+fn leaveRealm(vm: &mut VM, prior: u32) {
+  if (vm.fault == .TypeError || vm.fault == .RangeError || vm.fault == .ReferenceError || vm.fault == .SyntaxError) {
+    match takeException(vm) {
+      .Ok(error) => { _ = vm.raise(error) },
+      .Err(_) => { vm.fault = .OutOfMemory },
+    }
+  }
+  _ = vm.setAllocationRealm(prior == 0 ? undefined() : item(.Object,prior-1))
+}
 fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   var table = try vm.object(2)
   if (nativeCallable(vm,value)) {
@@ -2185,10 +2308,12 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
     var label = vm.program.strings.text(value.id)
     var parent = errorType(label) && !eq(label,"Error") ? "Error" : "Function.prototype"
     var id = try vm.program.strings.intern(parent)
-    vm.objects.asMutSlice()[table.id].proto = link(item(.Native,id))
+    var parentValue = vm.native(id)
+    vm.objects.asMutSlice()[table.id].proto = link(parentValue)
   }
   if (vm.name(value,"Object.prototype")) {
-    vm.objectPrototypeTable = table.id+1
+    if (vm.nativeRealm == 0) vm.objectPrototypeTable = table.id+1
+    else vm.realms.asMutSlice()[vm.nativeRealm-1].objectTable = table.id+1
     var key = try vm.string("__proto__")
     var get = try vm.program.strings.intern("get __proto__")
     var set = try vm.program.strings.intern("set __proto__")
@@ -2203,11 +2328,12 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
     for (var i: usize = 0; i < 11; i++) try intrinsicMethod(vm,table,names[i],labels[i])
   }
   else if (vm.name(value,"Function.prototype")) {
-    vm.functionPrototypeTable = table.id+1
+    if (vm.nativeRealm == 0) vm.functionPrototypeTable = table.id+1
+    else vm.realms.asMutSlice()[vm.nativeRealm-1].functionTable = table.id+1
     var methods: [3]str = { "apply","bind","call" }
     for (var i: usize = 0; i < 3; i++) {
       var key = try vm.string(methods[i])
-      try intrinsicField(vm,table,key,item(.Native,key.id),HIDDEN)
+      try nativeField(vm,table,key,key.id,HIDDEN)
     }
     try intrinsicMethod(vm,table,"toString","Function.prototype.toString")
     // AddRestrictedFunctionProperties: caller and arguments are accessors
@@ -2220,28 +2346,28 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
       var pos = vm.field(table,key)
       vm.objects.asMutSlice()[table.id].fields.asMutSlice()[pos].methods(thrower,thrower)
     }
-    var ctor = vm.getField(vm.global,"Function")
+    var ctor = vm.getField(vm.realmGlobal(vm.nativeRealm),"Function")
     if (ctor.tag != .Function) {
       var id = try vm.program.strings.intern("Function")
-      ctor = item(.Native,id)
+      ctor = vm.native(id)
     }
     var key = try vm.string("constructor")
     try intrinsicField(vm,table,key,ctor,HIDDEN)
     var id = try vm.program.strings.intern("Function.prototype.hasInstance")
-    try intrinsicField(vm,table,item(.Symbol,HAS_INSTANCE),item(.Native,id),HIDDEN|READ_ONLY|PERMANENT)
+    try nativeField(vm,table,item(.Symbol,HAS_INSTANCE),id,HIDDEN|READ_ONLY|PERMANENT)
   }
   else if (vm.name(value,"Date")) try installDate(vm,table,value)
   else if (vm.name(value,"Proxy")) {
     var key=try vm.string("revocable")
     var id=try vm.program.strings.intern("Proxy.revocable")
-    try intrinsicField(vm,table,key,item(.Native,id),HIDDEN)
+    try nativeField(vm,table,key,id,HIDDEN)
   }
   else if (vm.name(value,"Atomics")) {
     for (var i: usize = 0; i < atomics.COUNT; i++) {
       var label = atomics.method(i)
       var id = try vm.program.strings.intern(label)
       var key = try vm.string(label[8..])
-      try intrinsicField(vm,table,key,item(.Native,id),HIDDEN)
+      try nativeField(vm,table,key,id,HIDDEN)
     }
     var tag = try vm.string("Atomics")
     try intrinsicField(vm,table,item(.Symbol,TO_STRING_TAG),tag,HIDDEN|READ_ONLY)
@@ -2249,15 +2375,15 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
   else if (vm.name(value,"JSON")) {
     var key = try vm.string("parse")
     var method = try vm.program.strings.intern("JSON.parse")
-    try intrinsicField(vm,table,key,item(.Native,method),HIDDEN)
+    try nativeField(vm,table,key,method,HIDDEN)
     key = try vm.string("stringify")
-    try intrinsicField(vm,table,key,item(.Native,key.id),HIDDEN)
+    try nativeField(vm,table,key,key.id,HIDDEN)
     key = try vm.string("rawJSON")
     method = try vm.program.strings.intern("JSON.rawJSON")
-    try intrinsicField(vm,table,key,item(.Native,method),HIDDEN)
+    try nativeField(vm,table,key,method,HIDDEN)
     key = try vm.string("isRawJSON")
     method = try vm.program.strings.intern("JSON.isRawJSON")
-    try intrinsicField(vm,table,key,item(.Native,method),HIDDEN)
+    try nativeField(vm,table,key,method,HIDDEN)
     var tag = try vm.string("JSON")
     try intrinsicField(vm,table,item(.Symbol,TO_STRING_TAG),tag,READ_ONLY|HIDDEN)
   }
@@ -2265,7 +2391,7 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
     for (var i: usize = 0; i < mathOps.NONE; i++) {
       var key = try vm.string(mathOps.name(i))
       var method = try vm.program.strings.intern(mathOps.NAMES[i])
-      try intrinsicField(vm,table,key,item(.Native,method),HIDDEN)
+      try nativeField(vm,table,key,method,HIDDEN)
     }
     for (var i: usize = 0; i < 8; i++) {
       var key = try vm.string(mathOps.CONSTANTS[i])
@@ -2276,7 +2402,8 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
   }
   else if (vm.name(value,"Array")) {
     var proto = try vm.make(.Array)
-    vm.arrayPrototype = proto.id+1
+    if (vm.nativeRealm == 0) vm.arrayPrototype = proto.id+1
+    else vm.realms.asMutSlice()[vm.nativeRealm-1].arrayTable = proto.id+1
     var parent = try objectPrototype(vm)
     vm.objects.asMutSlice()[proto.id].proto = link(parent)
     var key = try prototypeName(vm)
@@ -2284,11 +2411,11 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
     key = try vm.string("constructor")
     try intrinsicField(vm,proto,key,value,HIDDEN)
     key = try vm.string("from")
-    try intrinsicField(vm,table,key,item(.Native,key.id),HIDDEN)
+    try nativeField(vm,table,key,key.id,HIDDEN)
     key = try vm.string("of")
-    try intrinsicField(vm,table,key,item(.Native,key.id),HIDDEN)
+    try nativeField(vm,table,key,key.id,HIDDEN)
     key = try vm.string("isArray")
-    try intrinsicField(vm,table,key,item(.Native,key.id),HIDDEN)
+    try nativeField(vm,table,key,key.id,HIDDEN)
     var species = item(.Symbol,SPECIES)
     var getter = try vm.program.strings.intern("Array.species")
     try intrinsicField(vm,table,species,undefined(),HIDDEN)
@@ -2299,8 +2426,8 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
     for (var i: usize = 0; i < methods[..].len; i++) {
       var name = try vm.string(methods[i][6..])
       var method = try vm.string(methods[i])
-      try intrinsicField(vm,proto,name,item(.Native,method.id),HIDDEN)
-      if (i == 3) try intrinsicField(vm,proto,item(.Symbol,ITERATOR),item(.Native,method.id),HIDDEN)
+      try nativeField(vm,proto,name,method.id,HIDDEN)
+      if (i == 3) try nativeField(vm,proto,item(.Symbol,ITERATOR),method.id,HIDDEN)
     }
     // Once materialized, the prototype is authoritative. Deletions and
     // shadowing must be visible from pre-existing arrays as well.
@@ -2312,7 +2439,7 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
       start = end+1
       if (named(name,"indexOf lastIndexOf includes slice")) continue
       key = try vm.string(name)
-      try intrinsicField(vm,proto,key,item(.Native,key.id),HIDDEN)
+      try nativeField(vm,proto,key,key.id,HIDDEN)
     }
     try intrinsicMethod(vm,proto,"toString","Array.prototype.toString")
     try intrinsicMethod(vm,proto,"toLocaleString","Array.prototype.toLocaleString")
@@ -2331,10 +2458,10 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
     var proto = try kindPrototype(vm,kind)
     var key = try prototypeName(vm)
     try intrinsicField(vm,table,key,proto,HIDDEN|READ_ONLY|PERMANENT)
-    var parent = vm.getField(vm.global,"Function")
+    var parent = vm.getField(vm.realmGlobal(vm.nativeRealm),"Function")
     if (parent.tag != .Function) {
       var id = try vm.program.strings.intern("Function")
-      parent = item(.Native,id)
+      parent = vm.native(id)
     }
     vm.objects.asMutSlice()[table.id].proto = link(parent)
   }
@@ -2344,7 +2471,7 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
     try intrinsicField(vm,table,key,proto,HIDDEN|READ_ONLY|PERMANENT)
     for (var i: usize = 0; i < reflection.OBJECT_METHODS; i++) {
       key = try vm.string(reflection.objectMethod(i))
-      try intrinsicField(vm,table,key,item(.Native,key.id),HIDDEN)
+      try nativeField(vm,table,key,key.id,HIDDEN)
     }
   }
   else if (errorType(vm.program.strings.text(value.id)) || vm.name(value,"RegExp")) {
@@ -2357,8 +2484,9 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
     else {
       if (!vm.name(value,"Error")) {
         var id = try vm.program.strings.intern("Error")
-        var parent = nativeFields(vm,item(.Native,id))
-        if (parent.tag == .Undefined) parent = try buildNativeProperties(vm,item(.Native,id))
+        var nv27 = vm.native(id)
+        var parent = nativeFields(vm,nv27)
+        if (parent.tag == .Undefined) parent = try buildNativeProperties(vm,nv27)
         var base = vm.getField(parent,"prototype")
         vm.objects.asMutSlice()[proto.id].proto = link(base)
       }
@@ -2370,10 +2498,10 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
       if (vm.name(value,"Error")) {
         key = try vm.string("toString")
         var method = try vm.program.strings.intern("Error.prototype.toString")
-        try intrinsicField(vm,proto,key,item(.Native,method),HIDDEN)
+        try nativeField(vm,proto,key,method,HIDDEN)
         key = try vm.string("isError")
         method = try vm.program.strings.intern("Error.isError")
-        try intrinsicField(vm,table,key,item(.Native,method),HIDDEN)
+        try nativeField(vm,table,key,method,HIDDEN)
       }
     }
   }
@@ -2384,7 +2512,7 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
     key = try vm.string("constructor")
     try intrinsicField(vm,proto,key,value,HIDDEN)
     if (vm.name(value,"BigInt")) {
-      vm.bigintPrototype = proto.id+1
+      if (vm.nativeRealm == 0) vm.bigintPrototype = proto.id+1
       try intrinsicMethod(vm,proto,"toString","BigInt.prototype.toString")
       try intrinsicMethod(vm,proto,"toLocaleString","BigInt.prototype.toLocaleString")
       try intrinsicMethod(vm,proto,"valueOf","BigInt.prototype.valueOf")
@@ -2398,13 +2526,13 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
       try intrinsicMethod(vm,proto,"valueOf","Boolean.prototype.valueOf")
     }
     if (vm.name(value,"Symbol")) {
-      vm.symbolPrototype = proto.id+1
+      if (vm.nativeRealm == 0) vm.symbolPrototype = proto.id+1
       try intrinsicMethod(vm,proto,"toString","Symbol.prototype.toString")
       try intrinsicMethod(vm,proto,"valueOf","Symbol.prototype.valueOf")
       key = try vm.string("description")
       try intrinsicGetter(vm,proto,key,"Symbol.prototype.description")
       var id = try vm.program.strings.intern("Symbol.prototype.toPrimitive")
-      try intrinsicField(vm,proto,item(.Symbol,TO_PRIMITIVE),item(.Native,id),HIDDEN|READ_ONLY)
+      try nativeField(vm,proto,item(.Symbol,TO_PRIMITIVE),id,HIDDEN|READ_ONLY)
       var text = try vm.string("Symbol")
       try intrinsicField(vm,proto,item(.Symbol,TO_STRING_TAG),text,HIDDEN|READ_ONLY)
       for (var sym = NO_NODE; sym >= FIRST_WELL_KNOWN; sym--) {
@@ -2419,13 +2547,13 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
       vm.objects.asMutSlice()[proto.id].kind = BOX_KIND
       try vm.attachElements(proto.id)
       try vm.add(proto,initial)
-      if (initial.tag == .Boolean) vm.booleanPrototype = proto.id+1
+      if (initial.tag == .Boolean && vm.nativeRealm == 0) vm.booleanPrototype = proto.id+1
       if (initial.tag == .Number) {
-        vm.numberPrototype = proto.id+1
+        if (vm.nativeRealm == 0) vm.numberPrototype = proto.id+1
         for (var i: usize = 1; i <= 12; i++) {
           key = try vm.string(numbers.name(i))
           var method = try vm.program.strings.intern(numbers.METHODS[i])
-          try intrinsicField(vm,i >= 5 && i <= 10 ? proto : table,key,item(.Native,method),HIDDEN)
+          try nativeField(vm,i >= 5 && i <= 10 ? proto : table,key,method,HIDDEN)
         }
         for (var i: usize = 0; i < 8; i++) {
           key = try vm.string(numbers.CONSTANTS[i])
@@ -2433,14 +2561,14 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
         }
       }
       if (initial.tag == .String) {
-        vm.stringPrototype = proto.id+1
+        if (vm.nativeRealm == 0) vm.stringPrototype = proto.id+1
         for (var i: usize = 1; i < 53; i++) {
           key = i == 37 ? item(.Symbol,ITERATOR) : try vm.string(strings.name(i))
           var method = try vm.program.strings.intern(strings.METHODS[i])
-          try intrinsicField(vm,i < 4 ? table : proto,key,item(.Native,method),HIDDEN)
+          try nativeField(vm,i < 4 ? table : proto,key,method,HIDDEN)
           if (i == 29 || i == 30) {
             key = try vm.string(i == 29 ? "trimRight" : "trimLeft")
-            try intrinsicField(vm,proto,key,item(.Native,method),HIDDEN)
+            try nativeField(vm,proto,key,method,HIDDEN)
           }
         }
       }
@@ -2450,12 +2578,22 @@ fn buildNativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> 
 }
 // Built-in tables are shared by every realm, so building one lazily
 // never records the objects in the realm that happens to be active.
+// A created realm's tables belong to that realm, so they are built while
+// it is selected.
 fn nativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   var table = nativeFields(vm,value)
   if (table.tag != .Undefined) {
     rememberNativeTable(vm,value,table)
     return .Ok(table)
   }
+  var index = nativeRealmOf(value)
+  if (index != vm.nativeRealm && !nativeCallback(value)) {
+    var prior = enterRealm(vm,index)
+    var result = buildNativeProperties(vm,value)
+    leaveRealm(vm,prior)
+    return result
+  }
+  if (index != 0) return buildNativeProperties(vm,value)
   var saved = vm.recordingId
   vm.recordingId = 0
   var answer = buildNativeProperties(vm,value)
@@ -2466,7 +2604,7 @@ fn nativeProperties(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
 // Records the property table of a native for readSlow. Optional: a refused
 // allocation skips it.
 fn rememberNativeTable(vm: &mut VM, value: Value, table: Value) {
-  if (value.number == 1.0) return
+  if (value.number != 0) return
   if (vm.nativeTableSweeps != vm.program.strings.sweeps) {
     vm.nativeTables.truncate(0)
     vm.nativeTableSweeps = vm.program.strings.sweeps
@@ -2497,7 +2635,7 @@ fn boxed(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
   if (reference(value) || value.tag == .Native) return .Ok(value)
   if (nullish(value)) return vm.object(0)
   var name = try vm.string(primitiveName(value.tag))
-  var ctor = item(.Native,name.id)
+  var ctor = vm.native(name.id)
   var table = try nativeProperties(vm,ctor)
   var proto = vm.getField(table,"prototype")
   var obj = try vm.object(0)
@@ -2543,6 +2681,12 @@ fn asyncGeneratorBase(vm: &mut VM) -> Result<Value,AllocError>
 fn installPrototype(vm: &mut VM,obj: Value,key: Value) -> Result<Value,AllocError> {
   var f=vm.program.functions()[vm.objects.asSlice()[obj.id].function]
   var proto=try vm.make(.Object)
+  // The prototype object belongs to the function's realm.
+  if (!vm.realms.isEmpty()) {
+    var owner=vm.objects.asSlice()[obj.id].identity&REALM_MASK
+    var bits=&mut vm.objects.asMutSlice()[proto.id].identity
+    *bits=(*bits&~REALM_MASK)|owner
+  }
   if ((f.flags & ast.GENERATOR)!=0) {
     var parent=(f.flags & ast.ASYNC)!=0 ? try asyncGeneratorBase(vm) : try generatorBase(vm)
     vm.objects.asMutSlice()[proto.id].proto=link(parent)
@@ -2718,7 +2862,7 @@ fn implicitGlobal(vm: &VM, key: Value) -> Option<Value> {
   if (eq(s, "undefined")) return .Some(undefined())
   if (eq(s, "NaN")) return .Some(number(nan()))
   if (eq(s, "Infinity")) return .Some(number(infinity()))
-  if (named(s, "print console Math JSON eval Function String Number Array Object Boolean parseInt parseFloat isNaN isFinite Error EvalError URIError ReferenceError TypeError RangeError SyntaxError AggregateError SuppressedError Symbol RegExp BigInt Promise Proxy")) return .Some(item(.Native, key.id))
+  if (named(s, "print console Math JSON eval Function String Number Array Object Boolean parseInt parseFloat isNaN isFinite Error EvalError URIError ReferenceError TypeError RangeError SyntaxError AggregateError SuppressedError Symbol RegExp BigInt Promise Proxy")) return .Some(vm.native(key.id))
   return .None
 }
 
@@ -2801,6 +2945,7 @@ fn instanceOf(vm: &mut VM, a: Value, b: Value, ordinary: bool) -> Result<Value,A
   }
   if (!reference(a) && a.tag != .Native) return .Ok(boolean(false))
   if (b.tag == .Function || vm.name(b,"Date") || vm.name(b,"Array") || vm.name(b,"Object") || vm.name(b,"Function") ||
+      (!vm.realms.isEmpty() && b.tag == .Native) ||
       named(vm.program.strings.text(b.id),"GeneratorFunction AsyncFunction AsyncGeneratorFunction") ||
       errorType(vm.program.strings.text(b.id))) {
     var prop = try prototypeName(vm)
@@ -2946,6 +3091,18 @@ pub fn binary(vm: &mut VM, op: i32, a: Value, b: Value) -> Result<Value, AllocEr
   return .Ok(vm.fail(.Unsupported))
 }
 
+// The materialized %Object.prototype% of a realm.
+fn realmObjectTable(vm: &VM, index: u32) -> Value {
+  if (index == 0 || index > vm.realms.len()) return item(.Object,vm.objectPrototypeTable-1)
+  return item(.Object,vm.realms.asSlice()[index-1].objectTable-1)
+}
+fn isObjectTable(vm: &VM, object: Value) -> bool {
+  if (object.id+1 == vm.objectPrototypeTable) return true
+  var items = vm.realms.asSlice()
+  for (var i: usize = 0; i < items.len; i++) if (object.id+1 == items[i].objectTable) return true
+  return false
+}
+
 // Function.prototype and Object.prototype normally need no property
 // tables. Once materialized, their changes must also be visible from
 // functions and objects created before the mutation.
@@ -2953,12 +3110,21 @@ fn lookupParent(vm: &VM, object: Value) -> Value {
   var proto = vm.objects.asSlice()[object.id].proto.value()
   if (proto.tag == .Native) return nativeFields(vm,proto)
   if (proto.tag != .Undefined) return proto
-  if (object.tag == .Array && vm.arrayPrototype != 0 && object.id+1 != vm.arrayPrototype)
-    return item(.Array,vm.arrayPrototype-1)
   if (object.tag == .Function) {
     var kind = functionKind(vm,object)
     if (kind != 0 && vm.kindPrototypes[kind-1] != 0) return item(.Object,vm.kindPrototypes[kind-1]-1)
   }
+  var index = vm.objectRealm(object)
+  if (index != 0) {
+    var record = vm.realms.asSlice()[index-1]
+    if (object.tag == .Array && record.arrayTable != 0 && object.id+1 != record.arrayTable)
+      return item(.Array,record.arrayTable-1)
+    if (object.tag == .Function && record.functionTable != 0) return item(.Object,record.functionTable-1)
+    if (record.objectTable != 0 && object.id+1 != record.objectTable) return item(.Object,record.objectTable-1)
+    return undefined()
+  }
+  if (object.tag == .Array && vm.arrayPrototype != 0 && object.id+1 != vm.arrayPrototype)
+    return item(.Array,vm.arrayPrototype-1)
   if (object.tag == .Function && vm.functionPrototypeTable != 0)
     return item(.Object,vm.functionPrototypeTable-1)
   if (vm.objectPrototypeTable != 0 && object.id+1 != vm.objectPrototypeTable)
@@ -3006,7 +3172,7 @@ inline fn assign(vm: &mut VM, obj: Value, key: Value, value: Value, mode: i32) -
               (inherited.proto.tag == .Null || inherited.proto.tag == .Undefined) &&
               ((inherited.names & mask) == 0 || lacksOwn(vm,proto,key))
           }
-          if (mode == 16384 || (plain && (vm.objectPrototypeTable == 0 || proto.tag == .Null ||
+          if (mode == 16384 || (plain && vm.realms.isEmpty() && (vm.objectPrototypeTable == 0 || proto.tag == .Null ||
               (vm.objects.asSlice()[vm.objectPrototypeTable-1].names & mask) == 0 ||
               lacksOwn(vm,item(.Object,vm.objectPrototypeTable-1),key)))) {
             var fresh: Field = { .tag = Tag.String, .id = key.id, .valueTag = value.tag,
@@ -3505,15 +3671,21 @@ fn deleteField(vm: &mut VM, obj: Value, key: Value, superBase: i32) -> Result<Va
   return remove(vm,obj,key)
 }
 
+// Whether `s` is one of the names in `list`, which single spaces separate. One pass over the list
+// keeps how much of `s` the current name matches. The compiler makes a scan for each space a
+// vector search that reads whole aligned blocks, and LLVM -O3 folds such reads of a short constant
+// list as if they stayed inside it.
 fn named(s: str, list: str) -> bool {
-  var start: usize = 0
-  while (start < list.len) {
-    var end = start
-    while (end < list.len && list[end] != 32) end++
-    if (eq(s, list[start..end])) return true
-    start = end + 1
+  const DIFFERS = ~0usize
+  var matched: usize = 0
+  for (var i: usize = 0; i < list.len; i++) {
+    if (list[i] == 32) {
+      if (matched == s.len) return true
+      matched = 0
+    }
+    else matched = matched < s.len && s[matched] == list[i] ? matched + 1 : DIFFERS
   }
-  return false
+  return matched == s.len
 }
 
 inline fn globalTarget(vm:&VM)->Value {
@@ -3732,7 +3904,7 @@ fn iteratorBase(vm: &mut VM) -> Result<Value,AllocError> {
   if (vm.iteratorPrototype != 0) return .Ok(item(.Object,vm.iteratorPrototype-1))
   var proto = try vm.make(.Object)
   var id = try vm.program.strings.intern("Generator.iterator")
-  try intrinsicField(vm,proto,item(.Symbol,ITERATOR),item(.Native,id),HIDDEN)
+  try nativeField(vm,proto,item(.Symbol,ITERATOR),id,HIDDEN)
   vm.iteratorPrototype = proto.id+1
   return .Ok(proto)
 }
@@ -3746,7 +3918,7 @@ fn generatorBase(vm: &mut VM) -> Result<Value,AllocError> {
   for (var i: usize = 0; i < 3; i++) {
     var key = try vm.string(labels[i][10..])
     var method = try vm.program.strings.intern(labels[i])
-    try intrinsicField(vm,proto,key,item(.Native,method),HIDDEN)
+    try nativeField(vm,proto,key,method,HIDDEN)
   }
   var tag = try vm.string("Generator")
   try intrinsicField(vm,proto,item(.Symbol,TO_STRING_TAG),tag,HIDDEN|READ_ONLY)
@@ -3759,7 +3931,7 @@ fn asyncIteratorBase(vm: &mut VM) -> Result<Value,AllocError> {
   if (vm.asyncIteratorBase != 0) return .Ok(item(.Object,vm.asyncIteratorBase-1))
   var proto = try vm.object(2)
   var id = try vm.program.strings.intern("AsyncIterator.iterator")
-  try intrinsicField(vm,proto,item(.Symbol,ASYNC_ITERATOR),item(.Native,id),HIDDEN)
+  try nativeField(vm,proto,item(.Symbol,ASYNC_ITERATOR),id,HIDDEN)
   vm.asyncIteratorBase = proto.id+1
   return .Ok(proto)
 }
@@ -3773,7 +3945,7 @@ fn asyncGeneratorBase(vm: &mut VM) -> Result<Value,AllocError> {
   for (var i: usize = 0; i < 3; i++) {
     var key = try vm.string(labels[i][15..])
     var method = try vm.program.strings.intern(labels[i])
-    try intrinsicField(vm,proto,key,item(.Native,method),HIDDEN)
+    try nativeField(vm,proto,key,method,HIDDEN)
   }
   var tag = try vm.string("AsyncGenerator")
   try intrinsicField(vm,proto,item(.Symbol,TO_STRING_TAG),tag,HIDDEN|READ_ONLY)
@@ -3804,7 +3976,7 @@ fn kindPrototype(vm: &mut VM, kind: usize) -> Result<Value,AllocError> {
     vm.objects.asMutSlice()[proto.id].proto = link(item(.Native,base))
     var ctor = try vm.program.strings.intern(names[k])
     var key = try vm.string("constructor")
-    try intrinsicField(vm,proto,key,item(.Native,ctor),HIDDEN|READ_ONLY)
+    try nativeField(vm,proto,key,ctor,HIDDEN|READ_ONLY)
     var tag = try vm.string(names[k])
     try intrinsicField(vm,proto,item(.Symbol,TO_STRING_TAG),tag,HIDDEN|READ_ONLY)
     vm.kindPrototypes[k] = proto.id+1
@@ -3850,7 +4022,7 @@ inline fn directTypedLength(vm: &mut VM, view: &Object, key: Value) -> bool {
 // Records that reading `key` on the pristine Math object `math` answers the native
 // `label`, for readSlow's cache. The cache is optional, so a refused allocation skips it.
 fn rememberMathRead(vm: &mut VM, math: Value, key: Value, label: u32) {
-  if (key.tag != .String) return
+  if (key.tag != .String || math.number != 0) return
   if (vm.mathReadSweeps != vm.program.strings.sweeps || vm.mathName != math.id || vm.mathNatives != vm.natives.len()) {
     vm.mathReads.truncate(0)
     vm.mathReadSweeps = vm.program.strings.sweeps
@@ -3865,16 +4037,22 @@ fn rememberMathRead(vm: &mut VM, math: Value, key: Value, label: u32) {
 }
 
 fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool, site: usize) -> Result<Value, AllocError> {
-  if (obj.tag == .Native && obj.id == vm.mathName && key.tag == .String &&
+  if (obj.tag == .Native && !nativeCallback(obj) && nativeRealmOf(obj) != vm.nativeRealm) {
+    var prior = enterRealm(vm,nativeRealmOf(obj))
+    var result = readGeneral(vm,obj,key,optional)
+    leaveRealm(vm,prior)
+    return result
+  }
+  if (obj.tag == .Native && obj.id == vm.mathName && obj.number == 0 && key.tag == .String &&
       vm.mathReadSweeps == vm.program.strings.sweeps && vm.mathNatives == vm.natives.len()) {
     // A method read on the pristine Math object, as readGeneral answered it before.
     var at = @cast<usize>(key.id)
     if (at < vm.mathReads.len()) {
       var label = vm.mathReads.asSlice()[at]
-      if (label != 0) return .Ok(item(.Native,label - 1))
+      if (label != 0) return .Ok(vm.native(label - 1))
     }
   }
-  if (obj.tag == .Native && key.tag == .String && obj.number != 1.0 && vm.nativeTableSweeps == vm.program.strings.sweeps) {
+  if (obj.tag == .Native && key.tag == .String && obj.number == 0 && vm.nativeTableSweeps == vm.program.strings.sweeps) {
     // An own data property of a built-in's property table, such as Math.floor
     // once Math's table exists; readGeneral's walk answers it the same way.
     var at = @cast<usize>(obj.id)
@@ -3901,7 +4079,7 @@ fn readSlow(vm: &mut VM, obj: Value, key: Value, optional: bool, site: usize) ->
     // class prototype, or a property missing from a plain object and from
     // Object.prototype. Anything unusual on the way takes the complete
     // walk below from the start.
-    if (obj.tag == .Object && key.tag == .String && obj.id != vm.global.id &&
+    if (obj.tag == .Object && key.tag == .String && obj.id != vm.global.id && vm.realms.isEmpty() &&
         key.id != vm.constructorKey && key.id != vm.protoKey) {
       var cursor = obj
       var depth: usize = 0
@@ -4044,6 +4222,8 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
     cursor = item(.Object,vm.booleanPrototype-1)
   if (obj.tag == .Symbol && vm.symbolPrototype != 0)
     cursor = item(.Object,vm.symbolPrototype-1)
+  if (vm.nativeRealm != 0 && (obj.tag == .String || obj.tag == .Number || obj.tag == .BigInt || obj.tag == .Boolean || obj.tag == .Symbol))
+    cursor = try prototypeOf(vm,obj)
   // Every built-in exposes its own properties through one table, so
   // reads, descriptors and key enumeration agree.
   if (obj.tag == .Native) cursor = try nativeProperties(vm,obj)
@@ -4052,7 +4232,8 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
   if (vm.objectPrototypeTable != 0 && ((obj.tag == .Array && vm.arrayPrototype == 0) ||
       (obj.tag == .Function && vm.functionPrototypeTable == 0))) {
     var id = try vm.program.strings.intern(obj.tag == .Array ? "Array" : "Function.prototype")
-    _ = try nativeProperties(vm,item(.Native,id))
+    var nv = vm.native(id)
+    _ = try nativeProperties(vm,nv)
   }
   if (obj.tag == .Function && vm.objects.asSlice()[obj.id].proto.value().tag == .Undefined) {
     var kind = functionKind(vm,obj)
@@ -4063,7 +4244,7 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
   var objectTable = false
   while (reference(cursor)) {
     if (vm.isProxy(cursor)) return proxyRead(vm,cursor,key,obj)
-    if (cursor.tag == .Object && cursor.id+1 == vm.objectPrototypeTable) objectTable = true
+    if (cursor.tag == .Object && isObjectTable(vm,cursor)) objectTable = true
     if (stringProperty(vm,cursor,key)) {
       var scalar = stringData(vm,cursor)
       if (key.tag == .String && vm.name(key,"length")) return .Ok(number(@cast<f64>(vm.len(scalar))))
@@ -4081,7 +4262,8 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
           return .Ok(number(@cast<f64>(vm.len(obj))))
         }
         var base = vm.stack.len()
-        return invoke(vm, accessorValue(field.getter()), obj, base, 0, false)
+        var getter = accessorOf(vm,cursor,field.getter())
+        return invoke(vm, getter, obj, base, 0, false)
       }
       return .Ok(vm.unbox(field.data()))
     }
@@ -4132,22 +4314,22 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
   if (obj.tag == .Object && vm.objects.asSlice()[obj.id].kind == ARRAY_ITERATOR_KIND) {
     if (key.tag == .Symbol && key.id == ITERATOR) {
       var id = try vm.program.strings.intern("Generator.iterator")
-      return .Ok(item(.Native,id))
+      return .Ok(vm.native(id))
     }
     if (key.tag == .Symbol && key.id == TO_STRING_TAG) return vm.string("Array Iterator")
   }
   if (key.tag == .Symbol && key.id == ITERATOR && obj.tag == .String && vm.stringPrototype == 0) {
     var id = try vm.program.strings.intern(strings.METHODS[37])
-    return .Ok(item(.Native,id))
+    return .Ok(vm.native(id))
   }
   if (key.tag == .Symbol && key.id == ITERATOR &&
       ((obj.tag == .Array && vm.arrayPrototype == 0) || vm.isView(obj))) {
     var id = try vm.program.strings.intern("Array.values")
-    return .Ok(item(.Native,id))
+    return .Ok(vm.native(id))
   }
   if (key.tag == .Symbol && key.id == HAS_INSTANCE && obj.tag == .Native && vm.name(obj,"Function.prototype")) {
     var id = try vm.program.strings.intern("Function.prototype.hasInstance")
-    return .Ok(item(.Native,id))
+    return .Ok(vm.native(id))
   }
   if (key.tag != .String) return .Ok(undefined())
   var cls = try keyClass(vm,key.id)
@@ -4161,16 +4343,16 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
       eq(s,"values") ? "Array.values" : eq(s,"keys") ? "Array.keys" : eq(s,"entries") ? "Array.entries" : ""
     if (label.len != 0) {
       var id = try vm.program.strings.intern(label)
-      return .Ok(item(.Native,id))
+      return .Ok(vm.native(id))
     }
   }
   if (obj.tag == .Symbol && eq(s,"description")) return symbolDescription(vm,obj)
   if (obj.tag == .Function && vm.objects.asSlice()[obj.id].function != NO_NODE) {
     if (eq(s,"constructor")) {
-      var ctor = vm.getField(vm.global,"Function")
+      var ctor = vm.getField(vm.realmGlobal(vm.nativeRealm),"Function")
       if (ctor.tag == .Function) return .Ok(ctor)
       var id = try vm.program.strings.intern("Function")
-      return .Ok(item(.Native,id))
+      return .Ok(vm.native(id))
     }
     if (eq(s,"length")) return .Ok(number(0))
     if (eq(s,"name")) return vm.string("")
@@ -4187,7 +4369,7 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
       (obj.tag == .Number && vm.numberPrototype != 0) ||
       (obj.tag == .String && vm.stringPrototype != 0) || (obj.tag == .Native && (vm.name(obj,"Object.prototype") || vm.name(obj,"Math") || vm.name(obj,"Atomics"))))) {
     var id = try vm.program.strings.intern("Object.prototype.toString")
-    return .Ok(item(.Native,id))
+    return .Ok(vm.native(id))
   }
   if (obj.tag == .Native) {
     if (vm.name(obj,"Symbol")) {
@@ -4198,11 +4380,11 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
     if (eq(s,"prototype") && !constructible(vm,obj) && !vm.name(obj,"Function")) return .Ok(undefined())
     if (eq(s,"prototype") && vm.name(obj,"Function")) {
       var id = try vm.program.strings.intern("Function.prototype")
-      return .Ok(item(.Native,id))
+      return .Ok(vm.native(id))
     }
     if (eq(s,"prototype") && vm.name(obj,"Object")) {
       var id = try vm.program.strings.intern("Object.prototype")
-      return .Ok(item(.Native,id))
+      return .Ok(vm.native(id))
     }
     if (eq(s,"name") || eq(s,"length")) {
       // After deletion the inherited Function.prototype defaults apply.
@@ -4216,7 +4398,7 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
       var builtin = strings.lookup(s,1,4)
       if (builtin != 0) {
         var id = try vm.program.strings.intern(strings.METHODS[builtin])
-        return .Ok(item(.Native,id))
+        return .Ok(vm.native(id))
       }
     }
     if (vm.name(obj,"Number")) {
@@ -4224,7 +4406,7 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
         var builtin = numbers.method(s,1,5)
         if (builtin != 0) {
           var id = try vm.program.strings.intern(numbers.METHODS[builtin])
-          return .Ok(item(.Native,id))
+          return .Ok(vm.native(id))
         }
         for (var i: usize = 0; i < 8; i++) {
           if (eq(s,numbers.CONSTANTS[i])) return .Ok(number(numbers.constant(i)))
@@ -4236,10 +4418,10 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
     if (vm.name(obj,"Atomics") && !named(s,"hasOwnProperty valueOf propertyIsEnumerable isPrototypeOf")) return .Ok(undefined())
     if (vm.name(obj,"JSON") && named(s,"parse stringify rawJSON isRawJSON")) {
       if (nativeFields(vm,obj).tag != .Undefined) return .Ok(undefined())
-      if (eq(s,"stringify")) return .Ok(item(.Native,key.id))
+      if (eq(s,"stringify")) return .Ok(vm.native(key.id))
       var label = eq(s,"parse") ? "JSON.parse" : eq(s,"rawJSON") ? "JSON.rawJSON" : "JSON.isRawJSON"
       var id = try vm.program.strings.intern(label)
-      return .Ok(item(.Native,id))
+      return .Ok(vm.native(id))
     }
     if (vm.name(obj,"Math")) {
       // Common reads avoid allocating the entire descriptor table.
@@ -4248,7 +4430,7 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
         if (id != mathOps.NONE) {
           var label = try vm.program.strings.intern(mathOps.NAMES[id])
           rememberMathRead(vm,obj,key,label)
-          return .Ok(item(.Native,label))
+          return .Ok(vm.native(label))
         }
         for (var i: usize = 0; i < 8; i++) {
           if (eq(s,mathOps.CONSTANTS[i])) return .Ok(number(mathOps.VALUES[i]))
@@ -4274,20 +4456,20 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
     if (objectTable && named(s,NATIVE_OBJECT_METHODS)) return .Ok(undefined())
     // A materialized %Object.prototype% table is complete.
     if (vm.name(obj,"Object.prototype") && nativeFields(vm,obj).tag != .Undefined) return .Ok(undefined())
-    return .Ok(item(.Native, key.id))
+    return .Ok(vm.native(key.id))
   }
   if (obj.tag == .Number && vm.numberPrototype == 0) {
     var builtin = numbers.method(s,5,11)
     if (builtin != 0) {
       var id = try vm.program.strings.intern(numbers.METHODS[builtin])
-      return .Ok(item(.Native,id))
+      return .Ok(vm.native(id))
     }
   }
   if (obj.tag == .String && vm.stringPrototype == 0) {
     var builtin = strings.lookup(s,4,53)
     if (builtin != 0) {
       var id = try vm.program.strings.intern(strings.METHODS[builtin])
-      return .Ok(item(.Native,id))
+      return .Ok(vm.native(id))
     }
   }
   // Before the prototypes are materialized, inherited methods use the same
@@ -4296,12 +4478,12 @@ fn readGeneral(vm: &mut VM, obj: Value, key: Value, optional: bool) -> Result<Va
     var label = inheritedLabel(vm,obj,s)
     if (label.len != 0) {
       var id = try vm.program.strings.intern(label)
-      return .Ok(item(.Native,id))
+      return .Ok(vm.native(id))
     }
   }
   if ((!objectTable && (cls & KEY_OBJECT_METHOD) != 0) || (obj.tag == .Function && (cls & KEY_CALL) != 0) ||
       (obj.tag == .Array && vm.arrayPrototype == 0 && (cls & KEY_ARRAY_METHOD) != 0))
-    return .Ok(item(.Native, key.id))
+    return .Ok(vm.native(key.id))
   return .Ok(undefined())
 }
 
@@ -5022,7 +5204,7 @@ fn stringIterator(vm: &mut VM, source: Value) -> Result<Value,AllocError> {
     vm.objects.asMutSlice()[proto.id].proto = link(parent)
     var method = try vm.program.strings.intern(strings.METHODS[53])
     var key = try vm.string("next")
-    try intrinsicField(vm,proto,key,item(.Native,method),HIDDEN)
+    try nativeField(vm,proto,key,method,HIDDEN)
     var tag = try vm.string("String Iterator")
     try intrinsicField(vm,proto,item(.Symbol,TO_STRING_TAG),tag,HIDDEN|READ_ONLY)
     vm.stringIteratorPrototype = proto.id+1
@@ -5058,7 +5240,7 @@ fn arrayIterator(vm: &mut VM, source: Value, mode: u8) -> Result<Value,AllocErro
     vm.objects.asMutSlice()[proto.id].proto = link(parent)
     var method = try vm.program.strings.intern("ArrayIterator.next")
     var key = try vm.string("next")
-    try intrinsicField(vm,proto,key,item(.Native,method),HIDDEN)
+    try nativeField(vm,proto,key,method,HIDDEN)
     var tag = try vm.string("Array Iterator")
     try intrinsicField(vm,proto,item(.Symbol,TO_STRING_TAG),tag,HIDDEN|READ_ONLY)
     vm.arrayIteratorPrototype = proto.id+1
@@ -5131,7 +5313,7 @@ fn startGenerator(vm: &mut VM, f: &FunctionCode, parent: usize, receiver: Value,
     for (var i: usize = 0; i < 3; i++) {
       var key = try vm.string(labels[i][10..])
       var method = try vm.program.strings.intern(labels[i])
-      try intrinsicField(vm,obj,key,item(.Native,method),HIDDEN)
+      try nativeField(vm,obj,key,method,HIDDEN)
     }
   }
   var index = vm.generators.len()
@@ -5262,36 +5444,36 @@ fn start(vm: &mut VM) -> Result<Value, AllocError> {
     while (end < globals.len && globals[end] != ' ') end++
     var globalKey = try vm.string(globals[at..end])
     if (vm.field(obj,globalKey) >= vm.objects.asSlice()[obj.id].fields.len())
-      try intrinsicField(vm,obj,globalKey,item(.Native,globalKey.id),HIDDEN)
+      try nativeField(vm,obj,globalKey,globalKey.id,HIDDEN)
     at = end+1
   }
   var escapeKey = try vm.string("escape")
-  try intrinsicField(vm,obj,escapeKey,item(.Native,escapeKey.id),HIDDEN)
+  try nativeField(vm,obj,escapeKey,escapeKey.id,HIDDEN)
   var unescapeKey = try vm.string("unescape")
-  try intrinsicField(vm,obj,unescapeKey,item(.Native,unescapeKey.id),HIDDEN)
+  try nativeField(vm,obj,unescapeKey,unescapeKey.id,HIDDEN)
   var uriNames: [4]str = { "decodeURI","decodeURIComponent","encodeURI","encodeURIComponent" }
   for (var i: usize = 0; i < 4; i++) {
     var uriKey = try vm.string(uriNames[i])
-    try intrinsicField(vm,obj,uriKey,item(.Native,uriKey.id),HIDDEN)
+    try nativeField(vm,obj,uriKey,uriKey.id,HIDDEN)
   }
   // The Intl prelude takes this hook and removes it from the global object.
   var intlHookKey = try vm.string("__intl")
   var intlHook = try vm.program.strings.intern("Intl.native")
-  try intrinsicField(vm,obj,intlHookKey,item(.Native,intlHook),HIDDEN)
+  try nativeField(vm,obj,intlHookKey,intlHook,HIDDEN)
   // The Temporal prelude takes this hook and deletes it.
   var temporalKey = try vm.string("__temporal")
   var temporalHook = try vm.program.strings.intern("Temporal.native")
-  try intrinsicField(vm,obj,temporalKey,item(.Native,temporalHook),HIDDEN)
+  try nativeField(vm,obj,temporalKey,temporalHook,HIDDEN)
   var dateKey = try vm.string("Date")
-  try intrinsicField(vm,obj,dateKey,item(.Native,dateKey.id),HIDDEN)
+  try nativeField(vm,obj,dateKey,dateKey.id,HIDDEN)
   var keyAtomic = try vm.string("Atomics")
-  try intrinsicField(vm,obj,keyAtomic,item(.Native,keyAtomic.id),HIDDEN)
+  try nativeField(vm,obj,keyAtomic,keyAtomic.id,HIDDEN)
   var reflect = try vm.object(reflection.COUNT+1)
   for (var i: usize = 0; i < reflection.COUNT; i++) {
     var label = reflection.method(i)
     var id = try vm.program.strings.intern(label)
     var key = try vm.string(label[8..])
-    try intrinsicField(vm,reflect,key,item(.Native,id),HIDDEN)
+    try nativeField(vm,reflect,key,id,HIDDEN)
   }
   var keyReflect = try vm.string("Reflect")
   try intrinsicField(vm,reflect,item(.Symbol,TO_STRING_TAG),keyReflect,HIDDEN|READ_ONLY)
@@ -5548,7 +5730,7 @@ fn runEvaluation(vm: &mut VM,parsed: &Parser,receiver: Value,parent: usize,outer
 }
 
 fn allowedNative(vm: &VM,callee: Value,receiver: Value) -> bool {
-  if (callee.number==1.0) return false
+  if (nativeCallback(callee)) return false
   var label=vm.program.strings.text(callee.id)
   var family: str=receiver.tag==.Array ? "Array" : receiver.tag==.String ? "String" :
     receiver.tag==.Number ? "Number" : receiver.tag==.Function ? "Function" : "Object"
@@ -5801,8 +5983,11 @@ fn invokeAs(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usiz
       }
     } else if (asynchronous && construct) result = vm.fail(.TypeError)
     else if (asynchronous && vm.prelude == NO_NODE) result = vm.fail(.Unsupported)
-    else if ((construct && (f.arrow || (f.flags & METHOD)!=0)) || (!construct && f.classInitializer)) result = vm.fail(.TypeError)
-    else {
+    else if ((construct && (f.arrow || (f.flags & METHOD)!=0)) || (!construct && f.classInitializer)) {
+      result = vm.fail(.TypeError)
+      // [[Call]] of a class constructor throws in the class's realm.
+      if (!vm.realms.isEmpty()) vm.faultRealm = vm.objectRealm(callee)+1
+    } else {
       if (construct && !baseCall) {
         receiver = try vm.make(.Object)
         // Keep a bounded capacity hint for repeated constructors. The
@@ -5892,8 +6077,10 @@ fn renewFrame(vm: &mut VM, frame: usize, slot: u32, reset: bool) -> Result<usize
 
 fn patternPristine(vm: &VM,obj: Value,split: bool) -> bool
 fn installPattern(vm: &mut VM, table: Value, proto: Value) -> Result<bool,AllocError> {
-  vm.patternPrototype = proto.id+1
-  vm.patternTable = table.id
+  if (vm.nativeRealm == 0) {
+    vm.patternPrototype = proto.id+1
+    vm.patternTable = table.id
+  }
   var names: [21]str = { "RegExp.exec","RegExp.test","RegExp.toString","RegExp.compile","RegExp.escape",
     "RegExp.match","RegExp.matchAll","RegExp.replace","RegExp.search","RegExp.split",
     "RegExp.source","RegExp.flags","RegExp.hasIndices","RegExp.global","RegExp.ignoreCase",
@@ -5905,7 +6092,7 @@ fn installPattern(vm: &mut VM, table: Value, proto: Value) -> Result<bool,AllocE
       ? item(.Symbol,NO_NODE-(i == 9 ? 12 : i+2)) : try vm.string(names[i][7..])
     vm.patternKeys[i] = key.id
     vm.patternMethods[i] = id
-    try intrinsicField(vm,obj,key,item(.Native,id),HIDDEN)
+    try nativeField(vm,obj,key,id,HIDDEN)
     if (i >= 10) {
       var pos = vm.field(obj,key)
       vm.objects.asMutSlice()[obj.id].fields.asMutSlice()[pos].methods(0x80000000u32 | id,0)
@@ -6005,10 +6192,18 @@ fn patternInit(vm: &mut VM,receiver: Value,source: u32,flags: u32) -> Result<Val
   if (obj.tag != .Pattern) {
     if (vm.patternPrototype == 0) {
       var id = try vm.program.strings.intern("RegExp")
-      try nativeProperties(vm,item(.Native,id))
+      var nv44 = vm.native(id)
+    try nativeProperties(vm,nv44)
     }
     obj = try vm.make(.Pattern)
-    vm.objects.asMutSlice()[obj.id].proto = link(item(.Object,vm.patternPrototype-1))
+    var proto = item(.Object,vm.patternPrototype-1)
+    if (vm.nativeRealm != 0) {
+      var id = try vm.program.strings.intern("RegExp")
+      var nv = vm.native(id)
+      var table = try nativeProperties(vm,nv)
+      proto = vm.getField(table,"prototype")
+    }
+    vm.objects.asMutSlice()[obj.id].proto = link(proto)
   }
   vm.objects.asMutSlice()[obj.id].hint = hint
   vm.objects.asMutSlice()[obj.id].function = source
@@ -6085,7 +6280,8 @@ fn patternProperty(vm: &mut VM,method: str,obj: Value) -> Result<Value,AllocErro
   }
   if (obj.tag != .Pattern) {
     var id = try vm.program.strings.intern("RegExp")
-    var table = try nativeProperties(vm,item(.Native,id))
+    var nv45 = vm.native(id)
+    var table = try nativeProperties(vm,nv45)
     if (!same(vm.getField(table,"prototype"),obj)) return .Ok(vm.fail(.TypeError))
     if (eq(method,"source")) return vm.string("(?:)")
     return .Ok(undefined())
@@ -6591,7 +6787,8 @@ fn patternSpecies(vm: &mut VM,obj: Value,input: Value,split: bool,limit: Value) 
   var matcher = undefined()
   if (nullish(species) || (species.tag == .Native && vm.name(species,"RegExp"))) {
     var id = try vm.program.strings.intern("RegExp")
-    matcher = try patternConstructor(vm,item(.Native,id),obj,flags,true)
+    var nv46 = vm.native(id)
+    matcher = try patternConstructor(vm,nv46,obj,flags,true)
   } else {
     var start = vm.stack.len()
     try vm.stack.push(obj)
@@ -6623,7 +6820,7 @@ fn patternSpecies(vm: &mut VM,obj: Value,input: Value,split: bool,limit: Value) 
     vm.objects.asMutSlice()[proto.id].proto = link(parent)
     var key = try vm.string("next")
     var id = try vm.program.strings.intern("RegExp.next")
-    try intrinsicField(vm,proto,key,item(.Native,id),HIDDEN)
+    try nativeField(vm,proto,key,id,HIDDEN)
     var tag = try vm.string("RegExp String Iterator")
     try intrinsicField(vm,proto,item(.Symbol,TO_STRING_TAG),tag,HIDDEN|READ_ONLY)
     vm.regexpIteratorPrototype = proto.id+1
@@ -6926,7 +7123,8 @@ fn importMeta(vm: &mut VM, id: u32) -> Result<Value,AllocError> {
   var method = try vm.program.strings.intern("import.meta.resolve")
   var resolver = try vm.make(.Function)
   vm.objects.asMutSlice()[resolver.id].function = NO_NODE
-  vm.objects.asMutSlice()[resolver.id].proxy = link(item(.Native,method))
+  var nv = vm.native(method)
+  vm.objects.asMutSlice()[resolver.id].proxy = link(nv)
   try vm.attachElements(resolver.id)
   try vm.listMut(resolver.id).reserveExact(1)
   try vm.add(resolver,number(@cast<f64>(id)))
@@ -7280,7 +7478,8 @@ impl VM {
   pub fn allocateError(self: &mut Self,name: str) -> Result<Value,AllocError> {
     if (!errorType(name)) return .Err(.InvalidLayout)
     var id=try self.program.strings.intern(name)
-    var table=try nativeProperties(self,item(.Native,id))
+    var nv = self.native(id)
+    var table=try nativeProperties(self,nv)
     var proto=self.getField(table,"prototype")
     var error=try self.make(.Object)
     self.objects.asMutSlice()[error.id].proto=link(proto)
@@ -7329,9 +7528,16 @@ fn takeException(vm: &mut VM) -> Result<Value,AllocError> {
     if (vm.fault == .ReferenceError) name = "ReferenceError"
     if (vm.fault == .RangeError) name = "RangeError"
     if (vm.fault == .SyntaxError) name = "SyntaxError"
+    // The error belongs to the realm of the function that failed.
+    var index = vm.faultRealm == 0 ? vm.nativeRealm : vm.faultRealm-1
+    vm.faultRealm = 0
+    var priorRealm = vm.realm
+    var switched = index != vm.nativeRealm && index <= vm.realms.len()
+    if (switched) priorRealm = enterRealm(vm,index)
     vm.fault = .None
     // A real Error instance ([[ErrorData]]), as Error.isError and util.types see it.
     out = try vm.allocateError(name)
+    if (switched) leaveRealm(vm,priorRealm)
     var key = try vm.string("message")
     if (vm.message.tag == .String) {
       var message = vm.message
@@ -7639,7 +7845,8 @@ fn argumentsThrower(vm: &mut VM) -> Result<u32,AllocError> {
   var label = try vm.program.strings.intern("Arguments.ThrowTypeError")
   var thrower = try vm.make(.Function)
   vm.objects.asMutSlice()[thrower.id].function = NO_NODE
-  vm.objects.asMutSlice()[thrower.id].proxy = link(item(.Native,label))
+  var nv = vm.native(label)
+  vm.objects.asMutSlice()[thrower.id].proxy = link(nv)
   try vm.attachElements(thrower.id)
   try vm.add(thrower,undefined())
   var name = try vm.string("name")
@@ -7720,7 +7927,7 @@ fn makeArguments(vm: &mut VM, f: &FunctionCode, frame: usize, local: &Frame) -> 
     try record.fields.push(entry)
   }
   var method = try vm.program.strings.intern("Array.values")
-  try intrinsicField(vm,object,item(.Symbol,ITERATOR),item(.Native,method),HIDDEN)
+  try nativeField(vm,object,item(.Symbol,ITERATOR),method,HIDDEN)
   return .Ok(object)
 }
 
@@ -8537,7 +8744,7 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
         vm.pendingSelf={pc,x}
         return .Ok(undefined())
       }
-      if ((mode&8)!=0 && callee.tag==.Native && callee.number==0 && eq(vm.program.strings.text(callee.id),"eval")) {
+      if ((mode&8)!=0 && callee.tag==.Native && callee.number==@cast<f64>(2u32*vm.nativeRealm) && eq(vm.program.strings.text(callee.id),"eval")) {
         var source=vm.arg(base,x,0)
         out=try evalScript(vm,source,local.receiver,environment,y,(mode&16)!=0)
       } else if (op == Op.Construct) out = try constructWithTarget(vm,callee,receiver,base,x,callee,false)
@@ -8717,7 +8924,7 @@ fn tier(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, handlerB
 // The ordinary synchronous path of invokeAs, frameCall and execute for a
 // plain script function, ending in the tier. Anything else takes invokeAs.
 fn leanCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize) -> Result<Value, AllocError> {
-  if (callee.tag != .Function || vm.depth >= vm.callLimit || vm.depth + 2 >= SELF_DEPTH || vm.fault != .None ||
+  if (callee.tag != .Function || vm.depth >= vm.callLimit || vm.depth + 2 >= SELF_DEPTH || vm.fault != .None || !vm.realms.isEmpty() ||
       vm.traceLocations || !vm.images.isEmpty() || vm.debugChecked || vm.instructionObserver != nullptr || vm.profileMask != 0)
     return invokeAs(vm,callee,receiver,args,argc,false,false)
   var obj = &vm.objects.asSlice()[callee.id]
@@ -9837,7 +10044,7 @@ fn instructions(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame, 
         vm.pendingSelf={pc,x}
         return .Ok(undefined())
       }
-      if ((mode&8)!=0 && callee.tag==.Native && callee.number==0 && eq(vm.program.strings.text(callee.id),"eval")) {
+      if ((mode&8)!=0 && callee.tag==.Native && callee.number==@cast<f64>(2u32*vm.nativeRealm) && eq(vm.program.strings.text(callee.id),"eval")) {
         var source=vm.arg(base,x,0)
         out=try evalScript(vm,source,local.receiver,environment,y,(mode&16)!=0)
       } else if (op == Op.Construct) out = try constructWithTarget(vm,callee,receiver,base,x,callee,false)
@@ -11037,6 +11244,8 @@ fn arrayResult(vm: &mut VM, obj: Value, size: usize) -> Result<Value,AllocError>
   if (vm.fault != .None) return .Ok(undefined())
   if (ctor.tag == .Undefined) return plainResult(vm,size)
   if (ctor.tag != .Native && !reference(ctor)) return .Ok(vm.fail(.TypeError))
+  // Another realm's %Array% is replaced by this realm's default.
+  if (ctor.tag == .Native && vm.name(ctor,"Array") && nativeRealmOf(ctor) != vm.nativeRealm) return plainResult(vm,size)
   var species = try read(vm,ctor,item(.Symbol,SPECIES),false)
   if (vm.fault != .None) return .Ok(undefined())
   if (species.tag == .Undefined && ctor.tag == .Function) {
@@ -11228,7 +11437,7 @@ impl VM {
     var method=typedVisitName(self.asText(key),true)
     if (method.len==0) return .Ok(self.fail(.TypeError))
     var id=try self.program.strings.intern(method)
-    return .Ok(item(.Native,id))
+    return .Ok(self.native(id))
   }
 }
 
@@ -11588,7 +11797,7 @@ fn toPropertyKey(vm: &mut VM, value: Value) -> Result<Value,AllocError> {
 
 fn objectPrototype(vm: &mut VM) -> Result<Value,AllocError> {
   var id = try vm.program.strings.intern("Object.prototype")
-  return .Ok(item(.Native,id))
+  return .Ok(vm.native(id))
 }
 
 fn targetSealed(vm: &mut VM,target: Value) -> Result<bool,AllocError> {
@@ -11596,7 +11805,18 @@ fn targetSealed(vm: &mut VM,target: Value) -> Result<bool,AllocError> {
   return .Ok(vm.objects.asSlice()[target.id].sealed)
 }
 
+fn prototypeOfIn(vm: &mut VM, object: Value) -> Result<Value,AllocError>
 fn prototypeOf(vm: &mut VM, object: Value) -> Result<Value,AllocError> {
+  // A primitive's prototype comes from the running realm.
+  if (vm.realms.isEmpty() || (!reference(object) && object.tag != .Native) || vm.isProxy(object)) return prototypeOfIn(vm,object)
+  var index = object.tag == .Native ? nativeRealmOf(object) : vm.objectRealm(object)
+  if (index == vm.nativeRealm || nativeCallback(object)) return prototypeOfIn(vm,object)
+  var prior = enterRealm(vm,index)
+  var result = prototypeOfIn(vm,object)
+  leaveRealm(vm,prior)
+  return result
+}
+fn prototypeOfIn(vm: &mut VM, object: Value) -> Result<Value,AllocError> {
   if (vm.isProxy(object)) {
     var target = proxyTarget(vm,object)
     var values: [1]Value = {}
@@ -11621,7 +11841,7 @@ fn prototypeOf(vm: &mut VM, object: Value) -> Result<Value,AllocError> {
     if (vm.name(object,"Function.prototype")) return objectPrototype(vm)
     if (named(vm.program.strings.text(object.id),"EvalError ReferenceError TypeError RangeError SyntaxError URIError AggregateError SuppressedError")) {
       var id = try vm.program.strings.intern("Error")
-      return .Ok(item(.Native,id))
+      return .Ok(vm.native(id))
     }
   }
   if (reference(object)) {
@@ -11636,19 +11856,20 @@ fn prototypeOf(vm: &mut VM, object: Value) -> Result<Value,AllocError> {
   var kind = functionKind(vm,object)
   if (kind != 0) return kindPrototype(vm,kind)
   if (object.tag == .Function || (object.tag == .Native && nativeCallable(vm,object))) {
-    var function = vm.getField(vm.global,"Function")
+    var function = vm.getField(vm.realmGlobal(vm.nativeRealm),"Function")
     if (function.tag == .Function) {
       var key = try prototypeName(vm)
       return read(vm,function,key,false)
     }
     var id = try vm.program.strings.intern("Function.prototype")
-    return .Ok(item(.Native,id))
+    return .Ok(vm.native(id))
   }
   if (object.tag == .Object || object.tag == .Native) return objectPrototype(vm)
   var name = object.tag == .Array ? "Array" : object.tag == .Pattern ? "RegExp" : primitiveName(object.tag)
   var id = try vm.program.strings.intern(name)
   var key = try prototypeName(vm)
-  return read(vm,item(.Native,id),key,false)
+  var nv = vm.native(id)
+  return read(vm,nv,key,false)
 }
 
 fn changePrototype(vm: &mut VM, object: Value, proto: Value) -> Result<bool,AllocError> {
@@ -11729,8 +11950,8 @@ fn hasProperty(vm: &mut VM, object: Value, key: Value) -> Result<bool,AllocError
   }
   if (cursor.tag == .Null || key.tag != .String) return .Ok(false)
   if (vm.objectPrototypeTable != 0) {
-    var table = item(.Object,vm.objectPrototypeTable-1)
-    return own(vm,table,key)
+    var index = object.tag == .Native && !nativeCallback(object) ? nativeRealmOf(object) : vm.objectRealm(object)
+    return own(vm,realmObjectTable(vm,index),key)
   }
   var name = vm.asText(key)
   return .Ok(named(name,"valueOf constructor hasOwnProperty toString propertyIsEnumerable isPrototypeOf"))
@@ -11907,8 +12128,8 @@ fn describe(vm: &mut VM, object: Value, key: Value) -> Result<Value,AllocError> 
   var names: [4]str = { field.accessor ? "get" : "value", field.accessor ? "set" : "writable",
     "enumerable", "configurable" }
   var values: [4]Value = {
-    field.accessor ? accessorValue(field.getter()) : field.data(),
-    field.accessor ? accessorValue(field.setter()) : boolean(!field.has(READ_ONLY)),
+    field.accessor ? accessorOf(vm,object,field.getter()) : field.data(),
+    field.accessor ? accessorOf(vm,object,field.setter()) : boolean(!field.has(READ_ONLY)),
     boolean(!field.has(HIDDEN)), boolean(!field.has(PERMANENT)),
   }
   var out = try vm.make(.Object)
@@ -12731,7 +12952,7 @@ fn installDate(vm: &mut VM, table: Value, ctor: Value) -> Result<bool,AllocError
     label[5] = @cast<u8>(48+i/10)
     label[6] = @cast<u8>(48+i%10)
     var idx = try vm.program.strings.intern(label)
-    var method = item(.Native,idx)
+    var method = vm.native(idx)
     key = i == 6 ? item(.Symbol,NO_NODE-13) : try vm.string(date.name(i))
     try intrinsicField(vm,i < 4 ? table : proto,key,method,i == 6 ? HIDDEN|READ_ONLY : HIDDEN)
     if (i == 7) {
@@ -13283,7 +13504,8 @@ fn stringify(vm: &mut VM, first: Value, replacer: Value, space: Value) -> Result
   if (state.replacer.tag == .Undefined && state.keys.tag == .Undefined) {
     if (first.tag == .Undefined || first.tag == .Symbol) return .Ok(undefined())
     var mask = 1u64 << (state.hook.id & 63)
-    if ((vm.objectPrototypeTable == 0 || (vm.objects.asSlice()[vm.objectPrototypeTable-1].names & mask) == 0) &&
+    if (vm.realms.isEmpty() &&
+        (vm.objectPrototypeTable == 0 || (vm.objects.asSlice()[vm.objectPrototypeTable-1].names & mask) == 0) &&
         (vm.arrayPrototype == 0 || (vm.objects.asSlice()[vm.arrayPrototype-1].names & mask) == 0))
       done = try appendPlain(vm,&mut out,first,true,0,mask)
   }
@@ -13304,7 +13526,7 @@ fn stringify(vm: &mut VM, first: Value, replacer: Value, space: Value) -> Result
 // become visible halfway through the loop. Never probe a proxy eagerly.
 fn forInParent(vm: &VM, object: Value) -> Value {
   if (reference(object)) return lookupParent(vm,object)
-  if (vm.objectPrototypeTable != 0) return item(.Object,vm.objectPrototypeTable-1)
+  if (vm.objectPrototypeTable != 0) return realmObjectTable(vm,object.tag == .Native && !nativeCallback(object) ? nativeRealmOf(object) : vm.nativeRealm)
   return undefined()
 }
 
@@ -13871,7 +14093,8 @@ fn prototypeMethod(vm: &mut VM, method: str, receiver: Value, first: Value, seco
     }
     var id = try vm.program.strings.intern("toString")
     var base = vm.stack.len()
-    return nativeCall(vm,item(.Native,id),receiver,base,0,false)
+    var nv = vm.native(id)
+    return nativeCall(vm,nv,receiver,base,0,false)
   }
   if (method[0] == 66 && method[1] == 111) {
     var value = primitiveThis(vm,receiver,.Boolean)
@@ -13935,12 +14158,33 @@ fn arrayGeneric(vm: &mut VM, method: str, receiver: Value, args: usize, argc: us
   var list = try vm.array(argc)
   for (var i: usize = 0; i < argc; i++) { var v = vm.arg(args,argc,i)
     try vm.add(list,v) }
-  var values: [3]Value = { name, receiver, list }
+  if (vm.realms.isEmpty()) {
+    var values: [3]Value = { name, receiver, list }
+    return vm.callback(hook,values)
+  }
+  // The method creates arrays of its own realm.
+  var arrayId = try vm.program.strings.intern("Array")
+  var others = try vm.array(vm.realms.len())
+  for (var i: usize = 0; i <= vm.realms.len(); i++) {
+    var other = vm.intrinsicIn(item(.Native,arrayId),vm.realmGlobal(@cast<u32>(i)))
+    if (nativeRealmOf(other) != vm.nativeRealm) try vm.add(others,other)
+  }
+  var values: [5]Value = { name, receiver, list, vm.native(arrayId), others }
   return vm.callback(hook,values)
 }
 
+fn nativeCallIn(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError>
 fn nativeCall(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError> {
-  if (callee.number == 1.0) {
+  if (nativeCallback(callee) || nativeRealmOf(callee) == vm.nativeRealm) return nativeCallIn(vm,callee,receiver,args,argc,construct)
+  // A non-constructor fails in the caller's realm.
+  if (construct && !constructible(vm,callee)) return .Ok(vm.fail(.TypeError))
+  var prior = enterRealm(vm,nativeRealmOf(callee))
+  var result = nativeCallIn(vm,callee,receiver,args,argc,construct)
+  leaveRealm(vm,prior)
+  return result
+}
+fn nativeCallIn(vm: &mut VM, callee: Value, receiver: Value, args: usize, argc: usize, construct: bool) -> Result<Value, AllocError> {
+  if (nativeCallback(callee)) {
     if (!construct && argc >= 5) {
       // The Map and Set operations of collections.silk (its native(), the
       // host's dispatcher) need no host.
@@ -14847,7 +15091,18 @@ fn executeBody(vm: &mut VM, f: &FunctionCode, frame: usize, local: &mut Frame) -
     var realm=vm.objects.asSlice()[local.callee-1].identity&REALM_MASK
     if(realm!=0)vm.scriptScope=item(.Object,realm-1)
   }
+  // A function runs with the intrinsics of the realm that created it.
+  var priorRealm=vm.realm
+  var switched=false
+  if(!vm.realms.isEmpty() && local.callee!=0){
+    var index=vm.objectRealm(item(.Function,local.callee-1))
+    if(index!=vm.nativeRealm){
+      priorRealm=enterRealm(vm,index)
+      switched=true
+    }
+  }
   var outcome = tierReady(vm,f) ? tier(vm, f, frame, local, handlerBase, resourceBase) : instructions(vm, f, frame, local, handlerBase, resourceBase)
+  if(switched)leaveRealm(vm,priorRealm)
   vm.scriptScope=previousScope
   if ((f.flags&DEBUG_FRAME)!=0 && !vm.controls.isEmpty()) vm.controls.asMutSlice()[0].stack[vm.depth].live=false
   vm.strict = oldStrict
@@ -16046,6 +16301,7 @@ impl Trace {
       if(site.callee!=0)try self.value(item(.Function,site.callee-1))
     }
     if (vm.realm!=0) try self.value(item(.Object,vm.realm-1))
+    for (var i: usize = 0; i < vm.realms.len(); i++) try self.value(item(.Object,vm.realms.asSlice()[i].global))
     for (var i: usize = 0; i < vm.cleanupJobs.len(); i++) try self.value(vm.cleanupJobs.asSlice()[i])
     if (vm.arrayIteratorPrototype != 0) try self.value(item(.Object,vm.arrayIteratorPrototype-1))
     if (vm.stringIteratorPrototype != 0) try self.value(item(.Object,vm.stringIteratorPrototype-1))
@@ -17265,7 +17521,7 @@ impl VM {
   pub fn installProxy(self: &mut Self,global: Value) -> Result<bool,AllocError> {
     var key=try self.string("Proxy")
     var def: Definition={.mask=15}
-    def.field.write(item(.Native,key.id))
+    def.field.write(self.native(key.id))
     def.field.flag(HIDDEN,true)
     _=try applyDefinition(self,global,key,def)
     return .Ok(self.fault==.None)
@@ -17550,8 +17806,10 @@ impl VM {
       if (slot.function!=NO_NODE || slot.proxy.tag==.Undefined) break
       target=slot.proxy.value()
     }
+    if (target.tag==.Native && !self.realms.isEmpty()) return self.realmGlobal(nativeRealmOf(target))
     if (target.tag==.Native) target=nativeFields(self,target)
     var saved=self.allocationContext(target)
+    if (saved.tag!=.Object && !self.realms.isEmpty()) return self.global
     return saved.tag==.Object?saved:self.allocationRealm()
   }
 
@@ -17587,6 +17845,11 @@ fn realmPrototype(vm: &mut VM,constructor: Value,intrinsic: str) -> Result<Value
   var realm=vm.functionRealm(constructor)
   if (vm.fault!=.None || realm.tag!=.Object) return .Ok(undefined())
   var builtin=vm.getField(realm,intrinsic)
+  // Namespaced constructors such as Intl.Collator are not globals.
+  if (builtin.tag==.Undefined && (vm.isRealm(realm) || dotted(intrinsic))) {
+    var id=try vm.program.strings.intern(intrinsic)
+    builtin=vm.intrinsicIn(item(.Native,id),realm)
+  }
   // The main global exposes most native constructors implicitly.
   if (builtin.tag==.Undefined && realm.id==vm.global.id) {
     var name=try vm.string(intrinsic)
@@ -17909,12 +18172,12 @@ fn wrapIterator(vm: &mut VM,source: Value) -> Result<Value,AllocError> {
   if (vm.asyncIteratorPrototype==0) {
     var proto=try vm.object(4)
     var iterator=try vm.program.strings.intern("Generator.iterator")
-    try intrinsicField(vm,proto,item(.Symbol,ASYNC_ITERATOR),item(.Native,iterator),HIDDEN)
+    try nativeField(vm,proto,item(.Symbol,ASYNC_ITERATOR),iterator,HIDDEN)
     var names: [3]str={"AsyncFromSync.next","AsyncFromSync.return","AsyncFromSync.throw"}
     for (var i: usize=0;i<3;i++) {
       var id=try vm.program.strings.intern(names[i])
       var name=try vm.string(names[i][14..])
-      try intrinsicField(vm,proto,name,item(.Native,id),HIDDEN)
+      try nativeField(vm,proto,name,id,HIDDEN)
     }
     var base=try asyncIteratorBase(vm)
     vm.objects.asMutSlice()[proto.id].proto=link(base)
@@ -18958,7 +19221,7 @@ fn temporalReadOptions(vm: &VM, options: Value, out: &mut TemporalOptions) -> bo
 // %Object.prototype% without any of the keys). Returns false otherwise,
 // before anything observable.
 fn temporalCleanRead(vm: &VM, value: Value, keys: &[str], out: &mut [Value]) -> bool {
-  if (value.tag != .Object || value.id >= vm.objects.len()) return false
+  if (value.tag != .Object || value.id >= vm.objects.len() || !vm.realms.isEmpty()) return false
   var obj = &vm.objects.asSlice()[value.id]
   if (obj.kind != 0 || obj.proxy.tag != .Undefined || obj.storage != 0 || obj.namespace) return false
   var proto = obj.proto.value()
