@@ -71,7 +71,7 @@ try {
       if (line === 'main 2' && err.includes('reloaded')) failed = '';
     }
   }
-  const code = await Promise.race([exited, new Promise(r => setTimeout(() => r('timeout'), 90_000))]);
+  const code = await Promise.race([exited, new Promise(r => setTimeout(() => r('timeout'), 90_000).unref())]);
   if (code !== 0 && !failed) failed = 'host exited with ' + code;
 } finally {
   child?.kill();
