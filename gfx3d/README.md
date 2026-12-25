@@ -69,6 +69,8 @@ Pictures and films need no window or screen. On a machine without a GPU, point `
 
 **Your own meshes** are a `Geometry`: `Geometry.from(a, positions, indices)`, `tube(a, points, radius, closed)`, `lathe(a, profile, segments)`, `heightfield(a, width, depth, cells, height)`, or any shape with `shape.geometry(a)`. Change them with `.translate .rotate .scale .center .subdivide .displace .flat .with(other)`, and hand them over with `scene.mesh(geometry)`, which gives a `Shape`. `scene.updateMesh(shape, geometry)` replaces it later.
 
+**Memory**: equal shapes and materials are kept once, and nodes that you remove make room for others. Meshes, textures and files stay until `scene.removeMesh(shape)`, `scene.removeTexture(texture)` or `scene.removeModel(model)`, which also free them on the GPU. For a new level you can also start a new `Scene` with the same window or renderer. A renderer holds one scene at a time, so give each its own when you draw two of them in every frame.
+
 ![Fifteen materials in a studio](pictures/studio-materials.jpg)
 
 **Materials**: `.roughness .metalness .emissive(color, strength) .opacity .cutout .doubleSided .clearcoat .sheen .transmission .thickness .absorption .ior .iridescence .anisotropy .subsurface`, and textures from `scene.texture(image)` with `.map .normalMap .ormMap .emissiveMap .repeat(u, v) .triplanar(metres)`. `g.unlit(color)` ignores light, for data and UI.
