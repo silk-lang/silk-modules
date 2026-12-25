@@ -8,7 +8,7 @@ struct Light {
 }
 struct TreeNode { lo0: vec3f, at0: u32, hi0: vec3f, count0: u32, lo1: vec3f, at1: u32, hi1: vec3f, count1: u32 }
 struct Facet { corner: vec3f, color: u32, ab: vec3f, pad0: u32, ac: vec3f, pad1: u32 }
-struct Body { inverse0: vec4f, inverse1: vec4f, inverse2: vec4f, color: vec3f, cover: f32, glow: vec3f, root: u32, first: u32, flags: u32, pad0: u32, pad1: u32 }
+struct Body { inverse0: vec4f, inverse1: vec4f, inverse2: vec4f, color: vec3f, cover: f32, glow: vec3f, root: u32, first: u32, flags: u32, slack: f32, pad: u32 }
 struct FieldPoint { needed: atomic<u32>, looks: u32, cell: u32, place: u32, mean: f32, moves: u32, known: u32, pad: u32 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -18,7 +18,7 @@ struct FieldPoint { needed: atomic<u32>, looks: u32, cell: u32, place: u32, mean
 @group(0) @binding(4) var<storage, read> top: array<TreeNode>;
 @group(0) @binding(5) var<storage, read> bodies: array<Body>;
 @group(0) @binding(6) var<storage, read> lights: array<Light>;
-@group(0) @binding(7) var<storage, read_write> points: array<FieldPoint>;
+@group(0) @binding(7) var<storage, read_write> fieldPoints: array<FieldPoint>;
 @group(0) @binding(8) var smooth_: sampler;
 @group(0) @binding(9) var skyCube: texture_cube<f32>;
 @group(0) @binding(10) var fieldSoft: texture_2d<f32>;
@@ -36,10 +36,10 @@ fn random() -> f32 {
 }
 
 // A point that still stands for another cell knows nothing about this one. Asking for a point keeps it awake.
-fn strange(level: u32, slot: vec3u, cell: vec3i) -> bool {
+fn fieldStrange(level: u32, slot: vec3u, cell: vec3i) -> bool {
   let i = pointIndex(level, slot);
-  atomicStore(&points[i].needed, u32(frame.jitter.z) + 1u);
-  return points[i].cell != cellMark(level, cell) || points[i].known == 0u;
+  atomicStore(&fieldPoints[i].needed, u32(frame.jitter.z) + 1u);
+  return fieldPoints[i].cell != cellMark(level, cell) || fieldPoints[i].known == 0u;
 }
 
 struct Hit { t: f32, body: u32, facet: u32 }
@@ -71,6 +71,7 @@ fn follow(start: vec3f, dir: vec3f, far: f32, shadow: bool) -> Hit {
   var root = 0u;
   var first = 0u;
   var cover = 1.0;
+  var slack = 0.0;
   // Broken numbers must not stop the program.
   for (var steps = 0; steps < 2048; steps++) {
     if ((now & LEAF) == 0u) {
@@ -98,6 +99,7 @@ fn follow(start: vec3f, dir: vec3f, far: f32, shadow: bool) -> Hit {
         root = w.root;
         first = w.first;
         cover = w.cover;
+        slack = w.slack;
         o = vec3f(dot(w.inverse0, vec4f(start, 1.0)), dot(w.inverse1, vec4f(start, 1.0)), dot(w.inverse2, vec4f(start, 1.0)));
         // Not normalized, so distances stay those of the world.
         d = vec3f(dot(w.inverse0.xyz, dir), dot(w.inverse1.xyz, dir), dot(w.inverse2.xyz, dir));
@@ -119,6 +121,8 @@ fn follow(start: vec3f, dir: vec3f, far: f32, shadow: bool) -> Hit {
         let v = dot(d, q);
         let t = dot(f.ac, q);
         if (u < 0.0 || v < 0.0 || u + v > 1.0 || t <= 0.0 || t >= best.t) { continue; }
+        // Dense meshes are drawn finer than rays see them, so a ray may start just below these triangles.
+        if (det < 0.0 && -det * t < slack * length(cross(f.ab, f.ac))) { continue; }
         // Leaves and nets have holes. How many is known, but not where.
         if (cover < 1.0 && random() >= cover) { continue; }
         best = Hit(t, body, first + k);

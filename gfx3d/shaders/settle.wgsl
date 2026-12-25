@@ -3,7 +3,7 @@
 struct FieldPoint { needed: atomic<u32>, looks: u32, cell: u32, place: u32, mean: f32, moves: u32, known: u32, pad: u32 }
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> field: Field;
-@group(0) @binding(2) var<storage, read_write> points: array<FieldPoint>;
+@group(0) @binding(2) var<storage, read_write> fieldPoints: array<FieldPoint>;
 // Two numbers of groups for the next steps, how many points were needed before and are now, then the points.
 @group(0) @binding(3) var<storage, read_write> choice: array<atomic<u32>>;
 @group(0) @binding(4) var depthMap: texture_depth_2d;
@@ -35,7 +35,7 @@ struct FieldPoint { needed: atomic<u32>, looks: u32, cell: u32, place: u32, mean
     let home = clamp(vec3i(floor(g)), l.first, l.first + count - 2);
     for (var i = 0; i < 8; i++) {
       let slot = slotOf(home + vec3i(i & 1, (i >> 1) & 1, i >> 2));
-      atomicStore(&points[pointIndex(level, slot)].needed, u32(frame.jitter.z) + 1u);
+      atomicStore(&fieldPoints[pointIndex(level, slot)].needed, u32(frame.jitter.z) + 1u);
     }
     sure += share * (1.0 - sure);
     if (sure > 0.99) { break; }
@@ -60,25 +60,25 @@ struct FieldPoint { needed: atomic<u32>, looks: u32, cell: u32, place: u32, mean
   let cell = cellOf(here.level, here.slot);
   let at = vec3f(cell) * l.spacing;
   let now = u32(frame.jitter.z) + 1u;
-  let last = atomicLoad(&points[index].needed);
+  let last = atomicLoad(&fieldPoints[index].needed);
   let turn = index * 40503u % 65536u + now;
   let needed = last != 0u && now - last <= u32(field.lo.w);
   // The rest looks around now and then, because glass and smoke may ask for any of them.
   let idle = turn % u32(field.turn2.w) == 0u && all3(at > field.lo.xyz - l.spacing * 1.5) && all3(at < field.hi.xyz + l.spacing * 1.5);
   if (!needed && !idle) { return; }
   let mark = cellMark(here.level, cell);
-  let fresh = points[index].cell != mark;
+  let fresh = fieldPoints[index].cell != mark;
   if (fresh) {
-    points[index].cell = mark;
-    points[index].looks = 0u;
-    points[index].place = packPlace(vec3f(0.0), true);
-    points[index].mean = 0.0;
-    points[index].moves = 0u;
-    points[index].known = 0u;
+    fieldPoints[index].cell = mark;
+    fieldPoints[index].looks = 0u;
+    fieldPoints[index].place = packPlace(vec3f(0.0), true);
+    fieldPoints[index].mean = 0.0;
+    fieldPoints[index].moves = 0u;
+    fieldPoints[index].known = 0u;
   }
   if (needed) { atomicAdd(&choice[7], 1u); }
   let every = max(atomicLoad(&choice[3]) / u32(field.turn1.w), 1u);
-  if (!fresh && !idle && points[index].looks > 8u && turn % every != 0u) { return; }
+  if (!fresh && !idle && fieldPoints[index].looks > 8u && turn % every != 0u) { return; }
   let place = atomicAdd(&choice[0], 1u);
   atomicAdd(&choice[4], 1u);
   atomicStore(&choice[8u + place], index);
@@ -95,7 +95,7 @@ fn inTile(at: vec2u, tile: u32) -> vec3f {
   if (sideX && sideY) { q = vec2u(select(1u, n, at.x == 0u), select(1u, n, at.y == 0u)); }
   else if (sideY) { q = vec2u(last - at.x, select(n, 1u, at.y == 0u)); }
   else if (sideX) { q = vec2u(select(n, 1u, at.x == 0u), last - at.y); }
-  return unfolded((vec2f(q) - 0.5) / f32(n) * 2.0 - 1.0);
+  return fieldUnfolded((vec2f(q) - 0.5) / f32(n) * 2.0 - 1.0);
 }
 
 struct Lesson { place: u32, share: f32, awake: u32, pad: u32 }
@@ -103,8 +103,8 @@ var<workgroup> lesson: Lesson;
 
 // What the rays say about the point itself: whether it is inside of something, and where it would see more.
 fn study(index: u32, base: u32, rays: u32, spacing: f32) -> Lesson {
-  let before = points[index].place;
-  let looks_ = points[index].looks;
+  let before = fieldPoints[index].place;
+  let looks_ = fieldPoints[index].looks;
   var shift = shiftOf(before);
   var inside = 0u;
   var back = 1e20;
@@ -113,15 +113,17 @@ fn study(index: u32, base: u32, rays: u32, spacing: f32) -> Lesson {
   var toBack = vec3f(0.0);
   var toFront = vec3f(0.0);
   var toOpen = vec3f(0.0);
+  var outward = vec3f(0.0);
   var mean = 0.0;
   for (var i = 0u; i < rays; i++) {
     let r = looks[base + i];
     mean += luma(r.rgb);
-    let d = spread(i, rays);
+    let d = fieldSpread(i, rays);
     if (r.w < 0.0) {
       inside++;
       if (-r.w < back) { back = -r.w; toBack = d; }
     } else {
+      outward += d;
       if (r.w < front) { front = r.w; toFront = d; }
       if (r.w > open) { open = r.w; toOpen = d; }
     }
@@ -129,32 +131,34 @@ fn study(index: u32, base: u32, rays: u32, spacing: f32) -> Lesson {
   mean /= f32(rays);
   let within = inside * 4u > rays;
   // The first looks find a good place. Later the point stays there, or its light would swim.
-  let moves = points[index].moves;
+  let moves = fieldPoints[index].moves;
   var moved = false;
   if (moves < 6u) {
     let near = 0.2 * spacing;
     var to = shift * spacing;
-    if (within) { to += toBack * (back + near * 0.5); }
+    // On a surface, about half of the rays are inside: the open side is the way out.
+    if (within && inside * 4u < rays * 3u) { to += normalize(outward + vec3f(1e-6)) * near; }
+    else if (within) { to += toBack * (back + near * 0.5); }
     else if (front < near && dot(toFront, toOpen) <= 0.0) { to += toOpen * min(open, near); }
     let q = to / spacing;
     if (all(abs(q) < vec3f(FIELD_SHIFT)) && any(abs(q - shift) > vec3f(0.01))) {
       shift = q;
       moved = true;
     }
-    points[index].moves = moves + 1u;
+    fieldPoints[index].moves = moves + 1u;
   }
   // Something changed a lot: old looks count for less.
-  let old = points[index].mean;
+  let old = fieldPoints[index].mean;
   let steady = field.knobs.w > 1000.0;
   var n = min(f32(looks_) * 0.2, field.knobs.w);
   if (!steady && abs(mean - old) > 0.5 * max(mean, old)) { n = min(n, 6.0); }
-  points[index].mean = mix(old, mean, 1.0 / (n + 1.0));
+  fieldPoints[index].mean = mix(old, mean, 1.0 / (n + 1.0));
   // The first looks come from a time when it was still dark, so a look adds less than one while the light spreads.
   // What the point saw from its old place counts for nothing.
-  points[index].looks = select(u32(n * 5.0) + select(2u, 5u, steady), 0u, moved);
-  points[index].known = 1u;
+  fieldPoints[index].looks = select(u32(n * 5.0) + select(2u, 5u, steady), 0u, moved);
+  fieldPoints[index].known = 1u;
   let place = packPlace(shift, !within);
-  points[index].place = place;
+  fieldPoints[index].place = place;
   return Lesson(place, 1.0 / (n + 1.0), u32(!within), 0u);
 }
 
@@ -177,7 +181,7 @@ fn study(index: u32, base: u32, rays: u32, spacing: f32) -> Lesson {
     for (var i = 0u; i < rays; i++) {
       let r = looks[base + i];
       if (r.w < 0.0) { continue; }
-      let w = max(dot(n, spread(i, rays)), 0.0);
+      let w = max(dot(n, fieldSpread(i, rays)), 0.0);
       sum += vec4f(r.rgb, select(0.0, 1.0, r.w > 1e19)) * w;
       total += w;
     }
@@ -196,7 +200,7 @@ fn study(index: u32, base: u32, rays: u32, spacing: f32) -> Lesson {
   var sum = vec3f(0.0);
   var rough = vec3f(0.0);
   for (var i = 0u; i < rays; i++) {
-    let c = max(dot(n, spread(i, rays)), 0.0);
+    let c = max(dot(n, fieldSpread(i, rays)), 0.0);
     let d = min(abs(looks[base + i].w), most) / most;
     let one = vec3f(d, d * d, 1.0);
     rough += one * pow(c, 8.0);

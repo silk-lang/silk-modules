@@ -22,13 +22,13 @@ struct Light {
 @group(2) @binding(13) var facingMap: texture_2d<f32>;
 struct FieldPoint { needed: u32, looks: u32, cell: u32, place: u32, mean: f32, moves: u32, known: u32, pad: u32 }
 @group(2) @binding(14) var<uniform> field: Field;
-@group(2) @binding(15) var<storage, read> points: array<FieldPoint>;
+@group(2) @binding(15) var<storage, read> fieldPoints: array<FieldPoint>;
 @group(2) @binding(16) var fieldSoft: texture_2d<f32>;
 @group(2) @binding(17) var fieldSight: texture_2d<f32>;
 
-fn strange(level: u32, slot: vec3u, cell: vec3i) -> bool {
+fn fieldStrange(level: u32, slot: vec3u, cell: vec3i) -> bool {
   let i = pointIndex(level, slot);
-  return points[i].cell != cellMark(level, cell) || points[i].known == 0u;
+  return fieldPoints[i].cell != cellMark(level, cell) || fieldPoints[i].known == 0u;
 }
 // The light of the surroundings: the sky, or what the light field knows where there is one.
 // `open` is the share of the sky that is seen in front of the surface, and `rest` the light that is not from the sky.

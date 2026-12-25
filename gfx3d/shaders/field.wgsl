@@ -19,15 +19,15 @@ const SIGHT_TILE = 16u;
 // How far a point moves away from walls, in parts of the spacing.
 const FIELD_SHIFT = 0.45;
 
-fn signs(v: vec2f) -> vec2f { return select(vec2f(-1.0), vec2f(1.0), v >= vec2f(0.0)); }
+fn fieldSigns(v: vec2f) -> vec2f { return select(vec2f(-1.0), vec2f(1.0), v >= vec2f(0.0)); }
 // Directions as places in a square.
-fn folded(d: vec3f) -> vec2f {
+fn fieldFolded(d: vec3f) -> vec2f {
   let p = d.xy / (abs(d.x) + abs(d.y) + abs(d.z));
-  return select((1.0 - abs(p.yx)) * signs(p), p, d.z >= 0.0);
+  return select((1.0 - abs(p.yx)) * fieldSigns(p), p, d.z >= 0.0);
 }
-fn unfolded(e: vec2f) -> vec3f {
+fn fieldUnfolded(e: vec2f) -> vec3f {
   var v = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
-  if (v.z < 0.0) { v = vec3f((1.0 - abs(v.yx)) * signs(v.xy), v.z); }
+  if (v.z < 0.0) { v = vec3f((1.0 - abs(v.yx)) * fieldSigns(v.xy), v.z); }
   return normalize(v);
 }
 // The grids stay in place while the camera moves: a point that falls out at one end comes back at the other.
@@ -43,12 +43,12 @@ fn cellOf(level: u32, slot: vec3u) -> vec3i {
 fn pointIndex(level: u32, slot: vec3u) -> u32 {
   return ((level * field.counts.y + slot.y) * field.counts.z + slot.z) * field.counts.x + slot.x;
 }
-struct Place { level: u32, slot: vec3u }
-fn placeOf(index: u32) -> Place {
+struct FieldPlace { level: u32, slot: vec3u }
+fn placeOf(index: u32) -> FieldPlace {
   let n = field.counts;
   let row = index / n.x;
   let sheet = row / n.z;
-  return Place(sheet / n.y, vec3u(index % n.x, sheet % n.y, row % n.z));
+  return FieldPlace(sheet / n.y, vec3u(index % n.x, sheet % n.y, row % n.z));
 }
 fn tileOf(level: u32, slot: vec3u) -> vec2u { return vec2u(slot.x + slot.z * field.counts.x, slot.y + level * field.counts.y); }
 // Which cell a point stands for right now.
@@ -77,7 +77,7 @@ fn liftedBy(n: vec3f, v: vec3f, spacing: f32) -> vec3f {
   return n * (0.2 * l) + v * min(0.8 * l / max(length(v), 1e-6), 1.0);
 }
 // Even directions in all ways, turned anew in every frame.
-fn spread(i: u32, n: u32) -> vec3f {
+fn fieldSpread(i: u32, n: u32) -> vec3f {
   let z = 1.0 - (2.0 * f32(i) + 1.0) / f32(n);
   let a = 2.0 * PI * fract(f32(i) * 0.61803398875);
   let r = sqrt(max(1.0 - z * z, 0.0));

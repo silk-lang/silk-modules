@@ -1,0 +1,513 @@
+// Dense meshes on the GPU: keeps their words there, and has every view pick the pieces it needs. See shaders/dense.wgsl.
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.math.single as math
+import gfx_math { Vec3, Mat4 }
+import webgpu { Device, GpuError, Handle, BindingRange, PassQueries, MapRequest }
+import webgpu_sys as sys
+import frame { Frame, Sight, SEED_BYTES }
+import geometry { ok }
+import gpu
+import gpu { Pool, Kept, COMPUTE, FLAT, whole }
+import model { NOTHING }
+import scene { Scene }
+import shaders { DENSE, PYRAMID }
+
+const SIGHT_BYTES: usize = 96
+// Numbers in front of those of the batches in `counts` and in `calls`.
+const HEAD: usize = 8
+const CALLS: usize = 8
+const PLAN_BYTES: usize = 48
+const STEPS: usize = 16
+// More nodes than that do not fit into one dispatch.
+const MOST_NODES: usize = 4000000
+const MOST_PIECES: usize = 4000000
+// So many frames may be on their way before the first of them has to be done.
+const BACK: usize = 8
+
+struct Known { version: u32, size: u32 }
+
+pub owned struct Picker {
+  // The words of all dense meshes, and how many are in use.
+  words: Pool, used: usize,
+  known: Vec<Known>,
+  full: bool,
+  sights: Pool, list: Pool, counts: Pool, seen: Pool, calls: Pool, corners: Pool, depths: Pool,
+  plan: Handle, steps: Handle, stats: Handle,
+  // The numbers of the last frames on their way back, with the room and the blur that those frames had, and whether
+  // they drew all shadows.
+  returns: [BACK]Handle, waiting: [BACK]Option<MapRequest>, rooms: [BACK][4]usize, blurs: [BACK]f32, wholes: [BACK]bool,
+  // The one that is next, and whether it was asked for.
+  next: usize, asked: bool,
+  // Whether the numbers of this frame are known already.
+  counted: bool,
+  // The room that this frame started with.
+  roomThen: [4]usize,
+  // Whether something was missing in a frame before, so that kept shadows may have holes.
+  holes: bool,
+  // What fits, in nodes, waiting nodes, pieces and triangles.
+  room: [4]usize,
+  // Errors in shadows may be so many times larger, because the GPU has no more memory. Beyond 4, the picture gets
+  // coarser, too.
+  blur: f32,
+  // Whether this frame draws all shadows.
+  fullFrame: bool,
+  // Dense things in the scene, the most since the last new start.
+  things: usize,
+  wide: u32, high: u32, levels: u32, sizeOf: [2]u32,
+  // Whether `depths` belongs to the last frame.
+  pub hasPast: bool,
+  past: Mat4,
+  // What the camera looked like in the last frame. The longest list so far, and the finest camera and shadow.
+  eye: Vec3, way: Vec3, seeds: usize, sharp: f32, sharpest: f32,
+  pub on: bool,
+  // Whether some pieces waited for the depth of this frame.
+  pub twice: bool,
+  rounds: u32, all: usize, main: usize,
+  pickLayout: Handle, callLayout: Handle, stepLayout: Handle,
+  walkPipe: Handle, turnPipe: Handle, againPipe: Handle, sharePipe: Handle, expandPipe: Handle, firstPipe: Handle, nextPipe: Handle,
+  pickGroup: Kept, callGroup: Kept, cornerGroup: Kept, stepGroup: Kept,
+  pub geoLayout: Handle, geoGroup: Kept,
+  // Nodes, pieces that waited, pieces and triangles of the last frame that is known.
+  pub last: [4]u32,
+}
+
+fn larger(have: usize, need: usize, most: usize) -> usize {
+  if (need <= have) return have
+  var n = have
+  while (n < need && n < most) n *= 2
+  return n < most ? n : most
+}
+
+impl Picker {
+  pub fn new(a: AllocRef) -> Self {
+    var p: Picker = { .words = Pool.with(sys.WGPUBufferUsage_CopySrc), .known = Vec<Known>.new(a), .sights = Pool.storage(), .list = Pool.storage(),
+      .counts = Pool.with(sys.WGPUBufferUsage_CopySrc), .seen = Pool.storage(), .calls = Pool.with(sys.WGPUBufferUsage_Indirect),
+      .corners = Pool.with(sys.WGPUBufferUsage_Index), .depths = Pool.storage(), .blur = 1.0 }
+    for (var i: usize = 0; i < BACK; i++) p.waiting[i] = .None
+    p.room = { 65536, 16384, 16384, 1048576 }
+    return p
+  }
+
+  fn makePipes(self: &mut Self, g: &mut Device) -> Result<bool, GpuError> {
+    if (self.nextPipe.present()) return .Ok(false)
+    var p: [8]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, COMPUTE, true), gpu.storageAt(1, COMPUTE), gpu.storageAt(2, COMPUTE), gpu.storageAt(3, COMPUTE),
+      gpu.scratchAt(4), gpu.scratchAt(5), gpu.scratchAt(6), gpu.storageAt(7, COMPUTE) }
+    self.pickLayout = try g.bindGroupLayout(p, "pick")
+    var c: [1]sys.WGPUBindGroupLayoutEntry = { gpu.scratchAt(0) }
+    self.callLayout = try g.bindGroupLayout(c, "calls")
+    var s: [3]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, COMPUTE, true), gpu.computing(gpu.depthAt(1, FLAT)), gpu.scratchAt(2) }
+    self.stepLayout = try g.bindGroupLayout(s, "pyramid")
+    var two: [2]Handle = { self.pickLayout, self.callLayout }
+    var both = try g.pipelineLayout(two, 0, "calls")
+    var alone = try g.pipelineLayout(two[..1], 0, "pick")
+    two[0] = self.stepLayout
+    var steps = try g.pipelineLayout(two[..1], 0, "pyramid")
+    var code = try g.createShader("dense", DENSE)
+    self.walkPipe = try gpu.computePipeline(g, alone, code, "walk")
+    self.turnPipe = try gpu.computePipeline(g, both, code, "turn")
+    self.againPipe = try gpu.computePipeline(g, both, code, "again")
+    self.sharePipe = try gpu.computePipeline(g, both, code, "share")
+    self.expandPipe = try gpu.computePipeline(g, both, code, "expand")
+    var small = try g.createShader("pyramid", PYRAMID)
+    self.firstPipe = try gpu.computePipeline(g, steps, small, "firstLevel")
+    self.nextPipe = try gpu.computePipeline(g, steps, small, "nextLevel")
+    var uniform = sys.WGPUBufferUsage_Uniform | sys.WGPUBufferUsage_CopyDst
+    self.plan = try g.buffer(512, uniform)
+    self.steps = try g.buffer(@cast<u64>(STEPS * 256), uniform)
+    var back = sys.WGPUBufferUsage_MapRead | sys.WGPUBufferUsage_CopyDst
+    self.stats = try g.buffer(@cast<u64>(HEAD * 4), back)
+    for (var i: usize = 0; i < BACK; i++) self.returns[i] = try g.buffer(@cast<u64>(HEAD * 4), back)
+    return .Ok(true)
+  }
+
+  // For another scene.
+  pub fn forget(self: &mut Self, f: &mut Frame) {
+    self.known.clear()
+    f.denseAt.clear()
+    self.used = 0
+    self.hasPast = false
+    self.full = false
+    self.blur = 1.0
+    self.things = 0
+    self.seeds = 0
+    self.sharp = 0.0
+    self.sharpest = 0.0
+  }
+  pub fn cut(self: &mut Self) { self.hasPast = false }
+
+  fn write(self: &Self, g: &mut Device, at: usize, words: &[u32]) -> Result<bool, GpuError> {
+    var step: usize = 4194304
+    for (var i: usize = 0; i < words.len; i += step) {
+      var end = i + step < words.len ? i + step : words.len
+      try g.writeBuffer(self.words.buffer, (at + i) * 4, gpu.bytesOf(words[i..end], 4))
+    }
+    return .Ok(true)
+  }
+  // Brings the words of new meshes to the GPU, and tells the frame where they are.
+  pub fn sync(self: &mut Self, g: &mut Device, s: &mut Scene, f: &mut Frame) -> Result<bool, GpuError> {
+    var total: usize = 0
+    var again = false
+    for (var i: usize = 0; i < s.meshes.len(); i++) {
+      var e = s.meshes.at(i)
+      total += e.dense.len()
+      if (i < self.known.len()) {
+        var k = *self.known.at(i)
+        again = again || (k.version != e.version && (k.size != 0 || e.dense.len() != 0))
+      }
+    }
+    if (total == 0 && self.used == 0) {
+      self.known.clear()
+      f.denseAt.clear()
+      return .Ok(false)
+    }
+    try self.makePipes(g)
+    if (!again && self.known.len() == s.meshes.len()) return .Ok(false)
+    var most = @cast<usize>(math.min(@cast<f32>(g.limits.maxStorageBufferBindingSize), 2.0e9f))
+    if (@cast<u64>(most) > g.limits.maxBufferSize) most = @cast<usize>(g.limits.maxBufferSize)
+    if (again) {
+      // Something went or changed: all of them move together again.
+      self.full = false
+      self.known.clear()
+      f.denseAt.clear()
+      self.used = 0
+    }
+    if (total * 4 > self.words.size && self.words.size < most) {
+      self.full = false
+      self.known.clear()
+      f.denseAt.clear()
+      self.used = 0
+      var need = total * 4 < most ? total * 4 : most
+      var size: usize = 65536
+      while (size < need) size *= 2
+      g.release(self.words.buffer)
+      self.words.buffer = Handle.none()
+      self.words.size = size < most ? size : most
+      self.words.buffer = try g.buffer(@cast<u64>(self.words.size & ~@cast<usize>(15)), sys.WGPUBufferUsage_Storage | sys.WGPUBufferUsage_CopyDst)
+    }
+    for (var i = self.known.len(); i < s.meshes.len(); i++) {
+      var e = s.meshes.at(i)
+      var n = e.dense.len()
+      var at = NOTHING
+      if (n != 0) {
+        if ((self.used + n) * 4 <= self.words.size) {
+          try self.write(g, self.used, e.dense.asSlice())
+          at = @cast<u32>(self.used)
+          self.used += n
+        } else self.full = true
+      }
+      if (!ok(self.known.push({ e.version, @cast<u32>(n) })) || !ok(f.denseAt.push(at))) return .Err(.Allocation)
+    }
+    if (self.full) s.report("the dense meshes do not fit into the memory of the GPU, so some are drawn from few triangles")
+    return .Ok(true)
+  }
+
+  // Everything that the shaders share. `objects` holds all objects of the frame.
+  fn groups(self: &mut Self, g: &mut Device, objects: Handle) -> Result<bool, GpuError> {
+    var p: [8]BindingRange = { { 0, self.plan, 0, @cast<u64>(PLAN_BYTES) }, whole(1, objects), whole(2, self.words.buffer), whole(3, self.sights.buffer),
+      whole(4, self.list.buffer), whole(5, self.counts.buffer), whole(6, self.seen.buffer), whole(7, self.depths.buffer) }
+    _ = try self.pickGroup.ensure(g, self.pickLayout, p)
+    var c: [1]BindingRange = { whole(0, self.calls.buffer) }
+    _ = try self.callGroup.ensure(g, self.callLayout, c)
+    c[0] = whole(0, self.corners.buffer)
+    _ = try self.cornerGroup.ensure(g, self.callLayout, c)
+    return .Ok(true)
+  }
+  fn makeRoom(self: &mut Self, g: &mut Device) -> Result<bool, GpuError> {
+    _ = try self.list.ensure(g, (self.room[0] + self.room[1]) * SEED_BYTES)
+    _ = try self.seen.ensure(g, self.room[2] * 16)
+    _ = try self.corners.ensure(g, self.room[3] * 12)
+    return .Ok(true)
+  }
+  // Grows what was too small. Says whether something was missing in the frame, which had `room`.
+  fn learn(self: &mut Self, g: &Device, counts: &[u32], room: &[usize], spare: usize, blur: f32, all: bool) -> bool {
+    var n: [4]u32 = { counts[0], counts[4], counts[5], counts[7] }
+    self.last = n
+    var tight = false
+    for (var i: usize = 0; i < 4; i++) tight = tight || @cast<usize>(n[i]) > room[i]
+    // Buffers double, so a limit in between is out of reach.
+    var bytes = @cast<usize>(math.min(@cast<f32>(g.limits.maxStorageBufferBindingSize), 5.0e8f))
+    var power: usize = 4096
+    while (power * 2 <= bytes) power *= 2
+    self.room[0] = larger(self.room[0], @cast<usize>(n[0]) * spare, MOST_NODES)
+    self.room[1] = larger(self.room[1], @cast<usize>(n[1]) * spare, MOST_NODES)
+    self.room[2] = larger(self.room[2], @cast<usize>(n[2]) * spare, power / 16 < MOST_PIECES ? power / 16 : MOST_PIECES)
+    self.room[3] = larger(self.room[3], @cast<usize>(n[3]) * spare, power / 12)
+    var still = false
+    // A little must be left, as the next frame may need more.
+    for (var i: usize = 0; i < 4; i++) still = still || @cast<usize>(n[i]) / 8 * 9 > self.room[i]
+    // No more room: larger triangles have to do. Several frames may say so before the first change can be seen.
+    if (still) {
+      self.blur = math.max(self.blur, blur * 1.3f)
+      return true
+    }
+    // Only a frame with all shadows can tell that there is room again.
+    if (blur > 1.0 && blur == self.blur && all) {
+      var easy = true
+      for (var i: usize = 0; i < 4; i++) easy = easy && @cast<usize>(n[i]) * 3 < self.room[i]
+      if (easy) {
+        self.blur = math.max(blur / 1.1f, 1.0f)
+        tight = true
+      }
+    }
+    return tight
+  }
+
+  fn setUp(self: &mut Self, g: &mut Device, f: &Frame, a: AllocRef) -> Result<bool, GpuError> {
+    try self.makeRoom(g)
+    self.roomThen = self.room
+    var count = f.viewCount
+    var list = Vec<f32>.new(a)
+    var fine = true
+    for (var i: usize = 0; fine && i <= count; i++) {
+      var m = i < count ? *f.views.at(i) : self.past
+      var v = *f.sights.at(i < count ? i : 0)
+      var rest: [8]f32 = { v.eye.x, v.eye.y, v.eye.z, v.flat, v.sharp / (i == 0 || i == count ? math.max(self.blur * 0.25f, 1.0f) : self.blur), v.near, 0.0, 0.0 }
+      fine = ok(list.pushSlice(m.v)) && ok(list.pushSlice(rest))
+    }
+    _ = try self.sights.ensure(g, (count + 1) * SIGHT_BYTES)
+    try g.writeBuffer(self.sights.buffer, 0, gpu.bytesOf(list.asSlice(), 4))
+    var numbers = Vec<u32>.new(a)
+    var slots = self.all + self.main
+    fine = fine && ok(numbers.pushRepeated(0, HEAD + slots * 2))
+    if (!fine) return .Err(.Allocation)
+    numbers.asMutSlice()[0] = @cast<u32>(f.seeds.len() / 4)
+    _ = try self.counts.ensure(g, numbers.len() * 4)
+    _ = try self.calls.ensure(g, (CALLS + slots * 5) * 4)
+    try g.writeBuffer(self.counts.buffer, 0, gpu.bytesOf(numbers.asSlice(), 4))
+    try g.writeBuffer(self.list.buffer, 0, gpu.bytesOf(f.seeds.asSlice(), 4))
+    var plan: [128]u32 = {}
+    for (var k: usize = 0; k < 2; k++) {
+      var at = k * 64
+      plan[at] = k == 1 ? 2 : self.twice ? 1 : 0
+      for (var i: usize = 0; i < 4; i++) plan[at + 1 + i] = @cast<u32>(self.room[i])
+      plan[at + 5] = k == 1 ? @cast<u32>(self.all) : 0
+      plan[at + 6] = @cast<u32>(k == 1 ? self.main : self.all)
+      plan[at + 7] = @cast<u32>(count)
+      plan[at + 8] = self.wide
+      plan[at + 9] = self.high
+      plan[at + 10] = self.levels
+    }
+    try g.writeBuffer(self.plan, 0, gpu.bytesOf(plan[..], 4))
+    return .Ok(true)
+  }
+
+  // Prepares a frame. Without a frame before it, this picks all pieces right away and waits until there is
+  // enough room for them. Otherwise the numbers of earlier frames tell how much is needed.
+  pub fn prepare(self: &mut Self, g: &mut Device, f: &Frame, objects: Handle, wide: u32, high: u32, a: AllocRef) -> Result<bool, GpuError> {
+    self.on = f.seeds.len() != 0
+    self.twice = false
+    if (!self.on) {
+      self.hasPast = false
+      self.last = {}
+      return .Ok(false)
+    }
+    self.rounds = f.denseDepth
+    self.all = f.denseCount
+    self.main = f.denseMain
+    try self.fit(g, wide, high)
+    // Much less to see than before: a new start, with all the detail there can be.
+    if (self.blur > 1.0 && f.denseThings * 2 < self.things) {
+      self.blur = 1.0
+      self.seeds = 0
+      self.things = 0
+      self.hasPast = false
+    }
+    if (f.denseThings > self.things) self.things = f.denseThings
+    // After a leap, or when all has to be finer at once, the numbers of earlier frames say little about this one.
+    var eye = f.sights.at(0).eye
+    var w = &f.views.at(0).v
+    var way = f.sights.at(0).flat > 0.5 ? Vec3.new(w[2], w[6], w[10]).normalized() : Vec3.new(w[3], w[7], w[11]).normalized()
+    var sharp = f.sights.at(0).sharp
+    var sharpest: f32 = 0.0
+    for (var i: usize = 1; i < f.sights.len(); i++) sharpest = math.max(sharpest, f.sights.at(i).sharp)
+    if (eye.distance(self.eye) > f.bounds.extents().length() * 0.1f || way.dot(self.way) < 0.94 || f.seeds.len() * 2 > self.seeds * 3 + 64 ||
+      sharp > self.sharp * 1.2f || sharpest > self.sharpest * 1.2f) self.hasPast = false
+    self.eye = eye
+    self.way = way
+    // Room for the most that ever came stays, so less in between, when shadows are kept, means nothing.
+    if (f.seeds.len() > self.seeds) self.seeds = f.seeds.len()
+    self.fullFrame = f.seeds.len() * 10 >= self.seeds * 9
+    self.sharp = math.max(self.sharp, sharp)
+    self.sharpest = math.max(self.sharpest, sharpest)
+    while (f.seeds.len() / 4 * 2 > self.room[0] && self.room[0] < MOST_NODES) self.room[0] *= 2
+    self.twice = self.hasPast && self.main != 0
+    self.counted = !self.hasPast
+    if (self.hasPast) {
+      try self.setUp(g, f, a)
+      _ = try self.groups(g, objects)
+      return .Ok(true)
+    }
+    for (var turn: i32 = 0; turn < 24; turn++) {
+      try self.setUp(g, f, a)
+      _ = try self.groups(g, objects)
+      try g.begin()
+      try self.pick(g, false, {})
+      try g.copyBuffer(self.counts.buffer, 0, self.stats, 0, @cast<u64>(HEAD * 4))
+      try g.submit()
+      var n: [8]u32 = {}
+      unsafe {
+        var bytes: &mut [u8] = { .ptr = @cast<*u8>(&mut n[0]), .len = 32 }
+        try g.readBuffer(self.stats, 0, bytes)
+      }
+      var room = self.room
+      var blur = self.blur
+      var all = self.fullFrame
+      if (!self.learn(g, n[..], room[..], 2, blur, all)) break
+    }
+    return .Ok(true)
+  }
+  // Reads the numbers of an earlier frame.
+  fn take(self: &mut Self, g: &mut Device, i: usize) -> Result<bool, GpuError> {
+    var id = match self.waiting[i] { .Some(v) => v, .None => { return .Ok(false) } }
+    _ = try g.waitMap(id)
+    self.waiting[i] = .None
+    var n: [8]u32 = {}
+    unsafe {
+      var bytes: &mut [u8] = { .ptr = @cast<*u8>(&mut n[0]), .len = 32 }
+      try g.finishMapRead(id, bytes)
+    }
+    var room = self.rooms[i]
+    var blur = self.blurs[i]
+    var all = self.wholes[i]
+    if (self.learn(g, n[..], room[..], 2, blur, all)) self.holes = true
+    return .Ok(true)
+  }
+  // Listens to what became of earlier frames. True when kept shadows have to be drawn again, because pieces were
+  // missing in one of them.
+  pub fn hear(self: &mut Self, g: &mut Device) -> Result<bool, GpuError> {
+    // The oldest comes first.
+    for (var k: usize = 0; k < BACK; k++) {
+      var i = (self.next + k) % BACK
+      if let .Some(id) = self.waiting[i] {
+        if (!try g.pollMap(id)) break
+        _ = try self.take(g, i)
+      }
+    }
+    var was = self.holes
+    self.holes = false
+    return .Ok(was)
+  }
+
+  // Goes through the trees. The second time, only through what waited.
+  fn pick(self: &mut Self, g: &mut Device, second: bool, queries: PassQueries) -> Result<bool, GpuError> {
+    var at: [1]u32 = { second ? 256 : 0 }
+    var none: [1]u32 = {}
+    var calls = self.calls.buffer
+    var pass = try gpu.computePass(g, queries)
+    try pass.setBindGroup(0, self.pickGroup.handle, at)
+    for (var i: u32 = 0; i <= self.rounds; i++) {
+      if (i == 0 && !second) continue
+      try pass.setBindGroup(1, self.callGroup.handle, none[..0])
+      try pass.setPipeline(i == 0 ? self.againPipe : self.turnPipe)
+      pass.dispatchWorkgroups(1, 1, 1)
+      try pass.setPipeline(self.walkPipe)
+      pass.clearBindGroup(1)
+      try pass.dispatchWorkgroupsIndirect(calls, 0)
+    }
+    try pass.setBindGroup(1, self.callGroup.handle, none[..0])
+    try pass.setPipeline(self.sharePipe)
+    pass.dispatchWorkgroups(1, 1, 1)
+    try pass.setPipeline(self.expandPipe)
+    try pass.setBindGroup(1, self.cornerGroup.handle, none[..0])
+    try pass.dispatchWorkgroupsIndirect(calls, 16)
+    return .Ok(true)
+  }
+  // Picks what the last frame could see, and everything for the shadows.
+  pub fn first(self: &mut Self, g: &mut Device, queries: PassQueries) -> Result<bool, GpuError> {
+    if (!self.on || !self.hasPast) return .Ok(false)
+    return self.pick(g, false, queries)
+  }
+
+  // Makes room for the depth picture.
+  fn fit(self: &mut Self, g: &mut Device, width: u32, height: u32) -> Result<bool, GpuError> {
+    if (self.sizeOf[0] == width && self.sizeOf[1] == height) return .Ok(false)
+    self.sizeOf = { width, height }
+    self.hasPast = false
+    self.wide = 1
+    self.high = 1
+    while (self.wide * 2 <= width) self.wide *= 2
+    while (self.high * 2 <= height) self.high *= 2
+    var steps: [1024]u32 = {}
+    var w = self.wide
+    var h = self.high
+    var before: u32 = 0
+    var at: u32 = 0
+    var n: usize = 0
+    var fromWide = width
+    var fromHigh = height
+    while (true) {
+      var one: [6]u32 = { fromWide, fromHigh, w, h, before, at }
+      for (var i: usize = 0; i < 6; i++) steps[n * 64 + i] = one[i]
+      n++
+      before = at
+      at += w * h
+      fromWide = w
+      fromHigh = h
+      if ((w == 1 && h == 1) || n == STEPS) break
+      w = w > 1 ? w / 2 : 1
+      h = h > 1 ? h / 2 : 1
+    }
+    self.levels = @cast<u32>(n)
+    _ = try self.depths.ensure(g, @cast<usize>(at) * 4)
+    try g.writeBuffer(self.steps, 0, gpu.bytesOf(steps[..], 4))
+    return .Ok(true)
+  }
+  // Makes the depth picture, and picks what the last frame could not see but this one can.
+  pub fn second(self: &mut Self, g: &mut Device, depth: Handle, now: &Mat4, firstQueries: PassQueries, queries: PassQueries) -> Result<bool, GpuError> {
+    if (!self.on) return .Ok(false)
+    var list: [3]BindingRange = { { 0, self.steps, 0, 32 }, whole(1, depth), whole(2, self.depths.buffer) }
+    _ = try self.stepGroup.ensure(g, self.stepLayout, list)
+    {
+      var pass = try gpu.computePass(g, firstQueries)
+      var w = self.wide
+      var h = self.high
+      for (var i: u32 = 0; i < self.levels; i++) {
+        var at: [1]u32 = { i * 256 }
+        if (i < 2) try pass.setPipeline(i == 0 ? self.firstPipe : self.nextPipe)
+        try pass.setBindGroup(0, self.stepGroup.handle, at)
+        pass.dispatchWorkgroups((w + 7) / 8, (h + 7) / 8, 1)
+        w = w > 1 ? w / 2 : 1
+        h = h > 1 ? h / 2 : 1
+      }
+    }
+    if (self.twice) try self.pick(g, true, queries)
+    self.past = *now
+    self.hasPast = true
+    return .Ok(true)
+  }
+
+  // Asks for the numbers of this frame. Call this before its commands go off, and listen() after.
+  pub fn ask(self: &mut Self, g: &mut Device) -> Result<bool, GpuError> {
+    self.asked = false
+    if (!self.on || self.counted) return .Ok(false)
+    // Every frame is asked, because each may have drawn a shadow that is kept.
+    _ = try self.take(g, self.next)
+    try g.copyBuffer(self.counts.buffer, 0, self.returns[self.next], 0, @cast<u64>(HEAD * 4))
+    self.asked = true
+    return .Ok(true)
+  }
+  pub fn listen(self: &mut Self, g: &mut Device) -> Result<bool, GpuError> {
+    if (!self.asked) return .Ok(false)
+    self.asked = false
+    self.rooms[self.next] = self.roomThen
+    self.blurs[self.next] = self.blur
+    self.wholes[self.next] = self.fullFrame
+    self.waiting[self.next] = .Some(try g.startMapRead(self.returns[self.next], 0, HEAD * 4))
+    self.next = (self.next + 1) % BACK
+    return .Ok(true)
+  }
+
+  // What the vertex shader reads, in the layout of the other meshes.
+  pub fn drawGroup(self: &mut Self, g: &mut Device, frameBuffer: Handle, viewBuffer: Handle, objects: Handle, materials: Handle, tiled: Handle) -> Result<Handle, GpuError> {
+    var list: [7]BindingRange = { whole(0, frameBuffer), { 1, viewBuffer, 0, 80 }, whole(2, objects), whole(3, self.seen.buffer), whole(4, materials),
+      whole(5, self.words.buffer), whole(7, tiled) }
+    return self.geoGroup.ensure(g, self.geoLayout, list)
+  }
+  pub fn cornersOf(self: &Self) -> Handle { return self.corners.buffer }
+  pub fn callsOf(self: &Self) -> Handle { return self.calls.buffer }
+  // Where the numbers for drawing a batch are. The second half is what waited for the depth.
+  pub fn callAt(self: &Self, batch: u32, second: bool) -> u64 {
+    return @cast<u64>(CALLS + (@cast<usize>(batch) + (second ? self.all : 0)) * 5) * 4
+  }
+}

@@ -9,9 +9,9 @@
   let index = chosen[8u + group.x];
   let here = placeOf(index);
   let cell = cellOf(here.level, here.slot);
-  let start = (vec3f(cell) + shiftOf(points[index].place)) * field.levels[here.level].spacing;
+  let start = (vec3f(cell) + shiftOf(fieldPoints[index].place)) * field.levels[here.level].spacing;
   seed = (index * 7919u + i) * 1664525u + u32(frame.jitter.z) * 1013904223u;
-  let seen = lookAlong(start, spread(i, rays), 3.0, false, vec3f(0.0));
+  let seen = lookAlong(start, fieldSpread(i, rays), 3.0, false, vec3f(0.0));
   // Small bright things would flicker.
   let l = luma(seen.light);
   looks[group.x * rays + i] = vec4f(seen.light * min(1.0, 40.0 / max(l, 1e-3)), seen.t);

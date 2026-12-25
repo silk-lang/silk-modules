@@ -1,11 +1,11 @@
 // Light around a place, for up to two directions: the average of what comes from there, and the share of open sky in it.
 // `v` is the way to the eye, in full length.
-struct Lit { soft: vec3f, softSky: f32, along: vec3f, alongSky: f32, sure: f32 }
-fn fieldAt(p: vec3f, n: vec3f, v: vec3f, a: vec3f, b: vec3f, both: bool) -> Lit {
-  var out = Lit(vec3f(0.0), 0.0, vec3f(0.0), 0.0, 0.0);
+struct FieldLit { soft: vec3f, softSky: f32, along: vec3f, alongSky: f32, sure: f32 }
+fn fieldAt(p: vec3f, n: vec3f, v: vec3f, a: vec3f, b: vec3f, both: bool) -> FieldLit {
+  var out = FieldLit(vec3f(0.0), 0.0, vec3f(0.0), 0.0, 0.0);
   let count = vec3i(field.counts.xyz);
-  let ea = folded(a) * 0.5 + 0.5;
-  let eb = folded(b) * 0.5 + 0.5;
+  let ea = fieldFolded(a) * 0.5 + 0.5;
+  let eb = fieldFolded(b) * 0.5 + 0.5;
   for (var level = 0u; level < field.counts.w; level++) {
     let share = levelShare(level, p) * (1.0 - out.sure);
     if (share <= 0.0) { continue; }
@@ -22,7 +22,7 @@ fn fieldAt(p: vec3f, n: vec3f, v: vec3f, a: vec3f, b: vec3f, both: bool) -> Lit 
       let off = vec3i(i & 1, (i >> 1) & 1, i >> 2);
       let cell = home + off;
       let slot = slotOf(cell);
-      if (strange(level, slot, cell)) { continue; }
+      if (fieldStrange(level, slot, cell)) { continue; }
       let tile = vec2f(tileOf(level, slot));
       let bits = vec2u(textureLoad(fieldSight, vec2i(tile) * i32(SIGHT_TILE), 0).ba);
       let place = bits.x | (bits.y << 11u);
@@ -35,7 +35,7 @@ fn fieldAt(p: vec3f, n: vec3f, v: vec3f, a: vec3f, b: vec3f, both: bool) -> Lit 
       // So do points that something hides.
       let to = q - at;
       let away = max(length(to), 1e-6);
-      let e = folded(to / away) * 0.5 + 0.5;
+      let e = fieldFolded(to / away) * 0.5 + 0.5;
       let seen = textureSampleLevel(fieldSight, smooth_, (tile * f32(SIGHT_TILE) + 1.0 + e * f32(SIGHT_TILE - 2u)) * field.sizes.zw, 0.0).rg;
       let r = away / most;
       if (r > seen.x) {
