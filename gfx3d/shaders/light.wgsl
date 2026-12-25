@@ -20,6 +20,40 @@ struct Light {
 @group(2) @binding(11) var mirrorMap: texture_2d<f32>;
 @group(2) @binding(12) var behindMap: texture_2d<f32>;
 @group(2) @binding(13) var facingMap: texture_2d<f32>;
+struct FieldPoint { needed: u32, looks: u32, cell: u32, place: u32, mean: f32, moves: u32, known: u32, pad: u32 }
+@group(2) @binding(14) var<uniform> field: Field;
+@group(2) @binding(15) var<storage, read> points: array<FieldPoint>;
+@group(2) @binding(16) var fieldSoft: texture_2d<f32>;
+@group(2) @binding(17) var fieldSight: texture_2d<f32>;
+
+fn strange(level: u32, slot: vec3u, cell: vec3i) -> bool {
+  let i = pointIndex(level, slot);
+  return points[i].cell != cellMark(level, cell) || points[i].known == 0u;
+}
+// The light of the surroundings: the sky, or what the light field knows where there is one.
+// `open` is the share of the sky that is seen in front of the surface, and `rest` the light that is not from the sky.
+struct Around { soft: vec3f, back: vec3f, glossy: vec3f, sure: f32, rest: vec3f, open: f32 }
+fn aroundAt(world: vec3f, flat_: vec3f, v: vec3f, n: vec3f, r: vec3f, rough: f32, both: bool) -> Around {
+  var out = Around(textureSampleLevel(diffuseCube, smooth_, n, 0.0).rgb, textureSampleLevel(diffuseCube, smooth_, -n, 0.0).rgb,
+    textureSampleLevel(glossyCube, smooth_, r, rough * 6.0).rgb, 0.0, vec3f(0.0), 1.0);
+  if (field.knobs.x <= 0.0) { return out; }
+  let near = fieldAt(world, flat_, v * distance(world, frame.eye.xyz), n, r, true);
+  out.sure = near.sure * field.knobs.x;
+  // Points know no sharp images. Where they see the sky, the sky's own image is better.
+  let sky = textureSampleLevel(diffuseCube, smooth_, r, 0.0).rgb;
+  let part = select(vec3f(0.0), near.along / max(near.sure, 1e-3), near.sure > 0.0);
+  let open = select(0.0, near.alongSky / max(near.sure, 1e-3), near.sure > 0.0);
+  out.open = mix(1.0, near.softSky / max(near.sure, 1e-3), out.sure);
+  let all_ = mix(out.soft, near.soft / max(near.sure, 1e-3), out.sure);
+  out.rest = max(all_ - out.soft * out.open, vec3f(0.0));
+  out.soft = all_;
+  out.glossy = mix(out.glossy, out.glossy * open + max(part - sky * open, vec3f(0.0)), out.sure);
+  if (both) {
+    let other = fieldAt(world, -flat_, -flat_, -n, -n, false);
+    out.back = mix(out.back, other.soft / max(other.sure, 1e-3), other.sure * field.knobs.x);
+  }
+  return out;
+}
 
 fn viewDepth(world: vec3f) -> f32 { return -(frame.view * vec4f(world, 1.0)).z; }
 
@@ -395,13 +429,22 @@ fn litSurface(s: Surface, m: Material, pixel: vec2f, receives: bool, solid: bool
     bounce = g.rgb * frame.effects.z;
     mirror = mirrorAt(vec2i(pixel), s.rough) * vec4f(1.0, 1.0, 1.0, frame.effects.y);
   }
-  let around = textureSampleLevel(diffuseCube, smooth_, s.normal, 0.0).rgb;
+  let near = aroundAt(s.world, s.smoothNormal, v, s.normal, k.r, s.rough, m.thin > 0.0 || m.scatter.w > 0.0);
+  var around = near.soft;
   // Bright surfaces light their own corners.
-  let many = max(vec3f(open), ((open * (2.0404 * s.color - 0.3324) + (-4.7951 * s.color + 0.6417)) * open + (2.7552 * s.color + 0.6903)) * open);
+  var many = max(vec3f(open), ((open * (2.0404 * s.color - 0.3324) + (-4.7951 * s.color + 0.6417)) * open + (2.7552 * s.color + 0.6903)) * open);
+  // With the light field, what bounces close by is all that is missing.
+  many = mix(many, vec3f(open), near.sure * saturate1(frame.effects.z));
+  if (solid && field.knobs.y > 0.5) {
+    // This pixel looked around by itself, and what it saw is all there is.
+    around = mix(around, textureLoad(bounceMap, vec2i(pixel), 0).rgb, field.knobs.x);
+    many = mix(many, vec3f(s.occlusion), field.knobs.x);
+    bounce = vec3f(0.0);
+  }
   light += k.diffuse * (around * many + bounce);
-  if (m.thin > 0.0) { light += through.diffuse * textureSampleLevel(diffuseCube, smooth_, through.n, 0.0).rgb * open; }
-  if (m.scatter.w > 0.0) { light += k.diffuse * m.scatter.rgb * m.scatter.w * 0.35 * textureSampleLevel(diffuseCube, smooth_, -s.normal, 0.0).rgb * open; }
-  var glossy = textureSampleLevel(glossyCube, smooth_, k.r, s.rough * 6.0).rgb;
+  if (m.thin > 0.0) { light += through.diffuse * near.back * open; }
+  if (m.scatter.w > 0.0) { light += k.diffuse * m.scatter.rgb * m.scatter.w * 0.35 * near.back * open; }
+  var glossy = near.glossy;
   // Rays that would go into the surface see less.
   let under = saturate1(1.0 + dot(k.r, s.smoothNormal));
   let shut = saturate1(pow(k.nv + open, exp2(-16.0 * s.rough - 1.0)) - 1.0 + open);
@@ -430,7 +473,7 @@ fn litSurface(s: Surface, m: Material, pixel: vec2f, receives: bool, solid: bool
     let cv = saturate1(dot(k.coatN, v));
     let cf = (0.04 + 0.96 * pow(1.0 - cv, 5.0)) * k.coat;
     let r = reflect(-v, k.coatN);
-    light = light * (1.0 - cf) + textureSampleLevel(glossyCube, smooth_, r, m.coatRough * 6.0).rgb * cf * open;
+    light = light * (1.0 - cf) + aroundAt(s.world, s.smoothNormal, v, s.smoothNormal, r, m.coatRough, false).glossy * cf * open;
   }
   return vec4f(light + s.glow, s.alpha);
 }

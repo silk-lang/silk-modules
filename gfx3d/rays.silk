@@ -1,0 +1,606 @@
+// The scene as boxes inside of boxes, so that a ray of light soon finds what it hits. The CPU builds them and
+// shaders/rays.wgsl walks through them. Every mesh has a tree of its triangles, and the scene has a tree of its things.
+import gfx_math { Vec3, Mat4 }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import std.math.single as math
+import color { Color }
+import frame { Frame }
+import geometry { Geometry, ok }
+import material { GLASS, SIDES, UNLIT }
+import scene { Scene, CASTS, FACES, STANDS, DECAL }
+
+// Two boxes. With a count, `at` is the first thing in the box. Without, it is another node.
+pub struct TreeNode {
+  pub lo0: Vec3, pub at0: u32, pub hi0: Vec3, pub count0: u32,
+  pub lo1: Vec3, pub at1: u32, pub hi1: Vec3, pub count1: u32,
+}
+pub const NODE_BYTES: usize = 64
+
+// A corner, its colour, and the ways to the other two.
+pub struct Facet { pub corner: Vec3, pub color: u32, pub ab: Vec3, pub pad0: u32, pub ac: Vec3, pub pad1: u32 }
+pub const FACET_BYTES: usize = 48
+
+// Something in the scene: how to get from the world to its mesh, and the colours that light takes from it.
+pub struct Body {
+  pub inverse: [12]f32,
+  pub color: Vec3, pub cover: f32,
+  pub glow: Vec3, pub root: u32,
+  pub first: u32, pub flags: u32, pub pad0: u32, pub pad1: u32,
+}
+pub const BODY_BYTES: usize = 96
+const BOTH_SIDES: u32 = 1
+// Light of lamps goes through.
+const NO_SHADOW: u32 = 2
+
+const BINS: usize = 12
+// Deeper than this, a box is simply cut in half, so that a shader knows how much it has to remember.
+const DEEP: u32 = 20
+const FAR: f32 = 1.0e30
+// Groups with more copies than this, such as grass, are left out.
+const MANY: usize = 60000
+
+fn least(a: Vec3, b: Vec3) -> Vec3 { return { a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y, a.z < b.z ? a.z : b.z } }
+fn most(a: Vec3, b: Vec3) -> Vec3 { return { a.x > b.x ? a.x : b.x, a.y > b.y ? a.y : b.y, a.z > b.z ? a.z : b.z } }
+fn halfArea(lo: Vec3, hi: Vec3) -> f32 {
+  var d = hi.sub(lo)
+  return d.x * d.y + d.y * d.z + d.z * d.x
+}
+fn along(v: Vec3, axis: usize) -> f32 { return axis == 0 ? v.x : axis == 1 ? v.y : v.z }
+
+struct Job { first: u32, count: u32, node: u32, depth: u32 }
+struct Bin { lo: Vec3, hi: Vec3, count: u32 }
+
+pub owned struct Tree {
+  // The box of each thing. Fill these before build().
+  pub lo: Vec<Vec3>,
+  pub hi: Vec<Vec3>,
+  // The first node is the root. Children come after their parents.
+  pub nodes: Vec<TreeNode>,
+  // Which things the leaves hold.
+  pub order: Vec<u32>,
+  jobs: Vec<Job>,
+}
+
+impl Tree {
+  pub fn new(a: AllocRef) -> Self {
+    return { Vec<Vec3>.new(a), Vec<Vec3>.new(a), Vec<TreeNode>.new(a), Vec<u32>.new(a), Vec<Job>.new(a) }
+  }
+  pub fn clear(self: &mut Self) {
+    self.lo.clear()
+    self.hi.clear()
+    self.nodes.clear()
+    self.order.clear()
+  }
+
+  // Sorts everything into boxes, with at most `full` things in each of the last ones.
+  pub fn build(self: &mut Self, full: u32) -> bool {
+    var n = @cast<u32>(self.lo.len())
+    self.nodes.clear()
+    self.order.clear()
+    self.jobs.clear()
+    // A box that no ray reaches.
+    var nowhere = Vec3.splat(FAR)
+    var empty: TreeNode = { nowhere, 0, nowhere, 0, nowhere, 0, nowhere, 0 }
+    if (!ok(self.nodes.reserve(@cast<usize>(n) + 1)) || !ok(self.order.reserveExact(n))) return false
+    for (var i: u32 = 0; i < n; i++) _ = self.order.push(i)
+    if (!ok(self.nodes.push(empty))) return false
+    if (n == 0) return true
+    if (n <= full) {
+      self.side(0, 0, 0, n)
+      return true
+    }
+    if (!ok(self.jobs.push({ 0, n, 0, 0 }))) return false
+    while (true) {
+      var job: Job = match self.jobs.pop() { .Some(j) => j, .None => { break } }
+      var left = self.divide(job.first, job.count, job.depth >= DEEP)
+      for (var k: u32 = 0; k < 2; k++) {
+        var first = k == 0 ? job.first : job.first + left
+        var count = k == 0 ? left : job.count - left
+        self.side(job.node, k, first, count)
+        if (count <= full) continue
+        var next = @cast<u32>(self.nodes.len())
+        if (!ok(self.nodes.push(empty)) || !ok(self.jobs.push({ first, count, next, job.depth + 1 }))) return false
+        var parent = &mut self.nodes.asMutSlice()[job.node]
+        if (k == 0) {
+          parent.at0 = next
+          parent.count0 = 0
+        } else {
+          parent.at1 = next
+          parent.count1 = 0
+        }
+      }
+    }
+    return true
+  }
+  // Writes one of the two boxes of a node, as a leaf.
+  fn side(self: &mut Self, node: u32, which: u32, first: u32, count: u32) {
+    var lo = Vec3.splat(FAR)
+    var hi = Vec3.splat(-FAR)
+    for (var i = first; i < first + count; i++) {
+      var t = *self.order.at(i)
+      lo = least(lo, *self.lo.at(t))
+      hi = most(hi, *self.hi.at(t))
+    }
+    var n = &mut self.nodes.asMutSlice()[node]
+    if (which == 0) {
+      n.lo0 = lo
+      n.hi0 = hi
+      n.at0 = first
+      n.count0 = count
+    } else {
+      n.lo1 = lo
+      n.hi1 = hi
+      n.at1 = first
+      n.count1 = count
+    }
+  }
+  // Puts things that lie together next to each other. Returns how many belong to the first box.
+  fn divide(self: &mut Self, first: u32, count: u32, simply: bool) -> u32 {
+    var order = self.order.asMutSlice()[@cast<usize>(first)..@cast<usize>(first + count)]
+    var los = self.lo.asSlice()
+    var his = self.hi.asSlice()
+    var lo = Vec3.splat(FAR)
+    var hi = Vec3.splat(-FAR)
+    for (var i: usize = 0; i < order.len; i++) {
+      var c = los[order[i]].add(his[order[i]])
+      lo = least(lo, c)
+      hi = most(hi, c)
+    }
+    if (simply) return count / 2
+    var bestCost = FAR
+    var bestAxis: usize = 0
+    var bestCut: usize = 0
+    for (var axis: usize = 0; axis < 3; axis++) {
+      var from = along(lo, axis)
+      var size = along(hi, axis) - from
+      if (!(size > 0.0)) continue
+      var scale = @cast<f32>(BINS) * 0.9999f / size
+      var bins: [BINS]Bin = {}
+      for (var b: usize = 0; b < BINS; b++) bins[b] = { Vec3.splat(FAR), Vec3.splat(-FAR), 0 }
+      for (var i: usize = 0; i < order.len; i++) {
+        var t = order[i]
+        var b = @cast<usize>((along(los[t], axis) + along(his[t], axis) - from) * scale)
+        if (b >= BINS) b = BINS - 1
+        bins[b].lo = least(bins[b].lo, los[t])
+        bins[b].hi = most(bins[b].hi, his[t])
+        bins[b].count++
+      }
+      // The cost of everything behind each cut, then of what is in front of it.
+      var behind: [BINS]f32 = {}
+      var l = Vec3.splat(FAR)
+      var h = Vec3.splat(-FAR)
+      var n: u32 = 0
+      for (var b = BINS - 1; b > 0; b--) {
+        l = least(l, bins[b].lo)
+        h = most(h, bins[b].hi)
+        n += bins[b].count
+        behind[b] = n == 0 ? FAR : halfArea(l, h) * @cast<f32>(n)
+      }
+      l = Vec3.splat(FAR)
+      h = Vec3.splat(-FAR)
+      n = 0
+      for (var b: usize = 1; b < BINS; b++) {
+        l = least(l, bins[b - 1].lo)
+        h = most(h, bins[b - 1].hi)
+        n += bins[b - 1].count
+        if (n == 0 || n == count) continue
+        var cost = halfArea(l, h) * @cast<f32>(n) + behind[b]
+        if (cost < bestCost) {
+          bestCost = cost
+          bestAxis = axis
+          bestCut = b
+        }
+      }
+    }
+    if (bestCut == 0) return count / 2
+    var from = along(lo, bestAxis)
+    var scale = @cast<f32>(BINS) * 0.9999f / (along(hi, bestAxis) - from)
+    var i: usize = 0
+    var j = order.len
+    while (i < j) {
+      var t = order[i]
+      var b = @cast<usize>((along(los[t], bestAxis) + along(his[t], bestAxis) - from) * scale)
+      if (b < bestCut) {
+        i++
+        continue
+      }
+      j--
+      order[i] = order[j]
+      order[j] = t
+    }
+    return i == 0 || i == order.len ? count / 2 : @cast<u32>(i)
+  }
+
+  // The boxes again, for things that moved a little. Much faster than build().
+  pub fn refit(self: &mut Self) {
+    var k = self.nodes.len()
+    while (k > 0) {
+      k--
+      var n = *self.nodes.at(k)
+      for (var s: usize = 0; s < 2; s++) {
+        var at = s == 0 ? n.at0 : n.at1
+        var count = s == 0 ? n.count0 : n.count1
+        if (count != 0) {
+          self.side(@cast<u32>(k), @cast<u32>(s), at, count)
+          continue
+        }
+        // The empty box of a tree with one leaf.
+        if (at == 0) continue
+        var c = *self.nodes.at(at)
+        var lo = least(c.lo0, c.lo1)
+        var hi = most(c.hi0, c.hi1)
+        var own = &mut self.nodes.asMutSlice()[k]
+        if (s == 0) {
+          own.lo0 = lo
+          own.hi0 = hi
+        } else {
+          own.lo1 = lo
+          own.hi1 = hi
+        }
+      }
+    }
+  }
+}
+
+// The tree of one mesh, and where it is among all of them.
+owned struct Twig { version: u32, corners: usize, tree: Tree, facets: Vec<Facet>, root: u32, first: u32 }
+
+// The average of a texture: its light, and the share of it that is there.
+struct Average { version: u32, color: Vec3, cover: f32 }
+
+fn mix(h: u64, v: u32) -> u64 { return ((h ^ @cast<u64>(v)) * 0x100000001b3u64) ^ (h >> 29) }
+
+// From three rows of a matrix to three rows of its inverse.
+pub fn inverseRows(m: &[12]f32) -> Option<[12]f32> {
+  var x = Vec3.new(m[0], m[1], m[2])
+  var y = Vec3.new(m[4], m[5], m[6])
+  var z = Vec3.new(m[8], m[9], m[10])
+  var a = y.cross(z)
+  var b = z.cross(x)
+  var c = x.cross(y)
+  var size = x.dot(a)
+  if (!(math.abs(size) > 1.0e-30f)) return .None
+  var s = 1.0f / size
+  a = a.scale(s)
+  b = b.scale(s)
+  c = c.scale(s)
+  var t = Vec3.new(m[3], m[7], m[11])
+  return .Some({ a.x, b.x, c.x, -(a.x * t.x + b.x * t.y + c.x * t.z), a.y, b.y, c.y, -(a.y * t.x + b.y * t.y + c.y * t.z),
+    a.z, b.z, c.z, -(a.z * t.x + b.z * t.y + c.z * t.z) })
+}
+fn rowsOf(m: &Mat4) -> [12]f32 {
+  return { m.v[0], m.v[4], m.v[8], m.v[12], m.v[1], m.v[5], m.v[9], m.v[13], m.v[2], m.v[6], m.v[10], m.v[14] }
+}
+
+fn grow(t: &mut Twig, g: &Geometry, again: bool) -> bool {
+  var vs = g.vertices.asSlice()
+  var ids = g.indices.asSlice()
+  var n = ids.len / 3
+  t.tree.lo.clear()
+  t.tree.hi.clear()
+  if (!ok(t.tree.lo.reserveExact(n)) || !ok(t.tree.hi.reserveExact(n))) return false
+  for (var i: usize = 0; i < n; i++) {
+    var a = vs[ids[i * 3]].position
+    var b = vs[ids[i * 3 + 1]].position
+    var c = vs[ids[i * 3 + 2]].position
+    _ = t.tree.lo.push(least(least(a, b), c))
+    _ = t.tree.hi.push(most(most(a, b), c))
+  }
+  if (again) t.tree.refit()
+  else if (!t.tree.build(4)) return false
+  t.facets.clear()
+  if (!ok(t.facets.reserveExact(n))) return false
+  for (var i: usize = 0; i < n; i++) {
+    var k = @cast<usize>(*t.tree.order.at(i)) * 3
+    var a = &vs[ids[k]]
+    var b = &vs[ids[k + 1]]
+    var c = &vs[ids[k + 2]]
+    var color: u32 = 0
+    for (var shift: u32 = 0; shift < 32; shift += 8) {
+      color |= ((((a.color >> shift) & 255) + ((b.color >> shift) & 255) + ((c.color >> shift) & 255)) / 3) << shift
+    }
+    _ = t.facets.push({ a.position, color, b.position.sub(a.position), 0, c.position.sub(a.position), 0 })
+  }
+  return true
+}
+
+pub owned struct Rays {
+  // All meshes, one after the other.
+  pub nodes: Vec<TreeNode>,
+  pub facets: Vec<Facet>,
+  // Everything in the scene: first the copies of instance groups, which seldom change, then the rest.
+  pub top: Vec<TreeNode>,
+  pub bodies: Vec<Body>,
+  // Which part of the meshes must be uploaded again, and whether the things must.
+  pub nodesFrom: usize, pub nodesTo: usize,
+  pub facetsFrom: usize, pub facetsTo: usize,
+  pub bodiesChanged: bool,
+  pub failed: bool,
+  twigs: Vec<Twig>,
+  steady: Tree,
+  steadyBodies: Vec<Body>,
+  steadyMark: u64,
+  loose: Tree,
+  looseBodies: Vec<Body>,
+  looseMark: u64,
+  averages: Vec<Average>,
+  alloc: AllocRef,
+}
+
+impl Rays {
+  pub fn new(a: AllocRef) -> Self {
+    return { .nodes = Vec<TreeNode>.new(a), .facets = Vec<Facet>.new(a), .top = Vec<TreeNode>.new(a), .bodies = Vec<Body>.new(a),
+      .twigs = Vec<Twig>.new(a), .steady = Tree.new(a), .steadyBodies = Vec<Body>.new(a), .loose = Tree.new(a), .looseBodies = Vec<Body>.new(a),
+      .averages = Vec<Average>.new(a), .alloc = a }
+  }
+
+  // For another scene, in which the same numbers mean other things.
+  pub fn forget(self: &mut Self) {
+    self.twigs.clear()
+    self.averages.clear()
+    self.steadyMark = 0
+    self.looseMark = 0
+  }
+
+  // Works out the trees that changed. Call it after the frame is built.
+  pub fn update(self: &mut Self, s: &Scene, f: &Frame) {
+    self.failed = false
+    self.averageTextures(s)
+    self.growMeshes(s, f)
+    self.placeBodies(s, f)
+  }
+
+  fn averageTextures(self: &mut Self, s: &Scene) {
+    for (var i: usize = 0; i < s.textures.len(); i++) {
+      var e = s.textures.at(i)
+      if (i < self.averages.len() && self.averages.at(i).version == e.version) continue
+      var sum = Vec3.zero()
+      var cover: f32 = 0.0
+      var n: f32 = 0.0
+      if (e.image.isHdr()) {
+        var px = e.image.hdr.asSlice()
+        var jump = (px.len / 4 / 4096 + 1) * 4
+        for (var k: usize = 0; k + 3 < px.len; k += jump) {
+          sum = sum.add({ px[k], px[k + 1], px[k + 2] })
+          cover += 1.0f
+          n += 1.0f
+        }
+      } else {
+        var px = e.image.pixels.asSlice()
+        // An odd step does not keep to one column.
+        var jump = (px.len / 4096) | 1
+        for (var k: usize = 0; k < px.len; k += jump) {
+          var p = px[k]
+          var c = Color.srgb(@cast<f32>(p & 255) / 255.0f, @cast<f32>((p >> 8) & 255) / 255.0f, @cast<f32>((p >> 16) & 255) / 255.0f)
+          var there = (p >> 24) >= 128 ? 1.0f : 0.0f
+          sum = sum.addScaled(c.toVec3(), there)
+          cover += there
+          n += 1.0f
+        }
+      }
+      var one: Average = { e.version, cover > 0.0 ? sum.scale(1.0f / cover) : Vec3.zero(), n > 0.0 ? cover / n : 1.0f }
+      if (i < self.averages.len()) self.averages.asMutSlice()[i] = one
+      else if (!ok(self.averages.push(one))) self.failed = true
+    }
+  }
+  fn averageOf(self: &Self, s: &Scene, index: u32, generation: u32) -> Average {
+    if (generation == 0 || @cast<usize>(index) >= self.averages.len() || s.textures.at(index).generation != generation) return { 0, Vec3.one(), 1.0 }
+    return *self.averages.at(index)
+  }
+
+  // Whether light bounces off things with this material. Glass and smoke let it through.
+  fn blocks(self: &Self, s: &Scene, material: u32) -> bool {
+    var w = &s.materials.at(material).words
+    return w[40] < 2 && (w[41] & GLASS) == 0
+  }
+
+  fn growMeshes(self: &mut Self, s: &Scene, f: &Frame) {
+    // Only meshes that something uses.
+    var wanted = Vec<bool>.new(self.alloc)
+    if (!ok(wanted.pushRepeated(false, s.meshes.len()))) {
+      self.failed = true
+      return
+    }
+    for (var i: usize = 1; i < s.nodes.len(); i++) {
+      var d = s.nodes.at(i)
+      if (d.shown && d.kind == .Mesh && d.skin == 0 && (d.flags & (DECAL | FACES | STANDS)) == 0) wanted.asMutSlice()[d.item] = true
+    }
+    for (var i: usize = 0; i < f.groups.len(); i++) wanted.asMutSlice()[f.groups.at(i).mesh] = true
+    var joined = false
+    for (var i: usize = 0; i < s.meshes.len(); i++) {
+      if (i == self.twigs.len()) {
+        if (!ok(self.twigs.push({ 0, 0, Tree.new(self.alloc), Vec<Facet>.new(self.alloc), 0, 0 }))) {
+          self.failed = true
+          return
+        }
+      }
+      var e = s.meshes.at(i)
+      var t = &mut self.twigs.asMutSlice()[i]
+      if (!*wanted.at(i) || t.version == e.version) continue
+      // Cloth and water move with every frame, and stay in the same boxes.
+      var again = t.version != 0 && t.corners == e.geometry.indices.len()
+      t.version = e.version
+      t.corners = e.geometry.indices.len()
+      if (!grow(t, &e.geometry, again)) self.failed = true
+      if (again) {
+        // It keeps its place.
+        var nodes = self.nodes.asMutSlice()[@cast<usize>(t.root)..]
+        for (var k: usize = 0; k < t.tree.nodes.len(); k++) nodes[k] = *t.tree.nodes.at(k)
+        var facets = self.facets.asMutSlice()[@cast<usize>(t.first)..]
+        for (var k: usize = 0; k < t.facets.len(); k++) facets[k] = *t.facets.at(k)
+        self.change(t.root, t.tree.nodes.len(), t.first, t.facets.len())
+      } else joined = true
+    }
+    if (!joined) return
+    self.nodes.clear()
+    self.facets.clear()
+    self.steadyMark = 0
+    self.looseMark = 0
+    for (var i: usize = 0; i < self.twigs.len(); i++) {
+      var t = &mut self.twigs.asMutSlice()[i]
+      t.root = @cast<u32>(self.nodes.len())
+      t.first = @cast<u32>(self.facets.len())
+      if (!ok(self.nodes.pushSlice(t.tree.nodes.asSlice())) || !ok(self.facets.pushSlice(t.facets.asSlice()))) self.failed = true
+    }
+    self.changeAll()
+  }
+
+  fn change(self: &mut Self, root: u32, nodes: usize, first: u32, facets: usize) {
+    if (self.nodesTo == 0 || root < self.nodesFrom) self.nodesFrom = root
+    if (root + nodes > self.nodesTo) self.nodesTo = root + nodes
+    if (self.facetsTo == 0 || first < self.facetsFrom) self.facetsFrom = first
+    if (first + facets > self.facetsTo) self.facetsTo = first + facets
+  }
+  pub fn changeAll(self: &mut Self) {
+    self.nodesFrom = 0
+    self.nodesTo = self.nodes.len()
+    self.facetsFrom = 0
+    self.facetsTo = self.facets.len()
+  }
+  // All is uploaded.
+  pub fn settle(self: &mut Self) {
+    self.nodesFrom = 0
+    self.nodesTo = 0
+    self.facetsFrom = 0
+    self.facetsTo = 0
+  }
+
+  // Adds something to one of the two trees.
+  fn place(self: &mut Self, s: &Scene, f: &Frame, steady: bool, mesh: u32, material: u32, tint: u32, casts: bool, now: &[12]f32) {
+    var t = self.twigs.at(mesh)
+    if (t.facets.len() == 0) return
+    var inverse = match inverseRows(now) { .Some(v) => v, .None => { return } }
+    var w = &s.materials.at(material).words
+    var c = Vec3.new(@bitcast<f32>(w[0]), @bitcast<f32>(w[1]), @bitcast<f32>(w[2]))
+    var paint = self.averageOf(s, w[44], w[45])
+    c = c.mul(paint.color).mul({ @cast<f32>(tint & 255) / 255.0f, @cast<f32>((tint >> 8) & 255) / 255.0f, @cast<f32>((tint >> 16) & 255) / 255.0f })
+    var cover: f32 = w[40] == 1 ? paint.cover : 1.0f
+    if (@bitcast<f32>(w[60]) > 0.0) {
+      // Cloth: the colours of both threads, and the holes between them.
+      var share = math.min(@bitcast<f32>(w[61]), 1.0f)
+      c = c.mul(Vec3.lerp({ @bitcast<f32>(w[56]), @bitcast<f32>(w[57]), @bitcast<f32>(w[58]) },
+        { @bitcast<f32>(w[52]), @bitcast<f32>(w[53]), @bitcast<f32>(w[54]) }, share))
+      cover *= 1.0f - @bitcast<f32>(w[63])
+    }
+    var glow = Vec3.new(@bitcast<f32>(w[8]), @bitcast<f32>(w[9]), @bitcast<f32>(w[10])).mul(self.averageOf(s, w[50], w[51]).color)
+    if ((w[41] & UNLIT) != 0) {
+      glow = glow.add(c)
+      c = Vec3.zero()
+    }
+    var flags: u32 = ((w[41] & SIDES) != 0 ? BOTH_SIDES : 0) | (casts ? 0 : NO_SHADOW)
+    var body: Body = { inverse, c.clamp(Vec3.zero(), Vec3.splat(0.95)), cover, glow, t.root, t.first, flags, 0, 0 }
+    // The box of the mesh, turned into the world.
+    var root = t.tree.nodes.at(0)
+    var lo = root.lo0
+    var hi = root.hi0
+    if (root.count1 != 0 || root.at1 != 0) {
+      lo = least(lo, root.lo1)
+      hi = most(hi, root.hi1)
+    }
+    var p = lo.add(hi).scale(0.5)
+    var e = hi.sub(lo).scale(0.5)
+    var middle = Vec3.new(now[0] * p.x + now[1] * p.y + now[2] * p.z + now[3], now[4] * p.x + now[5] * p.y + now[6] * p.z + now[7],
+      now[8] * p.x + now[9] * p.y + now[10] * p.z + now[11])
+    // A flat thing gets a little depth, or rounding would lose it.
+    var thick = (math.abs(middle.x) + math.abs(middle.y) + math.abs(middle.z)) * 1.0e-6f + 1.0e-6f
+    var around = Vec3.new(math.abs(now[0]) * e.x + math.abs(now[1]) * e.y + math.abs(now[2]) * e.z + thick,
+      math.abs(now[4]) * e.x + math.abs(now[5]) * e.y + math.abs(now[6]) * e.z + thick,
+      math.abs(now[8]) * e.x + math.abs(now[9]) * e.y + math.abs(now[10]) * e.z + thick)
+    if (!middle.isFinite() || !around.isFinite()) return
+    var tree = steady ? &mut self.steady : &mut self.loose
+    var fine = ok(tree.lo.push(middle.sub(around))) && ok(tree.hi.push(middle.add(around)))
+    var list = steady ? &mut self.steadyBodies : &mut self.looseBodies
+    if (!fine || !ok(list.push(body))) self.failed = true
+  }
+
+  fn placeBodies(self: &mut Self, s: &Scene, f: &Frame) {
+    var mark = mix(mix(0xcbf29ce484222325u64, f.copiesVersion), s.materialVersion) | 1
+    for (var i: usize = 0; i < self.averages.len(); i++) mark = mix(mark, self.averages.at(i).version) | 1
+    var steadyNew = mark != self.steadyMark
+    if (steadyNew) {
+      self.steadyMark = mark
+      self.steady.clear()
+      self.steadyBodies.clear()
+      for (var i: usize = 0; i < f.groups.len(); i++) {
+        var g = f.groups.at(i)
+        if (!self.blocks(s, g.material)) continue
+        var count: usize = 0
+        for (var k: usize = 0; k < g.clumps.count; k++) count += f.clumps.at(g.clumps.first + k).count
+        // Blades of grass in the wind are too many and too small to matter.
+        if (count > MANY || (g.wind > 0.0 && count > 2000)) continue
+        var casts = (s.nodes.at(g.node).flags & CASTS) != 0
+        for (var k: usize = 0; k < g.clumps.count; k++) {
+          var c = *f.clumps.at(g.clumps.first + k)
+          for (var j = c.first; j < c.first + c.count; j++) self.place(s, f, true, g.mesh, g.material, f.copies.at(j).tint, casts, &f.copies.at(j).now)
+        }
+      }
+      if (!self.steady.build(1)) self.failed = true
+    }
+    mark = mix(mark, 7)
+    for (var i: usize = 1; i < s.nodes.len(); i++) {
+      var d = s.nodes.at(i)
+      if (!self.counts(s, i)) continue
+      mark = mix(mix(mix(mix(mark, d.item), s.meshes.at(d.item).version), d.material), d.tint ^ (d.flags & CASTS))
+      for (var k: usize = 0; k < 16; k++) mark = mix(mark, @bitcast<u32>(d.world.v[k]))
+    }
+    mark |= 1
+    if (mark == self.looseMark && !steadyNew) return
+    self.looseMark = mark
+    self.loose.clear()
+    self.looseBodies.clear()
+    for (var i: usize = 1; i < s.nodes.len(); i++) {
+      var d = s.nodes.at(i)
+      if (!self.counts(s, i)) continue
+      var now = rowsOf(&d.world)
+      self.place(s, f, false, d.item, d.material, d.tint, (d.flags & CASTS) != 0, &now)
+    }
+    if (!self.loose.build(1)) self.failed = true
+    self.join()
+  }
+  // Whether light can bounce off a node.
+  fn counts(self: &Self, s: &Scene, i: usize) -> bool {
+    var d = s.nodes.at(i)
+    return d.shown && d.kind == .Mesh && d.skin == 0 && (d.flags & (DECAL | FACES | STANDS)) == 0 && (d.layers & s.camera.layers) != 0 &&
+      self.blocks(s, d.material)
+  }
+
+  // Both trees under one root, with the things in the order of the leaves.
+  fn join(self: &mut Self) {
+    self.bodiesChanged = true
+    self.top.clear()
+    self.bodies.clear()
+    var nowhere = Vec3.splat(FAR)
+    var root: TreeNode = { nowhere, 0, nowhere, 0, nowhere, 0, nowhere, 0 }
+    var fine = ok(self.top.push(root))
+    for (var turn: usize = 0; fine && turn < 2; turn++) {
+      var tree = turn == 0 ? &self.steady : &self.loose
+      var list = turn == 0 ? &self.steadyBodies : &self.looseBodies
+      if (tree.order.len() == 0) continue
+      var at = @cast<u32>(self.top.len())
+      var first = @cast<u32>(self.bodies.len())
+      for (var i: usize = 0; fine && i < tree.nodes.len(); i++) {
+        var n = *tree.nodes.at(i)
+        n.at0 += n.count0 != 0 ? first : at
+        n.at1 += n.count1 != 0 ? first : at
+        fine = ok(self.top.push(n))
+      }
+      for (var i: usize = 0; fine && i < tree.order.len(); i++) fine = ok(self.bodies.push(*list.at(*tree.order.at(i))))
+      var n = tree.nodes.at(0)
+      var one = n.count1 == 0 && n.at1 == 0
+      var lo = one ? n.lo0 : least(n.lo0, n.lo1)
+      var hi = one ? n.hi0 : most(n.hi0, n.hi1)
+      if (turn == 0) {
+        root.lo0 = lo
+        root.hi0 = hi
+        root.at0 = at
+      } else {
+        root.lo1 = lo
+        root.hi1 = hi
+        root.at1 = at
+      }
+    }
+    if (fine) self.top.asMutSlice()[0] = root
+    else self.failed = true
+  }
+}

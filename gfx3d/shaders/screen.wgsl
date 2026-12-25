@@ -122,9 +122,11 @@ fn viewAt(uv: vec2f, d: f32) -> vec3f {
   let part = i32(knobs[0].z);
   let home = (at + part / 2) / part;
   let most = last / part;
+  // knobs[0].w leaves out pixels between the ones it takes, for a second round.
+  let far = max(i32(knobs[0].w), 1);
   for (var y = -2; y < 4 - part; y++) {
     for (var x = -2; x < 4 - part; x++) {
-      let q = clamp(home + vec2i(x, y), vec2i(0), most);
+      let q = clamp(home + vec2i(x, y) * far, vec2i(0), most);
       let e = metres(textureLoad(depthMap, q * part, 0));
       let m = textureLoad(mapB, q * part, 0).xyz;
       let w = exp(-abs(e - z) / (z * 0.02)) * pow(saturate1(dot(n, m)), 8.0) + 1e-5;
