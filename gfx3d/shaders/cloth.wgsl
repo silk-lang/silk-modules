@@ -56,10 +56,10 @@ fn clothThrough(c: Cloth, l: vec3f) -> vec3f {
 }
 
 // The surroundings, seen in a few places on the cone of each thread.
-fn yarnAround(c: Cloth, y: Yarn, smoothN: vec3f) -> vec3f {
+fn yarnAround(c: Cloth, y: Yarn, smoothN: vec3f, near: Around) -> vec3f {
   let sr = clamp(dot(y.along, c.v), -0.999, 0.999);
   let cr = sqrt(1.0 - sr * sr);
-  if (c.pile) { return textureSampleLevel(diffuseCube, smooth_, c.n, 0.0).rgb * y.color * ((1.0 - c.chalk) * cr * cr * cr * 1.8); }
+  if (c.pile) { return near.soft * y.color * ((1.0 - c.chalk) * cr * cr * cr * 1.8); }
   let n = normalize(c.n - y.along * dot(c.n, y.along));
   let side = cross(y.along, n);
   let vp = (c.v - y.along * sr) / cr;
@@ -74,7 +74,7 @@ fn yarnAround(c: Cloth, y: Yarn, smoothN: vec3f) -> vec3f {
     let half_ = sqrt(max(0.5 + 0.5 * turn, 0.0));
     let f = c.gloss + (1.0 - c.gloss) * pow(1.0 - saturate1(cr * half_), 5.0);
     let under = saturate1(1.0 + 3.0 * dot(l, smoothN));
-    let seen = textureSampleLevel(glossyCube, smooth_, l, clamp(1.8 + y.width * 4.0, 2.0, 5.0)).rgb * (open * under * 0.5236);
+    let seen = (textureSampleLevel(glossyCube, smooth_, l, clamp(1.8 + y.width * 4.0, 2.0, 5.0)).rgb * near.open + near.rest) * (open * under * 0.5236);
     skin += seen * f * half_;
     core += seen * (1.0 - f) * (1.0 - f);
   }
@@ -152,18 +152,20 @@ fn litCloth(s: Surface, m: Material, v: vec3f, pixel: vec2f, receives: bool, sol
     }
   }
 
+  let near = aroundAt(s.world, s.smoothNormal, v, s.normal, s.normal, 1.0, m.thin > 0.0);
   var open = s.occlusion;
   var bounce = vec3f(0.0);
   if (solid) {
     let g = textureLoad(bounceMap, vec2i(pixel), 0);
     open = min(open, mix(1.0, g.a, frame.effects.x));
-    bounce = g.rgb * frame.effects.z;
+    // Where every pixel looks around by itself, the points of the field have the light and `g` only the corners.
+    bounce = select(g.rgb * frame.effects.z, vec3f(0.0), field.knobs.y > 0.5);
   }
   let color = c.warp.color * c.warp.share + c.weft.color * c.weft.share;
   // Light goes back and forth between folds and takes on more of the colour each time.
   let many = max(vec3f(open), ((open * (2.0404 * color - 0.3324) + (-4.7951 * color + 0.6417)) * open + (2.7552 * color + 0.6903)) * open);
-  light += (yarnAround(c, c.warp, s.smoothNormal) * c.warp.share + yarnAround(c, c.weft, s.smoothNormal) * c.weft.share) * many * mix(open, 1.0, 0.5);
-  light += color * (textureSampleLevel(diffuseCube, smooth_, s.normal, 0.0).rgb * many * c.chalk + bounce);
-  if (m.thin > 0.0) { light += color * sqrt(color) * textureSampleLevel(diffuseCube, smooth_, -s.normal, 0.0).rgb * (m.thin * 0.7 * open); }
+  light += (yarnAround(c, c.warp, s.smoothNormal, near) * c.warp.share + yarnAround(c, c.weft, s.smoothNormal, near) * c.weft.share) * many * mix(open, 1.0, 0.5);
+  light += color * (near.soft * many * c.chalk + bounce);
+  if (m.thin > 0.0) { light += color * sqrt(color) * near.back * (m.thin * 0.7 * open); }
   return vec4f(light + s.glow, s.alpha);
 }

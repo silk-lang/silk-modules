@@ -1,0 +1,374 @@
+// The light field: light that has bounced around in the scene, kept at points in the air. See shaders/field.wgsl.
+import gfx_math { Vec3, Aabb }
+import std.mem.allocator { AllocRef }
+import std.math.single as math
+import webgpu { Device, GpuError, Handle, BindingRange, PassQueries }
+import webgpu_sys as sys
+import frame { Frame }
+import geometry { PI }
+import gpu
+import gpu { Pool, Target, Kept, HDR, FLAT, CUBE, COMPUTE, whole }
+import rays { Rays, NODE_BYTES, FACET_BYTES, BODY_BYTES }
+import scene { Scene }
+import shaders { TRACE, SETTLE }
+
+const LEVELS: usize = 4
+const FIELD_BYTES: u64 = 256
+const SOFT_TILE: u32 = 8
+const SIGHT_TILE: u32 = 16
+
+// How much work goes into the field.
+pub struct Care {
+  // Points along each axis, and grids around the camera, each twice as coarse as the one inside of it.
+  pub x: u32, pub y: u32, pub z: u32, pub grids: u32,
+  // Rays of each point that looks around, a multiple of 32.
+  pub rays: u32,
+  // About how many points look around in one frame.
+  pub budget: u32,
+  // The most looks that count. More make steadier light that reacts more slowly.
+  pub memory: f32,
+  // One of so many points looks around although nothing in view needs it.
+  pub idle: u32,
+}
+pub fn careOf(level: u32) -> Care {
+  if (level == 0) return { 12, 8, 12, 3, 32, 256, 24.0, 64 }
+  if (level == 1) return { 16, 8, 16, 3, 32, 384, 32.0, 64 }
+  if (level == 2) return { 16, 8, 16, 4, 64, 512, 32.0, 64 }
+  return { 20, 10, 20, 4, 128, 1024, 40.0, 64 }
+}
+
+// Where one grid is: its first point, the distance between points, and the place around which it fades out.
+struct Grid { first: [3]i32, spacing: f32, middle: [3]f32, mark: u32 }
+
+pub owned struct LightField {
+  // The grids that lie around the scene and the camera.
+  pub rays: Rays,
+  limit: usize,
+  grids: [LEVELS]Grid,
+  used: u32,
+  care: Care,
+  lo: Vec3, hi: Vec3,
+  // Goes up when everything that the points know is worthless.
+  era: u32,
+  // How often the points looked around since then.
+  pub age: u32,
+  ready: bool,
+  pub on: bool,
+  uniform: Handle,
+  nodes: Pool, facets: Pool, top: Pool, bodies: Pool,
+  points: Pool, choice: Pool, looks: Pool, texels: Pool,
+  size: [4]u32,
+  soft: Target, sight: Target,
+  // What every pixel found by itself, and mirror images of things that are not on screen.
+  pub around: Target, pub mirror: Target, wide: u32, high: u32,
+  smooth_: Handle, sky: Handle, dark: Handle,
+  sceneLayout: Handle, looksLayout: Handle, pixelLayout: Handle, settleLayout: Handle, chooseLayout: Handle,
+  askPipe: Handle, beginPipe: Handle, choosePipe: Handle, lookPipe: Handle, learnPipe: Handle, gatherPipe: Handle, reflectPipe: Handle,
+  sceneGroup: Kept, looksGroup: Kept, aroundGroup: Kept, mirrorGroup: Kept, chooseGroup: Kept, learnGroup: Kept,
+}
+
+// Step `k` of a series that covers 0 to 1 evenly.
+fn part(k: u32, step: f64) -> f32 {
+  var x = @cast<f64>(k) * step
+  return @cast<f32>(x - @cast<f64>(@cast<i64>(x)))
+}
+fn axisOf(v: Vec3, i: usize) -> f32 { return i == 0 ? v.x : i == 1 ? v.y : v.z }
+
+impl LightField {
+  pub fn new(a: AllocRef, g: &mut Device, smooth_: Handle, sky: Handle, dark: Handle) -> Result<Self, GpuError> {
+    var none = Handle.none()
+    var indirect = sys.WGPUBufferUsage_Indirect
+    var f: LightField = { .rays = Rays.new(a), .smooth_ = smooth_, .sky = sky, .dark = dark,
+      .nodes = Pool.storage(), .facets = Pool.storage(), .top = Pool.storage(), .bodies = Pool.storage(),
+      .points = Pool.storage(), .choice = Pool.with(indirect), .looks = Pool.storage(), .texels = Pool.storage(),
+      .soft = { none, none }, .sight = { none, none }, .around = { none, none }, .mirror = { none, none } }
+    f.uniform = try g.buffer(FIELD_BYTES, sys.WGPUBufferUsage_Uniform | sys.WGPUBufferUsage_CopyDst)
+    // The surfaces always read the field, so there has to be one, however small.
+    _ = try f.points.ensure(g, 32)
+    return .Ok(f)
+  }
+
+  fn makePipes(self: &mut Self, g: &mut Device) -> Result<bool, GpuError> {
+    if (self.reflectPipe.present()) return .Ok(false)
+    var s: [12]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, COMPUTE, false), gpu.uniformAt(1, COMPUTE, false), gpu.storageAt(2, COMPUTE),
+      gpu.storageAt(3, COMPUTE), gpu.storageAt(4, COMPUTE), gpu.storageAt(5, COMPUTE), gpu.storageAt(6, COMPUTE), gpu.scratchAt(7),
+      gpu.computing(gpu.samplerAt(8, false)), gpu.computing(gpu.textureAt(9, CUBE)), gpu.computing(gpu.textureAt(10, FLAT)),
+      gpu.computing(gpu.textureAt(11, FLAT)) }
+    self.sceneLayout = try g.bindGroupLayout(s, "rays")
+    var l: [2]sys.WGPUBindGroupLayoutEntry = { gpu.storageAt(0, COMPUTE), gpu.scratchAt(1) }
+    self.looksLayout = try g.bindGroupLayout(l, "looks")
+    var p: [4]sys.WGPUBindGroupLayoutEntry = { gpu.computing(gpu.depthAt(0, FLAT)), gpu.computing(gpu.textureAt(1, FLAT)),
+      gpu.computing(gpu.textureAt(2, FLAT)), gpu.canvasAt(3, HDR) }
+    self.pixelLayout = try g.bindGroupLayout(p, "pixels")
+    var c: [6]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, COMPUTE, false), gpu.uniformAt(1, COMPUTE, false), gpu.scratchAt(2), gpu.scratchAt(3),
+      gpu.computing(gpu.depthAt(4, FLAT)), gpu.computing(gpu.textureAt(5, FLAT)) }
+    self.chooseLayout = try g.bindGroupLayout(c, "choose")
+    var e: [8]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, COMPUTE, false), gpu.uniformAt(1, COMPUTE, false), gpu.scratchAt(2),
+      gpu.storageAt(3, COMPUTE), gpu.storageAt(6, COMPUTE), gpu.scratchAt(7), gpu.canvasAt(8, HDR), gpu.canvasAt(9, HDR) }
+    self.settleLayout = try g.bindGroupLayout(e, "learn")
+    var two: [2]Handle = { self.sceneLayout, self.looksLayout }
+    var lookPipes = try g.pipelineLayout(two, 0, "looks")
+    two[1] = self.pixelLayout
+    var pixelPipes = try g.pipelineLayout(two, 0, "pixels")
+    two[0] = self.chooseLayout
+    var choosePipes = try g.pipelineLayout(two[..1], 0, "choose")
+    two[0] = self.settleLayout
+    var learnPipes = try g.pipelineLayout(two[..1], 0, "learn")
+    var settle = try g.createShader("settle", SETTLE)
+    var trace = try g.createShader("trace", TRACE)
+    self.askPipe = try gpu.computePipeline(g, choosePipes, settle, "ask")
+    self.beginPipe = try gpu.computePipeline(g, choosePipes, settle, "begin")
+    self.choosePipe = try gpu.computePipeline(g, choosePipes, settle, "choose")
+    self.learnPipe = try gpu.computePipeline(g, learnPipes, settle, "learn")
+    self.lookPipe = try gpu.computePipeline(g, lookPipes, trace, "look")
+    self.gatherPipe = try gpu.computePipeline(g, pixelPipes, trace, "gather")
+    self.reflectPipe = try gpu.computePipeline(g, pixelPipes, trace, "reflect_")
+    return .Ok(true)
+  }
+
+  // Makes everything new, for another scene.
+  pub fn forget(self: &mut Self) {
+    self.rays.forget()
+    self.restart()
+    self.ready = false
+  }
+  // Forgets all light, and starts again from the dark.
+  pub fn restart(self: &mut Self) {
+    self.era++
+    self.age = 0
+  }
+
+  // Lays the grids around the camera. They only change their size when the scene no longer fits, or got much smaller.
+  fn lay(self: &mut Self, eye: Vec3, box: Aabb) {
+    var c = self.care
+    var n: [3]u32 = { c.x, c.y, c.z }
+    var low = box.isEmpty() ? eye.sub(Vec3.one()) : box.min
+    var high = box.isEmpty() ? eye.add(Vec3.one()) : box.max
+    self.lo = low
+    self.hi = high
+    // The distance at which one grid holds the whole scene.
+    var need: f32 = 0.001
+    for (var i: usize = 0; i < 3; i++) {
+      need = math.max(need, (axisOf(high, i) - axisOf(low, i)) * 0.51f / (@cast<f32>(n[i]) * 0.5f - 2.0f))
+    }
+    var fine = math.min(need, math.min(math.max(need / 8.0f, 0.5f), 1.0f))
+    var old = self.ready ? self.grids[0].spacing : 0.0f
+    var fits = old >= fine && old <= fine * 2.2f
+    if (!fits) {
+      // Room to grow, or a scene that gets larger with every frame would never have any light.
+      if (fine != 0.5f && fine != 1.0f) old = math.min(fine * 1.3f, fine < 0.5f ? 0.5 : 1.0)
+      else old = fine
+      self.restart()
+    }
+    self.used = 1
+    while (self.used < c.grids && old * @cast<f32>(1u32 << (self.used - 1)) < need) self.used++
+    for (var k: usize = 0; k < LEVELS; k++) {
+      var g = &mut self.grids[k]
+      var spacing = old * @cast<f32>(1u32 << @cast<u32>(k))
+      for (var i: usize = 0; i < 3; i++) {
+        var half = (@cast<f32>(n[i]) * 0.5f - 2.0f) * spacing
+        var from = axisOf(low, i)
+        var to = axisOf(high, i)
+        var middle = axisOf(eye, i)
+        if (to - from <= half * 2.0f) {
+          // It all fits: stay where it is.
+          middle = g.middle[i]
+          if (!self.ready || !fits || from < middle - half || to > middle + half) middle = (from + to) * 0.5f
+        }
+        g.middle[i] = middle
+        g.first[i] = @cast<i32>(math.floor(middle / spacing)) - @cast<i32>(n[i] / 2) + 1
+      }
+      g.spacing = spacing
+      g.mark = (self.era * 8 + @cast<u32>(k)) * 0x9e3779b1u32
+    }
+    self.ready = true
+  }
+
+  // Works out where the points are and uploads the scene for the rays. `strength` 0 switches the field off.
+  // `pixelRays` is how often every pixel looks around by itself. `memory` 0 takes the usual one.
+  pub fn prepare(self: &mut Self, g: &mut Device, s: &Scene, f: &Frame, strength: f32, care: Care, pixelRays: u32, memory: f32, number: u32)
+      -> Result<bool, GpuError> {
+    self.on = strength > 0.0
+    var fresh = false
+    if (self.on) {
+      try self.makePipes(g)
+      // What one buffer can hold here.
+      var most = g.limits.maxStorageBufferBindingSize < g.limits.maxBufferSize ? g.limits.maxStorageBufferBindingSize : g.limits.maxBufferSize
+      self.limit = most < 0x40000000 ? @cast<usize>(most) : 0x40000000
+      self.rays.limit = self.limit
+      self.rays.update(s, f)
+      if (self.rays.failed) return .Err(.Allocation)
+      try self.uploadScene(g)
+      self.care = care
+      var size: [4]u32 = { care.x, care.y, care.z, care.grids }
+      if (size[0] != self.size[0] || size[1] != self.size[1] || size[2] != self.size[2] || size[3] != self.size[3]) {
+        self.size = size
+        gpu.dropTarget(g, self.soft)
+        gpu.dropTarget(g, self.sight)
+        self.soft = try gpu.canvas(g, care.x * care.z * SOFT_TILE, care.y * care.grids * SOFT_TILE, HDR)
+        self.sight = try gpu.canvas(g, care.x * care.z * SIGHT_TILE, care.y * care.grids * SIGHT_TILE, HDR)
+        self.ready = false
+        self.restart()
+        fresh = true
+      }
+      var count = @cast<usize>(care.x * care.y * care.z * care.grids)
+      if (try self.points.ensure(g, count * 32)) fresh = true
+      _ = try self.choice.ensure(g, 32 + count * 4)
+      _ = try self.looks.ensure(g, count * care.rays * 16)
+      _ = try self.texels.ensure(g, count * 4096)
+      self.lay(s.camera.position, f.bounds)
+    }
+    var data: [64]f32 = {}
+    if (self.on) {
+      for (var k: usize = 0; k < LEVELS; k++) {
+        var l = &self.grids[k]
+        for (var i: usize = 0; i < 3; i++) {
+          data[k * 8 + i] = @bitcast<f32>(l.first[i])
+          data[k * 8 + 4 + i] = l.middle[i]
+        }
+        data[k * 8 + 3] = l.spacing
+        data[k * 8 + 7] = @bitcast<f32>(l.mark)
+      }
+      data[32] = @bitcast<f32>(care.x)
+      data[33] = @bitcast<f32>(care.y)
+      data[34] = @bitcast<f32>(care.z)
+      data[35] = @bitcast<f32>(self.used)
+      data[36] = math.min(strength, 1.0f)
+      data[37] = pixelRays > 0 ? 1.0 : 0.0
+      data[38] = @cast<f32>(care.rays)
+      data[39] = memory > 0.0 ? memory : care.memory
+      // An even series of turns: three numbers make a quaternion.
+      var t = number % 65536
+      var u = part(t, 0.8191725133961645)
+      var v = part(t, 0.6710436067037893) * 2.0f * PI
+      var w = part(t, 0.5497004779019703) * 2.0f * PI
+      var a = math.sqrt(1.0f - u)
+      var b = math.sqrt(u)
+      var x = a * math.sin(v)
+      var y = a * math.cos(v)
+      var z = b * math.sin(w)
+      var q = b * math.cos(w)
+      data[40] = 1.0f - 2.0f * (y * y + z * z)
+      data[41] = 2.0f * (x * y - z * q)
+      data[42] = 2.0f * (x * z + y * q)
+      data[43] = @cast<f32>(f.lights.len())
+      data[44] = 2.0f * (x * y + z * q)
+      data[45] = 1.0f - 2.0f * (x * x + z * z)
+      data[46] = 2.0f * (y * z - x * q)
+      // A still picture has time for all points in every frame.
+      data[47] = memory > 0.0 ? 1.0e9f : @cast<f32>(care.budget)
+      data[48] = 2.0f * (x * z - y * q)
+      data[49] = 2.0f * (y * z + x * q)
+      data[50] = 1.0f - 2.0f * (x * x + y * y)
+      data[51] = @cast<f32>(care.idle)
+      data[52] = self.lo.x
+      data[53] = self.lo.y
+      data[54] = self.lo.z
+      data[55] = 16.0
+      data[56] = self.hi.x
+      data[57] = self.hi.y
+      data[58] = self.hi.z
+      data[59] = @cast<f32>(pixelRays)
+      data[60] = 1.0f / @cast<f32>(care.x * care.z * SOFT_TILE)
+      data[61] = 1.0f / @cast<f32>(care.y * care.grids * SOFT_TILE)
+      data[62] = data[60] * 0.5f
+      data[63] = data[61] * 0.5f
+    }
+    try g.writeBuffer(self.uniform, 0, gpu.bytesOf(data[..], 4))
+    return .Ok(fresh)
+  }
+
+  fn uploadScene(self: &mut Self, g: &mut Device) -> Result<bool, GpuError> {
+    var r = &mut self.rays
+    var grew = try self.nodes.ensureWithin(g, r.nodes.len() * NODE_BYTES, self.limit)
+    if (try self.facets.ensureWithin(g, r.facets.len() * FACET_BYTES, self.limit)) grew = true
+    if (grew) r.changeAll()
+    if (r.nodesTo > r.nodesFrom) {
+      try g.writeBuffer(self.nodes.buffer, r.nodesFrom * NODE_BYTES, gpu.bytesOf(r.nodes.asSlice()[r.nodesFrom..r.nodesTo], NODE_BYTES))
+    }
+    if (r.facetsTo > r.facetsFrom) {
+      try g.writeBuffer(self.facets.buffer, r.facetsFrom * FACET_BYTES, gpu.bytesOf(r.facets.asSlice()[r.facetsFrom..r.facetsTo], FACET_BYTES))
+    }
+    r.settle()
+    var moved = try self.top.ensureWithin(g, r.top.len() * NODE_BYTES, self.limit)
+    if (try self.bodies.ensureWithin(g, r.bodies.len() * BODY_BYTES, self.limit)) moved = true
+    if (moved || r.bodiesChanged) {
+      if (r.top.len() != 0) try g.writeBuffer(self.top.buffer, 0, gpu.bytesOf(r.top.asSlice(), NODE_BYTES))
+      if (r.bodies.len() != 0) try g.writeBuffer(self.bodies.buffer, 0, gpu.bytesOf(r.bodies.asSlice(), BODY_BYTES))
+      r.bodiesChanged = false
+    }
+    return .Ok(true)
+  }
+
+  // What the surfaces need to read the field, from binding 14 on.
+  pub fn bindings(self: &Self) -> [4]BindingRange {
+    return { whole(14, self.uniform), whole(15, self.points.buffer), whole(16, self.soft.view.present() ? self.soft.view : self.dark),
+      whole(17, self.sight.view.present() ? self.sight.view : self.dark) }
+  }
+
+  fn sceneGroupOf(self: &mut Self, g: &mut Device, frameBuffer: Handle, lights: Handle) -> Result<Handle, GpuError> {
+    var list: [12]BindingRange = { whole(0, frameBuffer), whole(1, self.uniform), whole(2, self.nodes.buffer), whole(3, self.facets.buffer),
+      whole(4, self.top.buffer), whole(5, self.bodies.buffer), whole(6, lights), whole(7, self.points.buffer), whole(8, self.smooth_),
+      whole(9, self.sky), whole(10, self.soft.view), whole(11, self.sight.view) }
+    return self.sceneGroup.ensure(g, self.sceneLayout, list)
+  }
+
+  // Lets the points of the field look around. Runs inside of an open command encoder, after depth and normals.
+  pub fn update(self: &mut Self, g: &mut Device, frameBuffer: Handle, lights: Handle, depth: Handle, normal: Handle, width: u32, height: u32,
+      queries: PassQueries) -> Result<bool, GpuError> {
+    self.age++
+    var scene = try self.sceneGroupOf(g, frameBuffer, lights)
+    var c: [6]BindingRange = { whole(0, frameBuffer), whole(1, self.uniform), whole(2, self.points.buffer), whole(3, self.choice.buffer), whole(4, depth),
+      whole(5, normal) }
+    var choose = try self.chooseGroup.ensure(g, self.chooseLayout, c)
+    var l: [2]BindingRange = { whole(0, self.choice.buffer), whole(1, self.looks.buffer) }
+    var looks = try self.looksGroup.ensure(g, self.looksLayout, l)
+    var e: [8]BindingRange = { whole(0, frameBuffer), whole(1, self.uniform), whole(2, self.points.buffer), whole(3, self.choice.buffer),
+      whole(6, self.looks.buffer), whole(7, self.texels.buffer), whole(8, self.soft.view), whole(9, self.sight.view) }
+    var learn = try self.learnGroup.ensure(g, self.settleLayout, e)
+    var none: [1]u32 = {}
+    var count = self.care.x * self.care.y * self.care.z * self.care.grids
+    var p = try gpu.computePass(g, queries)
+    try p.setBindGroup(0, choose, none[..0])
+    try p.setPipeline(self.askPipe)
+    p.dispatchWorkgroups((width + 31) / 32, (height + 31) / 32, 1)
+    try p.setPipeline(self.beginPipe)
+    p.dispatchWorkgroups(1, 1, 1)
+    try p.setPipeline(self.choosePipe)
+    p.dispatchWorkgroups((count + 63) / 64, 1, 1)
+    try p.setPipeline(self.lookPipe)
+    try p.setBindGroup(0, scene, none[..0])
+    try p.setBindGroup(1, looks, none[..0])
+    try p.dispatchWorkgroupsIndirect(self.choice.buffer, 0)
+    try p.setPipeline(self.learnPipe)
+    try p.setBindGroup(0, learn, none[..0])
+    try p.dispatchWorkgroupsIndirect(self.choice.buffer, 16)
+    return .Ok(true)
+  }
+
+  // Makes room for pictures of this size. Says whether they are new.
+  pub fn fit(self: &mut Self, g: &mut Device, width: u32, height: u32) -> Result<bool, GpuError> {
+    if (self.wide == width && self.high == height) return .Ok(false)
+    gpu.dropTarget(g, self.around)
+    gpu.dropTarget(g, self.mirror)
+    self.around = try gpu.canvas(g, width, height, HDR)
+    self.mirror = try gpu.canvas(g, width, height, HDR)
+    self.wide = width
+    self.high = height
+    return .Ok(true)
+  }
+  // Every pixel looks around, or along its mirror ray where `found` has nothing.
+  pub fn lookFromPixels(self: &mut Self, g: &mut Device, mirrors: bool, frameBuffer: Handle, lights: Handle, depth: Handle, normal: Handle, found: Handle,
+      queries: PassQueries) -> Result<bool, GpuError> {
+    var scene = try self.sceneGroupOf(g, frameBuffer, lights)
+    var list: [4]BindingRange = { whole(0, depth), whole(1, normal), whole(2, found), whole(3, mirrors ? self.mirror.view : self.around.view) }
+    var group = mirrors ? try self.mirrorGroup.ensure(g, self.pixelLayout, list) : try self.aroundGroup.ensure(g, self.pixelLayout, list)
+    var none: [1]u32 = {}
+    var p = try gpu.computePass(g, queries)
+    try p.setPipeline(mirrors ? self.reflectPipe : self.gatherPipe)
+    try p.setBindGroup(0, scene, none[..0])
+    try p.setBindGroup(1, group, none[..0])
+    p.dispatchWorkgroups((self.wide + 7) / 8, (self.high + 7) / 8, 1)
+    return .Ok(true)
+  }
+}

@@ -1,0 +1,1808 @@
+// Meshes of millions of triangles, drawn with only as many as the picture needs.
+//
+// The triangles are cut into pieces of up to 128. Neighbouring pieces form a group, and each group is
+// simplified to half of its triangles while its border stays as it is. The result is cut into pieces
+// again, which form other groups, and so on until one piece is left. For every view the GPU picks a
+// group or what became of it, by the size of the error on the screen. Because borders never move,
+// any mix of coarse and fine groups fits together without gaps.
+import gfx_math { Vec2, Vec3, Vec4, Aabb }
+import std.collections.vec { Vec }
+import std.collections.slice as slices
+import std.mem.ops as ops
+import std.mem.allocator { AllocRef }
+import std.mem.system { SystemAllocator }
+import std.math.single as math
+import std.math as wide
+import std.sync.atomic { AtomicU32, Ordering }
+import std.thread { ThreadScope, availableParallelism }
+import std.fs as fs
+import errors { Error }
+import geometry { Geometry, Vertex, ok }
+import gpu { bytesOf }
+
+// Triangles and corners of a piece.
+const PIECE: usize = 128
+const CORNERS: usize = 255
+// Pieces that are simplified together.
+const GROUP: usize = 8
+const GROUP_MOST: usize = 11
+// A group that keeps more than this share of its triangles is as coarse as it gets.
+const STUCK: f32 = 0.85
+// How much a change of the normal or the colour counts, next to the size of the place that changes.
+const WEIGHT: f64 = 0.5
+// The error of a group that nothing coarser can stand in for. Shaders may not count on infinity.
+const ENDLESS: f32 = 3.0e38
+const NONE: u32 = 0xffffffff
+// Triangles of the stand-in for rays and glass.
+const STAND_IN: usize = 24000
+// Triangles that one thread cuts at a time.
+const CHUNK: usize = 8192
+const NEVER: f64 = 1.0e300
+
+// Words of a node and of a piece in the data for the GPU. shaders/dense.wgsl reads them.
+pub const NODE_WORDS: usize = 16
+pub const PIECE_WORDS: usize = 12
+pub const VERTEX_WORDS: usize = 8
+pub const LEAF: u32 = 0x80000000
+
+// A mesh in all of its levels of detail.
+pub owned struct Dense {
+  // Nodes, pieces, corners, triangles and vertices, for the GPU.
+  pub words: Vec<u32>,
+  // Some thousand triangles for everything but the picture itself, and how far they are off.
+  pub proxy: Geometry,
+  pub error: f32,
+  pub bounds: Aabb,
+  // Of the mesh as it came.
+  pub triangles: u32,
+  pub nodes: u32,
+  pub pieces: u32,
+  // Steps from the root to the pieces.
+  pub depth: u32,
+  // Set when memory ran out or the mesh was broken.
+  pub failed: bool,
+}
+
+struct Ball { at: Vec3, radius: f32 }
+// `maker` is the group whose triangles were simplified to get this one.
+struct Piece { first: u32, count: u32, maker: u32, lo: Vec3, hi: Vec3 }
+struct Bond { ball: Ball, error: f32, first: u32, count: u32, level: u32, lo: Vec3, hi: Vec3 }
+// What became of one task: a run in the lists of the worker that did it.
+struct Outcome { worker: u32, corners: u32, sizes: u32, pieces: u32, error: f32, stuck: bool }
+
+struct Quadric { xx: f64, yy: f64, zz: f64, xy: f64, xz: f64, yz: f64, x: f64, y: f64, z: f64, c: f64, w: f64 }
+struct Spot { x: f64, y: f64, z: f64 }
+struct Move { cost: f64, from: u32, to: u32 }
+
+fn axis(v: Vec3, k: usize) -> f32 { return k == 0 ? v.x : k == 1 ? v.y : v.z }
+fn longest(e: Vec3) -> usize { return e.x >= e.y && e.x >= e.z ? 0 : e.y >= e.z ? 1 : 2 }
+fn areaOf(lo: Vec3, hi: Vec3) -> f32 {
+  var e = hi.sub(lo)
+  return e.x * e.y + e.y * e.z + e.z * e.x
+}
+// Bits that sort like the number.
+fn rank(x: f32) -> u32 {
+  var b = @bitcast<u32>(x)
+  return (b & 0x80000000) != 0 ? ~b : b | 0x80000000
+}
+// How different two vertices look: first the normal counts, then the UV and the colour.
+fn unlike(a: &Vertex, b: &Vertex) -> f32 {
+  var u = a.uv.x - b.uv.x
+  var v = a.uv.y - b.uv.y
+  var d = u * u + v * v
+  return a.normal.distanceSquared(b.normal) * 4.0f + d / (1.0f + d) + (a.color != b.color ? 0.5f : 0.0f)
+}
+fn upwards(a: &u64, b: &u64) -> ops.Ordering { return *a < *b ? .Less : *a > *b ? .Greater : .Equal }
+// The smallest ball around two.
+fn around(a: Ball, b: Ball) -> Ball {
+  var d = a.at.distance(b.at)
+  if (d + b.radius <= a.radius) return a
+  if (d + a.radius <= b.radius) return b
+  var r = (d + a.radius + b.radius) * 0.5f
+  return { Vec3.lerp(a.at, b.at, (r - a.radius) / d), r }
+}
+// Makes a ball large enough for another one, whatever the rounding.
+fn holding(big: Ball, small: Ball) -> Ball {
+  return { big.at, math.max(big.radius, (big.at.distance(small.at) + small.radius) * 1.00001f) }
+}
+
+impl Spot {
+  fn sub(self: Self, b: Spot) -> Spot { return { self.x - b.x, self.y - b.y, self.z - b.z } }
+  fn dot(self: Self, b: Spot) -> f64 { return self.x * b.x + self.y * b.y + self.z * b.z }
+  fn cross(self: Self, b: Spot) -> Spot { return { self.y * b.z - self.z * b.y, self.z * b.x - self.x * b.z, self.x * b.y - self.y * b.x } }
+  fn scale(self: Self, s: f64) -> Spot { return { self.x * s, self.y * s, self.z * s } }
+  fn length(self: Self) -> f64 { return wide.sqrt(self.dot(self)) }
+}
+impl Quadric {
+  // Squared distances to the plane n p + d = 0.
+  fn plane(n: Spot, d: f64, k: f64) -> Self {
+    return { n.x * n.x * k, n.y * n.y * k, n.z * n.z * k, n.x * n.y * k, n.x * n.z * k, n.y * n.z * k, n.x * d * k, n.y * d * k, n.z * d * k, d * d * k, k }
+  }
+  fn add(self: &mut Self, o: &Quadric) {
+    self.xx += o.xx
+    self.yy += o.yy
+    self.zz += o.zz
+    self.xy += o.xy
+    self.xz += o.xz
+    self.yz += o.yz
+    self.x += o.x
+    self.y += o.y
+    self.z += o.z
+    self.c += o.c
+    self.w += o.w
+  }
+  fn at(self: &Self, p: Spot) -> f64 {
+    return self.c + p.x * (self.xx * p.x + 2.0 * (self.x + self.xy * p.y)) + p.y * (self.yy * p.y + 2.0 * (self.y + self.yz * p.z)) +
+      p.z * (self.zz * p.z + 2.0 * (self.z + self.xz * p.x))
+  }
+}
+
+fn heapPush(heap: &mut Vec<u64>, key: u64) -> bool {
+  if (!ok(heap.push(key))) return false
+  var h = heap.asMutSlice()
+  var i = h.len - 1
+  while (i > 0 && h[(i - 1) / 2] > key) {
+    h[i] = h[(i - 1) / 2]
+    i = (i - 1) / 2
+  }
+  h[i] = key
+  return true
+}
+fn heapPop(heap: &mut Vec<u64>) -> Option<u64> {
+  var last = match heap.pop() { .Some(v) => v, .None => { return .None } }
+  var h = heap.asMutSlice()
+  if (h.len == 0) return .Some(last)
+  var top = h[0]
+  var i: usize = 0
+  while (true) {
+    var k = i * 2 + 1
+    if (k >= h.len) break
+    if (k + 1 < h.len && h[k + 1] < h[k]) k++
+    if (h[k] >= last) break
+    h[i] = h[k]
+    i = k
+  }
+  h[i] = last
+  return .Some(top)
+}
+
+// One round of a radix sort.
+fn sortByte(from: &[u64], to: &mut [u64], shift: u64) {
+  var count: [257]u32 = {}
+  for (var i: usize = 0; i < from.len; i++) count[@cast<usize>((from[i] >> shift) & 255) + 1]++
+  for (var i: usize = 0; i < 256; i++) count[i + 1] += count[i]
+  for (var i: usize = 0; i < from.len; i++) {
+    var k = @cast<usize>((from[i] >> shift) & 255)
+    to[count[k]] = from[i]
+    count[k]++
+  }
+}
+
+// What all threads read while they work on one level.
+struct Plan<'a> {
+  vertices: &'a [Vertex],
+  // The first vertex with the same position, for each vertex.
+  places: &'a [u32],
+  colored: bool,
+  corners: &'a [u32],
+  // Triangles to cut into pieces, a chunk per task. Empty while groups are simplified.
+  order: &'a [u32],
+  chunks: &'a [u32],
+  pieces: &'a [Piece],
+  members: &'a [u32],
+  bonds: &'a [Bond],
+  // Places that must stay, because another group has them, too.
+  fixed: &'a [u8],
+  tasks: usize,
+}
+
+// One thread with its tools, kept from task to task.
+owned struct Bench {
+  a: AllocRef,
+  id: u32,
+  failed: bool,
+  // Results.
+  corners: Vec<u32>,
+  sizes: Vec<u32>,
+  // Triangles at work, as vertices of the mesh.
+  tri: Vec<u32>,
+  // For cutting.
+  lo: Vec<Vec3>, hi: Vec<Vec3>, order: Vec<u32>, spare: Vec<u32>, keys: Vec<u64>, spareKeys: Vec<u64>, side: Vec<u8>, right: Vec<f32>,
+  seen: Vec<u32>, stamp: u32,
+  // For simplifying. Corners and places get small numbers of their own.
+  cornerOf: Vec<u32>, placeOf: Vec<u32>,
+  names: Vec<u32>, placeNames: Vec<u32>, at: Vec<u32>, spots: Vec<Spot>,
+  sideStart: Vec<u32>, sideList: Vec<u32>, ownStart: Vec<u32>, own: Vec<u32>,
+  // Places where corners have different UVs.
+  seams: Vec<u8>,
+  local: Vec<u32>,
+  shape: Vec<Quadric>, finish: Vec<Quadric>, traits: Vec<f64>, slopes: Vec<f64>,
+  start: Vec<u32>, list: Vec<u32>, opens: Vec<u8>, goes: Vec<u32>, placeGoes: Vec<u32>, used: Vec<u8>,
+  moves: Vec<Move>, sorted: Vec<u32>, bucket: Vec<u32>,
+}
+
+impl Bench {
+  fn new(a: AllocRef, id: u32, vertices: usize) -> Self {
+    var b: Bench = {
+      .a = a, .id = id, .corners = Vec<u32>.new(a), .sizes = Vec<u32>.new(a), .tri = Vec<u32>.new(a), .lo = Vec<Vec3>.new(a), .hi = Vec<Vec3>.new(a),
+      .order = Vec<u32>.new(a), .spare = Vec<u32>.new(a), .keys = Vec<u64>.new(a), .spareKeys = Vec<u64>.new(a), .side = Vec<u8>.new(a), .right = Vec<f32>.new(a),
+      .seen = Vec<u32>.new(a), .cornerOf = Vec<u32>.new(a), .placeOf = Vec<u32>.new(a), .names = Vec<u32>.new(a), .placeNames = Vec<u32>.new(a),
+      .at = Vec<u32>.new(a), .spots = Vec<Spot>.new(a), .sideStart = Vec<u32>.new(a), .sideList = Vec<u32>.new(a), .ownStart = Vec<u32>.new(a), .own = Vec<u32>.new(a),
+      .seams = Vec<u8>.new(a), .local = Vec<u32>.new(a),
+      .shape = Vec<Quadric>.new(a), .finish = Vec<Quadric>.new(a), .traits = Vec<f64>.new(a), .slopes = Vec<f64>.new(a), .start = Vec<u32>.new(a),
+      .list = Vec<u32>.new(a), .opens = Vec<u8>.new(a), .goes = Vec<u32>.new(a), .placeGoes = Vec<u32>.new(a), .used = Vec<u8>.new(a),
+      .moves = Vec<Move>.new(a), .sorted = Vec<u32>.new(a), .bucket = Vec<u32>.new(a),
+    }
+    b.failed = !ok(b.seen.pushRepeated(0, vertices)) || !ok(b.cornerOf.pushRepeated(NONE, vertices)) || !ok(b.placeOf.pushRepeated(NONE, vertices)) ||
+      !ok(b.bucket.pushRepeated(0, 2049))
+    return b
+  }
+
+  // Sorts `keys` by their upper halves, and keeps the order of equals.
+  fn sortKeys(self: &mut Self) {
+    var n = self.keys.len()
+    self.spareKeys.clear()
+    if (!ok(self.spareKeys.pushRepeated(0, n))) {
+      self.failed = true
+      return
+    }
+    for (var shift: u64 = 32; shift < 64; shift += 16) {
+      sortByte(self.keys.asSlice(), self.spareKeys.asMutSlice(), shift)
+      sortByte(self.spareKeys.asSlice(), self.keys.asMutSlice(), shift + 8)
+    }
+  }
+
+  // Cuts the triangles in `tri` into pieces.
+  fn cutAll(self: &mut Self, plan: &Plan) {
+    var n = self.tri.len() / 3
+    self.lo.clear()
+    self.hi.clear()
+    self.order.clear()
+    self.side.clear()
+    self.right.clear()
+    self.spare.clear()
+    var fine = ok(self.lo.reserve(n)) && ok(self.hi.reserve(n)) && ok(self.order.reserve(n * 3)) && ok(self.side.pushRepeated(0, n)) &&
+      ok(self.right.pushRepeated(0.0, n + 1)) && ok(self.spare.pushRepeated(0, n))
+    for (var i: usize = 0; fine && i < n; i++) {
+      var a = plan.vertices[*self.tri.at(i * 3)].position
+      var b = plan.vertices[*self.tri.at(i * 3 + 1)].position
+      var c = plan.vertices[*self.tri.at(i * 3 + 2)].position
+      fine = ok(self.lo.push(a.min(b).min(c))) && ok(self.hi.push(a.max(b).max(c)))
+    }
+    for (var k: usize = 0; fine && k < 3; k++) {
+      self.keys.clear()
+      for (var i: usize = 0; fine && i < n; i++) {
+        fine = ok(self.keys.push((@cast<u64>(rank(axis(self.lo.at(i).add(*self.hi.at(i)), k))) << 32) | @cast<u64>(i)))
+      }
+      if (fine) self.sortKeys()
+      for (var i: usize = 0; fine && i < n; i++) fine = ok(self.order.push(@cast<u32>(*self.keys.at(i) & 0xffffffff)))
+    }
+    if (!fine || self.failed) {
+      self.failed = true
+      return
+    }
+    self.cut(0, n)
+  }
+  // How many triangles from `first` on share few enough corners for one piece.
+  fn fitting(self: &mut Self, k: usize, first: usize, last: usize) -> usize {
+    self.stamp++
+    var base = k * self.lo.len()
+    var corners: usize = 0
+    for (var i = first; i < last; i++) {
+      var t = @cast<usize>(*self.order.at(base + i)) * 3
+      for (var e: usize = 0; e < 3; e++) {
+        var v = *self.tri.at(t + e)
+        if (*self.seen.at(v) == self.stamp) continue
+        self.seen.asMutSlice()[v] = self.stamp
+        corners++
+      }
+      if (corners > CORNERS) return i - first
+    }
+    return last - first
+  }
+  fn cut(self: &mut Self, first: usize, last: usize) {
+    var n = last - first
+    var small = n <= PIECE
+    if (small && self.fitting(0, first, last) == n) {
+      var fine = ok(self.sizes.push(@cast<u32>(n)))
+      for (var i = first; fine && i < last; i++) {
+        var t = @cast<usize>(*self.order.at(i)) * 3
+        for (var e: usize = 0; fine && e < 3; e++) fine = ok(self.corners.push(*self.tri.at(t + e)))
+      }
+      if (!fine) self.failed = true
+      return
+    }
+    // The cut that leaves the smallest boxes. Left of it, all pieces are full.
+    var total = self.lo.len()
+    var best: f32 = 3.0e38
+    var bestAxis: usize = 0
+    var bestCount: usize = 0
+    for (var k: usize = 0; k < 3; k++) {
+      var fits = small ? self.fitting(k, first, last) : PIECE
+      var order = self.order.asSlice()[k * total + first..k * total + last]
+      var lo = self.lo.asSlice()
+      var hi = self.hi.asSlice()
+      var right = self.right.asMutSlice()
+      var a = Vec3.splat(3.0e38)
+      var b = Vec3.splat(-3.0e38)
+      for (var i = n; i > 0; i--) {
+        a = a.min(lo[order[i - 1]])
+        b = b.max(hi[order[i - 1]])
+        right[i - 1] = areaOf(a, b)
+      }
+      a = Vec3.splat(3.0e38)
+      b = Vec3.splat(-3.0e38)
+      for (var i: usize = 1; i < n; i++) {
+        a = a.min(lo[order[i - 1]])
+        b = b.max(hi[order[i - 1]])
+        if (i % fits != 0 || (small && i != fits)) continue
+        var cost = areaOf(a, b) * @cast<f32>(i) + right[i] * @cast<f32>(n - i)
+        if (cost < best) {
+          best = cost
+          bestAxis = k
+          bestCount = i
+        }
+      }
+    }
+    if (bestCount == 0) bestCount = n / 2
+    for (var i = first; i < last; i++) {
+      var t = *self.order.at(bestAxis * total + i)
+      self.side.asMutSlice()[t] = i - first < bestCount ? 0 : 1
+    }
+    for (var k: usize = 0; k < 3; k++) {
+      var order = self.order.asMutSlice()[k * total + first..k * total + last]
+      var spare = self.spare.asMutSlice()
+      var side = self.side.asSlice()
+      var left: usize = 0
+      var kept: usize = 0
+      for (var i: usize = 0; i < n; i++) {
+        var t = order[i]
+        if (side[t] == 0) {
+          order[left] = t
+          left++
+        } else {
+          spare[kept] = t
+          kept++
+        }
+      }
+      for (var i: usize = 0; i < kept; i++) order[left + i] = spare[i]
+    }
+    self.cut(first, first + bestCount)
+    self.cut(first + bestCount, last)
+  }
+
+  // The triangles around a place are in list[start[p]..start[p + 1]], those of a corner in own[ownStart[c]..].
+  fn gatherSides(self: &mut Self) -> bool {
+    var places = self.spots.len()
+    var corners = self.names.len()
+    self.start.clear()
+    self.list.clear()
+    self.ownStart.clear()
+    self.own.clear()
+    if (!ok(self.start.pushRepeated(0, places + 2)) || !ok(self.list.pushRepeated(0, self.local.len())) || !ok(self.ownStart.pushRepeated(0, corners + 2)) ||
+      !ok(self.own.pushRepeated(0, self.local.len()))) return false
+    var start = self.start.asMutSlice()
+    var list = self.list.asMutSlice()
+    var t = self.local.asSlice()
+    var at = self.at.asSlice()
+    for (var i: usize = 0; i < t.len; i++) start[@cast<usize>(at[t[i]]) + 2]++
+    for (var i: usize = 0; i < places; i++) start[i + 2] += start[i + 1]
+    for (var i: usize = 0; i < t.len; i++) {
+      var p = @cast<usize>(at[t[i]]) + 1
+      list[start[p]] = @cast<u32>(i / 3)
+      start[p]++
+    }
+    var ownStart = self.ownStart.asMutSlice()
+    var own = self.own.asMutSlice()
+    for (var i: usize = 0; i < t.len; i++) ownStart[@cast<usize>(t[i]) + 2]++
+    for (var i: usize = 0; i < corners; i++) ownStart[i + 2] += ownStart[i + 1]
+    for (var i: usize = 0; i < t.len; i++) {
+      var c = @cast<usize>(t[i]) + 1
+      own[ownStart[c]] = @cast<u32>(i / 3)
+      ownStart[c]++
+    }
+    return true
+  }
+  // Whether a triangle runs from one place to another.
+  fn runs(self: &Self, a: u32, b: u32) -> bool {
+    var t = self.local.asSlice()
+    var at = self.at.asSlice()
+    var list = self.list.asSlice()[*self.start.at(a)..*self.start.at(a + 1)]
+    for (var i: usize = 0; i < list.len; i++) {
+      var k = @cast<usize>(list[i]) * 3
+      var x = at[t[k]]
+      var y = at[t[k + 1]]
+      var z = at[t[k + 2]]
+      if ((x == a && y == b) || (y == a && z == b) || (z == a && x == b)) return true
+    }
+    return false
+  }
+  // Whether the surface with normal `n` goes on behind the side from `b` to `a`. The back of a leaf or a sheet of
+  // paper is no more of it, or nothing would hold its outline.
+  fn goesOn(self: &Self, a: u32, b: u32, n: Spot) -> bool {
+    var t = self.local.asSlice()
+    var at = self.at.asSlice()
+    var list = self.list.asSlice()[*self.start.at(a)..*self.start.at(a + 1)]
+    for (var i: usize = 0; i < list.len; i++) {
+      var k = @cast<usize>(list[i]) * 3
+      var x = at[t[k]]
+      var y = at[t[k + 1]]
+      var z = at[t[k + 2]]
+      if (!((x == a && y == b) || (y == a && z == b) || (z == a && x == b))) continue
+      var p = *self.spots.at(x)
+      var m = self.spots.at(y).sub(p).cross(self.spots.at(z).sub(p))
+      if (m.dot(n) >= -0.9 * m.length()) return true
+    }
+    return false
+  }
+  // What the normals, UVs and colours around corner `w` lose when it becomes corner `to`.
+  fn loss(self: &Self, w: u32, to: u32, kinds: usize) -> f64 {
+    var p = *self.spots.at(*self.at.at(to))
+    var q = self.finish.at(w)
+    var r = q.at(p)
+    var g = self.slopes.asSlice()[@cast<usize>(w) * kinds * 4..]
+    var s = self.traits.asSlice()[@cast<usize>(to) * kinds..]
+    for (var k: usize = 0; k < kinds; k++) {
+      r += s[k] * (s[k] * q.w - 2.0 * (g[k * 4] * p.x + g[k * 4 + 1] * p.y + g[k * 4 + 2] * p.z + g[k * 4 + 3]))
+    }
+    r = r < 0.0 ? -r : r
+    // Beyond this, the place as a whole is off.
+    return r < q.w ? r : q.w
+  }
+  // The corner at place `q` that corner `w` can become, or NONE. Seams between UVs stay whole.
+  fn goal(self: &Self, w: u32, q: u32, kinds: usize, cost: &mut f64) -> u32 {
+    var p = *self.at.at(w)
+    var t = self.local.asSlice()
+    var at = self.at.asSlice()
+    var best = NEVER
+    var found = NONE
+    var list = self.own.asSlice()[*self.ownStart.at(w)..*self.ownStart.at(w + 1)]
+    for (var i: usize = 0; i < list.len; i++) {
+      var k = @cast<usize>(list[i]) * 3
+      for (var e: usize = 0; e < 3; e++) {
+        var to = t[k + e]
+        if (at[to] != q || to == found) continue
+        var z = self.loss(w, to, kinds)
+        if (z < best) {
+          best = z
+          found = to
+        }
+      }
+    }
+    if (found == NONE) {
+      var others = self.sideList.asSlice()[*self.sideStart.at(q)..*self.sideStart.at(q + 1)]
+      if (list.len == 0) {
+        *cost = 0.0
+        return others[0]
+      }
+      if (*self.seams.at(p) != 0) {
+        *cost = NEVER
+        return NONE
+      }
+      for (var i: usize = 0; i < others.len; i++) {
+        var z = self.loss(w, others[i], kinds)
+        if (z < best) {
+          best = z
+          found = others[i]
+        }
+      }
+    }
+    *cost = best
+    return found
+  }
+  // What it costs to move everything at place `a` to place `b`.
+  fn price(self: &Self, plan: &Plan, a: u32, b: u32, kinds: usize) -> f64 {
+    if (plan.fixed[*self.placeNames.at(a)] != 0) return NEVER
+    var open = *self.opens.at(a)
+    if (open != 0) {
+      // An end of the surface: one side comes in, one goes out, and it moves along them.
+      if (open != 0x11 || (self.runs(a, b) && self.runs(b, a))) return NEVER
+    }
+    var q = self.shape.at(a)
+    var e = q.at(*self.spots.at(b))
+    e = (e < 0.0 ? -e : e) / (q.w > 0.0 ? q.w : 1.0)
+    var sides = self.sideList.asSlice()[*self.sideStart.at(a)..*self.sideStart.at(a + 1)]
+    for (var i: usize = 0; i < sides.len; i++) {
+      var c = NEVER
+      _ = self.goal(sides[i], b, kinds, &mut c)
+      if (c >= NEVER) return NEVER
+      e += c
+    }
+    return e
+  }
+  // Whether a triangle around `a` would turn over when it moves to `b`.
+  fn turnsOver(self: &Self, a: u32, b: u32) -> bool {
+    var t = self.local.asSlice()
+    var at = self.at.asSlice()
+    var goes = self.placeGoes.asSlice()
+    var s = self.spots.asSlice()
+    var list = self.list.asSlice()[*self.start.at(a)..*self.start.at(a + 1)]
+    for (var i: usize = 0; i < list.len; i++) {
+      var k = @cast<usize>(list[i]) * 3
+      var e: usize = at[t[k]] == a ? 0 : at[t[k + 1]] == a ? 1 : 2
+      var r = goes[at[t[k + (e + 1) % 3]]]
+      var q = goes[at[t[k + (e + 2) % 3]]]
+      if (r == b || q == b || r == q || r == a || q == a) continue
+      var side = s[q].sub(s[r])
+      var old = side.cross(s[a].sub(s[r]))
+      var now = side.cross(s[b].sub(s[r]))
+      if (old.dot(now) <= 0.25 * wide.sqrt(old.dot(old) * now.dot(now))) return true
+    }
+    return false
+  }
+
+  // Numbers the corners and places of `tri` from 0.
+  fn number(self: &mut Self, plan: &Plan) -> bool {
+    self.names.clear()
+    self.placeNames.clear()
+    self.at.clear()
+    self.local.clear()
+    var fine = ok(self.local.reserve(self.tri.len()))
+    for (var i: usize = 0; fine && i < self.tri.len(); i++) {
+      var v = *self.tri.at(i)
+      var c = *self.cornerOf.at(v)
+      if (c == NONE) {
+        c = @cast<u32>(self.names.len())
+        self.cornerOf.asMutSlice()[v] = c
+        var p = *self.placeOf.at(plan.places[v])
+        fine = ok(self.names.push(v))
+        if (p == NONE) {
+          p = @cast<u32>(self.placeNames.len())
+          self.placeOf.asMutSlice()[plan.places[v]] = p
+          fine = fine && ok(self.placeNames.push(plan.places[v]))
+        }
+        fine = fine && ok(self.at.push(p))
+      }
+      fine = fine && ok(self.local.push(c))
+    }
+    // Clean for the next task.
+    for (var i: usize = 0; i < self.names.len(); i++) self.cornerOf.asMutSlice()[*self.names.at(i)] = NONE
+    for (var i: usize = 0; i < self.placeNames.len(); i++) self.placeOf.asMutSlice()[*self.placeNames.at(i)] = NONE
+    return fine
+  }
+
+  // Simplifies `tri` towards `target` corners by moving vertices onto others. Returns the error.
+  fn simplify(self: &mut Self, plan: &Plan, target: usize) -> f32 {
+    var kinds: usize = plan.colored ? 8 : 5
+    if (!self.number(plan)) {
+      self.failed = true
+      return 0.0
+    }
+    var corners = self.names.len()
+    var places = self.placeNames.len()
+    var lo = Vec3.splat(3.0e38)
+    var hi = Vec3.splat(-3.0e38)
+    for (var i: usize = 0; i < places; i++) {
+      var p = plan.vertices[*self.placeNames.at(i)].position
+      lo = lo.min(p)
+      hi = hi.max(p)
+    }
+    var size = hi.sub(lo)
+    var extent = @cast<f64>(math.max(size.x, math.max(size.y, size.z)))
+    if (!(extent > 0.0)) extent = 1.0
+    // UVs count in the same way: next to the part of the picture that is on this group.
+    var low = plan.vertices[*self.names.at(0)].uv
+    var high = low
+    for (var i: usize = 1; i < corners; i++) {
+      var uv = plan.vertices[*self.names.at(i)].uv
+      low = { math.min(low.x, uv.x), math.min(low.y, uv.y) }
+      high = { math.max(high.x, uv.x), math.max(high.y, uv.y) }
+    }
+    var wideness = @cast<f64>(math.max(high.x - low.x, high.y - low.y))
+    if (!(wideness > 0.0 && wideness < 1.0e30)) wideness = 1.0e30
+    self.spots.clear()
+    self.seams.clear()
+    self.sideStart.clear()
+    self.sideList.clear()
+    self.shape.clear()
+    self.finish.clear()
+    self.traits.clear()
+    self.slopes.clear()
+    var empty: Quadric = {}
+    var fine = ok(self.sideStart.pushRepeated(0, places + 2)) && ok(self.sideList.pushRepeated(0, corners)) && ok(self.shape.pushRepeated(empty, places)) &&
+      ok(self.seams.pushRepeated(0, places)) &&
+      ok(self.finish.pushRepeated(empty, corners)) && ok(self.traits.reserve(corners * kinds)) && ok(self.slopes.pushRepeated(0.0, corners * kinds * 4)) &&
+      ok(self.spots.reserve(places))
+    for (var i: usize = 0; fine && i < places; i++) {
+      var p = plan.vertices[*self.placeNames.at(i)].position.sub(lo)
+      fine = ok(self.spots.push({ @cast<f64>(p.x) / extent, @cast<f64>(p.y) / extent, @cast<f64>(p.z) / extent }))
+    }
+    for (var i: usize = 0; fine && i < corners; i++) {
+      var v = &plan.vertices[*self.names.at(i)]
+      var one: [8]f64 = { @cast<f64>(v.normal.x) * WEIGHT, @cast<f64>(v.normal.y) * WEIGHT, @cast<f64>(v.normal.z) * WEIGHT,
+        @cast<f64>(v.uv.x - low.x) / wideness, @cast<f64>(v.uv.y - low.y) / wideness,
+        @cast<f64>(v.color & 255) / 255.0 * WEIGHT, @cast<f64>((v.color >> 8) & 255) / 255.0 * WEIGHT, @cast<f64>((v.color >> 16) & 255) / 255.0 * WEIGHT }
+      fine = ok(self.traits.pushSlice(one[..kinds]))
+      self.sideStart.asMutSlice()[@cast<usize>(*self.at.at(i)) + 2]++
+    }
+    if (!fine || !self.gatherSides()) {
+      self.failed = true
+      return 0.0
+    }
+    var sides = self.sideStart.asMutSlice()
+    for (var i: usize = 0; i < places; i++) sides[i + 2] += sides[i + 1]
+    for (var i: usize = 0; i < corners; i++) {
+      var p = @cast<usize>(*self.at.at(i)) + 1
+      self.sideList.asMutSlice()[*self.sideStart.at(p)] = @cast<u32>(i)
+      self.sideStart.asMutSlice()[p]++
+    }
+    for (var i: usize = 0; i < corners; i++) {
+      var p = @cast<usize>(*self.at.at(i))
+      var mine = plan.vertices[*self.names.at(i)].uv
+      var other = plan.vertices[*self.names.at(*self.sideList.at(*self.sideStart.at(p)))].uv
+      if (mine.x != other.x || mine.y != other.y) self.seams.asMutSlice()[p] = 1
+    }
+    self.weigh(kinds)
+
+    var worst: f64 = 0.0
+    while (self.local.len() > target && self.round(plan, target, kinds, &mut worst)) {}
+    for (var i: usize = 0; i < self.local.len(); i++) {
+      var v = *self.names.at(*self.local.at(i))
+      self.tri.asMutSlice()[i] = v
+    }
+    self.tri.truncate(self.local.len())
+    return @cast<f32>(wide.sqrt(worst) * extent)
+  }
+  // Remembers for every place and corner the surface as it is now.
+  fn weigh(self: &mut Self, kinds: usize) {
+    for (var i: usize = 0; i < self.local.len(); i += 3) {
+      var c: [3]u32 = { *self.local.at(i), *self.local.at(i + 1), *self.local.at(i + 2) }
+      var a: [3]u32 = { *self.at.at(c[0]), *self.at.at(c[1]), *self.at.at(c[2]) }
+      var p0 = *self.spots.at(a[0])
+      var u = self.spots.at(a[1]).sub(p0)
+      var v = self.spots.at(a[2]).sub(p0)
+      var n = u.cross(v)
+      var twice = n.length()
+      if (!(twice > 0.0)) continue
+      n = n.scale(1.0 / twice)
+      var root = wide.sqrt(twice)
+      var flat = Quadric.plane(n, -n.dot(p0), root)
+      for (var e: usize = 0; e < 3; e++) {
+        self.shape.asMutSlice()[a[e]].add(&flat)
+        var b = a[(e + 1) % 3]
+        if (self.goesOn(b, a[e], n)) continue
+        // Ends of the surface keep their outline.
+        var way = self.spots.at(b).sub(*self.spots.at(a[e]))
+        var out = way.cross(n)
+        var len = way.length()
+        var size = out.length()
+        if (!(size > 0.0)) continue
+        out = out.scale(1.0 / size)
+        var rim = Quadric.plane(out, -out.dot(*self.spots.at(a[e])), 10.0 * len)
+        var more = Quadric.plane(n, -n.dot(p0), 10.0 * root)
+        more.w = 0.0
+        rim.add(&more)
+        self.shape.asMutSlice()[a[e]].add(&rim)
+        self.shape.asMutSlice()[b].add(&rim)
+      }
+      // Normals, UVs and colours as straight slopes over the triangle.
+      var uu = u.dot(u)
+      var uv = u.dot(v)
+      var vv = v.dot(v)
+      var det = uu * vv - uv * uv
+      var r = det == 0.0 ? 0.0 : 1.0 / det
+      var area = twice * 0.5
+      var sum: Quadric = {}
+      for (var k: usize = 0; k < kinds; k++) {
+        var t0 = *self.traits.at(@cast<usize>(c[0]) * kinds + k)
+        var t1 = *self.traits.at(@cast<usize>(c[1]) * kinds + k) - t0
+        var t2 = *self.traits.at(@cast<usize>(c[2]) * kinds + k) - t0
+        var x = (vv * t1 - uv * t2) * r
+        var y = (uu * t2 - uv * t1) * r
+        var g: Spot = { u.x * x + v.x * y, u.y * x + v.y * y, u.z * x + v.z * y }
+        var d = t0 - g.dot(p0)
+        var one = Quadric.plane(g, d, area)
+        one.w = 0.0
+        sum.add(&one)
+        for (var e: usize = 0; e < 3; e++) {
+          var s = self.slopes.asMutSlice()[(@cast<usize>(c[e]) * kinds + k) * 4..]
+          s[0] += g.x * area
+          s[1] += g.y * area
+          s[2] += g.z * area
+          s[3] += d * area
+        }
+      }
+      sum.w = area
+      for (var e: usize = 0; e < 3; e++) self.finish.asMutSlice()[c[e]].add(&sum)
+    }
+  }
+  // Moves the cheapest places that do not touch each other. False when nothing can move.
+  fn round(self: &mut Self, plan: &Plan, target: usize, kinds: usize, worst: &mut f64) -> bool {
+    var places = self.spots.len()
+    var corners = self.names.len()
+    self.opens.clear()
+    self.moves.clear()
+    self.goes.clear()
+    self.placeGoes.clear()
+    self.used.clear()
+    var fine = self.gatherSides() && ok(self.opens.pushRepeated(0, places)) && ok(self.goes.reserve(corners)) && ok(self.placeGoes.reserve(places)) &&
+      ok(self.used.pushRepeated(0, places))
+    for (var i: usize = 0; fine && i < corners; i++) fine = ok(self.goes.push(@cast<u32>(i)))
+    for (var i: usize = 0; fine && i < places; i++) fine = ok(self.placeGoes.push(@cast<u32>(i)))
+    for (var i: usize = 0; fine && i < self.local.len(); i++) {
+      var a = *self.at.at(*self.local.at(i))
+      var b = *self.at.at(*self.local.at(i % 3 == 2 ? i - 2 : i + 1))
+      if (self.runs(b, a)) continue
+      // Sides that go out in the low half, sides that come in in the high one.
+      var opens = self.opens.asMutSlice()
+      if ((opens[a] & 15) < 3) opens[a] += 1
+      if ((opens[b] >> 4) < 3) opens[b] += 16
+    }
+    for (var i: usize = 0; fine && i < self.local.len(); i++) {
+      var a = *self.at.at(*self.local.at(i))
+      var b = *self.at.at(*self.local.at(i % 3 == 2 ? i - 2 : i + 1))
+      if (a > b && self.runs(b, a)) continue
+      var x = self.price(plan, a, b, kinds)
+      var y = self.price(plan, b, a, kinds)
+      if (x < NEVER || y < NEVER) fine = ok(self.moves.push(x <= y ? { x, a, b } : { y, b, a }))
+    }
+    // Roughly by cost: the exponent and three more bits.
+    self.sorted.clear()
+    fine = fine && ok(self.sorted.pushRepeated(0, self.moves.len()))
+    if (!fine) {
+      self.failed = true
+      return false
+    }
+    if (self.moves.len() == 0) return false
+    {
+      var bucket = self.bucket.asMutSlice()
+      var sorted = self.sorted.asMutSlice()
+      var moves = self.moves.asSlice()
+      for (var i: usize = 0; i < bucket.len; i++) bucket[i] = 0
+      for (var i: usize = 0; i < moves.len; i++) bucket[@cast<usize>((@bitcast<u32>(@cast<f32>(moves[i].cost)) >> 20) & 2047) + 1]++
+      for (var i: usize = 0; i + 1 < bucket.len; i++) bucket[i + 1] += bucket[i]
+      for (var i: usize = 0; i < moves.len; i++) {
+        var k = @cast<usize>((@bitcast<u32>(@cast<f32>(moves[i].cost)) >> 20) & 2047)
+        sorted[bucket[k]] = @cast<u32>(i)
+        bucket[k]++
+      }
+    }
+    // A third of what is too much at a time, so that costs stay up to date.
+    var want = (self.local.len() - target) / 9
+    if (want < 2) want = 2
+    var edge = want / 2
+    var done: usize = 0
+    for (var i: usize = 0; i < self.sorted.len() && done < want; i++) {
+      var m = *self.moves.at(*self.sorted.at(i))
+      var limit = edge < self.sorted.len() ? 1.5 * self.moves.at(*self.sorted.at(edge)).cost : NEVER
+      if (m.cost > limit && m.cost > *worst && done > want / 6) break
+      if (*self.used.at(m.from) != 0 || *self.used.at(m.to) != 0) continue
+      if (self.turnsOver(m.from, m.to)) {
+        edge++
+        continue
+      }
+      for (var k = *self.sideStart.at(m.from); k < *self.sideStart.at(m.from + 1); k++) {
+        var w = *self.sideList.at(k)
+        var c: f64 = 0.0
+        var to = self.goal(w, m.to, kinds, &mut c)
+        self.goes.asMutSlice()[w] = to
+      }
+      self.placeGoes.asMutSlice()[m.from] = m.to
+      self.used.asMutSlice()[m.from] = 1
+      self.used.asMutSlice()[m.to] = 1
+      if (m.cost > *worst) *worst = m.cost
+      done += *self.opens.at(m.from) != 0 ? 1 : 2
+    }
+    if (done == 0) return false
+    for (var i: usize = 0; i < corners; i++) {
+      var to = @cast<usize>(*self.goes.at(i))
+      if (to == i) continue
+      var q = *self.finish.at(i)
+      self.finish.asMutSlice()[to].add(&q)
+      var s = self.slopes.asMutSlice()
+      for (var k: usize = 0; k < kinds * 4; k++) s[to * kinds * 4 + k] += s[i * kinds * 4 + k]
+    }
+    for (var i: usize = 0; i < places; i++) {
+      var to = @cast<usize>(*self.placeGoes.at(i))
+      if (to == i) continue
+      var q = *self.shape.at(i)
+      self.shape.asMutSlice()[to].add(&q)
+    }
+    var t = self.local.asMutSlice()
+    var at = self.at.asSlice()
+    var goes = self.goes.asSlice()
+    var n: usize = 0
+    for (var i: usize = 0; i < t.len; i += 3) {
+      var a = goes[t[i]]
+      var b = goes[t[i + 1]]
+      var c = goes[t[i + 2]]
+      if (at[a] == at[b] || at[b] == at[c] || at[c] == at[a]) continue
+      t[n] = a
+      t[n + 1] = b
+      t[n + 2] = c
+      n += 3
+    }
+    self.local.truncate(n)
+    return true
+  }
+
+  // The cell of a grid that each corner of `tri` falls into. Fixed places have cells of their own.
+  fn cells(self: &mut Self, plan: &Plan, lo: Vec3, extent: f32, grid: u32) -> usize {
+    self.keys.clear()
+    var fine = true
+    for (var i: usize = 0; fine && i < self.tri.len(); i++) {
+      var p = plan.places[*self.tri.at(i)]
+      var key = (@cast<u64>(1) << 40) | @cast<u64>(p)
+      if (plan.fixed[p] == 0) {
+        var q = plan.vertices[p].position.sub(lo).scale(@cast<f32>(grid - 1) / extent)
+        key = (@cast<u64>(@cast<u32>(q.x + 0.5f)) << 22) | (@cast<u64>(@cast<u32>(q.y + 0.5f)) << 11) | @cast<u64>(@cast<u32>(q.z + 0.5f))
+      }
+      fine = ok(self.keys.push(key))
+    }
+    if (!fine) self.failed = true
+    var k = self.keys.asSlice()
+    var n: usize = 0
+    for (var i: usize = 0; i + 2 < k.len; i += 3) if (k[i] != k[i + 1] && k[i + 1] != k[i + 2] && k[i + 2] != k[i]) n++
+    return n
+  }
+  // The last resort for crumbs and broken surfaces: everything in one cell of a grid becomes one vertex.
+  fn crumble(self: &mut Self, plan: &Plan, target: usize) -> f32 {
+    var lo = Vec3.splat(3.0e38)
+    var hi = Vec3.splat(-3.0e38)
+    for (var i: usize = 0; i < self.tri.len(); i++) {
+      var p = plan.vertices[*self.tri.at(i)].position
+      lo = lo.min(p)
+      hi = hi.max(p)
+    }
+    var size = hi.sub(lo)
+    var extent = math.max(size.x, math.max(size.y, math.max(size.z, 1.0e-20f)))
+    var few: u32 = 1
+    var many: u32 = 1025
+    while (many - few > 1) {
+      var grid = (few + many) / 2
+      if (self.cells(plan, lo, extent, grid) * 3 <= target) few = grid
+      else many = grid
+    }
+    _ = self.cells(plan, lo, extent, few)
+    // Corners of the same cell next to each other.
+    self.spareKeys.clear()
+    self.moves.clear()
+    var fine = true
+    var list = Vec<u64>.new(self.a)
+    for (var i: usize = 0; fine && i < self.keys.len(); i++) fine = ok(list.push((*self.keys.at(i) << 22) | @cast<u64>(i)))
+    slices.sortBy(list.asMutSlice(), upwards)
+    var error: f32 = 0.0
+    var old = Vec<u32>.new(self.a)
+    fine = fine && ok(old.pushSlice(self.tri.asSlice()))
+    // The vertices at the place where the corners of a cell go.
+    var there = Vec<u32>.new(self.a)
+    var i: usize = 0
+    while (fine && i < list.len()) {
+      var j = i
+      var sum = Vec3.zero()
+      while (j < list.len() && (*list.at(j) >> 22) == (*list.at(i) >> 22)) {
+        sum = sum.add(plan.vertices[*self.tri.at(@cast<usize>(*list.at(j) & 0x3fffff))].position)
+        j++
+      }
+      sum = sum.scale(1.0f / @cast<f32>(j - i))
+      var best = *self.tri.at(@cast<usize>(*list.at(i) & 0x3fffff))
+      var near: f32 = 3.0e38
+      for (var k = i; k < j; k++) {
+        var v = *self.tri.at(@cast<usize>(*list.at(k) & 0x3fffff))
+        var d = plan.vertices[v].position.distanceSquared(sum)
+        if (d < near) {
+          near = d
+          best = v
+        }
+      }
+      there.clear()
+      for (var k = i; fine && k < j; k++) {
+        var v = *old.at(@cast<usize>(*list.at(k) & 0x3fffff))
+        if (plan.places[v] != plan.places[best]) continue
+        var known = false
+        for (var n: usize = 0; n < there.len(); n++) if (*there.at(n) == v) known = true
+        if (!known) fine = ok(there.push(v))
+      }
+      for (var k = i; k < j; k++) {
+        var corner = @cast<usize>(*list.at(k) & 0x3fffff)
+        var v = *old.at(corner)
+        // What is there already keeps its normal and UV.
+        if (plan.fixed[plan.places[v]] != 0 || plan.places[v] == plan.places[best]) continue
+        error = math.max(error, plan.vertices[v].position.distance(plan.vertices[best].position))
+        var like = best
+        var least: f32 = 3.0e38
+        for (var n: usize = 0; n < there.len(); n++) {
+          var off = unlike(&plan.vertices[v], &plan.vertices[*there.at(n)])
+          if (off < least) {
+            least = off
+            like = *there.at(n)
+          }
+        }
+        self.tri.asMutSlice()[corner] = like
+      }
+      i = j
+    }
+    if (!fine) self.failed = true
+    var n: usize = 0
+    var k = self.keys.asSlice()
+    var t = self.tri.asMutSlice()
+    for (var c: usize = 0; c + 2 < t.len; c += 3) {
+      if (k[c] == k[c + 1] || k[c + 1] == k[c + 2] || k[c + 2] == k[c]) continue
+      t[n] = t[c]
+      t[n + 1] = t[c + 1]
+      t[n + 2] = t[c + 2]
+      n += 3
+    }
+    self.tri.truncate(n)
+    return error
+  }
+
+  fn task(self: &mut Self, plan: &Plan, i: usize) -> Outcome {
+    var out: Outcome = { .worker = self.id, .corners = @cast<u32>(self.corners.len()), .sizes = @cast<u32>(self.sizes.len()) }
+    self.tri.clear()
+    if (plan.order.len != 0) {
+      var fine = true
+      for (var k = plan.chunks[i]; fine && k < plan.chunks[i + 1]; k++) {
+        var t = @cast<usize>(plan.order[k]) * 3
+        fine = ok(self.tri.pushSlice(plan.corners[t..t + 3]))
+      }
+      if (!fine) self.failed = true
+    } else {
+      var bond = &plan.bonds[i]
+      for (var k = bond.first; k < bond.first + bond.count; k++) {
+        var p = &plan.pieces[plan.members[k]]
+        if (!ok(self.tri.pushSlice(plan.corners[@cast<usize>(p.first) * 3..@cast<usize>(p.first + p.count) * 3]))) self.failed = true
+      }
+      var before = self.tri.len()
+      var target = before / 6 * 3
+      if (!self.failed) out.error = self.simplify(plan, target)
+      if (!self.failed && @cast<f32>(self.tri.len()) > @cast<f32>(before) * STUCK) {
+        var one: [3]u32 = { *self.tri.at(0), *self.tri.at(1), *self.tri.at(2) }
+        out.error += self.crumble(plan, target)
+        // Something has to stay, so that the levels end in one piece.
+        if (self.tri.len() == 0 && !ok(self.tri.pushSlice(one))) self.failed = true
+      }
+      out.stuck = @cast<f32>(self.tri.len()) > @cast<f32>(before) * STUCK
+      if (out.stuck) return out
+    }
+    if (!self.failed) self.cutAll(plan)
+    out.pieces = @cast<u32>(self.sizes.len()) - out.sizes
+    return out
+  }
+}
+
+struct Errand<'a> { plan: &'a Plan<'a>, next: &'a AtomicU32, bench: &'a mut Bench, out: *Outcome }
+unsafe impl Send for Errand {}
+fn work(e: Errand) {
+  while (!e.bench.failed) {
+    var i = @cast<usize>(e.next.fetchAdd(1, Ordering.Relaxed))
+    if (i >= e.plan.tasks) return
+    // No two threads get the same number, and the list outlives them.
+    var done = e.bench.task(e.plan, i)
+    unsafe { *(e.out + i) = done }
+  }
+}
+// Does all tasks of a plan. The results stand in the order of the tasks, whoever did them.
+fn doAll(heap: &SystemAllocator, plan: &Plan, benches: &mut Vec<Bench>, results: &mut Vec<Outcome>) -> bool {
+  results.clear()
+  if (!ok(results.pushRepeated({}, plan.tasks))) return false
+  var next = AtomicU32.new(0)
+  var out = unsafe { results.asMutSlice().ptr }
+  var threads = benches.len() < plan.tasks ? benches.len() : plan.tasks
+  {
+    var scope = ThreadScope.new(heap.syncAllocRef())
+    var rest = benches.asMutSlice()
+    for (var i: usize = 0; i < rest.len; i++) {
+      rest[i].corners.clear()
+      rest[i].sizes.clear()
+    }
+    // Without a thread, the others do its share.
+    for (var i: usize = 1; i < threads; i++) {
+      var e: Errand = { plan, &next, &mut rest[i], out }
+      _ = scope.spawnWith<Errand>(e, work)
+    }
+    work({ plan, &next, &mut rest[0], out })
+    scope.joinAll()
+  }
+  for (var i: usize = 0; i < benches.len(); i++) if (benches.at(i).failed) return false
+  return true
+}
+
+// Moves the triangles with the smallest middles along the longest side of [first, last) to the front, a
+// multiple of a piece at a time, until each chunk is small enough for one thread.
+fn chunk(order: &mut [u32], middles: &[Vec3], first: usize, last: usize, chunks: &mut Vec<u32>) -> bool {
+  var n = last - first
+  if (n <= CHUNK) return ok(chunks.push(@cast<u32>(last)))
+  var lo = Vec3.splat(3.0e38)
+  var hi = Vec3.splat(-3.0e38)
+  for (var i = first; i < last; i++) {
+    lo = lo.min(middles[order[i]])
+    hi = hi.max(middles[order[i]])
+  }
+  var k = longest(hi.sub(lo))
+  var cut = first + n / 2 / PIECE * PIECE
+  var a = first
+  var b = last - 1
+  while (a < b) {
+    var pivot = axis(middles[order[(a + b) / 2]], k)
+    var i = a
+    var j = b
+    while (i <= j) {
+      while (axis(middles[order[i]], k) < pivot) i++
+      while (axis(middles[order[j]], k) > pivot) j--
+      if (i > j) break
+      var t = order[i]
+      order[i] = order[j]
+      order[j] = t
+      i++
+      if (j == 0) break
+      j--
+    }
+    if (cut <= j) b = j
+    else if (cut >= i) a = i
+    else break
+  }
+  return chunk(order, middles, first, cut, chunks) && chunk(order, middles, cut, last, chunks)
+}
+
+// Puts one chain of pieces behind another.
+fn join(next: &mut Vec<u32>, tail: &mut Vec<u32>, count: &mut Vec<u32>, a: u32, b: u32) {
+  var t = tail.asMutSlice()
+  next.asMutSlice()[t[a]] = b
+  t[a] = t[b]
+  var c = count.asMutSlice()
+  c[a] += c[b]
+  c[b] = 0
+}
+fn spread(x: u32) -> u64 {
+  var v = @cast<u64>(x)
+  v = (v | (v << 16)) & 0x030000ff
+  v = (v | (v << 8)) & 0x0300f00f
+  v = (v | (v << 4)) & 0x030c30c3
+  return (v | (v << 2)) & 0x09249249
+}
+
+// Everything that grows while the levels are made.
+owned struct Maker {
+  a: AllocRef,
+  corners: Vec<u32>,
+  pieces: Vec<Piece>,
+  bonds: Vec<Bond>,
+  // Pieces of each group, one run after another.
+  members: Vec<u32>,
+}
+
+impl Maker {
+  // Appends the pieces that a task made.
+  fn take(self: &mut Self, vertices: &[Vertex], benches: &Vec<Bench>, o: &Outcome, maker: u32) -> bool {
+    var b = benches.at(o.worker)
+    var from = @cast<usize>(o.corners)
+    for (var i: u32 = 0; i < o.pieces; i++) {
+      var n = *b.sizes.at(o.sizes + i)
+      var list = b.corners.asSlice()[from..from + @cast<usize>(n) * 3]
+      var p: Piece = { @cast<u32>(self.corners.len() / 3), n, maker, Vec3.splat(3.0e38), Vec3.splat(-3.0e38) }
+      for (var k: usize = 0; k < list.len; k++) {
+        p.lo = p.lo.min(vertices[list[k]].position)
+        p.hi = p.hi.max(vertices[list[k]].position)
+      }
+      if (!ok(self.corners.pushSlice(list)) || !ok(self.pieces.push(p))) return false
+      from += list.len
+    }
+    return true
+  }
+  fn ballOf(self: &Self, p: &Piece) -> Ball {
+    if (p.maker != NONE) return self.bonds.at(p.maker).ball
+    return { p.lo.add(p.hi).scale(0.5), p.hi.sub(p.lo).length() * 0.50001f }
+  }
+  // Makes a group of the pieces that were added to `members` since `first`.
+  fn tie(self: &mut Self, first: usize, level: u32) -> bool {
+    var bond: Bond = { .first = @cast<u32>(first), .count = @cast<u32>(self.members.len() - first), .level = level, .lo = Vec3.splat(3.0e38), .hi = Vec3.splat(-3.0e38) }
+    for (var i = first; i < self.members.len(); i++) {
+      var p = *self.pieces.at(*self.members.at(i))
+      bond.lo = bond.lo.min(p.lo)
+      bond.hi = bond.hi.max(p.hi)
+      var ball = self.ballOf(&p)
+      bond.ball = i == first ? ball : around(bond.ball, ball)
+      if (p.maker != NONE) bond.error = math.max(bond.error, self.bonds.at(p.maker).error)
+    }
+    for (var i = first; i < self.members.len(); i++) {
+      var ball = self.ballOf(self.pieces.at(*self.members.at(i)))
+      bond.ball = holding(bond.ball, ball)
+    }
+    return ok(self.bonds.push(bond))
+  }
+
+  // Joins the pieces from `first` on to groups that share as much of their borders as possible.
+  fn group(self: &mut Self, places: &[u32], heads: &mut Vec<u32>, first: usize, level: u32) -> bool {
+    var n = self.pieces.len() - first
+    if (n <= GROUP_MOST) {
+      var start = self.members.len()
+      for (var i: usize = 0; i < n; i++) if (!ok(self.members.push(@cast<u32>(first + i)))) return false
+      return self.tie(start, level)
+    }
+    // For each place, the pieces that have it. For each piece, how many places it shares with others.
+    var links = Vec<u32>.new(self.a)
+    var sizes = Vec<u32>.new(self.a)
+    var own = Vec<u32>.new(self.a)
+    var ownStart = Vec<u32>.new(self.a)
+    var fine = ok(ownStart.push(0)) && ok(sizes.reserve(n))
+    for (var i: usize = 0; fine && i < n; i++) {
+      var p = *self.pieces.at(first + i)
+      for (var k = @cast<usize>(p.first) * 3; fine && k < @cast<usize>(p.first + p.count) * 3; k++) {
+        var place = places[*self.corners.at(k)]
+        var head = *heads.at(place)
+        if (head != NONE && *links.at(head * 2) == @cast<u32>(i)) continue
+        heads.asMutSlice()[place] = @cast<u32>(links.len() / 2)
+        fine = ok(links.push(@cast<u32>(i))) && ok(links.push(head)) && ok(own.push(place))
+      }
+      var have = @cast<u32>(own.len()) - *ownStart.at(i)
+      fine = fine && ok(ownStart.push(@cast<u32>(own.len()))) && ok(sizes.push(have))
+    }
+    var near = Vec<u64>.new(self.a)
+    var nearStart = Vec<u32>.new(self.a)
+    var shared = Vec<u32>.new(self.a)
+    var touched = Vec<u32>.new(self.a)
+    fine = fine && ok(shared.pushRepeated(0, n)) && ok(nearStart.push(0))
+    for (var i: usize = 0; fine && i < n; i++) {
+      touched.clear()
+      for (var k = *ownStart.at(i); fine && k < *ownStart.at(i + 1); k++) {
+        var link = *heads.at(*own.at(k))
+        while (fine && link != NONE) {
+          var other = *links.at(link * 2)
+          if (other != @cast<u32>(i)) {
+            if (*shared.at(other) == 0) fine = ok(touched.push(other))
+            shared.asMutSlice()[other] += 1
+          }
+          link = *links.at(link * 2 + 1)
+        }
+      }
+      for (var k: usize = 0; fine && k < touched.len(); k++) {
+        var other = *touched.at(k)
+        fine = ok(near.push((@cast<u64>(*shared.at(other)) << 32) | @cast<u64>(other)))
+        shared.asMutSlice()[other] = 0
+      }
+      fine = fine && ok(nearStart.push(@cast<u32>(near.len())))
+    }
+    for (var i: usize = 0; i < own.len(); i++) heads.asMutSlice()[*own.at(i)] = NONE
+
+    // The smallest group joins the neighbour it shares the most with, until all are large enough.
+    var owner = Vec<u32>.new(self.a)
+    var next = Vec<u32>.new(self.a)
+    var tail = Vec<u32>.new(self.a)
+    var count = Vec<u32>.new(self.a)
+    var balls = Vec<Ball>.new(self.a)
+    var heap = Vec<u64>.new(self.a)
+    for (var i: usize = 0; fine && i < n; i++) {
+      var p = *self.pieces.at(first + i)
+      fine = ok(owner.push(@cast<u32>(i))) && ok(next.push(NONE)) && ok(tail.push(@cast<u32>(i))) && ok(count.push(1)) &&
+        ok(balls.push({ p.lo.add(p.hi).scale(0.5), p.hi.sub(p.lo).length() * 0.5f })) &&
+        heapPush(&mut heap, (@cast<u64>(*sizes.at(i)) << 32) | @cast<u64>(i))
+    }
+    while (fine) {
+      var top = match heapPop(&mut heap) { .Some(v) => v, .None => { break } }
+      var id = @cast<u32>(top & 0xffffffff)
+      if (*count.at(id) == 0 || *sizes.at(id) != @cast<u32>(top >> 32) || *count.at(id) >= GROUP) continue
+      touched.clear()
+      for (var m = id; fine && m != NONE; m = *next.at(m)) {
+        for (var k = *nearStart.at(m); fine && k < *nearStart.at(m + 1); k++) {
+          var e = *near.at(k)
+          var other = *owner.at(@cast<u32>(e & 0xffffffff))
+          if (other == id) continue
+          if (*shared.at(other) == 0) fine = ok(touched.push(other))
+          shared.asMutSlice()[other] += @cast<u32>(e >> 32)
+        }
+      }
+      var best = NONE
+      var most: f32 = 0.0
+      var common: u32 = 0
+      for (var k: usize = 0; k < touched.len(); k++) {
+        var other = *touched.at(k)
+        var s = *shared.at(other)
+        shared.asMutSlice()[other] = 0
+        if (*count.at(id) + *count.at(other) > GROUP_MOST || *count.at(other) >= GROUP) continue
+        var both = around(*balls.at(id), *balls.at(other))
+        var round = both.radius > 0.0 ? balls.at(id).radius / both.radius : 0.0f
+        var score = @cast<f32>(s) * (1.0f / math.sqrt(@cast<f32>(*sizes.at(id))) + 1.0f / math.sqrt(@cast<f32>(*sizes.at(other)))) * (1.0f + 0.4f * round)
+        if (score > most || (score == most && other < best)) {
+          most = score
+          best = other
+          common = s
+        }
+      }
+      if (best == NONE) continue
+      for (var m = best; m != NONE; m = *next.at(m)) owner.asMutSlice()[m] = id
+      join(&mut next, &mut tail, &mut count, id, best)
+      var all = *sizes.at(id) + *sizes.at(best)
+      sizes.asMutSlice()[id] = all > common + 1 ? all - common : 1
+      var ball = around(*balls.at(id), *balls.at(best))
+      balls.asMutSlice()[id] = ball
+      fine = heapPush(&mut heap, (@cast<u64>(*sizes.at(id)) << 32) | @cast<u64>(id))
+    }
+
+    // What is left alone finds company nearby, along a curve that fills the space.
+    var lo = Vec3.splat(3.0e38)
+    var hi = Vec3.splat(-3.0e38)
+    for (var i: usize = 0; fine && i < n; i++) {
+      lo = lo.min(balls.at(i).at)
+      hi = hi.max(balls.at(i).at)
+    }
+    var size = hi.sub(lo)
+    var step = 1023.0f / math.max(size.x, math.max(size.y, math.max(size.z, 1.0e-20f)))
+    heap.clear()
+    for (var i: usize = 0; fine && i < n; i++) {
+      if (*count.at(i) == 0 || *count.at(i) >= GROUP) continue
+      var q = balls.at(i).at.sub(lo).scale(step)
+      var code = spread(@cast<u32>(q.x)) | (spread(@cast<u32>(q.y)) << 1) | (spread(@cast<u32>(q.z)) << 2)
+      fine = ok(heap.push((code << 32) | @cast<u64>(i)))
+    }
+    if (!fine) return false
+    slices.sortBy(heap.asMutSlice(), upwards)
+    var current = NONE
+    for (var i: usize = 0; i < heap.len(); i++) {
+      var id = @cast<u32>(*heap.at(i) & 0xffffffff)
+      if (current != NONE && *count.at(current) + *count.at(id) <= GROUP_MOST) {
+        join(&mut next, &mut tail, &mut count, current, id)
+      } else current = id
+    }
+    for (var i: usize = 0; i < n; i++) {
+      if (*count.at(i) == 0) continue
+      var start = self.members.len()
+      for (var m = @cast<u32>(i); m != NONE; m = *next.at(m)) if (!ok(self.members.push(@cast<u32>(first) + m))) return false
+      if (!self.tie(start, level)) return false
+    }
+    return true
+  }
+}
+
+// The first vertex with the same position, for each vertex.
+fn findPlaces(a: AllocRef, vertices: &[Vertex]) -> Option<Vec<u32>> {
+  var size: usize = 16
+  while (size < vertices.len * 2) size *= 2
+  var table = Vec<u32>.new(a)
+  var places = Vec<u32>.new(a)
+  if (!ok(table.pushRepeated(NONE, size)) || !ok(places.reserveExact(vertices.len))) return .None
+  var slots = table.asMutSlice()
+  for (var i: usize = 0; i < vertices.len; i++) {
+    var p = vertices[i].position
+    // The same number for 0 and -0.
+    var x = @bitcast<u32>(p.x + 0.0f)
+    var y = @bitcast<u32>(p.y + 0.0f)
+    var z = @bitcast<u32>(p.z + 0.0f)
+    var h = (x * 73856093u32) ^ (y * 19349663u32) ^ (z * 83492791u32)
+    h = (h ^ (h >> 15)) * 0x85ebca6bu32
+    var k = @cast<usize>(h ^ (h >> 13)) & (size - 1)
+    while (slots[k] != NONE) {
+      var q = vertices[slots[k]].position
+      if (q.x == p.x && q.y == p.y && q.z == p.z) break
+      k = (k + 1) & (size - 1)
+    }
+    if (slots[k] == NONE) slots[k] = @cast<u32>(i)
+    if (!ok(places.push(slots[k]))) return .None
+  }
+  return .Some(places)
+}
+
+fn wordsOf(v: &Vertex) -> [13]u32 {
+  return { @bitcast<u32>(v.position.x), @bitcast<u32>(v.position.y), @bitcast<u32>(v.position.z), @bitcast<u32>(v.normal.x), @bitcast<u32>(v.normal.y),
+    @bitcast<u32>(v.normal.z), @bitcast<u32>(v.tangent.x), @bitcast<u32>(v.tangent.y), @bitcast<u32>(v.tangent.z), @bitcast<u32>(v.tangent.w),
+    @bitcast<u32>(v.uv.x), @bitcast<u32>(v.uv.y), v.color }
+}
+// The first vertex that is the same in every way, for each vertex. Many files give every triangle corners of its own.
+fn findTwins(a: AllocRef, vertices: &[Vertex]) -> Option<Vec<u32>> {
+  var size: usize = 16
+  while (size < vertices.len * 2) size *= 2
+  var table = Vec<u32>.new(a)
+  var twins = Vec<u32>.new(a)
+  if (!ok(table.pushRepeated(NONE, size)) || !ok(twins.reserveExact(vertices.len))) return .None
+  var slots = table.asMutSlice()
+  for (var i: usize = 0; i < vertices.len; i++) {
+    var w = wordsOf(&vertices[i])
+    var h: u32 = 0x811c9dc5
+    for (var n: usize = 0; n < 13; n++) h = ((h ^ w[n]) * 0x85ebca6bu32) ^ (h >> 15)
+    var k = @cast<usize>(h ^ (h >> 13)) & (size - 1)
+    while (slots[k] != NONE) {
+      var o = wordsOf(&vertices[slots[k]])
+      var same = true
+      for (var n: usize = 0; n < 13; n++) same = same && w[n] == o[n]
+      if (same) break
+      k = (k + 1) & (size - 1)
+    }
+    if (slots[k] == NONE) slots[k] = @cast<u32>(i)
+    if (!ok(twins.push(slots[k]))) return .None
+  }
+  return .Some(twins)
+}
+
+fn snorm(x: f32) -> u32 { return @cast<u32>(@cast<i32>(math.round(math.min(math.max(x, -1.0f), 1.0f) * 32767.0f))) & 0xffff }
+// A direction as a point on an octahedron.
+fn octahedral(v: Vec3) -> Vec2 {
+  var s = math.abs(v.x) + math.abs(v.y) + math.abs(v.z)
+  if (!(s > 0.0)) return { 0.0, 0.0 }
+  var x = v.x / s
+  var y = v.y / s
+  if (v.z < 0.0) {
+    var t = x
+    x = (1.0f - math.abs(y)) * (t < 0.0 ? -1.0f : 1.0f)
+    y = (1.0f - math.abs(t)) * (y < 0.0 ? -1.0f : 1.0f)
+  }
+  return { x, y }
+}
+
+// The tree of groups, and the words for the GPU.
+owned struct Packer {
+  a: AllocRef,
+  words: Vec<u32>,
+  // Of each node: what it covers.
+  balls: Vec<Ball>, errors: Vec<f32>, los: Vec<Vec3>, his: Vec<Vec3>,
+  // For each group its node.
+  places: Vec<u32>,
+  depth: u32,
+  failed: bool,
+}
+impl Packer {
+  fn put(self: &mut Self, at: usize, v: u32) { self.words.asMutSlice()[at] = v }
+  fn putVec(self: &mut Self, at: usize, v: Vec3) {
+    self.put(at, @bitcast<u32>(v.x))
+    self.put(at + 1, @bitcast<u32>(v.y))
+    self.put(at + 2, @bitcast<u32>(v.z))
+  }
+  fn room(self: &mut Self, count: usize) -> usize {
+    var first = self.balls.len()
+    var fine = ok(self.words.pushRepeated(0, count * NODE_WORDS)) && ok(self.balls.pushRepeated({}, count)) && ok(self.errors.pushRepeated(0.0, count)) &&
+      ok(self.los.pushRepeated(Vec3.splat(3.0e38), count)) && ok(self.his.pushRepeated(Vec3.splat(-3.0e38), count))
+    if (!fine) self.failed = true
+    return first
+  }
+  fn seal(self: &mut Self, node: usize) {
+    var at = node * NODE_WORDS
+    var ball = *self.balls.at(node)
+    var middle = self.los.at(node).add(*self.his.at(node)).scale(0.5)
+    var half = self.his.at(node).sub(*self.los.at(node)).scale(0.500001)
+    self.putVec(at, ball.at)
+    self.put(at + 3, @bitcast<u32>(ball.radius))
+    self.putVec(at + 4, middle)
+    self.put(at + 7, @bitcast<u32>(*self.errors.at(node)))
+    self.putVec(at + 8, half)
+  }
+  // Makes a node hold its children, which stand next to each other.
+  fn cover(self: &mut Self, node: usize, first: usize, count: usize) {
+    var ball = *self.balls.at(first)
+    var error: f32 = 0.0
+    var lo = Vec3.splat(3.0e38)
+    var hi = Vec3.splat(-3.0e38)
+    for (var i = first; i < first + count; i++) {
+      ball = around(ball, *self.balls.at(i))
+      error = math.max(error, *self.errors.at(i))
+      lo = lo.min(*self.los.at(i))
+      hi = hi.max(*self.his.at(i))
+    }
+    for (var i = first; i < first + count; i++) ball = holding(ball, *self.balls.at(i))
+    self.balls.asMutSlice()[node] = ball
+    self.errors.asMutSlice()[node] = error
+    self.los.asMutSlice()[node] = lo
+    self.his.asMutSlice()[node] = hi
+    self.seal(node)
+    self.put(node * NODE_WORDS + 11, @cast<u32>((first - node) * NODE_WORDS))
+    self.put(node * NODE_WORDS + 12, @cast<u32>(count))
+  }
+  // A node for the groups in `list`, with up to eight parts of about the same size.
+  fn plant(self: &mut Self, m: &Maker, node: usize, list: &mut [u32], depth: u32) {
+    if (depth > self.depth) self.depth = depth
+    if (self.failed) return
+    if (list.len == 1) {
+      var bond = m.bonds.at(list[0])
+      self.balls.asMutSlice()[node] = bond.ball
+      self.errors.asMutSlice()[node] = bond.error
+      self.los.asMutSlice()[node] = bond.lo
+      self.his.asMutSlice()[node] = bond.hi
+      self.places.asMutSlice()[list[0]] = @cast<u32>(node)
+      self.seal(node)
+      self.put(node * NODE_WORDS + 12, bond.count | LEAF)
+      return
+    }
+    // Halves of halves of halves.
+    var cuts: [9]usize = { 0, list.len, 0, 0, 0, 0, 0, 0, 0 }
+    var parts: usize = 1
+    while (parts < 8 && parts < list.len) {
+      var made: [9]usize = {}
+      var n: usize = 0
+      for (var i: usize = 0; i < parts; i++) {
+        var from = cuts[i]
+        var to = cuts[i + 1]
+        n++
+        if (to - from > 1) {
+          var lo = Vec3.splat(3.0e38)
+          var hi = Vec3.splat(-3.0e38)
+          for (var k = from; k < to; k++) {
+            var ball = &m.bonds.at(list[k]).ball
+            lo = lo.min(ball.at)
+            hi = hi.max(ball.at)
+          }
+          var way = longest(hi.sub(lo))
+          var keys = Vec<u64>.new(self.a)
+          for (var k = from; k < to; k++) {
+            if (!ok(keys.push((@cast<u64>(rank(axis(m.bonds.at(list[k]).ball.at, way))) << 32) | @cast<u64>(list[k])))) self.failed = true
+          }
+          if (self.failed) return
+          slices.sortBy(keys.asMutSlice(), upwards)
+          for (var k = from; k < to; k++) list[k] = @cast<u32>(*keys.at(k - from) & 0xffffffff)
+          made[n] = (from + to) / 2
+          n++
+        }
+        made[n] = to
+      }
+      cuts = made
+      parts = n
+    }
+    var first = self.room(parts)
+    if (self.failed) return
+    for (var i: usize = 0; i < parts; i++) self.plant(m, first + i, list[cuts[i]..cuts[i + 1]], depth + 1)
+    self.cover(node, first, parts)
+  }
+  // A node for whole levels, each of which is a tree of its own.
+  fn stack(self: &mut Self, m: &Maker, node: usize, list: &mut [u32], levels: &[usize], depth: u32) {
+    if (self.failed) return
+    var n = levels.len - 1
+    if (n == 1) {
+      self.plant(m, node, list[levels[0]..levels[1]], depth)
+      return
+    }
+    var parts: usize = n < 8 ? n : 8
+    var first = self.room(parts)
+    if (self.failed) return
+    for (var i: usize = 0; i < parts; i++) self.stack(m, first + i, list, levels[n * i / parts..n * (i + 1) / parts + 1], depth + 1)
+    self.cover(node, first, parts)
+  }
+}
+
+const FILE_WORDS: usize = 16
+const FILE_MARK: u32 = 0x4e534e44
+const FILE_VERSION: u32 = 1
+const VERTEX_BYTES: usize = 52
+
+fn wordAt(b: &[u8], at: usize) -> u32 {
+  return @cast<u32>(b[at]) | (@cast<u32>(b[at + 1]) << 8) | (@cast<u32>(b[at + 2]) << 16) | (@cast<u32>(b[at + 3]) << 24)
+}
+unsafe fn copy(to: *u8, bytes: &[u8]) {
+  for (var i: usize = 0; i < bytes.len; i++) to[i] = bytes[i]
+}
+
+impl Dense {
+  fn none(a: AllocRef) -> Self {
+    return { Vec<u32>.new(a), Geometry.new(a), 0.0, Aabb.empty(), 0, 0, 0, 0, true }
+  }
+
+  // Makes all levels of detail. A million triangles take a second or two, on all processors.
+  // Bones, morph targets and see-through parts are not for such meshes.
+  pub fn build(a: AllocRef, g: &Geometry) -> Self {
+    if (g.failed || !g.isValid() || g.vertices.len() == 0 || g.indices.len() < 3) return Dense.none(a)
+    var heap = SystemAllocator.new()
+    var h = heap.syncAllocRef().asAllocRef()
+    var vertices = g.vertices.asSlice()
+    var places = match findPlaces(h, vertices) { .Some(v) => v, .None => { return Dense.none(a) } }
+    var twins = match findTwins(h, vertices) { .Some(v) => v, .None => { return Dense.none(a) } }
+    var m: Maker = { h, Vec<u32>.new(h), Vec<Piece>.new(h), Vec<Bond>.new(h), Vec<u32>.new(h) }
+    var colored = false
+    for (var i: usize = 1; i < vertices.len; i++) if (vertices[i].color != vertices[0].color) colored = true
+    var benches = Vec<Bench>.new(h)
+    var threads = availableParallelism()
+    threads = threads < 1 ? 1 : threads > 32 ? 32 : threads
+    if (g.indices.len() < 30000) threads = 1
+    var fine = true
+    for (var i: usize = 0; fine && i < threads; i++) fine = ok(benches.push(Bench.new(h, @cast<u32>(i), vertices.len)))
+    var results = Vec<Outcome>.new(h)
+    var fixed = Vec<u8>.new(h)
+    var kept = Vec<u8>.new(h)
+    var owner = Vec<u32>.new(h)
+    var heads = Vec<u32>.new(h)
+    fine = fine && ok(kept.pushRepeated(0, vertices.len)) && ok(heads.pushRepeated(NONE, vertices.len))
+
+    // The mesh itself. Triangles without an area hold nothing together and are left out.
+    {
+      var clean = Vec<u32>.new(h)
+      var middles = Vec<Vec3>.new(h)
+      var order = Vec<u32>.new(h)
+      var chunks = Vec<u32>.new(h)
+      var t = g.indices.asSlice()
+      for (var i: usize = 0; fine && i + 2 < t.len; i += 3) {
+        var x = *places.at(t[i])
+        var y = *places.at(t[i + 1])
+        var z = *places.at(t[i + 2])
+        if (x == y || y == z || z == x) continue
+        var middle = vertices[x].position.add(vertices[y].position).add(vertices[z].position)
+        var one: [3]u32 = { *twins.at(t[i]), *twins.at(t[i + 1]), *twins.at(t[i + 2]) }
+        fine = ok(clean.pushSlice(one)) && ok(order.push(@cast<u32>(middles.len()))) && ok(middles.push(middle))
+      }
+      if (order.len() == 0) return Dense.none(a)
+      fine = fine && ok(chunks.push(0)) && chunk(order.asMutSlice(), middles.asSlice(), 0, middles.len(), &mut chunks)
+      var plan: Plan = { .vertices = vertices, .places = places.asSlice(), .colored = colored, .corners = clean.asSlice(), .order = order.asSlice(),
+        .chunks = chunks.asSlice(), .pieces = m.pieces.asSlice(), .members = m.members.asSlice(), .bonds = m.bonds.asSlice(), .fixed = kept.asSlice(),
+        .tasks = chunks.len() - 1 }
+      fine = fine && doAll(&heap, &plan, &mut benches, &mut results)
+      for (var i: usize = 0; fine && i < results.len(); i++) fine = m.take(vertices, &benches, results.at(i), NONE)
+    }
+
+    var first: usize = 0
+    var level: u32 = 0
+    while (fine && first < m.pieces.len()) {
+      var firstBond = m.bonds.len()
+      var end = m.pieces.len()
+      fine = m.group(places.asSlice(), &mut heads, first, level)
+      if (!fine) break
+      if (end - first == 1) {
+        // The last piece stands for the whole mesh.
+        m.bonds.asMutSlice()[firstBond].error = ENDLESS
+        break
+      }
+      // Places that two groups share stay where they are. So do the borders of groups that could not be simplified.
+      owner.clear()
+      fixed.clear()
+      fine = ok(owner.pushRepeated(NONE, vertices.len)) && ok(fixed.pushSlice(kept.asSlice()))
+      for (var i = firstBond; fine && i < m.bonds.len(); i++) {
+        var bond = *m.bonds.at(i)
+        for (var k = bond.first; k < bond.first + bond.count; k++) {
+          var p = *m.pieces.at(*m.members.at(k))
+          for (var c = @cast<usize>(p.first) * 3; c < @cast<usize>(p.first + p.count) * 3; c++) {
+            var place = *places.at(*m.corners.at(c))
+            var who = *owner.at(place)
+            if (who == NONE) owner.asMutSlice()[place] = @cast<u32>(i)
+            else if (who != @cast<u32>(i)) fixed.asMutSlice()[place] = 1
+          }
+        }
+      }
+      if (!fine) break
+      {
+        var none: [1]u32 = {}
+        var plan: Plan = { .vertices = vertices, .places = places.asSlice(), .colored = colored, .corners = m.corners.asSlice(), .order = none[..0],
+          .chunks = none[..0], .pieces = m.pieces.asSlice(), .members = m.members.asSlice(), .bonds = m.bonds.asSlice()[firstBond..], .fixed = fixed.asSlice(),
+          .tasks = m.bonds.len() - firstBond }
+        fine = doAll(&heap, &plan, &mut benches, &mut results)
+      }
+      for (var i: usize = 0; fine && i < results.len(); i++) {
+        var o = *results.at(i)
+        var id = firstBond + i
+        if (o.stuck) {
+          m.bonds.asMutSlice()[id].error = ENDLESS
+          var bond = *m.bonds.at(id)
+          for (var k = bond.first; k < bond.first + bond.count; k++) {
+            var p = *m.pieces.at(*m.members.at(k))
+            for (var c = @cast<usize>(p.first) * 3; c < @cast<usize>(p.first + p.count) * 3; c++) kept.asMutSlice()[*places.at(*m.corners.at(c))] = 1
+          }
+          continue
+        }
+        // Never less than what came before, so that the choice is the same from every side.
+        var before = m.bonds.at(id).error
+        m.bonds.asMutSlice()[id].error = math.max(o.error, before * 1.0001f)
+        fine = m.take(vertices, &benches, &o, @cast<u32>(id))
+      }
+      first = end
+      level++
+    }
+    if (!fine) return Dense.none(a)
+    return Dense.pack(a, h, g, &m, places.asSlice())
+  }
+
+  fn pack(a: AllocRef, h: AllocRef, g: &Geometry, m: &Maker, places: &[u32]) -> Self {
+    var vertices = g.vertices.asSlice()
+    var p: Packer = { h, Vec<u32>.new(a), Vec<Ball>.new(h), Vec<f32>.new(h), Vec<Vec3>.new(h), Vec<Vec3>.new(h), Vec<u32>.new(h), 0, false }
+    var list = Vec<u32>.new(h)
+    var levels = Vec<usize>.new(h)
+    var fine = ok(p.places.pushRepeated(0, m.bonds.len()))
+    for (var i: usize = 0; fine && i < m.bonds.len(); i++) {
+      if (i == 0 || m.bonds.at(i).level != m.bonds.at(i - 1).level) fine = ok(levels.push(i))
+      fine = fine && ok(list.push(@cast<u32>(i)))
+    }
+    if (!fine || !ok(levels.push(m.bonds.len()))) return Dense.none(a)
+    _ = p.room(1)
+    if (!p.failed) p.stack(m, 0, list.asMutSlice(), levels.asSlice(), 1)
+    if (p.failed) return Dense.none(a)
+
+    var nodes = p.balls.len()
+    var firstPiece = p.words.len()
+    var firstRef = firstPiece + m.pieces.len() * PIECE_WORDS
+    // Vertices in the order in which pieces need them.
+    var names = Vec<u32>.new(h)
+    var used = Vec<u32>.new(h)
+    var refs = Vec<u32>.new(h)
+    var triangles = Vec<u32>.new(h)
+    var localOf = Vec<u32>.new(h)
+    fine = ok(p.words.pushRepeated(0, m.pieces.len() * PIECE_WORDS)) && ok(names.pushRepeated(NONE, vertices.len)) && ok(localOf.pushRepeated(NONE, vertices.len))
+    var at = firstPiece
+    for (var b: usize = 0; fine && b < m.bonds.len(); b++) {
+      var bond = m.bonds.at(b)
+      var leaf = @cast<usize>(*p.places.at(b)) * NODE_WORDS
+      p.put(leaf + 11, @cast<u32>(at - leaf))
+      for (var k = bond.first; fine && k < bond.first + bond.count; k++) {
+        var piece = *m.pieces.at(*m.members.at(k))
+        var firstLocal = refs.len()
+        var firstTriangle = triangles.len()
+        for (var t = piece.first; fine && t < piece.first + piece.count; t++) {
+          var word: u32 = 0
+          for (var e: u32 = 0; fine && e < 3; e++) {
+            var v = *m.corners.at(@cast<usize>(t) * 3 + e)
+            var c = *localOf.at(v)
+            if (c == NONE) {
+              c = @cast<u32>(refs.len() - firstLocal)
+              localOf.asMutSlice()[v] = c
+              if (*names.at(v) == NONE) {
+                names.asMutSlice()[v] = @cast<u32>(used.len())
+                fine = ok(used.push(v))
+              }
+              fine = fine && ok(refs.push(*names.at(v)))
+            }
+            word |= c << (e * 8)
+          }
+          fine = fine && ok(triangles.push(word))
+        }
+        for (var t = @cast<usize>(piece.first) * 3; t < @cast<usize>(piece.first + piece.count) * 3; t++) localOf.asMutSlice()[*m.corners.at(t)] = NONE
+        p.putVec(at, piece.lo.add(piece.hi).scale(0.5))
+        p.put(at + 3, @cast<u32>(at - leaf))
+        p.putVec(at + 4, piece.hi.sub(piece.lo).scale(0.500001))
+        var maker = piece.maker == NONE ? @cast<u32>(at) : *p.places.at(piece.maker) * @cast<u32>(NODE_WORDS)
+        p.put(at + 7, @cast<u32>(at) - maker)
+        p.put(at + 8, @cast<u32>(firstLocal))
+        p.put(at + 9, @cast<u32>(firstTriangle))
+        p.put(at + 10, piece.count | (@cast<u32>(refs.len() - firstLocal) << 8))
+        p.put(at + 11, @cast<u32>(at))
+        at += PIECE_WORDS
+      }
+    }
+    // All offsets count from the piece itself, or from the start of the mesh where they come out of a list.
+    var firstTriangle = firstRef + refs.len()
+    var firstVertex = firstTriangle + triangles.len()
+    for (var i: usize = 0; i < m.pieces.len(); i++) {
+      var w = firstPiece + i * PIECE_WORDS
+      var words = p.words.asMutSlice()
+      words[w + 8] += @cast<u32>(firstRef - w)
+      words[w + 9] += @cast<u32>(firstTriangle - w)
+    }
+    fine = fine && ok(p.words.reserveExact(refs.len() + triangles.len() + used.len() * VERTEX_WORDS))
+    for (var i: usize = 0; fine && i < refs.len(); i++) fine = ok(p.words.push(@cast<u32>(firstVertex) + *refs.at(i) * @cast<u32>(VERTEX_WORDS)))
+    fine = fine && ok(p.words.pushSlice(triangles.asSlice()))
+    for (var i: usize = 0; fine && i < used.len(); i++) {
+      var v = &vertices[*used.at(i)]
+      var n = octahedral(v.normal)
+      var way: Vec3 = { v.tangent.x, v.tangent.y, v.tangent.z }
+      var s = octahedral(way)
+      // The last bit of the tangent tells the side, and an impossible number that there is none.
+      var side = (snorm(s.x) | (snorm(s.y) << 16)) & 0xfffffffe
+      if (v.tangent.w < 0.0) side |= 1
+      if (way.lengthSquared() == 0.0) side = 0x80008000
+      var one: [8]u32 = { @bitcast<u32>(v.position.x), @bitcast<u32>(v.position.y), @bitcast<u32>(v.position.z), snorm(n.x) | (snorm(n.y) << 16),
+        @bitcast<u32>(v.uv.x), @bitcast<u32>(v.uv.y), side, v.color }
+      fine = ok(p.words.pushSlice(one))
+    }
+    if (!fine) return Dense.none(a)
+
+    // The finest mix of groups with the same error everywhere that is small enough for a stand-in.
+    var errors = Vec<u64>.new(h)
+    fine = ok(errors.push(0))
+    for (var i: usize = 0; fine && i < m.bonds.len(); i++) {
+      if (m.bonds.at(i).error < ENDLESS) fine = ok(errors.push(@cast<u64>(@bitcast<u32>(m.bonds.at(i).error))))
+    }
+    slices.sortBy(errors.asMutSlice(), upwards)
+    var low: usize = 0
+    var high = errors.len() - 1
+    var limit: f32 = 0.0
+    while (true) {
+      var middle = (low + high) / 2
+      limit = @bitcast<f32>(@cast<u32>(*errors.at(middle)))
+      var count: usize = 0
+      for (var i: usize = 0; i < m.bonds.len(); i++) {
+        var bond = m.bonds.at(i)
+        if (bond.error <= limit) continue
+        for (var k = bond.first; k < bond.first + bond.count; k++) {
+          var piece = m.pieces.at(*m.members.at(k))
+          if (piece.maker == NONE || m.bonds.at(piece.maker).error <= limit) count += piece.count
+        }
+      }
+      if (low == high) break
+      if (count <= STAND_IN) high = middle
+      else low = middle + 1
+    }
+    var proxy = Geometry.new(a)
+    var nameOf = localOf.asMutSlice()
+    for (var i: usize = 0; i < m.bonds.len(); i++) {
+      var bond = m.bonds.at(i)
+      if (bond.error <= limit) continue
+      for (var k = bond.first; k < bond.first + bond.count; k++) {
+        var piece = m.pieces.at(*m.members.at(k))
+        if (piece.maker != NONE && m.bonds.at(piece.maker).error > limit) continue
+        for (var c = @cast<usize>(piece.first) * 3; c < @cast<usize>(piece.first + piece.count) * 3; c++) {
+          var v = *m.corners.at(c)
+          if (nameOf[v] == NONE) {
+            nameOf[v] = proxy.count()
+            proxy.push(vertices[v])
+          }
+          proxy.index(nameOf[v])
+        }
+      }
+    }
+    if (proxy.failed) return Dense.none(a)
+    return { p.words, proxy, limit, g.bounds(), @cast<u32>(g.indices.len() / 3), @cast<u32>(nodes), @cast<u32>(m.pieces.len()), p.depth, false }
+  }
+
+  // Writes everything to a file. Building takes much longer than reading it back.
+  pub fn save(self: &Self, a: AllocRef, path: str) -> Result<bool, Error> {
+    if (self.failed) return .Err(.File("a broken mesh can not be saved"))
+    var b = self.bounds
+    var head: [FILE_WORDS]u32 = { FILE_MARK, FILE_VERSION, @cast<u32>(self.words.len()), @cast<u32>(self.proxy.vertices.len()), @cast<u32>(self.proxy.indices.len()),
+      self.triangles, self.nodes, self.pieces, self.depth, @bitcast<u32>(self.error), @bitcast<u32>(b.min.x), @bitcast<u32>(b.min.y), @bitcast<u32>(b.min.z),
+      @bitcast<u32>(b.max.x), @bitcast<u32>(b.max.y), @bitcast<u32>(b.max.z) }
+    var out = Vec<u8>.new(a)
+    if (!ok(out.reserveExact((FILE_WORDS + self.words.len() + self.proxy.indices.len()) * 4 + self.proxy.vertices.len() * VERTEX_BYTES)) || !ok(out.pushSlice(bytesOf(head[..], 4))) ||
+      !ok(out.pushSlice(bytesOf(self.words.asSlice(), 4))) || !ok(out.pushSlice(bytesOf(self.proxy.vertices.asSlice(), VERTEX_BYTES))) ||
+      !ok(out.pushSlice(bytesOf(self.proxy.indices.asSlice(), 4)))) return .Err(.OutOfMemory)
+    return match fs.writeFile(a, path, out.asSlice()) { .Ok(_) => .Ok(true), .Err(_) => .Err(.File("the dense mesh could not be written")) }
+  }
+  // Whether all numbers in the tree lead to where they should. The GPU follows them without looking.
+  fn isSound(self: &Self, a: AllocRef) -> bool {
+    var w = self.words.asSlice()
+    var firstPiece = @cast<usize>(self.nodes) * NODE_WORDS
+    var tables = firstPiece + @cast<usize>(self.pieces) * PIECE_WORDS
+    // The steps from the root. Every node has one parent, or a small file could stand for an endless tree.
+    var steps = Vec<u32>.new(a)
+    if (!ok(steps.pushRepeated(0, self.nodes))) return false
+    steps.asMutSlice()[0] = 1
+    for (var at: usize = 0; at < firstPiece; at += NODE_WORDS) {
+      var step = *steps.at(at / NODE_WORDS)
+      var n = @cast<usize>(w[at + 12] & ~LEAF)
+      var child = at + w[at + 11]
+      if (step == 0 || step > self.depth || n == 0 || n > GROUP_MOST) return false
+      if ((w[at + 12] & LEAF) != 0) {
+        if (child < firstPiece || (child - firstPiece) % PIECE_WORDS != 0 || child + n * PIECE_WORDS > tables) return false
+        for (var i: usize = 0; i < n; i++) if (@cast<usize>(w[child + i * PIECE_WORDS + 3]) != child + i * PIECE_WORDS - at) return false
+        continue
+      }
+      if (child <= at || child % NODE_WORDS != 0 || child + n * NODE_WORDS > firstPiece) return false
+      for (var i: usize = 0; i < n; i++) {
+        if (*steps.at(child / NODE_WORDS + i) != 0) return false
+        steps.asMutSlice()[child / NODE_WORDS + i] = step + 1
+      }
+    }
+    for (var at = firstPiece; at < tables; at += PIECE_WORDS) {
+      var triangles = @cast<usize>(w[at + 10] & 255)
+      var corners = @cast<usize>(w[at + 10] >> 8)
+      var up = @cast<usize>(w[at + 3])
+      var maker = @cast<usize>(w[at + 7])
+      var refs = at + w[at + 8]
+      var list = at + w[at + 9]
+      if (triangles == 0 || triangles > PIECE || corners == 0 || corners > CORNERS || @cast<usize>(w[at + 11]) != at) return false
+      if (up > at || at - up >= firstPiece || (at - up) % NODE_WORDS != 0) return false
+      if (maker != 0 && (maker > at || at - maker >= firstPiece || (at - maker) % NODE_WORDS != 0)) return false
+      if (refs < tables || refs + corners > w.len || list < tables || list + triangles > w.len) return false
+      for (var i: usize = 0; i < corners; i++) if (@cast<usize>(w[refs + i]) < tables || @cast<usize>(w[refs + i]) + VERTEX_WORDS > w.len) return false
+      for (var i: usize = 0; i < triangles; i++) {
+        var c = w[list + i]
+        if (@cast<usize>(c & 255) >= corners || @cast<usize>((c >> 8) & 255) >= corners || @cast<usize>((c >> 16) & 255) >= corners) return false
+      }
+    }
+    return true
+  }
+  // Reads what save() wrote.
+  pub fn load(a: AllocRef, path: str) -> Result<Dense, Error> {
+    var file = match fs.readFile(a, path) { .Ok(v) => v, .Err(_) => { return .Err(.File("the dense mesh could not be read")) } }
+    var bytes = file.asBytes()
+    var head: [FILE_WORDS]u32 = {}
+    var odd = Error.File("this is no dense mesh, or one from another version of gfx3d")
+    if (bytes.len < FILE_WORDS * 4) return .Err(odd)
+    for (var i: usize = 0; i < FILE_WORDS; i++) head[i] = wordAt(bytes, i * 4)
+    if (head[0] != FILE_MARK || head[1] != FILE_VERSION) return .Err(odd)
+    var count = @cast<usize>(head[2])
+    var vertices = @cast<usize>(head[3])
+    var indices = @cast<usize>(head[4])
+    var tables = @cast<usize>(head[6]) * NODE_WORDS + @cast<usize>(head[7]) * PIECE_WORDS
+    if (bytes.len != (FILE_WORDS + count + indices) * 4 + vertices * VERTEX_BYTES || head[6] == 0 || tables > count || head[8] == 0 || head[8] > 64) {
+      return .Err(.File("the file of a dense mesh is damaged"))
+    }
+    var d = Dense.none(a)
+    if (!ok(d.words.pushRepeated(0, count)) || !ok(d.proxy.vertices.pushRepeated({}, vertices)) || !ok(d.proxy.indices.pushRepeated(0, indices))) return .Err(.OutOfMemory)
+    unsafe {
+      var at = FILE_WORDS * 4
+      copy(@cast<*u8>(d.words.asMutSlice().ptr), bytes[at..at + count * 4])
+      at += count * 4
+      copy(@cast<*u8>(d.proxy.vertices.asMutSlice().ptr), bytes[at..at + vertices * VERTEX_BYTES])
+      at += vertices * VERTEX_BYTES
+      copy(@cast<*u8>(d.proxy.indices.asMutSlice().ptr), bytes[at..])
+    }
+    d.triangles = head[5]
+    d.nodes = head[6]
+    d.pieces = head[7]
+    d.depth = head[8]
+    d.error = @bitcast<f32>(head[9])
+    d.bounds = { Vec3.new(@bitcast<f32>(head[10]), @bitcast<f32>(head[11]), @bitcast<f32>(head[12])), Vec3.new(@bitcast<f32>(head[13]), @bitcast<f32>(head[14]), @bitcast<f32>(head[15])) }
+    d.failed = false
+    if (!d.isSound(a) || !d.proxy.isValid() || !d.bounds.min.isFinite() || !d.bounds.max.isFinite() || !(d.error >= 0.0)) return .Err(.File("the file of a dense mesh is damaged"))
+    return .Ok(d)
+  }
+}

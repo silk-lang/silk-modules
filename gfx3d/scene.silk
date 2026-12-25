@@ -5,10 +5,12 @@ import gfx_math { Vec2, Vec3, Vec4, Quat, Transform, Mat4, Aabb, Ray, mat4Mul, m
 import std.collections.vec { Vec }
 import std.collections.hashmap { HashMap }
 import std.mem.allocator { AllocRef }
+import std.mem.ops { replace }
 import std.math.single as math
 import camera { Camera }
 import color { Color }
 import geometry { Geometry, ok, packColor }
+import dense { Dense }
 import errors { Error }
 import image { Image }
 import light { Light, point as pointLight }
@@ -83,6 +85,11 @@ pub owned struct MeshEntry {
   pub boxes: Vec<Aabb>,
   // Where the vertices were in the last frame, when updateMesh() has moved them since.
   pub before: Vec<Vec3>,
+  // The tree of a dense mesh, whose `geometry` is a stand-in with few triangles. How deep it is, and how far
+  // the stand-in is off.
+  pub dense: Vec<u32>,
+  pub denseDepth: u32,
+  pub denseError: f32,
 }
 
 pub owned struct Skeleton { pub joints: Vec<Node>, pub inverse: Vec<Mat4>, refs: u32 }
@@ -562,11 +569,62 @@ impl Scene {
       return .Mesh(at, e.generation)
     }
     var i = @cast<u32>(self.meshes.len())
-    if (!ok(self.meshes.push({ .None, g, bounds, 1, 1, Vec<Aabb>.new(self.alloc), Vec<Vec3>.new(self.alloc) }))) {
+    if (!ok(self.meshes.push({ .None, g, bounds, 1, 1, Vec<Aabb>.new(self.alloc), Vec<Vec3>.new(self.alloc), Vec<u32>.new(self.alloc), 0, 0.0 }))) {
       self.report("out of memory")
       return .None
     }
     return .Mesh(i, 1)
+  }
+
+  // Keeps a mesh with all of its levels of detail. The GPU picks from them what each view needs, so millions of
+  // triangles cost about as much as the pixels they cover. See-through materials, rays of light and raycast() use a
+  // stand-in with about 24000 triangles.
+  pub fn denseMesh(self: &mut Self, d: Dense) -> Shape {
+    if (d.failed) {
+      self.report("a dense mesh got no triangles, broken ones, or no memory")
+      return .None
+    }
+    var all = d
+    var shape = self.mesh(replace(&mut all.proxy, Geometry.new(self.alloc)))
+    if let .Mesh(i, _) = shape {
+      var a = self.alloc
+      var e = &mut self.meshes.asMutSlice()[i]
+      e.dense = replace(&mut all.words, Vec<u32>.new(a))
+      e.denseDepth = all.depth
+      e.denseError = all.error
+      e.bounds = all.bounds
+    }
+    return shape
+  }
+  // Makes the parts of a loaded model dense that have at least so many triangles. Parts with bones or face shapes
+  // and see-through ones stay as they are. This takes about a second for half a million triangles.
+  pub fn makeDense(self: &mut Self, model: Model, least: usize) {
+    if (!self.hasModel(model)) {
+      self.report("makeDense() got a model that was not loaded")
+      return
+    }
+    for (var k: usize = 0; k < self.models.at(model.index).shapes.len(); k++) {
+      var m = self.models.at(model.index)
+      var shape = *m.shapes.at(k)
+      var paint = @cast<usize>(*m.painted.at(k))
+      if (paint < m.file.materials.len() && m.file.materials.at(paint).isTransparent()) continue
+      var i = match shape { .Mesh(at, _) => at, _ => { continue } }
+      var e = self.meshes.at(i)
+      if (e.dense.len() != 0 || e.geometry.influences.len() != 0 || e.geometry.morphCount != 0 || e.geometry.triangleCount() < least) continue
+      var d = Dense.build(self.alloc, &e.geometry)
+      if (d.failed) {
+        self.report("out of memory")
+        return
+      }
+      var a = self.alloc
+      self.updateMesh(shape, replace(&mut d.proxy, Geometry.new(a)))
+      var now = &mut self.meshes.asMutSlice()[i]
+      now.before.clear()
+      now.dense = replace(&mut d.words, Vec<u32>.new(a))
+      now.denseDepth = d.depth
+      now.denseError = d.error
+      now.bounds = d.bounds
+    }
   }
 
   // Replaces the triangles of a mesh. Every node that uses it changes.
@@ -590,6 +648,8 @@ impl Scene {
     }
     e.bounds = g.bounds()
     e.geometry = g
+    e.dense.clear()
+    e.denseError = 0.0
     e.version++
   }
 
@@ -622,6 +682,8 @@ impl Scene {
     e.bounds = Aabb.empty()
     e.boxes = Vec<Aabb>.new(a)
     e.before = Vec<Vec3>.new(a)
+    e.dense = Vec<u32>.new(a)
+    e.denseError = 0.0
     e.generation++
     e.version++
     if (!ok(self.freeMeshes.push(i))) self.report("out of memory")
@@ -670,7 +732,7 @@ impl Scene {
 
   // WGSL that changes a surface before it is lit:
   //   fn custom(s: ptr<function, Surface>, params: vec4f) { (*s).color *= fract((*s).world.y); }
-  // Use it with Material.shader().
+  // Use it with Material.shader(). Functions of your own need names that the shaders here do not have.
   pub fn shader(self: &mut Self, wgsl: str) -> ShaderId {
     if let .Ok(text) = Vec<u8>.fromSlice(self.alloc, @cast<&[u8]>(wgsl)) {
       if (ok(self.shaders.push(text))) return { @cast<u32>(self.shaders.len()) }

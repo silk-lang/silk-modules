@@ -12,6 +12,10 @@
 @group(1) @binding(2) var ormMap: texture_2d<f32>;
 @group(1) @binding(3) var glowMap: texture_2d<f32>;
 
+// For dense meshes, in the place of two of the lists above: the pieces that were picked, and what is in them.
+@group(0) @binding(3) var<storage, read> denseSeen: array<vec4u>;
+@group(0) @binding(5) var<storage, read> denseWords: array<u32>;
+
 struct Corner {
   @location(0) position: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
   @location(3) tangent: vec4f, @location(4) color: vec4f,
@@ -91,18 +95,34 @@ fn swayed(p: vec3f, height: f32, amount: f32, time: f32) -> vec3f {
   let height = max(in.position.y, 0.0);
   world = swayed(world, height, o.sway, frame.eye.w);
   old = swayed(old, height, o.sway, frame.eye.w - 0.0166);
+  return densePoint(id, world, old, mat3x3f(x, y, z), normal, vec4f(tangent, in.tangent.w), in.uv, in.color);
+}
+fn densePoint(id: u32, world: vec3f, old: vec3f, m: mat3x3f, normal: vec3f, tangent: vec4f, uv: vec2f, color: vec4f) -> Point {
   var out: Point;
   out.position = eyeView.viewProj * vec4f(world, 1.0);
   out.world = world;
-  let flip = select(1.0, -1.0, dot(cross(x, y), z) < 0.0);
-  out.normal = normalize(aimNormal(x, y, z, normal)) * flip;
-  out.tangent = vec4f(x * tangent.x + y * tangent.y + z * tangent.z, in.tangent.w * flip);
-  out.uv = in.uv;
-  out.color = in.color * unpack4x8unorm(o.tint);
+  let flip = select(1.0, -1.0, dot(cross(m[0], m[1]), m[2]) < 0.0);
+  out.normal = normalize(aimNormal(m[0], m[1], m[2], normal)) * flip;
+  out.tangent = vec4f(m * tangent.xyz, tangent.w * flip);
+  out.uv = uv;
+  out.color = color * unpack4x8unorm(objects[id].tint);
   out.now = frame.steadyViewProj * vec4f(world, 1.0);
   out.old = frame.prevViewProj * vec4f(old, 1.0);
   out.id = id;
   return out;
+}
+// The index tells the piece and the vertex in it.
+@vertex fn denseVertex(@builtin(vertex_index) index: u32) -> Point {
+  let it = denseSeen[index >> 8u];
+  let o = objects[it.x];
+  let v = it.y - denseWords[it.y + 11u] + denseWords[it.y + denseWords[it.y + 8u] + (index & 255u)];
+  let position = vec3f(bitcast<f32>(denseWords[v]), bitcast<f32>(denseWords[v + 1u]), bitcast<f32>(denseWords[v + 2u]));
+  let side = denseWords[v + 6u];
+  var tangent = vec4f(0.0, 0.0, 0.0, 1.0);
+  if (side != 0x80008000u) { tangent = vec4f(fieldUnfolded(unpack2x16snorm(side & 0xfffffffeu)), select(1.0, -1.0, (side & 1u) != 0u)); }
+  let m = transpose(mat3x3f(o.now0.xyz, o.now1.xyz, o.now2.xyz));
+  return densePoint(it.x, place(o.now0, o.now1, o.now2, position), place(o.old0, o.old1, o.old2, position), m,
+    fieldUnfolded(unpack2x16snorm(denseWords[v + 3u])), tangent, vec2f(bitcast<f32>(denseWords[v + 4u]), bitcast<f32>(denseWords[v + 5u])), unpack4x8unorm(denseWords[v + 7u]));
 }
 
 struct Surface {

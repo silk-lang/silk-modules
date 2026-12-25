@@ -12,8 +12,10 @@ import webgpu { Device, DeviceRequest, AdapterOptions, NativeSurface, GpuError, 
 import webgpu_sys as sys
 import places { PLACES }
 import errors { Error }
-import frame { Frame, FrameInput, Batch, Range, VIEWS, Puff, OBJECT_BYTES, LIGHT_BYTES, CUTOUT, PAINTED, TWO_SIDED, MIRRORED, SKINNED, CLEAR, LOOK_SHIFT }
+import frame { Frame, FrameInput, Batch, Range, VIEWS, Puff, OBJECT_BYTES, LIGHT_BYTES, CUTOUT, PAINTED, TWO_SIDED, MIRRORED, SKINNED, CLEAR, DENSE, LOOK_SHIFT }
+import bounce { LightField, careOf }
 import geometry { ok }
+import pieces { Picker }
 import image { Image }
 import look { Quality, Tone, SkyKind }
 import material { WORDS }
@@ -33,6 +35,8 @@ const SKY_MIPS: u32 = 8
 const GLOSSY_MIPS: u32 = 7
 const GLOW_MIPS: usize = 7
 const SLOTS: usize = 256
+// In place of a mesh, when the list of corners of all dense meshes is set.
+const DENSE_MESH: u32 = 0xfffffffe
 // So many frames make the blur of a lens smooth when each looks through one point of it.
 const LENS_FRAMES: u32 = 24
 
@@ -81,9 +85,11 @@ pub owned struct Renderer {
   pub stats: Stats,
   // Size of the picture while the scene is drawn.
   inWidth: u32, inHeight: u32,
-  frame: Frame,
+  // On the heap, like the field and the picker below: the renderer is carried around by value, and the compiler
+  // for shaders needs most of a small stack.
+  frame: Vec<Frame>,
   geoLayout: Handle, texLayout: Handle, lightLayout: Handle, screenLayout: Handle, skyLayout: Handle, lineLayout: Handle,
-  meshPipes: Handle, depthPipes: Handle, screenPipes: Handle, skyPipes: Handle, linePipes: Handle, pictureLayout: Handle, moteLayout: Handle,
+  meshPipes: Handle, depthPipes: Handle, denseMeshPipes: Handle, denseDepthPipes: Handle, screenPipes: Handle, skyPipes: Handle, linePipes: Handle, pictureLayout: Handle, moteLayout: Handle,
   frameBuffer: Handle, viewBuffer: Handle, knobBuffer: Handle,
   objects: Pool, ids: Pool, materials: Pool, joints: Pool, morphs: Pool, lights: Pool, clusters: Pool, lampViews: Pool, lines: Pool, quads: Pool, births: Pool, recipes: Pool,
   geoGroup: Handle, lightGroup: Handle, lineGroup: Handle, quadGroup: Handle,
@@ -112,12 +118,19 @@ pub owned struct Renderer {
   exposure: [2]Target,
   output: Target,
   knobs: Vec<f32>,
+  // Light that has bounced around, and which of its pictures the surfaces read.
+  field: Vec<LightField>,
+  gathered: bool,
+  // Picks the pieces of dense meshes.
+  picker: Vec<Picker>,
   number: u32,
   // Frames since the camera or the scene last changed in a way that spoils history.
   settled: u32,
   // How many frames the picture being made averages. With enough of them, the lens is real:
   // every frame looks through another point of it.
   gathers: u32,
+  // How many frames are left that only serve to let light spread.
+  warm: u32,
   pastView: Mat4,
   materialVersion: u32,
   hadMaterials: bool,
@@ -170,7 +183,12 @@ fn tryDevice(a: AllocRef, path: str, target: Option<NativeSurface>) -> Result<De
   try request.wait()
   // The clock is only for measure().
   var clock: [1]u32 = { sys.WGPUFeatureName_TimestampQuery }
-  try request.startDevice(request.hasFeature(clock[0]) ? clock[..] : clock[..0], "")
+  // Dense meshes can fill large buffers.
+  var able = try request.adapterLimits()
+  var limits = sys.WGPULimits.init()
+  limits.maxBufferSize = able.maxBufferSize
+  limits.maxStorageBufferBindingSize = able.maxStorageBufferBindingSize
+  try request.startDeviceWith({ .features = request.hasFeature(clock[0]) ? clock[..] : clock[..0], .requiredLimits = .Some(&limits) })
   try request.wait()
   return request.finish()
 }
@@ -214,9 +232,10 @@ impl Renderer {
       gpu.storageAt(3, BOTH), gpu.storageAt(4, BOTH), gpu.storageAt(5, sys.WGPUShaderStage_Vertex), gpu.storageAt(6, sys.WGPUShaderStage_Vertex),
       gpu.samplerAt(7, false) }
     var tex: [4]sys.WGPUBindGroupLayoutEntry = { gpu.textureAt(0, FLAT), gpu.textureAt(1, FLAT), gpu.textureAt(2, FLAT), gpu.textureAt(3, FLAT) }
-    var lit: [14]sys.WGPUBindGroupLayoutEntry = { gpu.depthAt(0, ARRAY), gpu.depthAt(1, ARRAY), gpu.samplerAt(2, true), gpu.samplerAt(3, false),
+    var lit: [18]sys.WGPUBindGroupLayoutEntry = { gpu.depthAt(0, ARRAY), gpu.depthAt(1, ARRAY), gpu.samplerAt(2, true), gpu.samplerAt(3, false),
       gpu.textureAt(4, CUBE), gpu.textureAt(5, CUBE), gpu.storageAt(6, FRAGMENT), gpu.storageAt(7, FRAGMENT), gpu.storageAt(8, FRAGMENT),
-      gpu.depthAt(9, FLAT), gpu.textureAt(10, FLAT), gpu.textureAt(11, FLAT), gpu.textureAt(12, FLAT), gpu.textureAt(13, FLAT) }
+      gpu.depthAt(9, FLAT), gpu.textureAt(10, FLAT), gpu.textureAt(11, FLAT), gpu.textureAt(12, FLAT), gpu.textureAt(13, FLAT),
+      gpu.uniformAt(14, FRAGMENT, false), gpu.storageAt(15, FRAGMENT), gpu.textureAt(16, FLAT), gpu.textureAt(17, FLAT) }
     var flat: [8]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, BOTH, false), gpu.uniformAt(1, FRAGMENT, true), gpu.samplerAt(2, false),
       gpu.textureAt(3, FLAT), gpu.textureAt(4, FLAT), gpu.textureAt(5, FLAT), gpu.textureAt(6, FLAT), gpu.depthAt(7, FLAT) }
     var cubes: [5]sys.WGPUBindGroupLayoutEntry = { gpu.uniformAt(0, FRAGMENT, false), gpu.uniformAt(1, FRAGMENT, true), gpu.samplerAt(2, false),
@@ -229,9 +248,18 @@ impl Renderer {
     var skyLayout = try g.bindGroupLayout(cubes, "sky")
     var lineLayout = try g.bindGroupLayout(ends, "lines")
     var three: [3]Handle = { geoLayout, texLayout, lightLayout }
+    var parts: [7]sys.WGPUBindGroupLayoutEntry = { geo[0], geo[1], geo[2], gpu.storageAt(3, sys.WGPUShaderStage_Vertex), geo[4],
+      gpu.storageAt(5, sys.WGPUShaderStage_Vertex), geo[7] }
+    var picker = Vec<Picker>.new(a)
+    picker.push(Picker.new(a))
+    var denseLayout = try g.bindGroupLayout(parts, "dense")
+    picker.asMutSlice()[0].geoLayout = denseLayout
     var one: [1]Handle = { screenLayout }
     var meshPipes = try g.pipelineLayout(three, 0, "mesh")
     var depthPipes = try g.pipelineLayout(three[..2], 0, "depth")
+    three[0] = denseLayout
+    var denseMeshPipes = try g.pipelineLayout(three, 0, "dense")
+    var denseDepthPipes = try g.pipelineLayout(three[..2], 0, "dense depth")
     var screenPipes = try g.pipelineLayout(one, 0, "screen")
     one[0] = skyLayout
     var skyPipes = try g.pipelineLayout(one, 0, "sky")
@@ -327,10 +355,14 @@ impl Renderer {
 
     var exposure: [2]Target = { try gpu.target(&mut g, 1, 1, HDR), try gpu.target(&mut g, 1, 1, HDR) }
     var none = Handle.none()
+    var frame = Vec<Frame>.new(a)
+    frame.push(Frame.new(a))
+    var field = Vec<LightField>.new(a)
+    field.push(try LightField.new(a, &mut g, smooth_, skyAll, dark.view))
     var r: Renderer = {
-      .device = g, .width = 0, .height = 0, .inWidth = 0, .inHeight = 0, .frame = Frame.new(a),
+      .device = g, .field = field, .picker = picker, .width = 0, .height = 0, .inWidth = 0, .inHeight = 0, .frame = frame,
       .geoLayout = geoLayout, .texLayout = texLayout, .lightLayout = lightLayout, .screenLayout = screenLayout, .skyLayout = skyLayout,
-      .lineLayout = lineLayout, .meshPipes = meshPipes, .depthPipes = depthPipes, .screenPipes = screenPipes, .skyPipes = skyPipes, .linePipes = linePipes,
+      .lineLayout = lineLayout, .meshPipes = meshPipes, .depthPipes = depthPipes, .denseMeshPipes = denseMeshPipes, .denseDepthPipes = denseDepthPipes, .screenPipes = screenPipes, .skyPipes = skyPipes, .linePipes = linePipes,
       .pictureLayout = pictureLayout, .moteLayout = moteLayout, .motePipe = motePipe,
       .frameBuffer = frameBuffer, .viewBuffer = viewBuffer, .knobBuffer = knobBuffer,
       .objects = Pool.storage(), .ids = Pool.storage(), .materials = Pool.storage(), .joints = Pool.storage(), .morphs = Pool.storage(),
@@ -413,7 +445,10 @@ impl Renderer {
   }
 
   // Forgets earlier frames, for a cut to another view.
-  pub fn cut(self: &mut Self) { self.settled = 0 }
+  pub fn cut(self: &mut Self) {
+    self.settled = 0
+    self.picker.asMutSlice()[0].cut()
+  }
 
   // Stores numbers for one pass and returns where they are.
   fn knob(self: &mut Self, values: &[f32]) -> u32 {
@@ -527,7 +562,7 @@ impl Renderer {
   // Which: 0 depth and normals, 1 solid colour, 2 shadow, 3 see-through.
   fn pipe(self: &mut Self, s: &Scene, which: u32, look: u32) -> Result<Handle, GpuError> {
     // Shadows only care about the outline.
-    var plain = which == 2 ? look & (CUTOUT | TWO_SIDED | MIRRORED | SKINNED) : look
+    var plain = which == 2 ? look & (CUTOUT | TWO_SIDED | MIRRORED | SKINNED | DENSE) : look
     var key = (@cast<u64>(which) << 32) | @cast<u64>(plain)
     for (var i: usize = 0; i < self.pipes.len(); i++) if (self.pipes.at(i).key == key) return .Ok(self.pipes.at(i).handle)
     var code = try self.module(s, plain)
@@ -549,6 +584,11 @@ impl Renderer {
     var buffers: [2]VertexBufferLayout = { { 52, sys.WGPUVertexStepMode_Vertex, attributes }, { 24, sys.WGPUVertexStepMode_Vertex, joint } }
     var o: RenderPipelineOptions = { .label = "mesh", .layout = which == 0 || which == 2 ? self.depthPipes : self.meshPipes, .vertex = { .shader = code, .entry = "vertexMain" } }
     o.buffers = (plain & SKINNED) != 0 ? buffers[..] : buffers[..1]
+    if ((plain & DENSE) != 0) {
+      o.layout = which == 0 || which == 2 ? self.denseDepthPipes : self.denseMeshPipes
+      o.vertex.entry = "denseVertex"
+      o.buffers = buffers[..0]
+    }
     o.primitive.topology = sys.WGPUPrimitiveTopology_TriangleList
     o.primitive.frontFace = (plain & MIRRORED) != 0 ? sys.WGPUFrontFace_CW : sys.WGPUFrontFace_CCW
     o.primitive.cullMode = (plain & TWO_SIDED) != 0 ? sys.WGPUCullMode_None : sys.WGPUCullMode_Back
@@ -714,7 +754,9 @@ impl Renderer {
       _ = self.modules.swapRemove(k)
     }
     self.hadMaterials = false
-    self.frame.forget()
+    self.frame.asMutSlice()[0].forget()
+    self.field.asMutSlice()[0].forget()
+    self.picker.asMutSlice()[0].forget(&mut self.frame.asMutSlice()[0])
     self.cut()
   }
   // Runs inside of an open command encoder, because it makes smaller copies.
@@ -793,40 +835,47 @@ impl Renderer {
     return .Ok(fresh)
   }
 
-  // Draws one list of batches inside of a pass with the given targets.
-  fn drawBatches(self: &mut Self, s: &Scene, which: u32, range: Range, view: usize, options: &RenderPassOptions, sky: Handle, lines: u32)
+  // Draws one list of batches inside of a pass with the given targets. `turn` 0 leaves out the pieces that waited
+  // for the depth of this frame, 1 draws nothing else, 2 draws all.
+  fn drawBatches(self: &mut Self, s: &Scene, which: u32, range: Range, view: usize, options: &RenderPassOptions, sky: Handle, lines: u32, turn: u32)
       -> Result<bool, GpuError> {
     // Pipelines and groups first: nothing can be made while a pass is open.
     var pipes = Vec<Handle>.new(self.alloc)
     var groups = Vec<Handle>.new(self.alloc)
     for (var i: usize = 0; i < range.count; i++) {
-      var b = *self.frame.batches.at(range.first + i)
+      var b = *self.frame.at(0).batches.at(range.first + i)
       if (!ok(pipes.push(try self.pipe(s, which, b.look))) || !ok(groups.push(try self.texGroup(s, b.material)))) return .Err(.Allocation)
     }
     var puffs = Vec<Handle>.new(self.alloc)
     var moteGroup = Handle.none()
-    if (which == 3 && self.frame.puffs.len() != 0) {
+    if (which == 3 && self.frame.at(0).puffs.len() != 0) {
       var parts: [10]BindingRange = { whole(0, self.frameBuffer), whole(1, self.births.buffer), whole(2, self.recipes.buffer), whole(3, self.lights.buffer),
         whole(4, self.clusters.buffer), whole(5, self.sunAll), whole(6, self.compare), whole(7, self.diffuseAll), whole(8, self.smooth_),
         whole(9, self.depth.view) }
       moteGroup = try self.device.bindGroupRanges(self.moteLayout, parts)
-      for (var i: usize = 0; i < self.frame.puffs.len(); i++) {
-        var t = self.frame.puffs.at(i).texture
+      for (var i: usize = 0; i < self.frame.at(0).puffs.len(); i++) {
+        var t = self.frame.at(0).puffs.at(i).texture
         var list: [1]BindingRange = { whole(0, self.textureView(t.index, t.generation, true, self.white.view)) }
         if (!ok(puffs.push(try self.device.bindGroupRanges(self.pictureLayout, list)))) return .Err(.Allocation)
       }
     }
-    try self.drawLists(which, range, view, options, sky, lines, pipes.asSlice(), groups.asSlice(), puffs.asSlice(), moteGroup)
+    try self.drawLists(which, range, view, options, sky, lines, turn, pipes.asSlice(), groups.asSlice(), puffs.asSlice(), moteGroup)
     for (var i: usize = 0; i < puffs.len(); i++) self.device.release(*puffs.at(i))
     self.device.release(moteGroup)
     return .Ok(true)
   }
-  fn drawLists(self: &mut Self, which: u32, range: Range, view: usize, options: &RenderPassOptions, sky: Handle, lines: u32,
+  fn drawLists(self: &mut Self, which: u32, range: Range, view: usize, options: &RenderPassOptions, sky: Handle, lines: u32, turn: u32,
       pipes: &[Handle], groups: &[Handle], puffs: &[Handle], moteGroup: Handle) -> Result<bool, GpuError> {
     var skyKnob: [1]u32 = { 0 }
     var offset: [1]u32 = { @cast<u32>(view * 256) }
     var none: [1]u32 = {}
     var geoGroup = self.geoGroup
+    var picker = &self.picker.asSlice()[0]
+    var denseGroup = Handle.none()
+    var corners = picker.cornersOf()
+    var calls = picker.callsOf()
+    var twice = picker.twice
+    if (picker.on) denseGroup = try self.denseGroup()
     var lightGroup = self.lightGroup
     var lineGroup = self.lineGroup
     var skyPipe = self.screenShaders[P_SKY]
@@ -837,12 +886,13 @@ impl Renderer {
     var lastPipe = Handle.none()
     var lastGroup = Handle.none()
     var lastMesh: u32 = 0xffffffff
+    var lastDense = false
     // One more turn at the end, for the particles in front of everything else.
     for (var i: usize = 0; i <= range.count; i++) {
       var b: Batch = {}
-      if (i < range.count) b = *self.frame.batches.at(range.first + i)
-      while (drawn < puffs.len && (i == range.count || self.frame.puffs.at(drawn).distance > b.distance)) {
-        var puff = *self.frame.puffs.at(drawn)
+      if (i < range.count) b = *self.frame.at(0).batches.at(range.first + i)
+      while (drawn < puffs.len && (i == range.count || self.frame.at(0).puffs.at(drawn).distance > b.distance)) {
+        var puff = *self.frame.at(0).puffs.at(drawn)
         if (!lastPipe.same(motePipe)) {
           lastPipe = motePipe
           lastGroup = Handle.none()
@@ -856,10 +906,14 @@ impl Renderer {
         drawn++
       }
       if (i == range.count) break
+      var dense = (b.look & DENSE) != 0
+      if (turn == 1 && !dense) continue
       var m = *self.meshes.at(b.mesh)
       if (!lastPipe.same(pipes[i])) {
-        if (!lastPipe.present() || lastPipe.same(motePipe)) {
-          try p.setBindGroup(0, geoGroup, offset)
+        if (!lastPipe.present() || lastPipe.same(motePipe) || dense != lastDense) {
+          lastDense = dense
+          lastMesh = 0xffffffff
+          try p.setBindGroup(0, dense ? denseGroup : geoGroup, offset)
           if (which == 1 || which == 3) try p.setBindGroup(2, lightGroup, none[..0])
         }
         lastPipe = pipes[i]
@@ -868,6 +922,16 @@ impl Renderer {
       if (!lastGroup.same(groups[i])) {
         lastGroup = groups[i]
         try p.setBindGroup(1, lastGroup, none[..0])
+      }
+      if (dense) {
+        if (lastMesh != DENSE_MESH) try p.setIndexBuffer(corners, false, 0, sys.WGPU_WHOLE_SIZE)
+        lastMesh = DENSE_MESH
+        for (var half: u32 = turn == 1 ? 1 : 0; half < (turn != 0 && twice ? 2 : 1); half++) {
+          try p.drawIndirect(calls, self.picker.at(0).callAt(b.first, half == 1), true)
+          self.stats.draws++
+        }
+        self.stats.instances += b.count
+        continue
       }
       if (b.mesh != lastMesh) {
         lastMesh = b.mesh
@@ -891,6 +955,12 @@ impl Renderer {
       p.draw(4, lines, 0, 0)
     }
     return .Ok(true)
+  }
+
+  fn denseGroup(self: &mut Self) -> Result<Handle, GpuError> {
+    var objects = self.objects.buffer
+    var materials = self.materials.buffer
+    return self.picker.asMutSlice()[0].drawGroup(&mut self.device, self.frameBuffer, self.viewBuffer, objects, materials, self.tiled)
   }
 
   fn skyPass(self: &mut Self, which: usize, cube: Handle, picture: Handle, to: Handle, face: u32, level: f32, rough: f32, size: f32)
@@ -919,7 +989,7 @@ impl Renderer {
   // Draws the sky into a cube and blurs it, when it changed.
   fn updateSky(self: &mut Self, s: &Scene) -> Result<bool, GpuError> {
     var mark: u64 = 0xcbf29ce484222325u64
-    var u = self.frame.uniform.asSlice()
+    var u = self.frame.at(0).uniform.asSlice()
     for (var i: usize = 180; i < 212; i++) mark = ((mark ^ @cast<u64>(@bitcast<u32>(u[i]))) * 0x100000001b3u64) ^ (mark >> 31)
     mark = (mark ^ @cast<u64>(s.sky.picture.index * 2 + s.sky.picture.generation)) | 1
     if (mark == self.skyMark) return .Ok(false)
@@ -953,7 +1023,7 @@ impl Renderer {
   }
 
   fn upload(self: &mut Self, s: &mut Scene) -> Result<bool, GpuError> {
-    var f = &mut self.frame
+    var f = &mut self.frame.asMutSlice()[0]
     var g = &mut self.device
     var frameBuffer = self.frameBuffer
     var viewBuffer = self.viewBuffer
@@ -1052,10 +1122,11 @@ impl Renderer {
 
   fn makeLightGroup(self: &mut Self) -> Result<bool, GpuError> {
     if (self.lightGroup.present()) return .Ok(false)
-    var list: [14]BindingRange = { whole(0, self.sunAll), whole(1, self.lampAll), whole(2, self.compare), whole(3, self.smooth_),
+    var f = self.field.asMutSlice()[0].bindings()
+    var list: [18]BindingRange = { whole(0, self.sunAll), whole(1, self.lampAll), whole(2, self.compare), whole(3, self.smooth_),
       whole(4, self.glossyAll), whole(5, self.diffuseAll), whole(6, self.lights.buffer), whole(7, self.clusters.buffer),
-      whole(8, self.lampViews.buffer), whole(9, self.depth.view), whole(10, self.calm.view), whole(11, self.mirror.view), whole(12, self.behindAll),
-      whole(13, self.normal.view) }
+      whole(8, self.lampViews.buffer), whole(9, self.depth.view), whole(10, self.calm.view), whole(11, self.gathered ? self.field.asSlice()[0].mirror.view : self.mirror.view), whole(12, self.behindAll),
+      whole(13, self.normal.view), f[0], f[1], f[2], f[3] }
     self.lightGroup = try self.device.bindGroupRanges(self.lightLayout, list)
     return .Ok(true)
   }
@@ -1133,7 +1204,11 @@ impl Renderer {
   fn moment(self: &mut Self, s: &mut Scene, still: bool) -> Result<bool, Error> {
     var done = self.draw(s, still)
     self.device.discard()
-    match done { .Ok(_) => {}, .Err(e) => { return .Err(.Gpu(e)) } }
+    match done { .Ok(_) => {}, .Err(e) => {
+      // Brings the reason, for message().
+      _ = self.device.checkErrors()
+      return .Err(.Gpu(e))
+    } }
     s.finishFrame()
     return match self.device.checkErrors() { .Ok(_) => .Ok(true), .Err(e) => .Err(.Gpu(e)) }
   }
@@ -1156,7 +1231,7 @@ impl Renderer {
   fn lensOf(self: &Self, s: &Scene) -> f32 { return 0.012f / (math.tan(s.camera.fov * 0.5f) * s.camera.spread()) }
   fn focusOf(self: &Self, s: &Scene) -> f32 {
     if (s.camera.focus > 0.0) return s.camera.focus
-    return math.max(s.camera.position.distance(self.frame.bounds.isEmpty() ? Vec3.zero() : self.frame.bounds.center()), 0.05f)
+    return math.max(s.camera.position.distance(self.frame.at(0).bounds.isEmpty() ? Vec3.zero() : self.frame.at(0).bounds.center()), 0.05f)
   }
   // `off` is the place on the lens that the camera moved to.
   fn drawFrom(self: &mut Self, s: &mut Scene, still: bool, off: Vec2, lens: bool) -> Result<bool, GpuError> {
@@ -1190,24 +1265,44 @@ impl Renderer {
     var input: FrameInput = { .width = self.inWidth, .height = self.inHeight, .wholeWidth = self.width, .wholeHeight = self.height, .number = self.number, .jitter = jitter, .hasPast = self.settled > 0,
       .past = self.pastView, .shadowSize = level == 0 ? 1024 : level == 3 ? 4096 : 2048, .lampSize = self.gathers >= LENS_FRAMES ? 2048 : level < 2 ? 512 : 1024,
       .lampLayers = level == 0 ? 6 : level == 1 ? 12 : level == 2 ? 24 : 64,
-      .cascades = level == 0 ? 2 : level == 1 ? 3 : 4, .reflections = level > 0 && e.reflections > 0.0, .averaged = still }
+      .cascades = level == 0 ? 2 : level == 1 ? 3 : 4, .reflections = level > 0 && e.reflections > 0.0, .averaged = still, .traced = e.globalLight > 0.0,
+      .pixelError = (still ? 0.35f : 1.0f) / (e.detail > 0.0 ? e.detail : 1.0f), .shadowError = still ? 1.0 : 2.0,
+      .eye = s.camera.position.addScaled(s.camera.right(), -off.x).addScaled(s.camera.up(), -off.y) }
+    try self.picker.asMutSlice()[0].sync(&mut self.device, s, &mut self.frame.asMutSlice()[0])
+    if (try self.picker.asMutSlice()[0].hear(&mut self.device)) self.frame.asMutSlice()[0].forgetShadows()
     self.stats = {}
     self.knobs.clear()
     // Slot 0 is all zeros.
     var zeros: [4]f32 = {}
     _ = self.knob(zeros)
-    self.frame.build(s, &input)
-    if (try self.ensureShadows(input.shadowSize, input.lampSize, self.frame.lampViews.len())) {
+    self.frame.asMutSlice()[0].build(s, &input)
+    if (try self.ensureShadows(input.shadowSize, input.lampSize, self.frame.at(0).lampViews.len())) {
       // New textures are empty, so everything has to be drawn into them.
-      self.frame.forgetShadows()
-      self.frame.build(s, &input)
+      self.frame.asMutSlice()[0].forgetShadows()
+      self.frame.asMutSlice()[0].build(s, &input)
       self.device.release(self.lightGroup)
       self.lightGroup = Handle.none()
     }
     try self.uploadMeshes(s)
     try self.upload(s)
+    try self.picker.asMutSlice()[0].prepare(&mut self.device, &self.frame.asSlice()[0], self.objects.buffer, self.inWidth, self.inHeight, self.alloc)
+    // Light that bounces. The best pictures let every pixel look around, too.
+    var global = e.globalLight > 0.0
+    var finest = global && (still || self.gathers > 0 || level == 3)
+    var care = careOf(level)
+    var renewed = try self.field.asMutSlice()[0].prepare(&mut self.device, s, &self.frame.asSlice()[0], e.globalLight, care, finest ? (still ? 2 : 1) : 0,
+      self.warm > 4 ? 0.01 : self.warm > 0 ? 3.0 : self.gathers > 0 ? 1.0e6 : 0.0, self.number)
+    if (global && self.field.at(0).rays.tooMuch) {
+      s.report("the scene has too many triangles or things for bounced light on this GPU, so some are left out. Scene.denseMesh() needs far fewer")
+    }
+    if (finest && try self.field.asMutSlice()[0].fit(&mut self.device, self.inWidth, self.inHeight)) renewed = true
+    if (renewed || finest != self.gathered) {
+      self.gathered = finest
+      self.device.release(self.lightGroup)
+      self.lightGroup = Handle.none()
+    }
     try self.makeLightGroup()
-    self.stats.lights = @cast<u32>(self.frame.lights.len())
+    self.stats.lights = @cast<u32>(self.frame.at(0).lampsInView)
     self.stats.views = 1
 
     var normalView = self.normal.view
@@ -1231,23 +1326,28 @@ impl Renderer {
     try self.updateSky(s)
 
     var none = Handle.none()
-    var solid = self.frame.solid[0]
-    var clear = self.frame.clear
+    var solid = self.frame.at(0).solid[0]
+    var clear = self.frame.at(0).clear
     var clearDepth: sys.WGPURenderPassDepthStencilAttachment = {}
     clearDepth.depthLoadOp = sys.WGPULoadOp_Clear
     clearDepth.depthStoreOp = sys.WGPUStoreOp_Store
     var keepDepth: sys.WGPURenderPassDepthStencilAttachment = {}
     keepDepth.depthReadOnly = 1
 
+    self.stage = "pieces"
+    var timer: PassQueries = {}
+    if (self.picker.at(0).on && self.picker.at(0).hasPast) timer = self.tick()
+    try self.picker.asMutSlice()[0].first(&mut self.device, timer)
+
     // Shadows.
     self.stage = "shadows"
-    for (var i: usize = 1; i < self.frame.viewCount; i++) {
-      if (!self.frame.stale[i]) continue
+    for (var i: usize = 1; i < self.frame.at(0).viewCount; i++) {
+      if (!self.frame.at(0).stale[i]) continue
       self.stats.views++
-      var to = i <= self.frame.cascades ? self.sunLayers[i - 1] : *self.lampLayers.at(i - 1 - self.frame.cascades)
-      var list = self.frame.solid[i]
+      var to = i <= self.frame.at(0).cascades ? self.sunLayers[i - 1] : *self.lampLayers.at(i - 1 - self.frame.at(0).cascades)
+      var list = self.frame.at(0).solid[i]
       var o: RenderPassOptions = { .depth = to, .depthStencil = clearDepth, .queries = self.tick() }
-      try self.drawBatches(s, 2, list, i, &o, none, 0)
+      try self.drawBatches(s, 2, list, i, &o, none, 0, 0)
     }
 
     // Depth, normals and motion.
@@ -1255,7 +1355,21 @@ impl Renderer {
     {
       var colors: [2]ColorAttachment = { { .view = normalView }, { .view = motionView } }
       var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = clearDepth, .queries = self.tick() }
-      try self.drawBatches(s, 0, solid, 0, &o, none, 0)
+      try self.drawBatches(s, 0, solid, 0, &o, none, 0, 0)
+    }
+    if (self.picker.at(0).on) {
+      self.stage = "pieces"
+      timer = self.tick()
+      var other: PassQueries = {}
+      if (self.picker.at(0).twice) other = self.tick()
+      try self.picker.asMutSlice()[0].second(&mut self.device, depthView, self.frame.at(0).views.at(0), timer, other)
+      if (self.picker.at(0).twice) {
+        self.stage = "depth"
+        var colors: [2]ColorAttachment = { { .view = normalView, .loadOp = sys.WGPULoadOp_Load }, { .view = motionView, .loadOp = sys.WGPULoadOp_Load } }
+        var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = clearDepth, .queries = self.tick() }
+        o.depthStencil.depthLoadOp = sys.WGPULoadOp_Load
+        try self.drawBatches(s, 0, solid, 0, &o, none, 0, 1)
+      }
     }
     var now = @cast<usize>(self.number & 1)
     var before = self.past[1 - now].view
@@ -1263,8 +1377,29 @@ impl Renderer {
     var lightBefore = self.exposure[1 - now].view
     var lightNow = self.exposure[now].view
     var past = self.settled > 0
+    if (global) {
+      self.stage = "global light"
+      var frameBuffer = self.frameBuffer
+      var lamps = self.lights.buffer
+      var q = self.tick()
+      try self.field.asMutSlice()[0].update(&mut self.device, frameBuffer, lamps, depthView, normalView, self.inWidth, self.inHeight, q)
+      if (finest) {
+        q = self.tick()
+        try self.field.asMutSlice()[0].lookFromPixels(&mut self.device, false, frameBuffer, lamps, depthView, normalView, self.dark.view, q)
+      }
+    }
     self.stage = "occlusion"
-    if (e.occlusion > 0.0 || e.bounce > 0.0) {
+    if (finest) {
+      // Few looks need more neighbours to share them with. Many keep the smallest shadows.
+      var wide: [4]f32 = { 0.0, 0.0, 1.0, 1.0 }
+      var few = self.gathers < 96
+      var around = self.field.asSlice()[0].around.view
+      try self.pass(P_CALM, around, normalView, none, depthView, few ? openView : calmView, false, wide)
+      if (few) {
+        wide[3] = 4.0
+        try self.pass(P_CALM, openView, normalView, none, depthView, calmView, false, wide)
+      }
+    } else if (e.occlusion > 0.0 || e.bounce > 0.0) {
       var knobs: [4]f32 = { level < 2 ? 1.0 : level == 2 ? 2.0 : 4.0, past && e.bounce > 0.0 ? 1.0 : 0.0, @cast<f32>(part), 0.0 }
       try self.passIn(part, P_OPEN, normalView, before, motionView, depthView, openView, false, knobs)
       var wide: [4]f32 = { 0.0, 0.0, @cast<f32>(part), 0.0 }
@@ -1279,6 +1414,11 @@ impl Renderer {
       var knobs: [4]f32 = { level == 1 ? 20.0 : level == 2 ? 32.0 : 56.0, 0.0, 0.0, 0.0 }
       try self.pass(P_MIRROR, normalView, before, motionView, depthView, mirrorView, false, knobs)
     }
+    if (finest && e.reflections > 0.0) {
+      var q = self.tick()
+      try self.field.asMutSlice()[0].lookFromPixels(&mut self.device, true, self.frameBuffer, self.lights.buffer, depthView, normalView,
+        input.reflections && past ? mirrorView : self.dark.view, q)
+    }
 
     // Solid things and the sky.
     self.stage = "surfaces"
@@ -1287,7 +1427,7 @@ impl Renderer {
       var sky = try self.screenGroup(picture, none, none, none, none)
       var colors: [1]ColorAttachment = { { .view = hdrView } }
       var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = keepDepth, .queries = self.tick() }
-      try self.drawBatches(s, 1, solid, 0, &o, sky, 0)
+      try self.drawBatches(s, 1, solid, 0, &o, sky, 0, 2)
     }
     self.stage = "fog"
     if (s.fog.density > 0.0) try self.fogPass(s, part)
@@ -1295,14 +1435,14 @@ impl Renderer {
     // See-through things.
     self.stage = "glass and particles"
     var lines = @cast<u32>(s.segments.len())
-    if (self.frame.clear.count != 0 || lines != 0 || self.frame.puffs.len() != 0) {
-      if (self.frame.hasGlass) {
+    if (self.frame.at(0).clear.count != 0 || lines != 0 || self.frame.at(0).puffs.len() != 0) {
+      if (self.frame.at(0).hasGlass) {
         try self.pass(P_COPY, hdrView, none, none, none, behindMips[0], false, zeros)
         for (var i: usize = 1; i < self.behindMips.len(); i++) try self.pass(P_SHRINK, behindMips[i - 1], none, none, none, behindMips[i], false, zeros)
       }
       var colors: [1]ColorAttachment = { { .view = hdrView, .loadOp = sys.WGPULoadOp_Load } }
       var o: RenderPassOptions = { .colors = &colors, .depth = depthView, .depthStencil = keepDepth, .queries = self.tick() }
-      try self.drawBatches(s, 3, clear, 0, &o, none, lines)
+      try self.drawBatches(s, 3, clear, 0, &o, none, lines, 0)
     }
 
     // Mix with earlier frames.
@@ -1362,14 +1502,17 @@ impl Renderer {
       try self.device.resolveQuerySet(self.clock, 0, n, self.clockBuffer, 0)
       try self.device.copyBuffer(self.clockBuffer, 0, self.clockRead, 0, @cast<u64>(n) * 8)
     }
+    try self.picker.asMutSlice()[0].ask(&mut self.device)
     try self.device.submit()
+    try self.picker.asMutSlice()[0].listen(&mut self.device)
+    self.stats.triangles += self.picker.at(0).last[3]
     if (self.measuring) {
       self.cost("program", @cast<f32>(@cast<f64>(start.elapsed().asNs()) / 1e6))
       try self.readClock()
     }
     self.number++
     self.settled++
-    self.pastView = self.frame.steadyView()
+    self.pastView = self.frame.at(0).steadyView()
     return .Ok(true)
   }
 
@@ -1385,10 +1528,12 @@ impl Renderer {
   }
   fn average(self: &mut Self, s: &mut Scene, frames: u32) -> Result<bool, Error> {
     self.cut()
+    self.field.asMutSlice()[0].restart()
     // Reflections and bounced light need earlier frames to settle first.
-    var warm: u32 = frames > 1 ? 4 : 0
+    var warm: u32 = s.effects.globalLight > 0.0 ? 14 : frames > 1 ? 4 : 0
     self.gathers = frames
     for (var i: u32 = 0; i < warm + frames; i++) {
+      self.warm = i < warm ? warm - i : 0
       if (i > 0 && i == warm) self.settled = 1
       if let .Err(e) = self.moment(s, i >= warm) {
         self.gathers = 0
@@ -1413,7 +1558,17 @@ impl Renderer {
   fn expose(self: &mut Self, s: &mut Scene, film: &mut Timeline, time: f32, open: f32, n: u32) -> Result<bool, Error> {
     self.cut()
     film.seek(s, time)
-    if (n > 1) try self.moment(s, false)
+    // Bounced light has to settle for every picture, as after a cut or when a lamp goes out.
+    var global = s.effects.globalLight > 0.0
+    var warm: u32 = global ? (self.field.asSlice()[0].age == 0 ? 14 : 8) : n > 1 ? 1 : 0
+    for (var i: u32 = 0; i < warm; i++) {
+      if (global) self.warm = warm - i
+      var done = self.moment(s, false)
+      self.warm = 0
+      try done
+    }
+    // Those frames only prepared the picture.
+    self.settled = n > 1 ? 1 : 0
     for (var i: u32 = 0; i < n; i++) {
       film.seek(s, time + open * @cast<f32>(i) / @cast<f32>(n))
       try self.moment(s, true)

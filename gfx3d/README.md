@@ -84,7 +84,7 @@ fn custom(s: ptr<function, Surface>, params: vec4f) {
 }
 ```
 
-**Sky, air and lens**: `scene.sky = g.Sky.timeOfDay(17.5)`, or `.gradient(top, horizon, ground) .studio(color) .picture(hdrTexture)`. `scene.fog = g.Fog.height(0.02, 0.3).volumetric(1.0)` gives light shafts. `scene.effects` is a plain struct: `exposure autoExposure tone bloom occlusion reflections bounce motionBlur contrast saturation warmth vignette grain aberration sharpen quality scale`. `Effects.plain()` keeps colours exactly as given.
+**Sky, air and lens**: `scene.sky = g.Sky.timeOfDay(17.5)`, or `.gradient(top, horizon, ground) .studio(color) .picture(hdrTexture)`. `scene.fog = g.Fog.height(0.02, 0.3).volumetric(1.0)` gives light shafts. `scene.effects` is a plain struct: `exposure autoExposure tone bloom occlusion reflections bounce globalLight detail motionBlur contrast saturation warmth vignette grain aberration sharpen quality scale`. `Effects.plain()` keeps colours exactly as given.
 
 **Flat shapes made solid**: an `Outline` has curves and holes, and `extrude` gives it depth and round edges.
 
@@ -110,6 +110,52 @@ scene.add(sheet, g.silk("#0f6b52"))
 Physics keeps cloth a few millimetres above the floor, and the shadow in that gap shows as a dark line around it. Move the node down by the thickness of the cloth, but for about 1 mm.
 
 On other shapes, tell how many metres their UVs cover: `g.velvet("#5a1238").repeat(1.2, 0.8)`. For a cloth of your own, change `material.weave` or pass a `Weave` to `material.woven`: thread count, share of the warp, colours of warp and weft, creases, holes, shine. Cloth looks real under **large soft lights** such as `g.area(1.8, 1.4)` or an overcast sky, with colours that are not fully saturated. Small lamps make it look like plastic. `material.translucent(0.4)` lets light through any thin sheet: paper, leaves, lampshades.
+
+## Light that bounces
+
+```silk
+scene.effects.globalLight = 1.0          // 0 is off, which is the default
+```
+
+Light then goes from surface to surface through the whole scene, also from things that are not in the picture. A red wall colours the floor, sun through a window lights the room, lamps and glowing things light what is around them, and closed rooms are dark. Mirrors show what is behind the camera. Nothing is baked: lamps, doors and things may move at any time, and the light follows within a second or two at 60 frames per second. Still pictures and films wait until it has settled.
+
+![A room lit through one window, without and with globalLight](pictures/room-light.jpg)
+
+It needs no special graphics card. Up to four grids of points around the camera remember the light that arrives from each side. Compute shaders send rays from the points that a surface needs, through a tree of all triangles, and still pictures also send rays from every pixel. Keep in mind:
+
+- **Walls need thickness.** Give houses walls of 10 cm or more. Light finds its way through walls that are single sheets.
+- Rays see the plain colour of a material, averaged over its texture. They do not run `scene.shader`, and they pass by glass, particles, sprites, decals and characters with bones. All of these are lit by the bouncing light, apart from particles and fog, which take their light from the sky.
+- Groups of more than 60000 copies, and swaying ones of more than 2000, do not take part.
+- All triangles that take part have to fit into one buffer of the GPU: 2.8 million when that may hold 128 MB, which is the least that WebGPU promises. Beyond that the largest meshes are left out, and `scene.problem()` says so. A dense mesh (see below) counts with its stand-in only.
+- In films it costs about eight more frames of drawing for every picture, so that the light is always up to date.
+- The gallery has two scenes to look at: `cornell` and `room`. The last number is `globalLight`: `silk run --target gallery -O3 -- room "" room.png 960 540 48 0 1`.
+
+## Meshes with millions of triangles
+
+```silk
+var rock = g.Dense.build(a, &geometry)                 // about a second for half a million triangles
+var shape = scene.denseMesh(rock)                      // a Shape like any other
+scene.add(shape, g.material("#8d5a3c").roughness(0.9))
+scene.instances(shape, stone, places)
+
+var statue = try scene.load("statue.glb")
+scene.makeDense(statue, 100000)                        // its parts with at least that many triangles
+```
+
+![A canyon with 1500 boulders](pictures/canyon.jpg)
+
+Dense meshes work like Nanite. `build` cuts the triangles into pieces of up to 128 and makes coarser and coarser versions of small groups of them, whose borders always fit together. In every frame the GPU itself picks, for the camera and for each shadow, pieces whose error is smaller than a pixel, and leaves out what is outside of the view or hidden behind other things. So the cost follows the size of the picture and not the number of triangles: the canyon above has half a billion. This picture needs about three million of them, a live frame of the same size half as many, and the shadows some six million more whenever they have to be drawn again. What changes between two levels is smaller than a pixel, and nobody has to make levels by hand.
+
+`scene.effects.detail` says how fine that is. 1 allows errors of a pixel in the picture, 2 of half a pixel, and 0.5 of two pixels. Still pictures and films are three times as fine.
+
+`build` uses all processors. To do it only once, keep the result: `try rock.save(a, "rock.dense")`, then `try g.Dense.load(a, "rock.dense")`. Good to know:
+
+- They are for things that stand still or move as a whole. Swaying groups, see-through materials and decals draw a stand-in with about 24000 triangles, and so do `raycast`, `pick` and the rays of `globalLight`. Characters with bones stay ordinary meshes.
+- Smooth meshes with shared corners shrink best. When every triangle has corners of its own, as after `.flat()`, the pieces hold about half as many triangles.
+- Leaves and grass get thinner in the distance, because small triangles vanish one by one.
+- When a view needs more than the buffers of the GPU can hold, the shadows get coarser first, and then the picture.
+- All of the mesh stays in the memory of the GPU, about 30 bytes for each triangle, and up to 130 when no corners are shared. When it does not fit, `scene.problem()` says so, and the stand-ins are drawn.
+- Below some ten thousand triangles an ordinary mesh is just as good.
 
 ## Fire, smoke, rain and marks
 
@@ -257,7 +303,7 @@ try picture.savePng(a, "frame.png")
 
 ## What the renderer does
 
-Clustered lights without a fixed limit, sun shadows in four cascades, soft shadows for the lamps that matter most in the picture, image based light from the sky, screen-space reflections with a fallback to the sky, ambient occlusion with one bounce of light, volumetric fog, refraction through rough and tinted glass, temporal antialiasing, depth of field, motion blur, bloom, automatic exposure and film-like tone mapping (AgX, ACES or neutral).
+Clustered lights without a fixed limit, sun shadows in four cascades, soft shadows for the lamps that matter most in the picture, image based light from the sky, screen-space reflections with a fallback to the sky, ambient occlusion with one bounce of light, or global illumination from ray-traced light probes, meshes with clusters of triangles that the GPU picks by their error and by what hides them, volumetric fog, refraction through rough and tinted glass, temporal antialiasing, depth of field, motion blur, bloom, automatic exposure and film-like tone mapping (AgX, ACES or neutral).
 
 ![A temple at golden hour](pictures/golden-temple.jpg)
 
