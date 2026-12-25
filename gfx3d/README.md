@@ -105,6 +105,8 @@ var sheet = scene.mesh(g.Geometry.sheet(a, cloth.points.asSlice(), 100, 100, 2.0
 scene.add(sheet, g.silk("#0f6b52"))
 ```
 
+Physics keeps cloth a few millimetres above the floor, and the shadow in that gap shows as a dark line around it. Move the node down by the thickness of the cloth, but for about 1 mm.
+
 On other shapes, tell how many metres their UVs cover: `g.velvet("#5a1238").repeat(1.2, 0.8)`. For a cloth of your own, change `material.weave` or pass a `Weave` to `material.woven`: thread count, share of the warp, colours of warp and weft, creases, holes, shine. Cloth looks real under **large soft lights** such as `g.area(1.8, 1.4)` or an overcast sky, with colours that are not fully saturated. Small lamps make it look like plastic. `material.translucent(0.4)` lets light through any thin sheet: paper, leaves, lampshades.
 
 ## Fire, smoke, rain and marks
@@ -202,6 +204,8 @@ while (w.next()) {
 | `w.steerOrbit(&mut orbit, &mut camera)`, `w.steerFly(&mut fly, &mut camera)` | Ready-made cameras. `Orbit.around(&camera, target)` circles a thing, with `spin nearest farthest lowest highest smooth`. `Fly.with(&camera)` moves with W, A, S, D, E and Q |
 
 `Orbit` and `Fly` know nothing about windows. Call their `turn`, `slide`, `zoom` and `apply` with your own numbers for touch screens or recorded paths. What is under the mouse: `scene.pick(w.mouse.x / width, w.mouse.y / height, width / height)`.
+
+To leave room for a sidebar, `camera.within(0.25, 0.0, 0.75, 1.0)` keeps the view in that part of the picture: left, top, width and height from 0 to 1. The scene goes on behind the rest. For whole [Loom](../loom/) views next to a scene or on a screen inside it, see [loom3d](../loom3d/).
 
 Windows open on macOS (Apple silicon) and on Linux, with X11 or with Wayland through XWayland. Programs need no extra build steps or link flags for them. On a Retina screen `Window.open` and `resize` count in points, while `w.width`, `w.height` and the mouse count in pixels. `w.scale` is the number of pixels per point.
 

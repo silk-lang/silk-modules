@@ -51,7 +51,7 @@ fn sunShadow(world: vec3f, normal: vec3f, depth: f32, pixel: vec2f) -> f32 {
   }
   if (found < 0.5) { return 1.0; }
   let gap = (sum / found - p.z) * range;
-  let blur = clamp(gap * frame.sunDir.w / texel, 1.0, 40.0) / size.x;
+  let blur = clamp(gap * frame.sunDir.w / texel, 2.0, 40.0) / size.x;
   // Something in the way of every ray, in a wider circle than the soft edge needs.
   if (found > 9.5 && blur <= search && c < 3) { return 0.0; }
   var lit = 0.0;
