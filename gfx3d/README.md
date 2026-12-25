@@ -73,7 +73,7 @@ Pictures and films need no window or screen. On a machine without a GPU, point `
 
 ![Fifteen materials in a studio](pictures/studio-materials.jpg)
 
-**Materials**: `.roughness .metalness .emissive(color, strength) .opacity .cutout .doubleSided .clearcoat .sheen .transmission .thickness .absorption .ior .iridescence .anisotropy .subsurface`, and textures from `scene.texture(image)` with `.map .normalMap .ormMap .emissiveMap .repeat(u, v) .triplanar(metres)`. `g.unlit(color)` ignores light, for data and UI.
+**Materials**: `.roughness .metalness .emissive(color, strength) .opacity .cutout .doubleSided .clearcoat .sheen .transmission .thickness .absorption .ior .iridescence .anisotropy .subsurface`, and textures from `scene.texture(image)` with `.map .normalMap .ormMap .emissiveMap .repeat(u, v) .triplanar(metres)`. `g.unlit(color)` ignores light, for data and UI. Glass throws a light shadow that follows its colour and is dark at the rims of solid things.
 
 **Your own shading**: `scene.shader(wgsl)` takes a WGSL function `custom` that changes the surface before it is lit. It can read the seconds in `frame.eye.w` and four numbers from `material.shader(id, a, b, c, d)`.
 

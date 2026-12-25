@@ -266,10 +266,25 @@ struct Depths { @location(0) normal: vec4f, @location(1) motion: vec2f }
   let old = in.old.xy / in.old.w;
   return Depths(vec4f(s.normal, s.rough), (now - old) * vec2f(0.5, -0.5));
 }
+// The share of light that glass holds back. Solid glass bends light away from its rims, so they are dark.
+fn heldBack(m: Material, in: Point, a: vec4f) -> f32 {
+  let p = eyeView.viewProj;
+  let c = p * vec4f(in.world, 1.0);
+  let w = vec3f(p[0].w, p[1].w, p[2].w);
+  let ray = cross(vec3f(p[0].x, p[1].x, p[2].x) - w * (c.x / c.w), vec3f(p[0].y, p[1].y, p[2].y) - w * (c.y / c.w));
+  let slant = 1.0 - saturate1(abs(dot(normalize(in.normal), normalize(ray))));
+  var color = a.rgb;
+  if (m.absorb.w > 0.0) { color *= pow(max(m.absorb.rgb, vec3f(1e-4)), vec3f(m.thick / m.absorb.w)); }
+  let through = m.transmit * (1.0 - m.metal) * luma(color) * 0.92;
+  return 1.0 - through * (1.0 - pow(slant, select(5.0, 2.5, m.thick > 0.0)));
+}
 @fragment fn shadowCutout(in: Point) {
   let m = materials[objects[in.id].material];
-  let a = textureSample(colorMap, tiled, in.uv * m.uv.xy + m.uv.zw).a * m.color.a * in.color.a;
-  if (m.cloth.w > 0.0) {
+  let color = textureSample(colorMap, tiled, in.uv * m.uv.xy + m.uv.zw) * m.color * in.color;
+  let a = color.a;
+  if (m.transmit > 0.0 && m.mode != 1u) {
+    if (heldBack(m, in, color) <= noiseAt(in.position.xy, frame.jitter.z)) { discard; }
+  } else if (m.cloth.w > 0.0) {
     if (1.0 - a * (1.0 - m.cloth.w) > noiseAt(in.position.xy, frame.jitter.z)) { discard; }
   } else if (a < m.cutoff) { discard; }
 }
