@@ -16,7 +16,7 @@ _ = world.advance(dt)
 var t = world.transform(ball)  // Smooth at any frame rate. Give it to your renderer.
 ```
 
-[example/main.silk](example/main.silk) is a whole program without graphics. [showcase/main.silk](showcase/main.silk) made the pictures above.
+[example/main.silk](example/main.silk) is a whole program without graphics. [showcase/main.silk](showcase/main.silk) made the pictures above, and [silks/](silks/) films cloth.
 
 ## Rules that never change
 
@@ -147,7 +147,22 @@ flag.step(&mut world, dt)                // before world.step
 // Draw flag.points with flag.triangles.
 ```
 
-`Soft.rope(from, to, pieces, mass)`, `Soft.ball` and `Soft.mesh` work the same way. The fields are `stretch stiff firm pressure tearAt thickness friction drag damping gravity wind gusts selfCollide substeps mask`. `tie` holds a point to a body, which feels the pull. They push bodies and are pushed by them, but two soft things pass through each other.
+`Soft.rope(from, to, pieces, mass)`, `Soft.ball` and `Soft.mesh` work the same way. The fields are `stretch stiff firm pressure tearAt thickness friction drag damping gravity wind gusts selfCollide substeps mask`. `tie` holds a point to a body, which feels the pull. They push bodies and are pushed by them.
+
+```silk
+p.Soft.stepAll(softs.asMutSlice(), &mut world, dt)       // Instead of step: they also collide with each other.
+skirt.selfCollide = true                                 // And with itself.
+scarf.blow(dt, |at: Vec3| Vec3.new(-at.z, 1.0, at.x))    // Air that turns, before each step. Metres per second.
+scarf.weigh(0.05)                                        // Kilograms. Silk has 60 to 120 grams per square metre.
+```
+
+Still air slows a falling sheet too. `air` is its weight: 1.2 is real, 0 is none, and 0.25 lets a skirt fly out wide.
+
+**Cloth that looks real** is a matter of size and detail. Use true sizes: a 5 metre sheet folds like a sail, not like a dress. Put a point every 3 to 6 mm for things seen up close and every 15 to 20 mm for flags. Set the weight. Use `stiff` 0.2 to 0.4 at that detail, `substeps` 16 to 24 and `selfCollide`. 150,000 points take about half a second a step on four cores, so that is for films. A game uses 1,000 to 5,000 points and lets the renderer smooth them. Soft things meet point to point: keep the points of both at most two `thickness` apart, or thin things slip through coarse ones.
+
+![Silk in the scenes of physics/silks](pictures/silks.jpg)
+
+[silks/](silks/) made these with [gfx3d](../gfx3d/): a gown that spins, silk pulled off golden letters, ribbons, banners in a desert, silk wrung like a towel and steel balls through sheets. `silks <scene> <folder>` writes one picture after the other for a film.
 
 ## Water and wind
 
