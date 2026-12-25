@@ -203,6 +203,8 @@ while (w.next()) {
 
 `Orbit` and `Fly` know nothing about windows. Call their `turn`, `slide`, `zoom` and `apply` with your own numbers for touch screens or recorded paths. What is under the mouse: `scene.pick(w.mouse.x / width, w.mouse.y / height, width / height)`.
 
+To leave room for a sidebar, `camera.within(0.25, 0.0, 0.75, 1.0)` keeps the view in that part of the picture: left, top, width and height from 0 to 1. The scene goes on behind the rest. For whole [Loom](../loom/) views next to a scene or on a screen inside it, see [loom3d](../loom3d/).
+
 Windows open on macOS (Apple silicon) and on Linux, with X11 or with Wayland through XWayland. Programs need no extra build steps or link flags for them. On a Retina screen `Window.open` and `resize` count in points, while `w.width`, `w.height` and the mouse count in pixels. `w.scale` is the number of pixels per point.
 
 ## How fast is it

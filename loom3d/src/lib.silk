@@ -1,0 +1,274 @@
+// Loom views on top of a 3D scene, and on things inside it.
+//
+//   var panel = loom3d.Panel<Model, Message>.open(a, model, program, view)
+//   while (w.next()) {
+//     panel.hear(&mut w)
+//     if (!panel.busy()) w.steerOrbit(&mut orbit, &mut scene.camera)
+//     // Change the scene to what panel.model() says.
+//     scene.advance(w.dt)
+//     panel.show(&mut scene)
+//     try w.draw(&mut scene)
+//   }
+import gfx3d as g
+import gfx_math { Vec2 }
+import mouse { moved, spotOf }
+import letters { Type, ok, openType }
+import rgba_image { unpremultiply }
+import silk_modules { canvas, event, graphics, layout, loomHost, loomTree, loomUi, loomUiDescribe, loomUiPaint, runtime, silkui, uiHost, ui_assets }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import window { Event }
+
+// Nodes that one view can have.
+pub const NODES: usize = 2048
+
+pub fn hostOf<A, M>(a: AllocRef, model: A, program: runtime.Program<A, M>, view: fn(&A, &loomUi.View<M>) -> loomUi.Node<M>, letters: &Type,
+    width: f32, height: f32) -> Option<loomHost.Host<A, M>> {
+  var rt = match runtime.Runtime<A, M>.mount(a, model, program, 0, "/") { .Ok(v) => v, .Err(_) => { return .None } }
+  var host = loomHost.Host<A, M>.make(a, loomTree.Driver<A, M>.declarative(a, rt, NODES, view), 1, width, height)
+  unsafe {
+    host.driver.ui.measureWith((*letters.measurer).hook())
+    host.driver.ui.wrapWith((*letters.measurer).wrapper())
+  }
+  return .Some(host)
+}
+// The list never grows, so the tree can point at it for as long as both live.
+pub fn treeOver(nodes: &mut Vec<silkui.Node>) -> silkui.Tree<'static> {
+  return unsafe {
+    var slots: &'static mut [silkui.Node] = { .ptr = nodes.asMutSlice().ptr, .len = nodes.len() }
+    var rules: &'static [event.KeyRule] = { .ptr = nullptr, .len = 0 }
+    silkui.Tree.make(slots, rules)
+  }
+}
+
+// A Loom program and its view. The view is drawn into a texture, only when it changed.
+pub owned struct Panel<A, M> {
+  a: AllocRef,
+  host: loomHost.Host<A, M>,
+  // Points at `nodes`, which never grows.
+  tree: silkui.Tree<'static>,
+  nodes: Vec<silkui.Node>,
+  scratch: Vec<layout.Node>,
+  letters: Type,
+  canvas: canvas.Canvas,
+  atlas: graphics.AtlasPixels,
+  // What the view looks like, as premultiplied 0xRRGGBBAA.
+  pixels: Vec<u32>,
+  paperWidth: u32,
+  picture: g.Texture,
+  // Pixels per point of the picture.
+  scale: f32,
+  drawn: usize,
+  stale: bool,
+  // Where the mouse is, in points, and whether it is over something that the view draws.
+  mouse: Vec2,
+  inside: bool,
+  // Buttons that are down, and whether the first of them went down on the panel.
+  down: u32,
+  mine: bool,
+  // Whether the last click was on the panel, so that keys are for it.
+  chosen: bool,
+  said: str<'static>,
+}
+
+impl<A, M> Panel<A, M> {
+  // `width` and `height` are in points. hear() makes them those of the window.
+  pub fn open(a: AllocRef, model: A, program: runtime.Program<A, M>, view: fn(&A, &loomUi.View<M>) -> loomUi.Node<M>, width: f32, height: f32)
+      -> Result<Self, g.Error> {
+    var paper = match canvas.Canvas.make(a) { .Some(v) => v, .None => { return .Err(.OutOfMemory) } }
+    // Letters that Noto Sans leaves out.
+    _ = paper.addFace(ui_assets.geistFont(), 0.0)
+    var letters = match openType(a) { .Some(v) => v, .None => { return .Err(.OutOfMemory) } }
+    var nodes = Vec<silkui.Node>.new(a)
+    var scratch = Vec<layout.Node>.new(a)
+    if (!ok(nodes.pushRepeated({}, NODES)) || !ok(scratch.pushRepeated({}, NODES))) return .Err(.OutOfMemory)
+    var tree = treeOver(&mut nodes)
+    var host = match hostOf<A, M>(a, model, program, view, &letters, width, height) { .Some(v) => v, .None => { return .Err(.OutOfMemory) } }
+    var p: Self = { .a = a, .host = host, .tree = tree, .nodes = nodes, .scratch = scratch, .letters = letters, .canvas = paper,
+      .atlas = graphics.AtlasPixels.make(a), .pixels = Vec<u32>.new(a), .picture = g.Texture.none(), .scale = 1.0, .stale = true, .said = "" }
+    return .Ok(p)
+  }
+
+  pub fn model(self: &Self) -> &A { return self.host.driver.runtime.model() }
+  // What went wrong first, or nothing.
+  pub fn problem(self: &Self) -> str { return self.said }
+  fn report(self: &mut Self, what: str<'static>) { if (self.said.len == 0) self.said = what }
+
+  // A message from the program around the panel, such as what was clicked in the scene.
+  pub fn send(self: &mut Self, message: M) {
+    var done = ok(self.host.driver.send(message))
+    if (!done) self.report("a message could not be handled")
+  }
+
+  // Hands one event to the view.
+  fn feed(self: &mut Self, e: &Event) {
+    match self.host.feed(&mut self.tree, e, self.scratch.asMutSlice()) {
+      .Ok(turn) => { if (turn.redraw) self.stale = true },
+      .Err(_) => self.report("the view could not be laid out: it has too many nodes, or memory ran out"),
+    }
+  }
+  // Does what the view asked for in return.
+  fn answer(self: &mut Self, w: &mut g.Window) {
+    if let .Some(text) = self.host.clipboardWrite() { w.copyText(text) }
+    if (self.host.needsPaste(self.tree.focused())) {
+      var turn: loomHost.WindowTurn = {}
+      var text = w.clipboard()
+      if (!ok(self.host.paste(&mut self.tree, &mut turn, .Some(text)))) self.report("the text could not be pasted")
+      self.stale = true
+    }
+  }
+  // Remembers where the mouse is, and who the buttons belong to.
+  fn watch(self: &mut Self, e: &Event) {
+    if let .Some(at) = spotOf(e) { self.mouse = at }
+    var at = self.mouse
+    self.inside = self.covers(at.x, at.y)
+    match e {
+      .MouseDown(_, _, _, _, _) => {
+        if (self.down == 0) {
+          self.mine = self.inside
+          self.chosen = self.inside
+        }
+        self.down++
+      },
+      .MouseUp(_, _, _, _) => { if (self.down != 0) self.down-- },
+      .MouseExited(_) => { self.inside = false },
+      .Focused(_, on) => { if (!*on) self.down = 0 },
+      _ => {},
+    }
+  }
+  fn size(self: &mut Self, width: f32, height: f32, scale: f32) {
+    if (width == self.host.width && height == self.host.height && self.scale == scale) return
+    self.scale = scale
+    var e: Event = .Resized(self.host.id, { @cast<f64>(width), @cast<f64>(height) }, @cast<f64>(scale))
+    self.feed(&e)
+    self.stale = true
+  }
+  // Moves the clocks of the view to `seconds` and lays it out.
+  pub fn advance(self: &mut Self, seconds: f64) {
+    self.host.driver.ui.at(seconds)
+    var e: Event = .RequestFrame(self.host.id, seconds)
+    self.feed(&e)
+    if (match self.host.driver.ui.tick(&mut self.tree, seconds) { .Ok(v) => v, .Err(_) => false }) self.stale = true
+    if (self.host.runtime.animating() || self.drawn != self.host.driver.renders) self.stale = true
+    self.drawn = self.host.driver.renders
+  }
+
+  // Takes one event from a window of your own. Mouse positions are in points of the panel.
+  pub fn take(self: &mut Self, e: &Event) {
+    self.watch(e)
+    self.feed(e)
+  }
+  // Takes what happened in the window, for a panel that covers all of it. Call this once after each w.next().
+  pub fn hear(self: &mut Self, w: &mut g.Window) {
+    self.host.id = w.number()
+    self.size(@cast<f32>(w.width) / w.scale, @cast<f32>(w.height) / w.scale, w.scale)
+    for (var i: usize = 0; i < w.nativeEvents().len; i++) {
+      {
+        self.take(&w.nativeEvents()[i])
+      }
+      self.answer(w)
+    }
+    self.advance(w.time)
+    if (self.busy()) w.cursor(uiHost.cursor(&self.tree, &self.host.runtime))
+    else w.cursor(.Arrow)
+  }
+  // The same for a panel that is a thing in the scene. `node` shows texture() on its front.
+  pub fn hearOn(self: &mut Self, w: &mut g.Window, scene: &mut g.Scene, node: g.Node) {
+    self.host.id = w.number()
+    for (var i: usize = 0; i < w.nativeEvents().len; i++) {
+      {
+        var e = &w.nativeEvents()[i]
+        if let .Some(p) = spotOf(e) {
+          var x = p.x * w.scale / @cast<f32>(w.width)
+          var y = p.y * w.scale / @cast<f32>(w.height)
+          var to = Vec2.new(-1.0, -1.0)
+          if let .Some(hit) = scene.pick(x, y, @cast<f32>(w.width) / @cast<f32>(w.height)) {
+            if (hit.node.same(node)) to = Vec2.new(hit.uv.x * self.host.width, hit.uv.y * self.host.height)
+          }
+          var there = moved(e, self.host.id, to)
+          self.take(&there)
+        } else {
+          self.watch(e)
+          // Keys are for the panel only after a click on it.
+          var other = match e { .Resized(_, _, _) | .ScaleFactorChanged(_, _) => true, .KeyDown { .. } | .TextInput(_, _) => !self.chosen, _ => false }
+          if (!other) self.feed(e)
+        }
+      }
+      self.answer(w)
+    }
+    self.advance(w.time)
+    if (self.busy()) w.cursor(uiHost.cursor(&self.tree, &self.host.runtime))
+  }
+
+  // Whether the mouse belongs to the panel now: it is over something that the view draws, or a drag began there.
+  pub fn busy(self: &Self) -> bool { return self.down != 0 ? self.mine : self.inside }
+  // Whether someone is writing in a field of the panel, so that keys should not steer the scene.
+  pub fn typing(self: &Self) -> bool {
+    return match self.tree.view(self.tree.focused()) { .Some(n) => n.kind == silkui.NodeKind.Input, .None => false }
+  }
+  // Whether the view draws something at a point.
+  pub fn covers(self: &Self, x: f32, y: f32) -> bool {
+    var width = @cast<usize>(self.paperWidth)
+    if (!(x >= 0.0 && y >= 0.0) || x >= self.host.width || y >= self.host.height || width == 0) return false
+    var column = @cast<usize>(x * @cast<f32>(width) / self.host.width)
+    var i = @cast<usize>(y * @cast<f32>(self.pixels.len() / width) / self.host.height) * width + column
+    return i < self.pixels.len() && (*self.pixels.at(i) & 255) != 0
+  }
+  // Where the view put the node with this testId, in points: left, top, width and height.
+  pub fn placeOf(self: &Self, name: str) -> Option<layout.Rect> {
+    for (var i = self.tree.root(); i != silkui.NONE; i = self.tree.nextInTree(i)) {
+      if (loomUiDescribe.testIdOf<M>(&self.host.driver.ui, i) == name) return self.tree.bounds(i)
+    }
+    return .None
+  }
+
+  // Draws the view when it changed. Needs a scene to keep the texture in, always the same one.
+  pub fn texture(self: &mut Self, scene: &mut g.Scene) -> g.Texture {
+    if (!self.stale && self.picture.exists()) return self.picture
+    var width = @cast<u32>(self.host.width + 0.5)
+    var height = @cast<u32>(self.host.height + 0.5)
+    if (width == 0 || height == 0) return self.picture
+    if (!self.paint(width, height)) {
+      self.report("the view could not be drawn")
+      return self.picture
+    }
+    var image = g.Image.new(self.a, width, height)
+    if (image.width == 0) return self.picture
+    var to = image.pixels.asMutSlice()
+    var pixels = self.pixels.asSlice()
+    for (var i: usize = 0; i < pixels.len; i++) {
+      var p = unpremultiply(pixels[i])
+      to[i] = (p >> 24) | ((p >> 8) & 0xff00) | ((p << 8) & 0xff0000) | (p << 24)
+    }
+    if (self.picture.exists()) scene.updateTexture(self.picture, image)
+    else self.picture = scene.texture(image)
+    self.stale = false
+    return self.picture
+  }
+  // Puts the panel over the next picture of the scene, from corner to corner.
+  pub fn show(self: &mut Self, scene: &mut g.Scene) {
+    var picture = self.texture(scene)
+    var all: [1]g.Quad = { { .width = self.host.width * self.scale, .height = self.host.height * self.scale, .rgba = 0xffffffff } }
+    if (picture.exists()) scene.overlay(picture, all)
+  }
+
+  fn paint(self: &mut Self, width: u32, height: u32) -> bool {
+    var c = &mut self.canvas
+    c.failed = false
+    c.startClear(self.host.width, self.host.height, false)
+    loomUiPaint.paintEditing<M>(&self.host.driver.ui, &self.tree, &self.host.runtime, c)
+    if (c.failed || !ok(c.scene.finish()) || !ok(self.atlas.sync(&c.atlas))) return false
+    var letters = c.cache.uploads()
+    for (var i: usize = 0; i < letters.len; i++) self.atlas.write(letters[i].tile, c.cache.uploadBytes()[letters[i].offset..])
+    var images = c.imageUploads()
+    for (var i: usize = 0; i < images.len; i++) self.atlas.write(images[i].tile, c.imageUploadBytes()[images[i].offset..])
+    c.cache.clearUploads()
+    c.clearImageUploads()
+    self.pixels.clear()
+    self.paperWidth = width
+    if (!ok(self.pixels.pushRepeated(0, @cast<usize>(width) * height))) return false
+    var textures = Vec<graphics.SceneTexture>.new(self.a)
+    if (!ok(self.atlas.textures(&mut textures))) return false
+    return match graphics.drawScene(self.a, &c.scene, @cast<usize>(width), self.pixels.asMutSlice(), textures.asSlice()) { .Ok(v) => v, .Err(_) => false }
+  }
+}
