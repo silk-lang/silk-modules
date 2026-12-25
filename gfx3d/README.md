@@ -105,6 +105,8 @@ var sheet = scene.mesh(g.Geometry.sheet(a, cloth.points.asSlice(), 100, 100, 2.0
 scene.add(sheet, g.silk("#0f6b52"))
 ```
 
+Physics keeps cloth a few millimetres above the floor, and the shadow in that gap shows as a dark line around it. Move the node down by the thickness of the cloth, but for about 1 mm.
+
 On other shapes, tell how many metres their UVs cover: `g.velvet("#5a1238").repeat(1.2, 0.8)`. For a cloth of your own, change `material.weave` or pass a `Weave` to `material.woven`: thread count, share of the warp, colours of warp and weft, creases, holes, shine. Cloth looks real under **large soft lights** such as `g.area(1.8, 1.4)` or an overcast sky, with colours that are not fully saturated. Small lamps make it look like plastic. `material.translucent(0.4)` lets light through any thin sheet: paper, leaves, lampshades.
 
 ## Fire, smoke, rain and marks
