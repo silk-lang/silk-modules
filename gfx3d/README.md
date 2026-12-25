@@ -118,7 +118,7 @@ var tap = scene.particles(g.sparks()).at(0.0, 1.0, 0.0).node
 scene.emit(tap, false)                                   // turns it off, scene.burst(tap, 40) lets 40 out at once
 ```
 
-`fire smoke embers sparks blast dust rain snowfall magic fireflies confetti bubbles spray steam` are recipes. A recipe is a plain value, so change what you like, or start from `g.particles(.Soft)`:
+`fire smoke embers sparks blast dust dirt rain snowfall magic fireflies confetti bubbles spray steam` are recipes. A recipe is a plain value, so change what you like, or start from `g.particles(.Soft)`:
 
 ```silk
 var portal = g.magic("#38e1ff").perSecond(300.0).fromDisc(1.2).life(0.5, 1.5).swirling(0.8, 1.0, 1.2)
