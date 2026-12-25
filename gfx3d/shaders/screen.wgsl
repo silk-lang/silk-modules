@@ -479,3 +479,11 @@ fn encode(c: vec3f) -> vec3f { return select(1.055 * pow(max(c, vec3f(0.0)), vec
   c += noise * (knobs[2].x * 0.12 * (1.0 - 0.6 * luma(c)) + 1.0 / 255.0);
   return vec4f(c, 1.0);
 }
+// Puts the view of Effects.pieces over the finished picture. knobs: strength, and the share of the width where it
+// starts and ends. A pixel on the border gets a part of both.
+@fragment fn showPieces(in: Screen) -> @location(0) vec4f {
+  let border = knobs[0].yz * frame.whole.x;
+  let covered = saturate1(min(in.position.x + 0.5, border.y) - max(in.position.x - 0.5, border.x)) * knobs[0].x;
+  let noise = (hash13(vec3f(in.position.xy, frame.jitter.z % 1024.0)) - 0.5) / 255.0;
+  return vec4f(encode(clamp(textureSampleLevel(mapA, smooth_, in.uv, 0.0).rgb, vec3f(0.0), vec3f(1.0))) + noise, 1.0) * covered;
+}

@@ -84,7 +84,7 @@ fn custom(s: ptr<function, Surface>, params: vec4f) {
 }
 ```
 
-**Sky, air and lens**: `scene.sky = g.Sky.timeOfDay(17.5)`, or `.gradient(top, horizon, ground) .studio(color) .picture(hdrTexture)`. `scene.fog = g.Fog.height(0.02, 0.3).volumetric(1.0)` gives light shafts. `scene.effects` is a plain struct: `exposure autoExposure tone bloom occlusion reflections bounce globalLight detail motionBlur contrast saturation warmth vignette grain aberration sharpen quality scale`. `Effects.plain()` keeps colours exactly as given.
+**Sky, air and lens**: `scene.sky = g.Sky.timeOfDay(17.5)`, or `.gradient(top, horizon, ground) .studio(color) .picture(hdrTexture)`. `scene.fog = g.Fog.height(0.02, 0.3).volumetric(1.0)` gives light shafts. `scene.effects` is a plain struct: `exposure autoExposure tone bloom occlusion reflections bounce globalLight detail motionBlur contrast saturation warmth vignette grain aberration sharpen quality scale pieces`. `Effects.plain()` keeps colours exactly as given.
 
 **Flat shapes made solid**: an `Outline` has curves and holes, and `extrude` gives it depth and round edges.
 
@@ -111,23 +111,27 @@ Physics keeps cloth a few millimetres above the floor, and the shadow in that ga
 
 On other shapes, tell how many metres their UVs cover: `g.velvet("#5a1238").repeat(1.2, 0.8)`. For a cloth of your own, change `material.weave` or pass a `Weave` to `material.woven`: thread count, share of the warp, colours of warp and weft, creases, holes, shine. Cloth looks real under **large soft lights** such as `g.area(1.8, 1.4)` or an overcast sky, with colours that are not fully saturated. Small lamps make it look like plastic. `material.translucent(0.4)` lets light through any thin sheet: paper, leaves, lampshades.
 
+**Sunlight through cloth** arrives in its colour. Behind a red silk with `translucent(0.4)` the floor has a red shadow, soft inside and the softer the farther away the cloth hangs, and silks behind each other darken and mix. That is exact for the first three layers of cloth, folds included, and for everything behind the last one. Cloth in between gets about the right light. Woven materials send most of the light nearly straight on, so a silk with the sun behind it throws more colour on the floor than into the eye. Fog with shafts and particles take the colour, too. This works for every translucent material in the light of `g.sun()`. The shadows that lamps cast are black behind translucent things, but with `globalLight` some of their light comes through.
+
 ## Light that bounces
 
 ```silk
 scene.effects.globalLight = 1.0          // 0 is off, which is the default
 ```
 
-Light then goes from surface to surface through the whole scene, also from things that are not in the picture. A red wall colours the floor, sun through a window lights the room, lamps and glowing things light what is around them, and closed rooms are dark. Mirrors show what is behind the camera. Nothing is baked: lamps, doors and things may move at any time, and the light follows within a second or two at 60 frames per second. Still pictures and films wait until it has settled.
+Light then goes from surface to surface through the whole scene, also from things that are not in the picture. A red wall colours the floor, sun through a window lights the room, lamps and glowing things light what is around them, and closed rooms are dark. Mirrors show what is behind the camera. Nothing is baked: lamps, doors and things may move at any time, and the light follows within a second or two at 60 frames per second. Still pictures wait until it has settled.
 
 ![A room lit through one window, without and with globalLight](pictures/room-light.jpg)
 
 It needs no special graphics card. Up to four grids of points around the camera remember the light that arrives from each side. Compute shaders send rays from the points that a surface needs, through a tree of all triangles, and still pictures also send rays from every pixel. Keep in mind:
 
 - **Walls need thickness.** Give houses walls of 10 cm or more. Light finds its way through walls that are single sheets.
-- Rays see the plain colour of a material, averaged over its texture. They do not run `scene.shader`, and they pass by glass, particles, sprites, decals and characters with bones. All of these are lit by the bouncing light, apart from particles and fog, which take their light from the sky.
+- Rays see the plain colour of a material, averaged over its texture. They do not run `scene.shader`, and they pass by glass, particles, sprites, decals and characters with bones. All of these are lit by the bouncing light.
+- Translucent things light what is behind them, and sunlight goes on through them in their colour.
+- The air takes part, too. Fog is dark in a closed room, takes the colour of lit walls next to it and is bright at a door or window, with and without `volumetric`. Beyond the grids, and wherever `globalLight` is off, all fog has the light of the sky. Particles take the light at their middle.
 - Groups of more than 60000 copies, and swaying ones of more than 2000, do not take part.
 - All triangles that take part have to fit into one buffer of the GPU: 2.8 million when that may hold 128 MB, which is the least that WebGPU promises. Beyond that the largest meshes are left out, and `scene.problem()` says so. A dense mesh (see below) counts with its stand-in only.
-- In films it costs about eight more frames of drawing for every picture, so that the light is always up to date.
+- In films the light goes on from picture to picture, and moving things change it within a few of them. It settles anew, with about ten more frames of drawing, at the start, after a cut, when the camera leaps to another place and when a lamp or something that glows goes on or off. `renderer.cut()` before `exposeFrame()` asks for that, for example when a door opens at once.
 - The gallery has two scenes to look at: `cornell` and `room`. The last number is `globalLight`: `silk run --target gallery -O3 -- room "" room.png 960 540 48 0 1`.
 
 ## Meshes with millions of triangles
@@ -147,6 +151,18 @@ scene.makeDense(statue, 100000)                        // its parts with at leas
 Dense meshes work like Nanite. `build` cuts the triangles into pieces of up to 128 and makes coarser and coarser versions of small groups of them, whose borders always fit together. In every frame the GPU itself picks, for the camera and for each shadow, pieces whose error is smaller than a pixel, and leaves out what is outside of the view or hidden behind other things. So the cost follows the size of the picture and not the number of triangles: the canyon above has half a billion. This picture needs about three million of them, a live frame of the same size half as many, and the shadows some six million more whenever they have to be drawn again. What changes between two levels is smaller than a pixel, and nobody has to make levels by hand.
 
 `scene.effects.detail` says how fine that is. 1 allows errors of a pixel in the picture, 2 of half a pixel, and 0.5 of two pixels. Still pictures and films are three times as fine.
+
+To see the pieces, or to show them in a film:
+
+```silk
+scene.effects.pieces = 1.0                             // every piece in a colour of its own. 2 colours every triangle, 0 is off
+scene.effects.piecesTo = 0.5                           // only in the left half. From 0 to 1, this wipes them in from the left
+scene.effects.piecesFrom = 0.0                         // from 0 to 1, this wipes them out again
+```
+
+![The same canyon, on the left with its pieces](pictures/pieces.jpg)
+
+Ordinary meshes are grey there, and fog, glass and particles are missing. The other half of the picture stays exactly as it was. Between 0 and 1 `pieces` fades in, and between 1 and 2 it goes over to the triangles.
 
 `build` uses all processors. To do it only once, keep the result: `try rock.save(a, "rock.dense")`, then `try g.Dense.load(a, "rock.dense")`. Good to know:
 
@@ -299,13 +315,40 @@ var picture = try renderer.read()        // RGBA pixels, when you need them
 try picture.savePng(a, "frame.png")
 ```
 
-`renderer.cut()` forgets the frames before, after a jump of the camera. `renderer.stats` counts draws, copies, triangles, lights and views. A shadow is drawn again only when something in it changed, so lamps over things that stand still cost little. `scene.effects.quality` decides how many lamps can have shadows: 1, 2, 4 or 10 point lights, or six times as many spots.
+`renderer.cut()` forgets the frames before, after a jump of the camera. `renderer.stats` counts draws, copies, triangles, lights and views. A shadow is drawn again only when something in it changed, so lamps over things that stand still cost little. Something translucent in the sun needs four more pictures, as fine as those of the shadow with `.High` and half as fine otherwise. With everything needed to draw them they take about 390 MB on the GPU with `.High` and `.Ultra`, and 100 MB with `.Medium`. They are drawn again when something translucent moves, and while time goes on when it has a shader of its own, which costs about as much as drawing it three times, and every pixel near its shadow costs a little more. Scenes without it pay nothing. `scene.effects.quality` decides how many lamps can have shadows: 1, 2, 4 or 10 point lights, or six times as many spots.
 
 ## What the renderer does
 
-Clustered lights without a fixed limit, sun shadows in four cascades, soft shadows for the lamps that matter most in the picture, image based light from the sky, screen-space reflections with a fallback to the sky, ambient occlusion with one bounce of light, or global illumination from ray-traced light probes, meshes with clusters of triangles that the GPU picks by their error and by what hides them, volumetric fog, refraction through rough and tinted glass, temporal antialiasing, depth of field, motion blur, bloom, automatic exposure and film-like tone mapping (AgX, ACES or neutral).
+Clustered lights without a fixed limit, sun shadows in four cascades that take the colour of translucent cloth, soft shadows for the lamps that matter most in the picture, image based light from the sky, screen-space reflections with a fallback to the sky, ambient occlusion with one bounce of light, or global illumination from ray-traced light probes, meshes with clusters of triangles that the GPU picks by their error and by what hides them, volumetric fog, refraction through rough and tinted glass, temporal antialiasing, depth of field, motion blur, bloom, automatic exposure and film-like tone mapping (AgX, ACES or neutral).
 
 ![A temple at golden hour](pictures/golden-temple.jpg)
+
+## One Thread
+
+![Silks in a dyers' courtyard, with the sun behind them](pictures/one-thread-silks.jpg)
+
+A film of 36 seconds in a single shot. It begins among red and gold hills, which turn out to be the threads of a silk. The camera backs away from it into a courtyard full of wet silks, where each one throws its colour on the floor and the walls, until a gust lifts them all.
+
+| Among the threads | The weave | The gust |
+|---|---|---|
+| ![Hills of twisted fibres](pictures/one-thread-hills.jpg) | ![Red and gold threads over and under each other](pictures/one-thread-weave.jpg) | ![All silks in the air](pictures/one-thread-gust.jpg) |
+
+It shows most of what is described above in one place: [dense meshes](#meshes-with-millions-of-triangles) for threads, walls and floor, [light that bounces](#light-that-bounces), sunlight through cloth, woven materials, shaders of its own and a film with motion blur. The source is in [showcase](showcase/).
+
+```sh
+sh gpu/prepare.sh                      # once, at the repository root
+cd gfx3d/showcase
+sh fetch.sh                            # once: 70 MB of models and textures
+silk run --target showcase             # plays it in a window, which opens after a few minutes on the first start
+silk run --target showcase -- picture 26 gust.png 1920 1080 8
+silk run --target showcase -- film frames 1280 720 4
+```
+
+`film` goes on where it stopped and keeps the pictures that are in the folder already, so take a new folder for another size or more samples.
+
+In the window, W A S D or the right mouse button lets you walk around once the courtyard is there, and Space goes back to the film. 1 turns bounced light in the courtyard off and on, 2 shows the pieces of the dense meshes.
+
+The models of tools, pots and plants and the textures of stone, wood and plaster come from [Poly Haven](https://polyhaven.com) and are CC0. [assets.txt](showcase/assets.txt) lists every file. The building, the threads and the silks are built when the program starts for the first time, and the silks are simulated then, too.
 
 ## Not there yet
 

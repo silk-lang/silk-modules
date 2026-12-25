@@ -9,6 +9,30 @@ fn airAt(pixel: vec2i) -> Air {
   let dist = min(length(ray), far);
   return Air(dir, dist, fogAmount(frame.eye.xyz + dir * dist, far));
 }
+// How far away the air in front has covered so much: fogAmount() backwards.
+fn fogReach(dir: vec3f, amount: f32) -> f32 {
+  let k = frame.fog.x * dir.y;
+  let x = -log(max(1.0 - amount, 1e-6)) / (frame.fogColor.w * exp(-frame.fog.x * max(frame.eye.y, -20.0)));
+  return frame.wind.w + select(-log(max(1.0 - k * x, 1e-6)) / k, x, abs(k * x) < 1e-3);
+}
+// Light that the air on the way to a place sends to the eye, on average, without what comes straight from the sun and
+// from lamps when those are walked through apart. Without the light field all air is under a free sky. `covered` is how
+// much this air hides. Each look stands for the same share of it, so a few are enough.
+fn airLight(dir: vec3f, dist: f32, covered: f32, noise: f32, looks: i32) -> vec3f {
+  let sky = fogLight(dir);
+  if (field.knobs.x <= 0.0 || covered <= 0.0) { return sky; }
+  let way = wayOf(dir);
+  let start = frame.eye.xyz + (dir - way) * dist;
+  var sum = vec3f(0.0);
+  var sure = 1e-3;
+  for (var i = 0; i < looks; i++) {
+    let t = min(fogReach(dir, covered * (f32(i) + noise) / f32(looks)), dist);
+    let a = airLitAt(start + way * t);
+    sum += (sky * a.open + frame.fogColor.rgb * a.rest * (1.0 - a.open)) * a.sure;
+    sure += a.sure;
+  }
+  return mix(sky, sum / sure, field.knobs.x);
+}
 // One look into the shadow map is enough for air, because every picture point asks many times.
 fn lampReaches(l: Light, p: vec3f) -> f32 {
   if (l.layer < 0.0) { return 1.0; }
@@ -27,6 +51,7 @@ fn shafts(pixel: vec2i, steps: i32) -> vec3f {
   let phase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * mu, 1.5) * 0.25;
   var before = 0.0;
   var sum = vec3f(0.0);
+  var last = vec3f(0.0);
   for (var i = 0; i < steps; i++) {
     let f = (f32(i) + noise) / f32(steps);
     let p = frame.eye.xyz + air.dir * reach * f * f;
@@ -42,8 +67,12 @@ fn shafts(pixel: vec2i, steps: i32) -> vec3f {
       let q = (frame.cascades[k] * vec4f(p, 1.0)).xyz;
       let uv = q.xy * vec2f(0.5, -0.5) + 0.5;
       var lit = 1.0;
-      if (all(uv > vec2f(0.0)) && all(uv < vec2f(1.0)) && q.z > 0.0) { lit = textureSampleCompareLevel(sunMap, compare, uv, k, q.z); }
-      c += frame.sunColor.rgb * phase * lit;
+      var sun = frame.sunColor.rgb;
+      if (all(uv > vec2f(0.0)) && all(uv < vec2f(1.0)) && q.z > 0.0) {
+        lit = textureSampleCompareLevel(sunMap, compare, uv, k, q.z);
+        if (frame.sunColor.w > 1.5) { sun *= thinAt(uv, k, q.z).all_; }
+      }
+      c += sun * phase * lit;
     }
     if (frame.clusters.z > 0.0) {
       let cell = clusterOf(at, depth);
@@ -63,15 +92,40 @@ fn shafts(pixel: vec2i, steps: i32) -> vec3f {
       }
     }
     sum += c * gain;
+    last = c;
   }
-  // The rest of the way has plain sunlight.
-  return sum + frame.sunColor.rgb * phase * max(air.covered - before, 0.0);
+  let sunny = frame.sunColor.rgb * phase;
+  if (field.knobs.x <= 0.0) {
+    // The rest of the way has plain sunlight.
+    return sum + sunny * max(air.covered - before, 0.0);
+  }
+  // After the last step it goes on as there. What lies beyond has sunlight as far as it is under the sky.
+  let walked = select(air.covered, fogAmount(frame.eye.xyz + air.dir * reach, 1e6), air.dist > reach);
+  sum += last * max(walked - before, 0.0);
+  let rest = air.covered - walked;
+  if (rest > 1e-3) {
+    let far = airLitAt(frame.eye.xyz + air.dir * min(fogReach(air.dir, air.covered - rest * 0.5), air.dist));
+    sum += sunny * rest * mix(1.0, far.open * min(far.sure * 8.0, 1.0), field.knobs.x);
+  }
+  return sum;
 }
-@fragment fn airFine(in: Screen) -> @location(0) vec4f { return vec4f(shafts(vec2i(in.position.xy), 20), 1.0); }
-@fragment fn airHalf(in: Screen) -> @location(0) vec4f { return vec4f(shafts(vec2i(in.position.xy) * 2, 16), 1.0); }
+// With the light field, the picture holds all light of the air, over how much the air hides. That changes little from
+// pixel to pixel, also where the distance leaps.
+fn airOf(in: Screen, part: i32, steps: i32, looks: i32) -> vec4f {
+  let pixel = vec2i(in.position.xy) * part;
+  if (field.knobs.x <= 0.0) { return vec4f(shafts(pixel, steps), 1.0); }
+  let air = airAt(pixel);
+  if (air.covered <= 0.0) { return vec4f(0.0); }
+  var light = airLight(air.dir, air.dist, air.covered, noiseAt(in.position.xy + 23.0, frame.jitter.z), looks);
+  if (frame.fog.y > 0.0) { light += frame.fogColor.rgb * shafts(pixel, steps) * (frame.fog.y / max(air.covered, 1e-4)); }
+  return vec4f(light, 1.0);
+}
+@fragment fn airFine(in: Screen) -> @location(0) vec4f { return airOf(in, 1, 20, 6); }
+@fragment fn airHalf(in: Screen) -> @location(0) vec4f { return airOf(in, 2, 16, 4); }
 
 fn fogOver(pixel: vec2i, lit: vec3f) -> vec4f {
   let air = airAt(pixel);
+  if (field.knobs.x > 0.0) { return vec4f(lit * air.covered, 1.0 - air.covered); }
   return vec4f(fogLight(air.dir) * air.covered + frame.fogColor.rgb * lit * frame.fog.y, 1.0 - air.covered);
 }
 @fragment fn fogPlain(in: Screen) -> @location(0) vec4f { return fogOver(vec2i(in.position.xy), vec3f(0.0)); }

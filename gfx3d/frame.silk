@@ -10,7 +10,7 @@ import camera { Camera }
 import geometry { ok, PI }
 import light { Light, LightKind }
 import look { SkyKind }
-import material { GLASS, SIDES, Texture }
+import material { GLASS, SIDES, UNLIT, Texture }
 import model { NOTHING }
 import particles { Birth }
 import scene { Scene, NodeData, NodeKind, CASTS, RECEIVES, FACES, STANDS, DECAL, pointBy, directionBy, joinBounds }
@@ -19,6 +19,7 @@ pub struct GpuObject {
   pub now: [12]f32,
   old: [12]f32,
   pub tint: u32, material: u32, flags: u32, joints: u32,
+  // Without morphs, `weights` is a number that stays the same for the same thing. Only Effects.pieces asks for it.
   oldJoints: u32, morphs: u32, weights: u32, sway: f32,
 }
 pub const OBJECT_BYTES: usize = 128
@@ -45,6 +46,12 @@ pub const PAINTED: u32 = 32
 const STIRRED: u32 = 1024
 // Bit of the flags of an item: glass, which holds back some light.
 const GLASSY: u32 = 0x80000000
+// Another one: sunlight comes through it in its colour. Its shadow is not in the map of the sun but in those of thin.silk.
+const THIN: u32 = 0x40000000
+// Which items collect() takes.
+const ALL: u32 = 0
+const NOT_THIN: u32 = 1
+const ONLY_THIN: u32 = 2
 // Drawn from the pieces that the GPU picks. See pieces.silk.
 pub const DENSE: u32 = 64
 pub const LOOK_SHIFT: u32 = 7
@@ -67,8 +74,9 @@ pub struct Item {
   // Node to write as an object, or 0 for copies that are already there.
   node: u32,
   distance: f32,
-  // Changes when its shadow could.
+  // Changes when its shadow could, and for thin things when the light that comes through could.
   stamp: u64,
+  through: u64,
 }
 
 // `first` of a dense batch counts the dense batches.
@@ -131,6 +139,11 @@ pub owned struct Frame {
   // the four of the sun first, then one per layer of the lamps.
   pub stale: [VIEWS]bool,
   marks: [VIEWS]u64,
+  // The same for what lets sunlight through: whether there is any, and its batches for the parts of the sun's shadow.
+  pub hasThin: bool,
+  pub thin: [4]Range,
+  pub thinStale: [4]bool,
+  thinMarks: [4]u64,
   // Which light node a lamp layer belongs to, or 0.
   owners: [LAMP_LAYERS]u32,
   pub hasGlass: bool,
@@ -184,6 +197,8 @@ pub struct FrameInput {
   // How many pixels a dense mesh may be off, and how many texels of a shadow.
   pub pixelError: f32,
   pub shadowError: f32,
+  // How much of the light bounces, from 0 to 1.
+  pub global: f32,
   // The middle of the lens. The same for all frames of a still, so that they show the same triangles.
   pub eye: Vec3,
 }
@@ -281,7 +296,7 @@ impl Frame {
           var m = mat4Mul(d.world, one.transform.toMat4())
           var r = rows(&m)
           fine = ok(self.copies.push({ .now = r, .old = r, .tint = one.tint, .material = d.material, .flags = d.flags & RECEIVES,
-            .weights = 0, .sway = g.wind }))
+            .weights = @cast<u32>(i) * 7919 + @cast<u32>(j), .sway = g.wind }))
           var center = pointBy(&m, box.center())
           var extent = extentBy(&m, box.extents()).add(Vec3.splat(g.wind * box.max.y * box.max.y))
           bounds = bounds.expandPoint(center.sub(extent)).expandPoint(center.add(extent))
@@ -312,7 +327,12 @@ impl Frame {
   fn isDense(self: &Self, look: u32, mesh: u32) -> bool {
     return @cast<usize>(mesh) < self.denseAt.len() && *self.denseAt.at(mesh) != NOTHING && (look & (CLEAR | PAINTED | SKINNED)) == 0
   }
-  fn glassy(self: &Self, s: &Scene, material: u32) -> u32 { return (s.materials.at(material).words[41] & GLASS) != 0 ? GLASSY : 0 }
+  // The bits for materials whose shadow is not black.
+  fn passing(self: &Self, s: &Scene, material: u32) -> u32 {
+    var w = &s.materials.at(material).words
+    if ((w[41] & GLASS) != 0) return GLASSY
+    return @bitcast<f32>(w[43]) > 0.0 && w[40] < 2 && (w[41] & UNLIT) == 0 ? THIN : 0
+  }
   fn keyOf(self: &Self, s: &Scene, look: u32, material: u32, mesh: u32) -> u64 {
     var w = &s.materials.at(material).words
     // Equal textures end up next to each other. Different ones may collide, which only costs a draw.
@@ -391,6 +411,18 @@ impl Frame {
     return varies ? mix(h, number) : h
   }
 
+  // The same for the light that comes through it.
+  fn throughOf(self: &Self, s: &Scene, it: &Item, number: u32, moves: bool, tint: u32) -> u64 {
+    if ((it.flags & THIN) == 0) return 0
+    var m = s.materials.at(it.material)
+    // Shading of your own may change with the time.
+    var h = self.stampOf(s, it, number, moves, false)
+    if (m.words[42] != 0) h = mix(h, @bitcast<u32>(@cast<f32>(s.time)))
+    h = mix(mix(mix(h, tint), @cast<u32>(m.hash)), @cast<u32>(m.hash >> 32))
+    for (var i: usize = 44; i < 52; i += 2) if (@cast<usize>(m.words[i]) < s.textures.len()) h = mix(h, s.textures.at(m.words[i]).version)
+    return h
+  }
+
   fn gather(self: &mut Self, s: &Scene, number: u32, averaged: bool) {
     self.joints.clear()
     self.bonesAt.clear()
@@ -425,7 +457,7 @@ impl Frame {
       }
       if ((d.flags & (FACES | STANDS)) == 0 && d.face == 0 && e.before.len() == 0 && self.isDense(look, d.item)) look |= DENSE
       var item: Item = { .key = self.keyOf(s, look, d.material, d.item), .mesh = d.item, .material = d.material, .look = look, .count = 1,
-        .flags = d.flags | self.glassy(s, d.material), .layers = d.layers, .center = center, .extent = extent, .node = @cast<u32>(i),
+        .flags = d.flags | self.passing(s, d.material), .layers = d.layers, .center = center, .extent = extent, .node = @cast<u32>(i),
         .distance = distance }
       var fine = ok(self.items.push(item))
       self.keep(fine)
@@ -434,7 +466,7 @@ impl Frame {
     for (var i: usize = 0; i < self.items.len(); i++) {
       var d = s.nodes.at(self.items.at(i).node)
       var o: GpuObject = { .now = rows(&d.world), .old = rows(&d.before), .tint = d.tint, .material = d.material,
-        .flags = d.flags & (RECEIVES | FACES | STANDS) }
+        .flags = d.flags & (RECEIVES | FACES | STANDS), .weights = self.items.at(i).node * 7919 }
       if ((self.items.at(i).look & SKINNED) != 0) {
         // Bones bring vertices straight to the world.
         var still = mat4Identity()
@@ -460,8 +492,13 @@ impl Frame {
       }
       self.items.asMutSlice()[i].first = base + @cast<u32>(i)
       var stamp = self.stampOf(s, self.items.at(i), number, d.skin != 0 || d.face != 0, averaged)
-      for (var k: usize = 0; k < 12; k++) stamp = mix(stamp, @bitcast<u32>(o.now[k]))
+      var through = self.throughOf(s, self.items.at(i), number, d.skin != 0 || d.face != 0, d.tint)
+      for (var k: usize = 0; k < 12; k++) {
+        stamp = mix(stamp, @bitcast<u32>(o.now[k]))
+        through = mix(through, @bitcast<u32>(o.now[k]))
+      }
       self.items.asMutSlice()[i].stamp = stamp
+      self.items.asMutSlice()[i].through = through
       var fine = ok(self.objects.push(o))
       self.keep(fine)
     }
@@ -474,9 +511,10 @@ impl Frame {
       for (var k: usize = 0; k < g.clumps.count; k++) {
         var c = self.clumps.at(g.clumps.first + k)
         var item: Item = { .key = self.keyOf(s, look, g.material, g.mesh), .mesh = g.mesh, .material = g.material, .look = look,
-          .first = c.first, .count = c.count, .flags = d.flags | self.glassy(s, g.material), .layers = d.layers, .center = c.center, .extent = c.extent,
+          .first = c.first, .count = c.count, .flags = d.flags | self.passing(s, g.material), .layers = d.layers, .center = c.center, .extent = c.extent,
           .distance = c.center.distance(eye) }
         item.stamp = mix(mix(self.stampOf(s, &item, number, g.wind != 0.0, averaged), c.first), self.copiesVersion)
+        item.through = mix(mix(self.throughOf(s, &item, number, g.wind != 0.0, 0), c.first), self.copiesVersion)
         var fine = ok(self.items.push(item))
         self.keep(fine)
       }
@@ -492,18 +530,20 @@ impl Frame {
   }
 
   // Adds what one view sees, joining neighbours into instanced draws.
-  fn collect(self: &mut Self, view: &Mat4, need: u32, mask: u32, clear: bool, index: u32, stamp: &mut u64) -> Range {
+  fn collect(self: &mut Self, view: &Mat4, need: u32, mask: u32, clear: bool, which: u32, index: u32, stamp: &mut u64) -> Range {
     var f = Frustum.fromViewProjRhZo(*view)
     var from = self.batches.len()
     for (var i: usize = 0; i < self.items.len(); i++) {
       var it = self.items.at(i)
       if ((it.flags & need) != need || (it.layers & mask) == 0) continue
+      if (which != ALL && ((it.flags & THIN) != 0) != (which == ONLY_THIN)) continue
       var look = it.look
       // Glass has a shadow, full of holes.
       if (need == CASTS && (it.flags & GLASSY) != 0 && (look & PAINTED) == 0) look = (look & ~CLEAR) | CUTOUT
       if (((look & CLEAR) != 0) != clear) continue
       if (!f.intersectsAabb(Aabb.new(it.center.sub(it.extent), it.center.add(it.extent)))) continue
-      *stamp = mix(mix(*stamp, @cast<u32>(it.stamp)), @cast<u32>(it.stamp >> 32))
+      var own = which == ONLY_THIN ? it.through : it.stamp
+      *stamp = mix(mix(*stamp, @cast<u32>(own)), @cast<u32>(own >> 32))
       var start = @cast<u32>(self.ids.len())
       var fine = true
       var dense = (look & DENSE) != 0
@@ -528,6 +568,35 @@ impl Frame {
       if (!fine) self.failed = true
     }
     return { from, self.batches.len() - from }
+  }
+
+  // What lets light through, for the first `count` parts of the sun's shadow.
+  fn collectThin(self: &mut Self, count: usize, global: f32) {
+    self.hasThin = false
+    for (var i: usize = 0; count != 0 && i < self.items.len(); i++) {
+      if ((self.items.at(i).flags & (THIN | CASTS)) == (THIN | CASTS)) self.hasThin = true
+    }
+    for (var c: usize = 0; c < 4; c++) {
+      self.thinStale[c] = false
+      if (!self.hasThin || c >= count) continue
+      var m = *self.views.at(c + 1)
+      var ids = self.ids.len()
+      var batches = self.batches.len()
+      var seeds = self.seeds.len()
+      var dense = self.denseCount
+      var stamp = mix(0xcbf29ce484222325u64, @bitcast<u32>(global))
+      for (var k: usize = 0; k < 16; k++) stamp = mix(stamp, @bitcast<u32>(m.v[k]))
+      stamp = mix(stamp, @bitcast<u32>(self.sights.at(c + 1).sharp))
+      self.thin[c] = self.collect(&m, CASTS, 0xffffffff, false, ONLY_THIN, @cast<u32>(c + 1), &mut stamp)
+      self.thinStale[c] = stamp != self.thinMarks[c]
+      self.thinMarks[c] = stamp
+      if (self.thinStale[c]) continue
+      self.ids.truncate(ids)
+      self.batches.truncate(batches)
+      self.seeds.truncate(seeds)
+      self.denseCount = dense
+      self.thin[c] = { batches, 0 }
+    }
   }
 
   // Finds free layers next to each other. LAMP_LAYERS when there are none.
@@ -922,6 +991,8 @@ impl Frame {
       var box = self.bounds.extents()
       var top = pointBy(&look, self.bounds.center()).z + extentBy(&look, box).z
       var low = math.max(p.z - radius, pointBy(&look, self.bounds.center()).z - extentBy(&look, box).z) - radius * 0.05f - 0.05f
+      // In steps as well, so the shadows of things that stand still can stay as they are.
+      low = math.floor(low / (radius * 0.125f)) * radius * 0.125f
       top = math.max(top, low + 0.1f) + 0.05f
       // Depth is 1 next to the sun.
       cascades[c] = mat4Mul(orthographicRhZo(p.x - radius, p.x + radius, p.y - radius, p.y + radius, -low, -top), look)
@@ -946,7 +1017,7 @@ impl Frame {
     if (self.hidden.len() != 0 && !ok(self.lights.pushSlice(self.hidden.asSlice()))) self.failed = true
 
     var any: u64 = 0
-    self.solid[0] = self.collect(&viewProj, 0, cam.layers, false, 0, &mut any)
+    self.solid[0] = self.collect(&viewProj, 0, cam.layers, false, ALL, 0, &mut any)
     self.denseMain = self.denseCount
     self.denseThings = self.seeds.len() / 4
     for (var i: usize = 1; i < self.viewCount; i++) {
@@ -960,7 +1031,7 @@ impl Frame {
       for (var k: usize = 0; k < 16; k++) stamp = mix(stamp, @bitcast<u32>(m.v[k]))
       stamp = mix(stamp, @bitcast<u32>(self.sights.at(i).sharp))
       var unused = slot >= 4 && self.owners[slot - 4] == 0
-      if (!unused) self.solid[i] = self.collect(&m, CASTS, 0xffffffff, false, @cast<u32>(i), &mut stamp)
+      if (!unused) self.solid[i] = self.collect(&m, CASTS, 0xffffffff, false, slot < 4 ? NOT_THIN : ALL, @cast<u32>(i), &mut stamp)
       self.stale[i] = !unused && stamp != self.marks[slot]
       if (!unused) self.marks[slot] = stamp
       if (self.stale[i]) continue
@@ -971,9 +1042,10 @@ impl Frame {
       self.denseCount = dense
       self.solid[i] = { batches, 0 }
     }
+    self.collectThin(count, input.global)
     // Far to near, so blending comes out right.
     slices.sortBy(self.items.asMutSlice(), byDistance)
-    self.clear = self.collect(&viewProj, 0, cam.layers, true, 0, &mut any)
+    self.clear = self.collect(&viewProj, 0, cam.layers, true, ALL, 0, &mut any)
     self.hasGlass = false
     for (var i: usize = 0; i < self.clear.count; i++) {
       if ((s.materials.at(self.batches.at(self.clear.first + i).material).words[41] & GLASS) != 0) self.hasGlass = true
@@ -993,7 +1065,7 @@ impl Frame {
     self.put4(w, h, 1.0f / w, 1.0f / h)
     self.put4(input.jitter.x, input.jitter.y, @cast<f32>(input.number), cam.near)
     self.put4(sunDir.x, sunDir.y, sunDir.z, sunSize)
-    self.put4(sunColor.x, sunColor.y, sunColor.z, sunShadow ? 1.0 : 0.0)
+    self.put4(sunColor.x, sunColor.y, sunColor.z, !sunShadow ? 0.0 : self.hasThin ? 2.0 : 1.0)
     var k = s.sky
     var space = k.sun.color.scale(k.sun.intensity)
     self.put4(space.r, space.g, space.b, k.haze)
@@ -1027,7 +1099,10 @@ impl Frame {
     self.morphs.clear()
     self.morphsChanged = true
   }
-  pub fn forgetShadows(self: &mut Self) { for (var i: usize = 0; i < VIEWS; i++) self.marks[i] = 0 }
+  pub fn forgetShadows(self: &mut Self) {
+    for (var i: usize = 0; i < VIEWS; i++) self.marks[i] = 0
+    for (var i: usize = 0; i < 4; i++) self.thinMarks[i] = 0
+  }
   pub fn steadyView(self: &Self) -> Mat4 {
     var m: Mat4 = {}
     for (var i: usize = 0; i < 16; i++) m.v[i] = *self.uniform.at(80 + i)
