@@ -146,6 +146,10 @@ Give a thing its size and place before you make it solid. It gets the shape it l
 
 `g.land("hills", &terrain, Palette.meadow())`, `g.plant(places, Tree.of(.Pine), seed)`, `g.rocks(places, size, seed)` and `g.strew(places, &mesh, material, sway)` put what [scenery](../scenery/) makes into the game, solid where it should be.
 
+## Levels
+
+`g.enter(second)` goes to another level, and `g.enter(start)` begins again. `second` is a function like `start`: it finds an empty world, scene and space, and a new camera. States such as the score go on, and so do kinds, the input, the time and music that belongs to nothing. Whatever a state keeps of the old level is gone, so let `second` set its entities, nodes, models and textures again. `update` is the same for all levels, so keep in a state which one it is if they play differently.
+
 ## Saving
 
 `g.kind("crate", make)` teaches how to make something, and `g.make("crate")` makes it. `g.save(&mut bytes)` writes all entities with their structs, and `g.load(text)` builds them again through their kinds.
