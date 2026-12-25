@@ -18,6 +18,8 @@ struct Cloth {
   // Threads that stand up from the cloth, like the pile of velvet.
   pile: bool,
 }
+// Light that a fibre throws back, more of it at a slant. Fibres that hardly shine do not do so at a slant either.
+fn fibreShine(c: Cloth, x: f32) -> f32 { return c.gloss + (1.0 - c.gloss) * min(c.gloss * 34.0, 1.0) * pow(1.0 - saturate1(x), 5.0); }
 // What one set of threads makes of light from `l`, per unit of light that arrives on the way to them.
 fn yarnGlow(c: Cloth, y: Yarn, l: vec3f) -> vec3f {
   let si = clamp(dot(y.along, l), -0.999, 0.999);
@@ -41,7 +43,7 @@ fn yarnGlow(c: Cloth, y: Yarn, l: vec3f) -> vec3f {
   let tr = asin(sr);
   let across = cos((ti - tr) * 0.5);
   let off = (ti + tr) * 0.5;
-  let f = c.gloss + (1.0 - c.gloss) * pow(1.0 - saturate1(across * half_), 5.0);
+  let f = fibreShine(c, across * half_);
   let skin = f * half_ * bell(off, y.width);
   let core = (1.0 - f) * (1.0 - f) * ((1.0 - c.chalk) * bell(off, y.width * 1.7) + c.chalk) / (ci + cr) * 0.55;
   return (vec3f(skin) + y.color * core) * (open * ci / max(across * across, 0.05));
@@ -49,10 +51,14 @@ fn yarnGlow(c: Cloth, y: Yarn, l: vec3f) -> vec3f {
 fn clothGlow(c: Cloth, l: vec3f) -> vec3f { return yarnGlow(c, c.warp, l) * c.warp.share + yarnGlow(c, c.weft, l) * c.weft.share; }
 
 // Light that comes through from the other side takes the colour of the threads twice.
-fn clothThrough(c: Cloth, l: vec3f) -> vec3f {
+// Most sunlight goes nearly straight on. Lamps are seen under all angles at once, so theirs is spread more evenly.
+fn clothThrough(c: Cloth, l: vec3f, sun: bool) -> vec3f {
   let color = c.warp.color * c.warp.share + c.weft.color * c.weft.share;
   let forward = pow(saturate1(-dot(l, c.v)), 6.0);
-  return color * sqrt(color) * (saturate1(-dot(c.n, l)) * c.thin * (0.7 + 1.6 * forward) / PI);
+  // Where a fold turns away, there is more thread on the way to the eye.
+  let slant = mix(0.35, 1.1, smoothstep(0.3, 1.0, saturate1(dot(c.n, c.v))));
+  let sent = select(0.7 + 1.6 * forward, CLOTH_EVEN * slant + CLOTH_AHEAD * forward, sun);
+  return color * sqrt(color) * (saturate1(-dot(c.n, l)) * c.thin * sent / PI);
 }
 
 // The surroundings, seen in a few places on the cone of each thread.
@@ -72,7 +78,7 @@ fn yarnAround(c: Cloth, y: Yarn, smoothN: vec3f, near: Around) -> vec3f {
     let open = yarnOpen(cos(a), dot(n, vp), turn);
     let l = lp * cr - y.along * sr;
     let half_ = sqrt(max(0.5 + 0.5 * turn, 0.0));
-    let f = c.gloss + (1.0 - c.gloss) * pow(1.0 - saturate1(cr * half_), 5.0);
+    let f = fibreShine(c, cr * half_);
     let under = saturate1(1.0 + 3.0 * dot(l, smoothN));
     let seen = (textureSampleLevel(glossyCube, smooth_, l, clamp(1.8 + y.width * 4.0, 2.0, 5.0)).rgb * near.open + near.rest) * (open * under * 0.5236);
     skin += seen * f * half_;
@@ -107,8 +113,13 @@ fn litCloth(s: Surface, m: Material, v: vec3f, pixel: vec2f, receives: bool, sol
     let front = dot(s.smoothNormal, l) > 0.0;
     if (front || m.thin > 0.0) {
       var lit = 1.0;
-      if (receives) { lit = sunShadow(s.world, select(-s.smoothNormal, s.smoothNormal, front), depth, pixel); }
-      light += (clothGlow(c, l) + clothThrough(c, l)) * frame.sunColor.rgb * (PI * lit);
+      var sun = frame.sunColor.rgb;
+      if (receives) {
+        let side = select(-s.smoothNormal, s.smoothNormal, front);
+        lit = sunShadow(s.world, side, depth, pixel);
+        sun *= sunThrough(s.world, side, depth, pixel, lit, m.thin > 0.0).light;
+      }
+      light += (clothGlow(c, l) + clothThrough(c, l, true)) * sun * (PI * lit);
     }
   }
   if (frame.clusters.z > 0.0) {
@@ -132,7 +143,7 @@ fn litCloth(s: Surface, m: Material, v: vec3f, pixel: vec2f, receives: bool, sol
           let far = dot(ray, ray);
           let dir = ray / sqrt(far);
           let facing = saturate1(dot(-dir, l.direction));
-          sum += (clothGlow(c, dir) + clothThrough(c, dir)) * (facing * l.width * l.height * 0.25 / max(far, 0.01));
+          sum += (clothGlow(c, dir) + clothThrough(c, dir, false)) * (facing * l.width * l.height * 0.25 / max(far, 0.01));
         }
       } else {
         let dir = to / dist;
@@ -141,7 +152,7 @@ fn litCloth(s: Surface, m: Material, v: vec3f, pixel: vec2f, receives: bool, sol
           let a = saturate1((dot(-dir, l.direction) - l.cosOuter) * l.cosScale);
           power *= a * a * (3.0 - 2.0 * a);
         }
-        sum = (clothGlow(c, dir) + clothThrough(c, dir)) * power;
+        sum = (clothGlow(c, dir) + clothThrough(c, dir, false)) * power;
       }
       if (luma(sum) <= 0.0) { continue; }
       if (receives) {
@@ -167,5 +178,5 @@ fn litCloth(s: Surface, m: Material, v: vec3f, pixel: vec2f, receives: bool, sol
   light += (yarnAround(c, c.warp, s.smoothNormal, near) * c.warp.share + yarnAround(c, c.weft, s.smoothNormal, near) * c.weft.share) * many * mix(open, 1.0, 0.5);
   light += color * (near.soft * many * c.chalk + bounce);
   if (m.thin > 0.0) { light += color * sqrt(color) * near.back * (m.thin * 0.7 * open); }
-  return vec4f(light + s.glow, s.alpha);
+  return vec4f(light * (1.0 - s.hidden) + s.glow, s.alpha);
 }

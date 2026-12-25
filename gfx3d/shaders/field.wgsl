@@ -13,23 +13,13 @@ struct Field {
   lo: vec4f,      // where things are. w: frames that a point stays needed
   hi: vec4f,      // w: rays per pixel
   sizes: vec4f,   // one over the sizes of both pictures
+  air: vec4f,     // x: 1 when fog or particles take light, too
 }
 const SOFT_TILE = 8u;
 const SIGHT_TILE = 16u;
 // How far a point moves away from walls, in parts of the spacing.
 const FIELD_SHIFT = 0.45;
 
-fn fieldSigns(v: vec2f) -> vec2f { return select(vec2f(-1.0), vec2f(1.0), v >= vec2f(0.0)); }
-// Directions as places in a square.
-fn fieldFolded(d: vec3f) -> vec2f {
-  let p = d.xy / (abs(d.x) + abs(d.y) + abs(d.z));
-  return select((1.0 - abs(p.yx)) * fieldSigns(p), p, d.z >= 0.0);
-}
-fn fieldUnfolded(e: vec2f) -> vec3f {
-  var v = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
-  if (v.z < 0.0) { v = vec3f((1.0 - abs(v.yx)) * fieldSigns(v.xy), v.z); }
-  return normalize(v);
-}
 // The grids stay in place while the camera moves: a point that falls out at one end comes back at the other.
 fn slotOf(cell: vec3i) -> vec3u {
   let n = vec3i(field.counts.xyz);

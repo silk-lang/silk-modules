@@ -29,6 +29,11 @@ struct Recipe {
 @group(0) @binding(7) var diffuseCube: texture_cube<f32>;
 @group(0) @binding(8) var smooth_: sampler;
 @group(0) @binding(9) var depthMap: texture_depth_2d;
+struct FieldPoint { needed: u32, looks: u32, cell: u32, place: u32, mean: f32, moves: u32, known: u32, wanted: u32, air: vec4f }
+@group(0) @binding(10) var<uniform> field: Field;
+@group(0) @binding(11) var<storage, read> fieldPoints: array<FieldPoint>;
+@group(0) @binding(12) var fieldSight: texture_2d<f32>;
+@group(0) @binding(13) var thinMap: texture_2d_array<u32>;
 @group(1) @binding(0) var picture: texture_2d<f32>;
 
 struct Mote {
@@ -39,6 +44,8 @@ struct Mote {
   @location(2) state: vec4f,
   @location(3) world: vec3f,
   @location(4) @interpolate(flat) recipe: u32,
+  // Bounced light around it, and how much of the sky it sees.
+  @location(5) @interpolate(flat) around: vec4f,
 }
 
 fn pathAt(r: Recipe, b: Birth, age: f32, now: f32) -> vec3f {
@@ -62,20 +69,25 @@ fn along(a: vec4f, b: vec4f, c: vec4f, t: f32, m: f32) -> vec4f {
   return select(mix(b, c, (t - m) / max(1.0 - m, 1e-4)), mix(a, b, t / max(m, 1e-4)), t < m);
 }
 
-fn lightAt(p: vec3f, n: vec3f, clip: vec4f) -> vec3f {
+fn lightAt(p: vec3f, n: vec3f, clip: vec4f, around: vec4f) -> vec3f {
   var c = textureSampleLevel(diffuseCube, smooth_, n, 0.0).rgb;
+  if (field.knobs.x > 0.0) { c = c * around.a + around.rgb; }
   let depth = -(frame.view * vec4f(p, 1.0)).z;
   if (luma(frame.sunColor.rgb) > 0.0) {
     var lit = 1.0;
+    var sun = frame.sunColor.rgb;
     if (frame.sunColor.w > 0.5) {
       var k = 0;
       while (k < 3 && depth > frame.splits[k]) { k++; }
       let q = (frame.cascades[k] * vec4f(p, 1.0)).xyz;
       let uv = q.xy * vec2f(0.5, -0.5) + 0.5;
-      if (all(uv > vec2f(0.0)) && all(uv < vec2f(1.0)) && q.z > 0.0) { lit = textureSampleCompareLevel(sunMap, compare, uv, k, q.z); }
+      if (all(uv > vec2f(0.0)) && all(uv < vec2f(1.0)) && q.z > 0.0) {
+        lit = textureSampleCompareLevel(sunMap, compare, uv, k, q.z);
+        if (frame.sunColor.w > 1.5) { sun *= thinAt(uv, k, q.z).all_; }
+      }
     }
     // Light goes around and through small clouds.
-    c += frame.sunColor.rgb * lit * (dot(n, frame.sunDir.xyz) * 0.4 + 0.6);
+    c += sun * lit * (dot(n, frame.sunDir.xyz) * 0.4 + 0.6);
   }
   if (frame.clusters.z > 0.0 && clip.w > 0.0) {
     let uv = clamp(clip.xy / clip.w * vec2f(0.5, -0.5) + 0.5, vec2f(0.0), vec2f(0.9999));
@@ -161,10 +173,15 @@ fn lightAt(p: vec3f, n: vec3f, clip: vec4f) -> vec3f {
   if (r.turn.w > 0.0) { seen *= mix(1.0, pow(0.5 + 0.5 * sin(now * (3.0 + own.y * 7.0) + own.x * 6.28), 2.0) * 1.6, r.turn.w); }
   out.state = vec4f(t, own.z, seen, ahead);
   out.light = vec3f(1.0);
+  out.around = vec4f(0.0, 0.0, 0.0, 1.0);
+  if (field.knobs.x > 0.0) {
+    let a = airLitAt(p);
+    out.around = mix(out.around, vec4f(a.rest * (1.0 - a.open), a.open) * min(a.sure * 8.0, 1.0), field.knobs.x);
+  }
   if (r.look.z > 0.0) {
     var n = normalize(right * corner.x + up * corner.y - sight * 0.8);
     if (kind == 5u) { n = normalize(cross(right, up)); n *= select(1.0, -1.0, dot(n, sight) > 0.0); }
-    out.light = mix(vec3f(1.0), lightAt(p, n, frame.viewProj * vec4f(p, 1.0)), r.look.z);
+    out.light = mix(vec3f(1.0), lightAt(p, n, frame.viewProj * vec4f(p, 1.0), out.around), r.look.z);
   }
   return out;
 }
@@ -238,7 +255,8 @@ fn fogAt(world: vec3f) -> f32 {
   if (a <= 0.0005) { discard; }
   let fog = fogAt(in.world);
   let cover = min(a, 1.0) * (1.0 - r.look.y);
-  let air = frame.fogColor.rgb * textureSampleLevel(diffuseCube, smooth_, vec3f(0.0, 1.0, 0.0), 0.0).rgb;
+  var air = frame.fogColor.rgb * textureSampleLevel(diffuseCube, smooth_, vec3f(0.0, 1.0, 0.0), 0.0).rgb;
+  if (field.knobs.x > 0.0) { air = air * in.around.a + frame.fogColor.rgb * in.around.rgb; }
   return vec4f(c.rgb * in.light * a * (1.0 - fog) + air * fog * cover, cover);
 }
 fn saturate3(x: vec3f) -> vec3f { return clamp(x, vec3f(0.0), vec3f(1.0)); }

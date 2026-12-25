@@ -9,7 +9,7 @@ struct Frame {
   size: vec4f,      // width, height and their inverses
   jitter: vec4f,    // xy in clip space, frame number, near plane
   sunDir: vec4f,    // w: angular radius
-  sunColor: vec4f,  // light at the ground, w: 1 when it casts shadows
+  sunColor: vec4f,  // light at the ground, w: 1 when it casts shadows, 2 when something translucent does
   sunSpace: vec4f,  // light above the air, w: haze
   skyTop: vec4f,    // w: clouds
   skyHorizon: vec4f,// w: stars
@@ -24,6 +24,7 @@ struct Frame {
   whole: vec4f,     // like size, of the finished picture: larger when Effects.scale is below 1
 }
 
+// eye.w: 0 when Effects.pieces shows pieces, 1 when it shows triangles. For the sun: how much of the light bounces.
 struct View { viewProj: mat4x4f, eye: vec4f }
 
 struct Object {
@@ -99,6 +100,23 @@ fn fbm(p: vec3f, octaves: i32) -> f32 {
   }
   return s;
 }
+// With bounced light, cloth in the sun lights its surroundings like a lamp. This share of what it spreads evenly is
+// still in its coloured shadow, or that would have no shape.
+const THIN_BEAM = 0.7;
+// Cloth sends most of the light through nearly straight on, and spreads the rest evenly. So a silk with the sun behind it
+// throws more colour on the floor than into the eye.
+const CLOTH_EVEN = 0.25;
+const CLOTH_AHEAD = 4.0;
+// Depths between translucent layers are stored as half floats, which have no small numbers on every GPU.
+const THIN_STEP = 1024.0;
+// The part of the sunlight on a translucent thing that arrives behind it, over all directions what clothThrough() and
+// litSurface() show from there. Most of what cloth does not spread evenly goes on nearly straight. `soft` is the share
+// of the evenly spread light that counts.
+fn sunPasses(color: vec3f, thin: f32, cloth: bool, nl: f32, soft: f32) -> vec3f {
+  if (!cloth) { return min(color * (thin * soft), vec3f(1.0)); }
+  let forward = CLOTH_AHEAD * (0.25 * nl + 0.039 * pow(1.0 - nl, 3.0));
+  return min(color * sqrt(color) * (thin * (forward + CLOTH_EVEN * soft)), vec3f(1.0));
+}
 fn vogel(i: f32, n: f32, turn: f32) -> vec2f {
   let r = sqrt((i + 0.5) / n);
   let a = i * 2.3999632 + turn * 6.2831853;
@@ -110,6 +128,17 @@ fn basis(n: vec3f) -> mat3x3f {
   let b = n.x * n.y * a;
   return mat3x3f(vec3f(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec3f(b, s + n.y * n.y * a, -n.y), n);
 }
+fn fieldSigns(v: vec2f) -> vec2f { return select(vec2f(-1.0), vec2f(1.0), v >= vec2f(0.0)); }
+// Directions as places in a square.
+fn fieldFolded(d: vec3f) -> vec2f {
+  let p = d.xy / (abs(d.x) + abs(d.y) + abs(d.z));
+  return select((1.0 - abs(p.yx)) * fieldSigns(p), p, d.z >= 0.0);
+}
+fn fieldUnfolded(e: vec2f) -> vec3f {
+  var v = vec3f(e, 1.0 - abs(e.x) - abs(e.y));
+  if (v.z < 0.0) { v = vec3f((1.0 - abs(v.yx)) * fieldSigns(v.xy), v.z); }
+  return normalize(v);
+}
 struct Screen { @builtin(position) position: vec4f, @location(0) uv: vec2f }
 fn corner(i: u32) -> Screen {
   let uv = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
@@ -118,6 +147,11 @@ fn corner(i: u32) -> Screen {
 @vertex fn fullscreen(@builtin(vertex_index) i: u32) -> Screen { return corner(i); }
 // Metres in front of the camera, from a depth buffer value.
 fn metres(d: f32) -> f32 { return frame.proj[3][2] / max(d + frame.proj[2][2], 1e-7); }
+// The way of a view ray that ends in the direction `dir` from the eye. All are the same for an orthographic camera.
+fn wayOf(dir: vec3f) -> vec3f {
+  if (frame.clusters.w > 0.5) { return -vec3f(frame.view[0].z, frame.view[1].z, frame.view[2].z); }
+  return dir;
+}
 fn worldAt(uv: vec2f, d: f32) -> vec3f {
   let p = frame.invViewProj * vec4f(uv * vec2f(2, -2) + vec2f(-1, 1), d, 1.0);
   return p.xyz / p.w;

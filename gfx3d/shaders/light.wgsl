@@ -20,11 +20,12 @@ struct Light {
 @group(2) @binding(11) var mirrorMap: texture_2d<f32>;
 @group(2) @binding(12) var behindMap: texture_2d<f32>;
 @group(2) @binding(13) var facingMap: texture_2d<f32>;
-struct FieldPoint { needed: u32, looks: u32, cell: u32, place: u32, mean: f32, moves: u32, known: u32, pad: u32 }
+struct FieldPoint { needed: u32, looks: u32, cell: u32, place: u32, mean: f32, moves: u32, known: u32, wanted: u32, air: vec4f }
 @group(2) @binding(14) var<uniform> field: Field;
 @group(2) @binding(15) var<storage, read> fieldPoints: array<FieldPoint>;
-@group(2) @binding(16) var fieldSoft: texture_2d<f32>;
-@group(2) @binding(17) var fieldSight: texture_2d<f32>;
+@group(2) @binding(17) var fieldSoft: texture_2d<f32>;
+@group(2) @binding(16) var fieldSight: texture_2d<f32>;
+@group(2) @binding(18) var thinMap: texture_2d_array<u32>;
 
 fn fieldStrange(level: u32, slot: vec3u, cell: vec3i) -> bool {
   let i = pointIndex(level, slot);
@@ -391,22 +392,30 @@ fn litSurface(s: Surface, m: Material, pixel: vec2f, receives: bool, solid: bool
   var light = vec3f(0.0);
   if (luma(frame.sunColor.rgb) > 0.0) {
     var lit = 1.0;
+    var sun = frame.sunColor.rgb;
     if (receives) {
       if (dot(s.smoothNormal, frame.sunDir.xyz) > -0.2 || m.scatter.w > 0.0) {
         lit = sunShadow(s.world, s.smoothNormal, depth, pixel);
-        if (solid && lit > 0.0) { lit *= contactShadow(s.world + s.smoothNormal * depth * 0.001, frame.sunDir.xyz, min(0.02 * depth + 0.03, 0.4), pixel); }
+        let through = sunThrough(s.world, s.smoothNormal, depth, pixel, lit, m.thin > 0.0);
+        sun *= through.light;
+        // On screen, cloth hides the sun altogether. Behind it, the shadow map has to do.
+        if (solid && lit > 0.0) { lit *= max(contactShadow(s.world + s.smoothNormal * depth * 0.001, frame.sunDir.xyz, min(0.02 * depth + 0.03, 0.4), pixel), 1.0 - through.open); }
       } else { lit = 0.0; }
     }
     // The sun is a small disc, so smooth surfaces show it round.
     let off = k.r - frame.sunDir.xyz * dot(k.r, frame.sunDir.xyz);
     let disc = normalize(frame.sunDir.xyz + off * saturate1(sin(frame.sunDir.w) / max(length(off), 1e-4)));
     let wide = saturate1(k.a + frame.sunDir.w * 0.5);
-    light += shadeSoft(k, frame.sunDir.xyz, frame.sunColor.rgb, lit);
-    light += shadeGloss(k, disc, frame.sunColor.rgb, lit, k.a, (k.a / wide) * (k.a / wide));
+    light += shadeSoft(k, frame.sunDir.xyz, sun, lit);
+    light += shadeGloss(k, disc, sun, lit, k.a, (k.a / wide) * (k.a / wide));
     if (m.thin > 0.0 && dot(through.n, frame.sunDir.xyz) > 0.0) {
       var behind = 1.0;
-      if (receives) { behind = sunShadow(s.world, -s.smoothNormal, depth, pixel); }
-      light += shadeSoft(through, frame.sunDir.xyz, frame.sunColor.rgb, behind);
+      var other = frame.sunColor.rgb;
+      if (receives) {
+        behind = sunShadow(s.world, -s.smoothNormal, depth, pixel);
+        other *= sunThrough(s.world, -s.smoothNormal, depth, pixel, behind, true).light;
+      }
+      light += shadeSoft(through, frame.sunDir.xyz, other, behind);
     }
   }
   if (frame.clusters.z > 0.0) {
@@ -499,7 +508,8 @@ fn litColor(in: Point, front: bool, solid: bool) -> vec4f {
   if ((m.bits & 128u) != 0u || m.transmit > 0.0) { a = 1.0; }
   // What is behind glass already has its fog.
   let own = select(fog, fog * 0.0, m.transmit > 0.0);
-  return vec4f(mix(c.rgb, fogLight(normalize(ray)), own) * a, a);
+  let air = airLight(normalize(ray), length(ray), own, noiseAt(in.position.xy + 23.0, frame.jitter.z), 4);
+  return vec4f(mix(c.rgb, air, own) * a, a);
 }
 
 // Decals: the far sides of a box. The surface comes from the depth behind them.
@@ -564,5 +574,7 @@ fn stepTo(at: vec2i, side: vec2i, here: vec3f) -> vec3f {
   let c = litSurface(s, m, in.position.xy, (o.flags & 4u) != 0u, true);
   let lit = min(c.rgb, vec3f(2000.0));
   if (m.mode == 3u) { return vec4f(lit * c.a * (1.0 - fogAmount(here, 1e6)), 0.0); }
-  return vec4f(mix(lit, fogLight(normalize(here - frame.eye.xyz)), fogAmount(here, 1e6)) * c.a, c.a);
+  let ray = here - frame.eye.xyz;
+  let fog = fogAmount(here, 1e6);
+  return vec4f(mix(lit, airLight(normalize(ray), length(ray), fog, noiseAt(in.position.xy + 23.0, frame.jitter.z), 4), fog) * c.a, c.a);
 }

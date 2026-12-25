@@ -1,0 +1,897 @@
+// The silks on the lines of the courtyard. A few of them fly once, with real physics, when the demo first starts. What
+// their points do is kept in a file, and every silk of `hung` is one of these, later, turned, mirrored and dyed.
+//
+// A silk is a grid of points. Row 0 is the lower edge of the short part behind the line, then the rows go up, over
+// the line and down to the lower edge of the long part in front. Columns go along the line.
+import gfx3d as g
+import gfx_math { Quat, Transform, Vec3 }
+import physics as p
+import places { COUNT, GUST, Hung, RISE, START, YARD, hung }
+import sculpt { blend, block, clamp, cut, forAll, hash, noise, ramp, sculpt }
+import std.collections.vec { Vec }
+import std.fs as fs
+import std.io
+import std.math.single as math
+import std.mem { AllocRef }
+import std.mem.system { SystemAllocator }
+
+const FILE: str<'static> = "build/silks-11.moves"
+
+// -- What flies ---------------------------------------------------------------------
+
+/// Half as thick as the line and what lies around it.
+const LINE: f32 = 0.0075f
+/// Rows of points around the line on each side of the top. They hold still: pegs and the weight keep them there.
+const HELD: u32 = 2
+/// An eighth of the way around the line.
+const BEND: f32 = LINE * 0.7854f
+/// The calm seconds before the gust, which go back and forth until then.
+const CALM: f32 = 7.0f
+const STEPS: u32 = 60
+/// Pictures per second, and how many there are.
+const KEPT: u32 = 20
+const FRAMES: usize = 401
+/// Where in the kept seconds the first silk hangs before it wakes up.
+const STILL: f32 = 2.0f
+/// One step of a kept number, in metres.
+const UNIT: f32 = 0.00015f
+
+/// `line` is how much of the line it takes, `width` how much cloth lies there in folds, `drop` and `tail` are how far
+/// it hangs in front and behind. `gust` is the strongest wind it gets, `room` how far it may fly before the air turns up
+/// in front of the next silks. With `wall` there is a real wall. `skew` makes one corner hang lower. `flat` keeps the
+/// middle of the silk without folds.
+struct Kind {
+  columns: u32, front: u32, back: u32, line: f32, width: f32, drop: f32, tail: f32, seed: u32, gust: f32, room: f32, wall: bool, skew: f32, flat: bool,
+}
+const KINDS: usize = 10
+fn kinds() -> [KINDS]Kind {
+  return {
+    { 76, 142, 28, 1.46, 1.62, 3.8, 0.75, 11, 5.6, 3.3, false, 0.0, true },
+    { 60, 90, 20, 1.25, 1.4, 3.5, 0.8, 23, 6.0, 3.3, false, 0.03, false },
+    { 72, 90, 24, 1.25, 1.75, 3.5, 0.95, 37, 3.4, 3.3, false, -0.03, false },
+    { 60, 90, 16, 1.25, 1.33, 3.5, 0.62, 41, 2.7, 3.3, false, 0.13, false },
+    { 68, 90, 22, 1.25, 1.55, 3.5, 0.87, 59, 5.6, 2.5, false, 0.04, false },
+    { 72, 90, 19, 1.25, 1.8, 3.5, 0.74, 71, 3.2, 2.5, false, -0.02, false },
+    { 60, 90, 25, 1.25, 1.36, 3.5, 0.98, 97, 2.6, 2.5, false, -0.12, false },
+    { 60, 90, 17, 1.25, 1.42, 3.5, 0.66, 103, 4.4, 2.5, false, 0.05, false },
+    { 70, 96, 21, 1.25, 1.65, 3.9, 0.85, 67, 4.8, 2.2, true, 0.03, false },
+    { 60, 96, 18, 1.25, 1.4, 3.9, 0.75, 83, 3.4, 2.2, true, -0.05, false },
+  }
+}
+impl Kind {
+  fn wide(self: &Self) -> usize { return @cast<usize>(self.columns) + 1 }
+  fn rows(self: &Self) -> usize { return @cast<usize>(self.front + self.back) + 1 }
+  fn points(self: &Self) -> usize { return self.wide() * self.rows() }
+  /// Metres of cloth between the top of the line and a row, negative behind it.
+  fn along(self: &Self, row: usize) -> f32 {
+    var r = @cast<i32>(row) - @cast<i32>(self.back)
+    if (r == 0) return 0.0f
+    var n = r > 0 ? self.front : self.back
+    var all = r > 0 ? self.drop : self.tail
+    var far = @cast<u32>(r > 0 ? r : -r)
+    var s = BEND * @cast<f32>(far)
+    if (far > HELD) s = BEND * 2.0f + (all - BEND * 2.0f) * @cast<f32>(far - HELD) / @cast<f32>(n - HELD)
+    return r > 0 ? s : -s
+  }
+}
+
+/// Where a column of the cloth is along the line, how far it stands off in a fold, how much it slid to the front there,
+/// because nobody hangs it up quite straight, and whether it lies flat on the line.
+struct Lay { x: f32, off: f32, slack: f32, flat: bool }
+/// A stretch of cloth that lies on less of the line than it is wide, in one fold.
+struct Fold { cloth: f32, line: f32 }
+
+/// Lays the cloth in flat stretches and groups of folds, all of different sizes, `size` times as large as on the line.
+fn layOf(k: &Kind, size: f32, seed: u32, out: &mut Vec<Lay>) {
+  var heap = SystemAllocator.new()
+  var folds = Vec<Fold>.new(AllocRef.from(&mut heap))
+  var cloth = 0.0f
+  var spare = 0.0f
+  // What takes little cloth for its place hangs smooth in long stretches.
+  var smooth = 1.0f - ramp(1.1, 1.3, k.width / k.line)
+  var n: i32 = 0
+  var group: i32 = 0
+  while (cloth < k.width) {
+    n++
+    var one: Fold = {}
+    if (group == 0) {
+      // A flat stretch, now and then a long one. This is where the pegs go.
+      one.cloth = blend(0.035f, 0.07f, hash(n, 1, 0, seed))
+      if (hash(n, 2, 0, seed) > 0.62f - 0.3f * smooth) one.cloth += blend(0.1f, 0.4f, smooth) * hash(n, 3, 0, seed)
+      group = 1 + @cast<i32>(2.99f * hash(n, 4, 0, seed))
+    } else {
+      one.cloth = blend(0.09f, 0.42f, hash(n, 5, 0, seed) * hash(n, 6, 0, seed)) * size
+      one.line = blend(0.5f, 1.3f, hash(n, 7, 0, seed))
+      group--
+      if (k.flat && cloth + one.cloth > 0.3f && cloth < k.width - 0.3f) one.line = 0.0
+    }
+    if (cloth + one.cloth > k.width - 0.03f) one.cloth = k.width - cloth
+    cloth += one.cloth
+    spare += one.cloth * one.line
+    _ = folds.push(one)
+  }
+  // The folds share what the cloth is wider than its place on the line.
+  var share = (k.width - k.line) / math.max(spare, 0.01)
+  for (var i: usize = 0; i < folds.len(); i++) {
+    var f = &mut folds.asMutSlice()[i]
+    f.line = f.cloth * (1.0f - math.min(f.line * share, 0.6))
+  }
+  var i: usize = 0
+  var u = 0.0f
+  var x = 0.0f
+  for (var c: u32 = 0; c <= k.columns; c++) {
+    var at = k.width * @cast<f32>(c) / @cast<f32>(k.columns)
+    while (i + 1 < folds.len() && at > u + folds.asSlice()[i].cloth) {
+      u += folds.asSlice()[i].cloth
+      x += folds.asSlice()[i].line
+      i++
+    }
+    var f = folds.asSlice()[i]
+    var t = (at - u) / f.cloth
+    var high = f.line < f.cloth ? 0.637f * f.line * math.sqrt(f.cloth / f.line - 1.0f) : 0.0f
+    var s = math.sin(3.1416f * t)
+    // Between the pegs it slides forward and sags, so the folds hang from the pegs.
+    var slid = 0.08f * noise({ at * 3.0f, 0.5, 0.5 }, seed) - 0.04f + 0.5f * high * s + k.skew * (at / k.width - 0.5f)
+    if (k.flat) slid *= 0.3f * ramp(0.5, 0.8, math.abs(at - k.width * 0.5f))
+    _ = out.push({ x + f.line * t, high * s * s, slid, f.line >= f.cloth })
+  }
+  // The middle of the place on the line is 0.
+  var middle = 0.5f * out.asSlice()[k.columns].x
+  for (var c: usize = 0; c < out.len(); c++) out.asMutSlice()[c].x -= middle
+}
+
+// -- The wind --------------------------------------------------------------------------
+
+fn swell(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 { return ramp(a, b, t) * (1.0f - ramp(c, d, t)) }
+/// Metres per second: a breath of air, a strong gust and a weaker one.
+fn windAt(gust: f32, t: f32) -> f32 {
+  var s = t - GUST
+  return 0.16f + 0.1f * math.sin(t * 0.9f) + gust * swell(-0.2, 0.6, 1.1, 2.6, s) + (0.9f + 0.25f * gust) * swell(3.2, 4.0, 4.6, 6.0, s)
+}
+/// The air at a place: it rolls and curls on its way. `gone` is how far it has come.
+fn airAt(q: Vec3, speed: f32, gone: f32, room: f32) -> Vec3 {
+  var x = q.x - 0.22f * gone
+  var z = q.z + gone
+  var a = math.sin(x * 1.3f + q.y * 0.9f + z * 1.1f) + 0.6f * math.sin(q.y * 2.9f - z * 2.3f + x * 0.7f + 1.0f)
+  var b = math.sin(z * 1.7f - q.y * 1.2f + x * 0.6f + 2.0f) + 0.6f * math.sin(x * 3.1f + z * 3.7f + q.y * 1.4f)
+  var c = math.sin(q.y * 1.1f + x * 1.9f + z * 0.8f + 4.0f) + 0.5f * math.sin(z * 5.3f + x * 2.2f - q.y * 2.0f)
+  var free = clamp((q.z + room) / 1.3f, 0.05, 1.0)
+  var rolls = 0.3f * speed + 0.04f
+  return Vec3.new(0.22f * speed + a * rolls, (0.06f + 0.4f * (1.0f - free)) * speed + b * rolls * 0.6f, (-speed + c * rolls) * free)
+}
+
+// -- Flying ----------------------------------------------------------------------------
+
+struct Flight { kind: Kind, out: *i16, seconds: f32 }
+
+/// Evens out the corners that single points make in tight folds.
+fn even(q: &[Vec3], wide: usize, rows: usize, back: usize, out: &mut [Vec3]) {
+  for (var r: usize = 0; r < rows; r++) for (var c: usize = 0; c < wide; c++) {
+    var i = r * wide + c
+    var side = c == 0 || c + 1 == wide
+    var end = r == 0 || r + 1 == rows
+    var held = r + @cast<usize>(HELD) >= back && r <= back + @cast<usize>(HELD)
+    if ((side && end) || held) {
+      out[i] = q[i]
+      continue
+    }
+    var lie = side ? q[i] : Vec3.lerp(q[i - 1], q[i + 1], 0.5)
+    var hang = end ? q[i] : Vec3.lerp(q[i - wide], q[i + wide], 0.5)
+    out[i] = Vec3.lerp(q[i], Vec3.lerp(lie, hang, 0.5), 0.5)
+  }
+}
+
+/// While it hangs, the part behind the line stays behind the front, also where the grid is too coarse to feel itself.
+fn keepBehind(silk: &mut p.Soft, k: &Kind) {
+  var wide = k.wide()
+  var at = silk.points.asMutSlice()
+  var speed = silk.speeds.asMutSlice()
+  for (var r: usize = 0; r + @cast<usize>(HELD) < k.back; r++) {
+    var s = -k.along(r)
+    var front = @cast<usize>(k.back)
+    while (front + 1 < k.rows() && k.along(front) < s) front++
+    for (var c: usize = 0; c < wide; c++) {
+      var i = r * wide + c
+      var over = math.min(at[i].z - at[front * wide + c].z + 0.012f, 0.004f)
+      if (over <= 0.0f) continue
+      at[i].z -= over
+      speed[i].z = math.min(speed[i].z, 0.0)
+    }
+  }
+}
+
+/// Takes out the zigzag from point to point along a line of them, and nothing that is longer.
+fn comb(q: &mut [Vec3], first: usize, step: usize, count: usize) {
+  if (count < 5) return
+  var a = q[first]
+  var b = q[first]
+  var c = q[first]
+  var d = q[first + step]
+  for (var i: usize = 0; i < count; i++) {
+    var at = first + i * step
+    // Past the ends it goes on in a straight line.
+    var e = i + 2 < count ? q[at + step * 2] : d.scale(2.0).sub(c)
+    if (i > 0 && i + 1 < count) q[at] = c.scale(0.625).add(b.add(d).scale(0.25)).sub((i == 1 ? b.scale(2.0).sub(c) : a).add(e).scale(0.0625))
+    a = b
+    b = c
+    c = d
+    d = e
+  }
+}
+
+/// The air in front of the next silks lets nothing through quickly.
+fn holdBack(silk: &mut p.Soft, room: f32, dt: f32) {
+  var speed = silk.speeds.asMutSlice()
+  for (var i: usize = 0; i < speed.len; i++) {
+    var over = -room - silk.points.asSlice()[i].z
+    if (over > 0.0f && silk.weights.asSlice()[i] > 0.0f) speed[i].z += math.min(over * 90.0f, 25.0f) * dt
+  }
+}
+
+/// Wet silk hangs straight: dents that are shorter than a hand along the warp do not stay. The long folds do.
+fn hangStraight(q: &mut [Vec3], wide: usize, rows: usize, back: usize, times: u32, share: f32) {
+  var above = Vec3.zero()
+  for (var n: u32 = 0; n < times; n++) for (var c: usize = 0; c < wide; c++) {
+    above = q[c]
+    for (var r: usize = 1; r + 1 < rows; r++) {
+      var i = r * wide + c
+      var here = q[i]
+      if (r + @cast<usize>(HELD) < back || r > back + @cast<usize>(HELD)) q[i] = Vec3.lerp(here, Vec3.lerp(above, q[i + wide], 0.5), 0.5f * share)
+      above = here
+    }
+  }
+}
+
+fn fly(what: *void, which: usize) {
+  var f = unsafe { *(@cast<*Flight>(what) + which) }
+  var k = f.kind
+  var heap = SystemAllocator.new()
+  var a = AllocRef.from(&mut heap)
+  var world = p.World.new(a)
+  if (k.wall) _ = world.add(p.Body.fixed(p.Shape.plane()).at(0.0, 0.0, -k.room).turned(Vec3.new(1.0, 0.0, 0.0), 1.5708).friction(0.2))
+  var wide = k.wide()
+  var rows = k.rows()
+  var lay = Vec<Lay>.new(a)
+  layOf(&k, 1.0, k.seed, &mut lay)
+  // Farther down the folds are fewer and wider, and go to both sides.
+  var low = Vec<Lay>.new(a)
+  layOf(&k, 1.7, k.seed + 5, &mut low)
+  var pattern = Vec<Vec3>.new(a)
+  var corners = Vec<u32>.new(a)
+  for (var r: usize = 0; r < rows; r++) for (var c: usize = 0; c < wide; c++) {
+    var s = k.along(r)
+    _ = pattern.push({ k.width * @cast<f32>(c) / @cast<f32>(k.columns), lay.asSlice()[c].slack * (1.0f - ramp(0.0, 0.6, math.abs(s))) - s, 0.0 })
+    if (r + 1 == rows || c + 1 == wide) continue
+    var i = @cast<u32>(r * wide + c)
+    var w = @cast<u32>(wide)
+    var quad: [6]u32 = { i, i + w, i + 1, i + 1, i + w, i + w + 1 }
+    if (((r + c) & 1) != 0) quad = { i, i + w, i + w + 1, i, i + w + 1, i + 1 }
+    _ = corners.pushSlice(quad[..])
+  }
+  // Wet silk: 100 grams per square metre and a third as much water.
+  var silk = p.Soft.mesh(a, pattern.asSlice(), corners.asSlice(), 0.135f * k.width * (k.drop + k.tail))
+  silk.stiff = 0.08
+  silk.friction = 0.2
+  silk.selfCollide = true
+  silk.substeps = 20
+  silk.mask = k.wall ? p.ALL_LAYERS : 0
+  // Its own weight stretches the grid more than silk, so its threads start out shorter by as much.
+  var tiny = 1.0f / @cast<f32>(STEPS * silk.substeps)
+  for (var i: usize = 0; i < silk.links.len(); i++) {
+    var l = &mut silk.links.asMutSlice()[i]
+    var way = pattern.asSlice()[l.b].sub(pattern.asSlice()[l.a])
+    var below = @cast<f32>(rows) - 0.5f * @cast<f32>(l.a / @cast<u32>(wide) + l.b / @cast<u32>(wide))
+    if (below > @cast<f32>(k.front)) continue
+    var pull = 0.66f * below * 9.81f * tiny * tiny * @cast<f32>(k.front) / k.drop
+    l.rest = Vec3.new(way.x, way.y * (1.0f - pull), 0.0).length()
+    // Silk gives easily on the bias. Only its threads carry weight, or the cloth would draw in below the line.
+    if (l.a % @cast<u32>(wide) != l.b % @cast<u32>(wide) && l.a / @cast<u32>(wide) != l.b / @cast<u32>(wide)) l.rest *= 1.02f
+  }
+  // The woven edges are a little longer than the cloth between them, so they wave.
+  for (var i: usize = 0; i < silk.links.len(); i++) {
+    var l = &mut silk.links.asMutSlice()[i]
+    var c = @cast<usize>(l.a) % wide
+    var in = math.min(@cast<f32>(c), @cast<f32>(wide - 1 - c))
+    if (l.a % @cast<u32>(wide) == l.b % @cast<u32>(wide) && in < 3.0f) l.rest *= 1.014f - 0.005f * in
+  }
+  for (var r: usize = 0; r < rows; r++) for (var c: usize = 0; c < wide; c++) {
+    var s = k.along(r)
+    var one = lay.asSlice()[c]
+    var i = @cast<u32>(r * wide + c)
+    var out = LINE + one.off
+    var side: f32 = s < 0.0f ? -1.0f : 1.0f
+    if (math.abs(s) > BEND * 2.01f) {
+      var other = low.asSlice()[c]
+      var part = ramp(0.0, 1.5, math.abs(s))
+      // It hangs a little wider below than it lies on the line.
+      var x = blend(one.x, other.x * (1.0f + 0.3f * (k.width / k.line - 1.0f)), part)
+      silk.place(i, { x, BEND * 2.0f - math.abs(s), blend(out, LINE + 0.02f + other.off, part) * side })
+      continue
+    }
+    silk.place(i, { one.x, (LINE + 0.35f * one.off) * math.cos(s / LINE), out * math.sin(s / LINE) })
+    silk.pin(i)
+  }
+  var dt = 1.0f / @cast<f32>(STEPS)
+  var settle: u32 = 6 * STEPS
+  var smooth = Vec<Vec3>.new(a)
+  _ = smooth.pushRepeated(Vec3.zero(), wide * rows)
+  var gone = 0.0f
+  var steps = settle + @cast<u32>(f.seconds * @cast<f32>(STEPS) + 0.5f)
+  for (var n: u32 = 0; n <= steps; n++) {
+    if (n >= settle && (n - settle) % (STEPS / KEPT) == 0) {
+      even(silk.points.asSlice(), wide, rows, k.back, smooth.asMutSlice())
+      var s = (@cast<f32>(n) - @cast<f32>(settle)) * dt - CALM
+      var hangs = math.max(1.0f - ramp(-0.4, 0.3, s), ramp(6.0, 9.0, s))
+      for (var r: usize = 0; r < rows; r++) if (r + @cast<usize>(HELD) < k.back || r > @cast<usize>(k.back + HELD)) comb(smooth.asMutSlice(), r * wide, 1, wide)
+      for (var c: usize = 0; c < wide; c++) comb(smooth.asMutSlice(), @cast<usize>(k.back + HELD) * wide + c, wide, @cast<usize>(k.front - HELD) + 1)
+      if (hangs > 0.0f) hangStraight(smooth.asMutSlice(), wide, rows, k.back, k.flat ? 7 : 4, hangs)
+      var to = @cast<usize>((n - settle) / (STEPS / KEPT)) * wide * rows * 3
+      for (var i: usize = 0; i < smooth.len(); i++) {
+        var q = smooth.asSlice()[i].scale(1.0f / UNIT)
+        unsafe {
+          *(f.out + to + i * 3) = @cast<i16>(clamp(math.round(q.x), -32767.0, 32767.0))
+          *(f.out + to + i * 3 + 1) = @cast<i16>(clamp(math.round(q.y), -32767.0, 32767.0))
+          *(f.out + to + i * 3 + 2) = @cast<i16>(clamp(math.round(q.z), -32767.0, 32767.0))
+        }
+      }
+    }
+    var t = GUST - CALM + (@cast<f32>(n) - @cast<f32>(settle)) * dt
+    silk.drag = n < settle ? (n < 2 * STEPS ? 0.3f : 2.0f) : 0.05f
+    // What flies fast keeps a wider distance to itself, or it would get through.
+    silk.thickness = blend(0.011f, 0.017f, math.max(1.0f - ramp(2.5, 4.0, @cast<f32>(n) * dt), swell(-0.3, 0.5, 6.5, 10.0, t - GUST)))
+    var speed = windAt(k.gust, t)
+    // Somebody shook it out when it was hung up. Then it comes to rest.
+    if (!k.flat) speed += 1.4f * swell(0.2, 0.7, 1.1, 1.8, @cast<f32>(n) * dt)
+    gone += speed * dt
+    silk.blow(dt, |q: Vec3| airAt(q, speed, gone, k.room))
+    if (!k.wall) holdBack(&mut silk, k.room, dt)
+    silk.step(&mut world, dt)
+    if (t < GUST - 0.2f || t > GUST + 8.0f) keepBehind(&mut silk, &k)
+  }
+}
+
+// -- The file ----------------------------------------------------------------------------
+
+/// Where the points of each kind start in the list of all numbers. The last one is the length of the list.
+fn starts() -> [KINDS + 1]usize {
+  var list = kinds()
+  var out: [KINDS + 1]usize = {}
+  for (var i: usize = 0; i < KINDS; i++) out[i + 1] = out[i] + list[i].points() * 3 * FRAMES
+  return out
+}
+
+/// While they hang, every second picture is enough.
+fn written(f: usize) -> bool { return f % 2 == 0 || (f > 130 && f < 320) }
+struct Fill { moves: *i16, count: usize }
+/// Puts the pictures that are not written between the others.
+fn fillOne(what: *void, which: usize) {
+  unsafe {
+    var s = *(@cast<*Fill>(what) + which)
+    for (var f: usize = 1; f < FRAMES; f += 2) {
+      if (written(f)) continue
+      var a = s.moves + (f - 1) * s.count
+      var b = s.moves + (f + 1) * s.count
+      var before = f > 2 ? s.moves + (f - 3) * s.count : a
+      var after = f + 3 < FRAMES ? s.moves + (f + 3) * s.count : b
+      var to = s.moves + f * s.count
+      for (var i: usize = 0; i < s.count; i++) {
+        *(to + i) = @cast<i16>((9 * (@cast<i32>(*(a + i)) + @cast<i32>(*(b + i))) - @cast<i32>(*(before + i)) - @cast<i32>(*(after + i)) + 8) >> 4)
+      }
+    }
+  }
+}
+fn fillAll(moves: *i16) {
+  var list = kinds()
+  var at = starts()
+  var jobs: [KINDS]Fill = {}
+  for (var i: usize = 0; i < KINDS; i++) jobs[i] = { unsafe { moves + at[i] }, list[i].points() * 3 }
+  unsafe { forAll(KINDS, @cast<*void>(&mut jobs[0]), fillOne) }
+}
+
+// A number is kept as what it differs from a guess: that the point moved on like the one next to it did. Most fit into a byte.
+struct Pack { kind: Kind, moves: *i16, bytes: Vec<u8>, from: *const u8, length: usize, fine: bool }
+
+fn packOne(what: *void, which: usize) {
+  unsafe {
+    var s = @cast<*Pack>(what) + which
+    var n = (*s).kind.points() * 3
+    for (var f: usize = 0; f < FRAMES; f++) for (var i: usize = 0; i < n && written(f); i++) {
+      var q = (*s).moves + f * n + i
+      var last = f > 0 && !written(f - 1) ? n * 2 : n
+      var d = @cast<i32>(*q) - (f > 0 ? @cast<i32>(*(q - last)) : 0)
+      if (i > 2) d -= @cast<i32>(*(q - 3)) - (f > 0 ? @cast<i32>(*(q - 3 - last)) : 0)
+      var z = @bitcast<u32>((d << 1) ^ (d >> 31))
+      while (z > 127) {
+        _ = (*s).bytes.push(@cast<u8>(z & 127) | 128)
+        z >>= 7
+      }
+      if (match (*s).bytes.push(@cast<u8>(z)) { .Ok(_) => false, .Err(_) => true }) (*s).fine = false
+    }
+  }
+}
+fn unpackOne(what: *void, which: usize) {
+  unsafe {
+    var s = @cast<*Pack>(what) + which
+    var n = (*s).kind.points() * 3
+    var at: usize = 0
+    for (var f: usize = 0; f < FRAMES; f++) for (var i: usize = 0; i < n && written(f); i++) {
+      var z: u32 = 0
+      var shift: u32 = 0
+      while (true) {
+        if (at >= (*s).length || shift > 21) return
+        var b = @cast<u32>(*((*s).from + at))
+        at++
+        z |= (b & 127) << shift
+        shift += 7
+        if (b < 128) break
+      }
+      var q = (*s).moves + f * n + i
+      var d = @bitcast<i32>(z >> 1) ^ -@bitcast<i32>(z & 1)
+      var last = f > 0 && !written(f - 1) ? n * 2 : n
+      if (f > 0) d += @cast<i32>(*(q - last))
+      if (i > 2) d += @cast<i32>(*(q - 3)) - (f > 0 ? @cast<i32>(*(q - 3 - last)) : 0)
+      *q = @cast<i16>(d)
+    }
+    (*s).fine = at == (*s).length
+  }
+}
+
+fn flyAll(a: AllocRef, moves: *i16) {
+  var list = kinds()
+  var at = starts()
+  var flights: [KINDS]Flight = {}
+  for (var i: usize = 0; i < KINDS; i++) flights[i] = { list[i], unsafe { moves + at[i] }, @cast<f32>(FRAMES - 1) / @cast<f32>(KEPT) }
+  unsafe { forAll(KINDS, @cast<*void>(&mut flights[0]), fly) }
+  var heap = SystemAllocator.new()
+  var packs = Vec<Pack>.new(a)
+  for (var i: usize = 0; i < KINDS; i++) _ = packs.push({ list[i], unsafe { moves + at[i] }, Vec<u8>.new(AllocRef.from(&mut heap)), nullptr, 0, true })
+  unsafe { forAll(KINDS, @cast<*void>(packs.asMutSlice().ptr), packOne) }
+  var out = Vec<u8>.new(a)
+  var fine = true
+  for (var i: usize = 0; i < KINDS; i++) {
+    var n = packs.asSlice()[i].bytes.len()
+    for (var k: u32 = 0; k < 4; k++) _ = out.push(@cast<u8>((n >> (k * 8)) & 255))
+    fine = fine && packs.asSlice()[i].fine
+  }
+  for (var i: usize = 0; i < KINDS; i++) if (match out.pushSlice(packs.asSlice()[i].bytes.asSlice()) { .Ok(_) => false, .Err(_) => true }) fine = false
+  _ = fs.mkdirAll(a, "build")
+  if (!fine || match fs.writeFileAtomic(a, FILE, out.asSlice()) { .Ok(_) => false, .Err(_) => true }) io.eprintln("the moves of the silks could not be kept")
+}
+fn readAll(a: AllocRef, moves: *i16) -> bool {
+  var file = match fs.readFile(a, FILE) { .Ok(v) => v, .Err(_) => { return false } }
+  var bytes = file.asBytes()
+  if (bytes.len < KINDS * 4) return false
+  var list = kinds()
+  var at = starts()
+  var packs = Vec<Pack>.new(a)
+  var from = KINDS * 4
+  for (var i: usize = 0; i < KINDS; i++) {
+    var n: usize = 0
+    for (var k: usize = 0; k < 4; k++) n |= @cast<usize>(bytes[i * 4 + k]) << (k * 8)
+    if (from + n > bytes.len) return false
+    _ = packs.push({ list[i], unsafe { moves + at[i] }, Vec<u8>.new(a), unsafe { bytes.ptr + from }, n, false })
+    from += n
+  }
+  unsafe { forAll(KINDS, @cast<*void>(packs.asMutSlice().ptr), unpackOne) }
+  for (var i: usize = 0; i < KINDS; i++) if (!packs.asSlice()[i].fine) return false
+  return true
+}
+
+// -- What hangs in the courtyard ---------------------------------------------------------
+
+/// Which kind each silk of `hung` is, whether it is mirrored, and how much later than there the gust finds it. Chosen
+/// among all others so that silks next to each other, or behind each other, hardly ever touch in the gust.
+struct Role { kind: usize, mirror: bool, later: f32 }
+fn roles() -> [COUNT]Role {
+  return {
+    { 0, false, 0.0 }, { 1, true, 0.15 }, { 3, false, 0.15 }, { 2, true, 0.0 }, { 2, false, 0.0 }, { 1, false, 0.15 }, { 9, true, 0.15 },
+    { 8, false, 0.0 }, { 9, false, 0.3 }, { 8, true, 0.3 }, { 9, true, 0.0 }, { 8, false, 0.15 }, { 4, false, 0.0 }, { 6, false, 0.15 },
+    { 7, true, 0.0 }, { 5, true, 0.0 }, { 4, false, 0.15 }, { 7, false, 0.0 }, { 5, false, 0.15 }, { 4, true, 0.0 }, { 7, false, 0.15 },
+    { 6, false, 0.0 }, { 2, false, 0.15 }, { 6, true, 0.0 }, { 3, false, 0.0 }, { 5, false, 0.15 }, { 2, false, 0.0 },
+  }
+}
+
+/// One of `hung`, and how it differs from its kind. `beat` and `pace` make its calm seconds its own. `finer` steps are
+/// drawn between two columns, and `rows` of the rows, whose numbers start at `firstRow` in a list.
+struct Skin {
+  hung: Hung, kind: Kind, first: usize, mirror: bool, wide: f32, drop: f32, beat: f32, pace: f32,
+  finer: usize, firstRow: usize, rows: usize, shape: g.Shape,
+}
+
+pub owned struct Silks {
+  moves: Vec<i16>,
+  skins: Vec<Skin>,
+  plans: Vec<g.Geometry>,
+  rows: Vec<usize>,
+  /// What the first silk has to move by, so that it is flat around START and START is on it.
+  mend: Vec<Vec3>,
+  start: usize,
+}
+
+/// Where in the kept seconds a silk is. The calm goes back and forth, with soft turns.
+fn momentOf(s: &Skin, t: f32) -> f32 {
+  var x = t - s.hung.late - GUST
+  if (x >= 0.0f) return CALM + x
+  x = -x * s.pace
+  // The first seconds before the gust are the real ones. Farther back every silk finds its own beat.
+  x += s.beat * ramp(0.5, 5.0, x)
+  var around = x - math.floor(x / (2.0f * CALM)) * 2.0f * CALM
+  var y = around > CALM ? 2.0f * CALM - around : around
+  var soft = 0.8f
+  if (y > CALM - soft) y = CALM - soft * 0.5f - (CALM - y) * (CALM - y) / (2.0f * soft)
+  else if (y < soft && x > soft) y = soft * 0.5f + y * y / (2.0f * soft)
+  return CALM - y
+}
+
+/// Four kept pictures and how much of each.
+struct Mix { q: [4]*const i16, w: [4]f32 }
+unsafe fn mixAt(moves: *const i16, k: &Kind, seconds: f32) -> Mix {
+  var at = clamp(seconds * @cast<f32>(KEPT), 0.0, @cast<f32>(FRAMES - 1) - 0.001f)
+  var f = @cast<usize>(at)
+  var t = at - @cast<f32>(f)
+  var n = k.points() * 3
+  var m: Mix = {}
+  m.w = { -0.5f * t + t * t - 0.5f * t * t * t, 1.0f - 2.5f * t * t + 1.5f * t * t * t, 0.5f * t + 2.0f * t * t - 1.5f * t * t * t, -0.5f * t * t + 0.5f * t * t * t }
+  for (var i: usize = 0; i < 4; i++) {
+    var j = f + i < 1 ? 0 : f + i - 1
+    if (j >= FRAMES) j = FRAMES - 1
+    m.q[i] = moves + j * n
+    m.w[i] *= UNIT
+  }
+  return m
+}
+unsafe fn mixed(m: &Mix, i: usize) -> Vec3 {
+  var out = Vec3.zero()
+  for (var k: usize = 0; k < 4; k++) {
+    var q = m.q[k] + i * 3
+    var w = m.w[k]
+    out.x += w * @cast<f32>(*q)
+    out.y += w * @cast<f32>(*(q + 1))
+    out.z += w * @cast<f32>(*(q + 2))
+  }
+  return out
+}
+
+/// Brings one silk to a moment, in the world. `mend` is what the first silk has to move by before the gust, null for all others.
+struct Dress { skin: Skin, rows: *const usize, moves: *const i16, mend: *const Vec3, t: f32, vertices: *g.Vertex }
+
+unsafe fn pointAt(d: &Dress, m: &Mix, calm: &Mix, row: usize, column: usize) -> Vec3 {
+  var k = &d.skin.kind
+  var wide = k.wide()
+  var i = row * wide + (d.skin.mirror ? wide - 1 - column : column)
+  var q = mixed(m, i)
+  var s = k.along(row)
+  if (d.mend != nullptr) {
+    q = Vec3.lerp(mixed(calm, i), q, ramp(RISE + 3.0f, YARD + 1.0f, d.t))
+    q = q.add((*(d.mend + i)).scale(1.0f - ramp(0.0, 1.0, d.t - GUST - d.skin.hung.late)))
+  }
+  q = Vec3.new(q.x * (d.skin.mirror ? -d.skin.wide : d.skin.wide), q.y * d.skin.drop, q.z * d.skin.drop)
+  // It turns below the line, not on it.
+  var turn = d.skin.hung.turn * ramp(0.0, 0.7, math.abs(s))
+  var sin = math.sin(turn)
+  var cos = math.cos(turn)
+  return Vec3.new(q.x * cos + q.z * sin, q.y, q.z * cos - q.x * sin).add(d.skin.hung.at)
+}
+fn dress(what: *void, which: usize) {
+  unsafe {
+    var d = *(@cast<*Dress>(what) + which)
+    var k = d.skin.kind
+    var finer = d.skin.finer
+    var wide = @cast<usize>(k.columns) * finer + 1
+    var rows = d.skin.rows
+    var m = mixAt(d.moves, &k, momentOf(&d.skin, d.t))
+    var calm = mixAt(d.moves, &k, STILL)
+    var v = d.vertices
+    for (var r: usize = 0; r < rows; r++) {
+      var line = v + r * wide
+      for (var c: usize = 0; c < wide; c += finer) (*(line + c)).position = pointAt(&d, &m, &calm, *(d.rows + r), c / finer)
+      // A curve through the points, so that folds seen from close by have no corners.
+      for (var c: usize = 1; c < wide && finer == 2; c += 2) {
+        var p = (*(line + c - 1)).position
+        var q = (*(line + c + 1)).position
+        var before = c > 2 ? (*(line + c - 3)).position : p
+        var after = c + 3 < wide ? (*(line + c + 3)).position : q
+        (*(line + c)).position = p.add(q).scale(0.5625).sub(before.add(after).scale(0.0625))
+      }
+    }
+    for (var r: usize = 0; r < rows; r++) for (var c: usize = 0; c < wide; c++) {
+      var i = r * wide + c
+      var u = (*(v + (c + 1 < wide ? i + 1 : i))).position.sub((*(v + (c > 0 ? i - 1 : i))).position)
+      var w = (*(v + (r + 1 < rows ? i + wide : i))).position.sub((*(v + (r > 0 ? i - wide : i))).position)
+      var x = u.normalized()
+      (*(v + i)).normal = w.cross(u).normalized()
+      (*(v + i)).tangent = { x.x, x.y, x.z, -1.0 }
+    }
+  }
+}
+
+// -- Dye and water -------------------------------------------------------------------------
+
+/// What the light finds in wet silk. Seen against the sun it has a colour of its own, `params.rgb` times the one in front.
+/// The roughness tells how wet it is, alpha is 0 along the woven edges and hems and 1 from the next points on.
+/// `params.w` is 1 for shot silk.
+const WET: str<'static> =
+  "fn custom(s: ptr<function, Surface>, params: vec4f) {\n"
+  "  let edge = (*s).alpha;\n"
+  "  let wet = (*s).rough;\n"
+  "  let behind = smoothstep(0.12, -0.2, dot((*s).smoothNormal, frame.sunDir.xyz));\n"
+  "  var color = (*s).color;\n"
+  "  // Water fills the gaps between the fibres: darker, deeper in colour, and smooth.\n"
+  "  color = pow(max(color, vec3f(0.0)), vec3f(1.0 + 0.3 * wet)) * (1.0 - 0.28 * wet * (1.0 - 0.5 * behind));\n"
+  "  (*s).normal = normalize(mix((*s).normal, (*s).smoothNormal, wet * 0.75));\n"
+  "  // The first silk starts to glow as the camera leaves it: nobody saw the sun behind it from among its threads.\n"
+  "  let away = select(1.0, smoothstep(-5.0, -1.6, log(length(frame.eye.xyz - (*s).world))), params.w > 0.5);\n"
+  "  color *= mix(vec3f(1.0), mix(vec3f(0.62, 0.95, 1.25), params.rgb, away), behind);\n"
+  "  // The selvedge is woven twice as close, with one thread that took no dye.\n"
+  "  let rim = 1.0 - smoothstep(0.3, 0.42, edge);\n"
+  "  color *= 1.0 - rim * mix(0.15, 0.4, behind);\n"
+  "  color = mix(color, vec3f(0.55, 0.48, 0.36) * (1.0 - 0.5 * behind), 0.6 * smoothstep(0.05, 0.0, abs(edge - 0.33)));\n"
+  "  if (params.w > 0.5) {\n"
+  "    // Close by, the threads show themselves. From farther away the red of the warp wins, until the cloth turns away.\n"
+  "    let ray = frame.eye.xyz - (*s).world;\n"
+  "    let far = smoothstep(0.05, 0.5, length(ray));\n"
+  "    let turned = 1.0 - abs(dot((*s).normal, normalize(ray)));\n"
+  "    // One by one they are as bright as in the light that falls between them.\n"
+  "    color *= mix(mix(vec3f(1.6, 2.6, 2.0), vec3f(1.5, 2.0, 1.7), (*s).weave.w), vec3f(1.0), smoothstep(0.02, 0.2, length(ray)));\n"
+  "    (*s).weave.w = mix((*s).weave.w, mix(0.84, 0.25, smoothstep(0.04, 0.42, turned)), far);\n"
+  "  }\n"
+  "  (*s).color = color;\n"
+  "  (*s).rough = 0.6;\n"
+  "  (*s).alpha = 1.0;\n"
+  "}\n"
+
+/// Metres of cloth that the pictures of the dye cover. Three silks find room next to each other on them.
+const DYED: f32 = 6.0f
+/// How much of its colour the cloth shows, at a place `x` metres along the line and `up` metres above the lower edge.
+/// The dye took unevenly: in long faint streaks and a few clouds.
+fn dyeAt(x: f32, up: f32) -> f32 {
+  var streaks = noise({ x * 8.0f, up * 0.4f, 0.5 }, 5) * 0.6f + noise({ x * 23.0f, up * 0.7f, 0.5 }, 6) * 0.4f
+  var clouds = noise({ x * 1.7f, up * 1.1f, 0.5 }, 7)
+  return 0.82f + 0.12f * streaks + 0.1f * clouds
+}
+/// How wet the cloth is there. In one silk of three the water has carried dye down and left a line where it stopped.
+fn wetAt(x: f32, up: f32) -> f32 {
+  var strip = math.floor(x * 3.0f / DYED)
+  var edge = 1.0f + 0.9f * noise({ x * 1.2f, 3.5, 0.5 }, 9) + 0.22f * noise({ x * 4.1f, 1.5, 0.5 }, 10)
+  var wet = 1.0f - ramp(-0.5, 0.25, up - edge)
+  if (strip != 1.0f) return wet
+  // Crisp above, soft below.
+  var wide = 0.025f + 0.05f * noise({ x * 2.3f, 8.5, 0.5 }, 13)
+  var line = 0.4f * ramp(edge - wide, edge - 0.004f, up) * (1.0f - ramp(edge - 0.004f, edge + 0.004f, up))
+  return math.max(0.55f * (1.0f - ramp(-0.35, 0.01, up - edge)), line)
+}
+/// Silk in the sun. Some of it is satin, with long threads on the front, some a thin plain weave.
+fn clothOf(h: &Hung, plain: bool, wet: g.ShaderId) -> g.Material {
+  var c = g.Color.of(h.color)
+  var top = math.max(c.r, math.max(c.g, c.b))
+  var m = g.silk(h.color).withColor(g.Color.linear(math.pow(c.r, 1.12), math.pow(c.g, 1.12), math.pow(c.b, 1.12)).scale(0.86))
+  m.weave.chalk = 0.07
+  m.weave.gloss = 0.008
+  m.weave.creases = 0.12
+  m.weave.grain = 1.2
+  // The long threads run along the line, so every fold has its band of light although the sun is high.
+  m.weave.share = 0.22
+  m.weave.warpWidth = 0.3
+  m.weave.weftWidth = 0.13
+  if (plain) {
+    m.weave.threads = 5000.0
+    m.weave.share = 0.5
+    m.weave.warpWidth = 0.32
+    m.weave.weftWidth = 0.22
+    m.weave.gloss = 0.006
+    m.weave.chalk = 0.16
+  }
+  // What comes through a dark dye is bright and pure, since the light meets it only once.
+  var light = blend(0.46f, 0.85f, math.sqrt(top))
+  var over: [3]f32 = {}
+  var own: [3]f32 = { c.r, c.g, c.b }
+  var now: [3]f32 = { m.color.r, m.color.g, m.color.b }
+  for (var i: usize = 0; i < 3; i++) over[i] = clamp(math.pow(math.pow(own[i] / top, 1.1) * light, 0.667) / now[i], 0.5, 9.0)
+  return m.translucent(plain ? 0.8f : 0.65f).shader(wet, over[0], over[1], over[2], 0.0)
+}
+/// The first silk is shot: a madder red warp and a golden weft, half a millimetre apart. Red wins from the front,
+/// and gold shines up where it turns away.
+fn shotSilk(wet: g.ShaderId) -> g.Material {
+  var w = g.Weave.new(2000.0, 0.5, 0.17)
+  w.warp = g.Color.of("#7e0217")
+  w.weft = g.Color.of("#a0480c")
+  w.warpWidth = 0.42
+  w.weftWidth = 0.13
+  w.chalk = 0.05
+  w.gloss = 0.006
+  w.creases = 0.2
+  w.grain = 0.5
+  return g.material("#ffffff").woven(w).translucent(0.65).shader(wet, 1.8, 1.6, 1.0, 1.0)
+}
+
+// -- Pegs -----------------------------------------------------------------------------------
+
+/// Two split pieces of wood that meet in a head, over a line along X through the origin.
+fn pegForm(n: &[f32], q: Vec3) -> f32 {
+  var down = clamp((0.045f - q.y) / 0.115f, 0.0, 1.0)
+  var body = block(q, { 0.0, -0.0125, 0.0 }, { 0.015f - 0.003f * down, 0.115, 0.036f - 0.006f * down }, 0.003)
+  var slot = block(q, { 0.0, -0.045, 0.0 }, { 0.05, 0.11, 0.0155f + 0.008f * ramp(0.7, 1.0, down) }, 0.0065)
+  var wire = math.abs(q.y - 0.024f) < 0.0055f ? 0.0008f * (0.5f + 0.5f * math.cos((q.y - 0.024f) * 3400.0f)) : 0.0f
+  return cut(body, slot, 0.002) - wire
+}
+fn makePeg() -> g.Geometry {
+  var heap = SystemAllocator.new()
+  var none: [1]f32 = { 0.0 }
+  return sculpt(AllocRef.from(&mut heap), { pegForm, none }, { -0.011, -0.075, -0.021 }, { 0.011, 0.05, 0.021 }, 0.0035)
+}
+
+/// Pegs where the silk lies flat on the line: close to both ends and a few between.
+fn peg(s: &Skin, out: &mut Vec<Transform>) {
+  var heap = SystemAllocator.new()
+  var lay = Vec<Lay>.new(AllocRef.from(&mut heap))
+  layOf(&s.kind, 1.0, s.kind.seed, &mut lay)
+  var last = -1.0f
+  for (var c: usize = 1; c + 1 < lay.len(); c++) {
+    var one = lay.asSlice()[c]
+    var at = @cast<f32>(c) / @cast<f32>(s.kind.columns)
+    if (!one.flat || (at < 0.93f && at - last < 0.27f) || at - last < 0.1f) continue
+    last = at
+    var n = @cast<i32>(c)
+    var tilt = 0.24f * (hash(n, 1, 0, s.kind.seed) - 0.5f)
+    var lean = 0.14f * (hash(n, 2, 0, s.kind.seed) - 0.5f)
+    var place = Vec3.new(one.x * (s.mirror ? -s.wide : s.wide), 0.0, 0.0).add(s.hung.at)
+    _ = out.push(Transform.fromPose(place, Quat.fromYawPitchRoll(0.0, lean, tilt)))
+  }
+}
+
+impl Silks {
+  fn dressOf(self: &Self, i: usize, t: f32) -> Dress {
+    var s = self.skins.asSlice()[i]
+    unsafe {
+      var d: Dress = { s, self.rows.asSlice().ptr + s.firstRow, self.moves.asSlice().ptr + s.first, nullptr, t, nullptr }
+      if (i == 0 && self.mend.len() > 0) d.mend = self.mend.asSlice().ptr
+      return d
+    }
+  }
+
+  /// Flies the silks when nobody did yet, which takes a minute or two, and hangs them up.
+  pub fn new(a: AllocRef, scene: &mut g.Scene) -> Silks {
+    var out = Silks { Vec<i16>.new(a), Vec<Skin>.new(a), Vec<g.Geometry>.new(a), Vec<usize>.new(a), Vec<Vec3>.new(a), 0 }
+    var from = starts()
+    _ = out.moves.pushRepeated(0, from[KINDS])
+    var moves = out.moves.asMutSlice().ptr
+    if (!readAll(a, moves)) {
+      io.eprintln("the silks fly for the first time")
+      flyAll(a, moves)
+    }
+    fillAll(moves)
+    var list = kinds()
+    var all = hung()
+    var parts = roles()
+    var wet = scene.shader(WET)
+    var dye = scene.texture(g.Image.paint(a, 1024, 1024, |x: f32, y: f32| {
+      var share = dyeAt(x * DYED, (1.0f - y) * DYED)
+      return g.Color.linear(share, share, share)
+    }))
+    var water = scene.texture(g.Image.paint(a, 1024, 1024, |x: f32, y: f32| g.Color.srgb(1.0, wetAt(x * DYED, (1.0f - y) * DYED), 0.0)))
+    var pegs = Vec<Transform>.new(a)
+    for (var i: usize = 0; i < COUNT; i++) {
+      var h = all[i]
+      var n = @cast<i32>(i)
+      var role = parts[i]
+      var k = list[role.kind]
+      // The gust needs its time through the courtyard, so that some silks rise while others fall.
+      h.late = h.late * 2.0f + role.later
+      var beat = 6.0f * hash(n, 3, 0, 5)
+      var pace = blend(0.8f, 1.1f, hash(n, 4, 0, 5))
+      // The camera backs away from the first silk for a while and then goes between those of the next two lines. It never
+      // gets close to those farther back.
+      var close = i == 0 || (h.at.z > -3.0f && h.at.z < 3.0f)
+      var step: usize = i > 0 && h.at.z < -3.0f ? 2 : 1
+      var s = Skin { h, k, from[role.kind], role.mirror, h.width * 0.98f / k.line, h.length / k.drop, beat, pace, close ? 2 : 1, out.rows.len(), 0, .None }
+      for (var r: usize = 0; r < k.rows(); r++) {
+        var near = r + 4 > @cast<usize>(k.back) && r < @cast<usize>(k.back) + 4
+        if (step == 1 || near || r % 2 == 0 || r + 1 == k.rows()) _ = out.rows.push(r)
+      }
+      s.rows = out.rows.len() - s.firstRow
+      var plan = g.Geometry.new(a)
+      var wide = @cast<usize>(k.columns) * s.finer + 1
+      for (var r: usize = 0; r < s.rows; r++) for (var c: usize = 0; c < wide; c++) {
+        var along = k.along(out.rows.asSlice()[s.firstRow + r])
+        var u = @cast<f32>(c) / @cast<f32>(wide - 1)
+        var v = g.vertex(Vec3.zero(), Vec3.zero(), u * k.width * s.wide, (along + k.tail) * s.drop)
+        var up = (k.drop - along) * s.drop
+        var share = i == 0 ? dyeAt(v.uv.x + 9.0f, up) * (1.0f - 0.35f * wetAt(v.uv.x, up)) : 1.0f
+        var side = @cast<f32>(c < wide - 1 - c ? c : wide - 1 - c) / @cast<f32>(s.finer)
+        v.color = g.packColor(share, share, share, r == 0 || r + 1 == s.rows ? 0.0f : math.min(side, 1.0))
+        plan.push(v)
+        if (r + 1 == s.rows || c + 1 == wide) continue
+        var p = @cast<u32>(r * wide + c)
+        var q = p + @cast<u32>(wide)
+        plan.triangle(p, q, p + 1)
+        plan.triangle(p + 1, q, q + 1)
+      }
+      s.shape = scene.mesh(plan.copy(a))
+      var cloth = shotSilk(wet)
+      if (i > 0) {
+        // The weave counts in the same UVs as the pictures, which are much larger than a metre. Every silk takes
+        // another piece of them, higher or lower, so that they are wet up to different heights.
+        var up = 1.4f * hash(n, 5, 0, 5)
+        cloth = clothOf(&h, i % 3 == 0, wet).map(dye).ormMap(water).repeat(1.0f / DYED, 1.0f / DYED)
+        // Of the strip with the clear edge of water few are enough, or its shape would show again and again.
+        var strip = i % 3 == 1 && i % 9 != 4 ? 2 : i % 3
+        cloth = cloth.offset(0.01f + 0.3333f * @cast<f32>(strip), 1.0f - ((k.drop + k.tail) * s.drop + up) / DYED).roughness(1.0)
+        cloth.weave.threads *= DYED
+      }
+      _ = scene.add(s.shape, cloth)
+      peg(&s, &mut pegs)
+      _ = out.skins.push(s)
+      _ = out.plans.push(plan)
+    }
+    var wood = scene.mesh(makePeg())
+    _ = scene.instances(wood, g.material("#8f7757").roughness(0.8), pegs.asSlice())
+    out.straighten()
+    out.countThreads()
+    return out
+  }
+
+  /// Finds the flattest place of the first silk close to START, moves it there and irons it.
+  fn straighten(self: &mut Self) {
+    var d = self.dressOf(0, 0.0)
+    var k = d.skin.kind
+    var m = unsafe { mixAt(d.moves, &k, STILL) }
+    var wide = k.wide()
+    var best = 1e9f
+    for (var i = wide * 8; i < wide * (k.rows() - 8); i++) {
+      var c = i % wide
+      if (c < 8 || c + 8 >= wide) continue
+      unsafe {
+        var q = pointAt(&d, &m, &m, i / wide, c)
+        var off = q.sub(START)
+        if (math.abs(off.x) > 0.08f || math.abs(off.y) > 0.05f) continue
+        var uneven = 0.0f
+        for (var r: usize = 0; r < 9; r++) for (var e: usize = 0; e < 9; e++) uneven += math.abs(pointAt(&d, &m, &m, i / wide + r - 4, c + e - 4).z - q.z)
+        if (uneven >= best) continue
+        best = uneven
+        self.start = i
+      }
+    }
+    var way = unsafe { START.sub(pointAt(&d, &m, &m, self.start / wide, self.start % wide)) }
+    var middle = @cast<f32>(self.start % wide)
+    var high = k.along(self.start / wide)
+    for (var i: usize = 0; i < k.points(); i++) {
+      var s = k.along(i / wide)
+      var q = unsafe { pointAt(&d, &m, &m, i / wide, i % wide) }
+      var to = q.add(way.scale(s > 0.0f ? ramp(0.0, 1.2, s) : 0.0f))
+      // Flat, upright, and with threads as far apart as they are woven.
+      var ironed = START.add(Vec3.new((@cast<f32>(i % wide) - middle) / @cast<f32>(k.columns) * k.width * d.skin.wide, (high - s) * d.skin.drop, 0.0))
+      var by = Vec3.lerp(ironed, to, ramp(0.08, 0.45, ironed.distance(START))).sub(q)
+      _ = self.mend.push({ by.x / d.skin.wide, by.y / d.skin.drop, by.z / d.skin.drop })
+    }
+  }
+
+  /// Counts the threads of the first silk from START, as close there as they are woven, so two of them cross right there.
+  fn countThreads(self: &mut Self) {
+    var d = self.dressOf(0, 0.0)
+    var k = d.skin.kind
+    var m = unsafe { mixAt(d.moves, &k, STILL) }
+    var x = self.start % k.wide()
+    var y = self.start / k.wide()
+    var wide = @cast<usize>(k.columns) * d.skin.finer + 1
+    var plan = self.plans.asMutSlice()[0].vertices.asMutSlice()
+    var i = y * wide + x * d.skin.finer
+    var middle = plan[i].uv
+    var u = unsafe { pointAt(&d, &m, &m, y, x + 1).distance(pointAt(&d, &m, &m, y, x - 1)) } / (plan[i + d.skin.finer].uv.x - plan[i - d.skin.finer].uv.x)
+    var v = unsafe { pointAt(&d, &m, &m, y + 1, x).distance(pointAt(&d, &m, &m, y - 1, x)) } / (plan[i + wide].uv.y - plan[i - wide].uv.y)
+    for (var n: usize = 0; n < plan.len; n++) plan[n].uv = { (plan[n].uv.x - middle.x) * u, (plan[n].uv.y - middle.y) * v }
+  }
+
+  /// Puts all silks to the second `t`.
+  pub fn show(self: &mut Self, a: AllocRef, scene: &mut g.Scene, t: f32) {
+    var skins = Vec<g.Geometry>.new(a)
+    var jobs = Vec<Dress>.new(a)
+    for (var i: usize = 0; i < COUNT; i++) {
+      _ = skins.push(self.plans.asSlice()[i].copy(a))
+      var d = self.dressOf(i, t)
+      d.vertices = skins.asMutSlice()[i].vertices.asMutSlice().ptr
+      _ = jobs.push(d)
+    }
+    unsafe { forAll(COUNT, @cast<*void>(jobs.asMutSlice().ptr), dress) }
+    for (var i = COUNT; i > 0; i--) if let .Some(skin) = skins.pop() { scene.updateMesh(self.skins.asSlice()[i - 1].shape, skin) }
+  }
+}

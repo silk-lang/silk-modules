@@ -112,7 +112,7 @@ fn densePoint(id: u32, world: vec3f, old: vec3f, m: mat3x3f, normal: vec3f, tang
   return out;
 }
 // The index tells the piece and the vertex in it.
-@vertex fn denseVertex(@builtin(vertex_index) index: u32) -> Point {
+fn denseCorner(index: u32) -> Point {
   let it = denseSeen[index >> 8u];
   let o = objects[it.x];
   let v = it.y - denseWords[it.y + 11u] + denseWords[it.y + denseWords[it.y + 8u] + (index & 255u)];
@@ -124,6 +124,7 @@ fn densePoint(id: u32, world: vec3f, old: vec3f, m: mat3x3f, normal: vec3f, tang
   return densePoint(it.x, place(o.now0, o.now1, o.now2, position), place(o.old0, o.old1, o.old2, position), m,
     fieldUnfolded(unpack2x16snorm(denseWords[v + 3u])), tangent, vec2f(bitcast<f32>(denseWords[v + 4u]), bitcast<f32>(denseWords[v + 5u])), unpack4x8unorm(denseWords[v + 7u]));
 }
+@vertex fn denseVertex(@builtin(vertex_index) index: u32) -> Point { return denseCorner(index); }
 
 struct Surface {
   color: vec3f, alpha: f32,
@@ -134,6 +135,8 @@ struct Surface {
   world: vec3f, transmit: f32,
   // Of cloth: how much brighter a thread is than others, the slopes of warp and weft, the share of the warp.
   weave: vec4f,
+  // Light that the threads next to a point of cloth keep from it.
+  hidden: f32,
 }
 struct Texel { color: vec4f, orm: vec3f, glow: vec3f, normal: vec3f }
 fn sampleAll(m: Material, uv: vec2f, dx: vec2f, dy: vec2f) -> Texel {
@@ -203,6 +206,40 @@ fn weaveAt(s: ptr<function, Surface>, m: Material, uv: vec2f, wide: f32, turn: f
     let tilt = -bow * bow * bow * m.yarn.y * 1.5;
     let top = select(f32(long), f32(!long), under);
     w = mix(w, vec4f(w.x + dark - 0.85, w.y + tilt * top, w.z + tilt * (1.0 - top), mix(share, top, 0.85)), near);
+  }
+  // Closer still, a thread is round and made of fibres that wind around it.
+  let closer = saturate1(1.4 - wide * m.cloth.x * 6.0);
+  if (closer > 0.0 && m.cloth.y <= 1.0) {
+    let every = clamp(round(1.0 / max(1.0 - max(share, 1.0 - share), 0.05)), 2.0, 12.0);
+    let skip = select(select(1.0, 2.0, every > 4.0), 3.0, every > 7.0);
+    let long = share >= 0.5;
+    let q = select(p.yx, p, long);
+    let cell = floor(q);
+    let along = fract((cell.y + cell.x * skip) / every) * every + fract(q.y);
+    let under = along < 1.0;
+    let isWarp = long != under;
+    // Across the thread on top and along it, both from -1 to 1.
+    let across = select(fract(q.x), fract(q.y), under) * 2.0 - 1.0;
+    let ahead = select((along - 1.0) / (every - 1.0), fract(q.x), under) * 2.0 - 1.0;
+    let which = select(cell.x, cell.y + 57.0, under);
+    let where_ = select(q.y, q.x, under);
+    // Where it dives under the next thread, that one presses it together.
+    let slim = 1.03 - 0.16 * pow(abs(ahead), 4.0) + 0.1 * (hash12(vec2f(which, 21.0)) - 0.5);
+    let side = across / slim;
+    let turn = asin(clamp(side, -0.98, 0.98));
+    let strand = turn * 5.5 + where_ * 2.6 + hash12(vec2f(which, 4.0)) * 9.0 + 0.5 * sin(where_ * 1.7 + which);
+    let one = hash12(vec2f(floor(strand), which)) - 0.5;
+    let bump = fract(strand) * 2.0 - 1.0;
+    let edge = smoothstep(1.02, 0.86, abs(side));
+    let deep = (1.0 - 0.45 * pow(abs(bump), 5.0)) * mix(0.25, 1.0, edge) * (1.0 - 0.3 * pow(abs(ahead), 5.0));
+    let lean = clamp(side * 0.75 + bump * 0.4, -0.95, 0.95);
+    let over = select(weft, warp, isWarp);
+    let aside = select(warp, weft, isWarp);
+    let tilt = -ahead * (0.35 + 0.35 * ahead * ahead) + 0.12 * one;
+    let top = select(0.0, 1.0, isWarp);
+    (*s).normal = normalize(mix((*s).normal, normalize((*s).normal + aside * (lean / sqrt(1.0 - lean * lean))), closer));
+    w = mix(w, vec4f(0.35 * one, tilt * top, tilt * (1.0 - top), top), closer);
+    (*s).hidden = (1.0 - deep) * closer;
   }
   if (m.cloth.y > 1.0) { w = vec4f(grain.x, 0.0, 0.0, 1.0); }
   (*s).weave = w;

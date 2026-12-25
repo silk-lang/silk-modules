@@ -8,8 +8,8 @@ struct Light {
 }
 struct TreeNode { lo0: vec3f, at0: u32, hi0: vec3f, count0: u32, lo1: vec3f, at1: u32, hi1: vec3f, count1: u32 }
 struct Facet { corner: vec3f, color: u32, ab: vec3f, pad0: u32, ac: vec3f, pad1: u32 }
-struct Body { inverse0: vec4f, inverse1: vec4f, inverse2: vec4f, color: vec3f, cover: f32, glow: vec3f, root: u32, first: u32, flags: u32, slack: f32, pad: u32 }
-struct FieldPoint { needed: atomic<u32>, looks: u32, cell: u32, place: u32, mean: f32, moves: u32, known: u32, pad: u32 }
+struct Body { inverse0: vec4f, inverse1: vec4f, inverse2: vec4f, color: vec3f, cover: f32, glow: vec3f, root: u32, first: u32, flags: u32, slack: f32, thin: f32 }
+struct FieldPoint { needed: atomic<u32>, looks: u32, cell: u32, place: u32, mean: f32, moves: u32, known: u32, wanted: u32, air: vec4f }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
 @group(0) @binding(1) var<uniform> field: Field;
@@ -55,6 +55,13 @@ fn entry(lo: vec3f, hi: vec3f, start: vec3f, inv: vec3f, far: f32) -> f32 {
 fn inverted(d: vec3f) -> vec3f { return 1.0 / select(d, select(vec3f(1e-20), vec3f(-1e-20), d < vec3f(0.0)), abs(d) < vec3f(1e-20)); }
 fn refOf(at: u32, count: u32) -> u32 { return select(at | LEAF | (count << 28u), at, count == 0u); }
 
+// For rays to the sun, which go on through translucent things: what is left of the light. Off for all others.
+var<private> sifting = false;
+var<private> sifted = vec3f(1.0);
+fn bodyNormal(b: Body, f: Facet) -> vec3f {
+  let c = cross(f.ab, f.ac);
+  return normalize(b.inverse0.xyz * c.x + b.inverse1.xyz * c.y + b.inverse2.xyz * c.z);
+}
 // The nearest thing that a ray meets. For shadows, anything in the way will do.
 fn follow(start: vec3f, dir: vec3f, far: f32, shadow: bool) -> Hit {
   var best = Hit(far, NOTHING, 0u);
@@ -72,6 +79,7 @@ fn follow(start: vec3f, dir: vec3f, far: f32, shadow: bool) -> Hit {
   var first = 0u;
   var cover = 1.0;
   var slack = 0.0;
+  var thin = 0.0;
   // Broken numbers must not stop the program.
   for (var steps = 0; steps < 2048; steps++) {
     if ((now & LEAF) == 0u) {
@@ -100,6 +108,7 @@ fn follow(start: vec3f, dir: vec3f, far: f32, shadow: bool) -> Hit {
         first = w.first;
         cover = w.cover;
         slack = w.slack;
+        thin = select(0.0, w.thin, sifting);
         o = vec3f(dot(w.inverse0, vec4f(start, 1.0)), dot(w.inverse1, vec4f(start, 1.0)), dot(w.inverse2, vec4f(start, 1.0)));
         // Not normalized, so distances stay those of the world.
         d = vec3f(dot(w.inverse0.xyz, dir), dot(w.inverse1.xyz, dir), dot(w.inverse2.xyz, dir));
@@ -123,6 +132,15 @@ fn follow(start: vec3f, dir: vec3f, far: f32, shadow: bool) -> Hit {
         if (u < 0.0 || v < 0.0 || u + v > 1.0 || t <= 0.0 || t >= best.t) { continue; }
         // Dense meshes are drawn finer than rays see them, so a ray may start just below these triangles.
         if (det < 0.0 && -det * t < slack * length(cross(f.ab, f.ac))) { continue; }
+        if (thin > 0.0) {
+          let b = bodies[body];
+          let holes = 1.0 - cover;
+          let soft = 1.0 - (1.0 - THIN_BEAM) * field.knobs.x;
+          sifted *= holes + cover * sunPasses(b.color * unpack4x8unorm(f.color).rgb, thin, (b.flags & 4u) != 0u, abs(dot(bodyNormal(b, f), dir)), soft);
+          if (luma(sifted) > 0.003) { continue; }
+          best = Hit(t, body, first + k);
+          return best;
+        }
         // Leaves and nets have holes. How many is known, but not where.
         if (cover < 1.0 && random() >= cover) { continue; }
         best = Hit(t, body, first + k);
@@ -164,18 +182,21 @@ fn lampOn(l: Light, p: vec3f, n: vec3f, at: vec3f) -> f32 {
   }
   return power;
 }
-// Light of the sun and of one lamp, chosen by how much it matters.
-fn directOn(p: vec3f, n: vec3f, lift: f32) -> vec3f {
+// Light of the sun, `sun` times as strong, and of one lamp, chosen by how much it matters.
+fn directOn(p: vec3f, n: vec3f, lift: f32, sun: vec3f) -> vec3f {
   var sum = vec3f(0.0);
   let start = p + n * lift;
   let nl = dot(n, frame.sunDir.xyz);
   if (nl > 0.0 && luma(frame.sunColor.rgb) > 0.0) {
     var lit = 1.0;
+    sifted = sun;
     if (frame.sunColor.w > 0.5) {
       let off = vogel(random(), 1.0, random()) * sin(frame.sunDir.w) * 0.7;
+      sifting = true;
       lit = clearWay(start, normalize(basis(frame.sunDir.xyz) * vec3f(off, 1.0)), AWAY);
+      sifting = false;
     }
-    sum += frame.sunColor.rgb * (nl * lit);
+    sum += frame.sunColor.rgb * sifted * (nl * lit);
   }
   let lamps = u32(field.turn0.w);
   if (lamps == 0u) { return sum; }
@@ -223,8 +244,7 @@ fn lookAlong(start: vec3f, dir: vec3f, level: f32, mirror: bool, air: vec3f) -> 
   if (hit.body == NOTHING) { return Seen(textureSampleLevel(skyCube, smooth_, dir, level).rgb, AWAY); }
   let b = bodies[hit.body];
   let f = facets[hit.facet];
-  let c = cross(f.ab, f.ac);
-  var n = normalize(b.inverse0.xyz * c.x + b.inverse1.xyz * c.y + b.inverse2.xyz * c.z);
+  var n = bodyNormal(b, f);
   if (dot(n, dir) > 0.0) {
     if ((b.flags & 1u) == 0u) { return Seen(vec3f(0.0), -hit.t); }
     n = -n;
@@ -234,13 +254,28 @@ fn lookAlong(start: vec3f, dir: vec3f, level: f32, mirror: bool, air: vec3f) -> 
   var light = select(b.glow, vec3f(0.0), !mirror && (b.flags & 2u) != 0u);
   if (max(color.r, max(color.g, color.b)) > 0.0) {
     let lift = (length(p) + hit.t) * 1e-4 + 1e-4;
-    var around = directOn(p, n, lift);
+    var around = directOn(p, n, lift, vec3f(1.0));
     let more = fieldAt(p, n, air * max(field.levels[0].spacing * 0.4 - hit.t, 0.0) - dir * hit.t, n, n, false);
     around += more.soft;
     // Beyond the field, half of the sky is the best guess. Within it, points that know nothing yet start in the dark,
     // or a closed room would keep light that never came in.
     let beyond = 1.0 - levelShare(field.counts.w - 1u, p);
     if (beyond > 0.0) { around += textureSampleLevel(skyCube, smooth_, n, 5.0).rgb * (0.5 * min(beyond, 1.0 - more.sure)); }
+    if (b.thin > 0.0) {
+      // The other side lights this one. A part of the sunlight is in the coloured shadow already, but mirrors see all.
+      let cloth = (b.flags & 4u) != 0u;
+      // For cloth the same as clothThrough(), less the 0.7 below, which is for all light but the sun's.
+      let forward = pow(saturate1(dot(frame.sunDir.xyz, dir)), 6.0);
+      let slant = mix(0.35, 1.1, smoothstep(0.3, 1.0, abs(dot(n, dir))));
+      let woven = select((1.0 - THIN_BEAM) * CLOTH_EVEN, CLOTH_EVEN * slant + CLOTH_AHEAD * forward, mirror) / 0.7;
+      let sun = select(select(1.0 - THIN_BEAM, 1.0, mirror), woven, cloth);
+      var back = directOn(p, -n, lift, vec3f(sun));
+      let other = fieldAt(p, -n, dir * (field.levels[0].spacing * 0.4), -n, -n, false);
+      back += other.soft;
+      if (beyond > 0.0) { back += textureSampleLevel(skyCube, smooth_, -n, 5.0).rgb * (0.5 * min(beyond, 1.0 - other.sure)); }
+      light += select(color, color * sqrt(color) * 0.7, cloth) * back * b.thin;
+      around *= 1.0 - b.thin;
+    }
     light += color * around;
   }
   return Seen(light, hit.t);
