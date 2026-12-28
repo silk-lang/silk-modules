@@ -31,7 +31,12 @@ export class ObjectTable {
     if (!entry || (type && entry.type !== type)) throw new TypeError(`Invalid ${type || 'WebGPU'} handle ${id}`);
     return entry;
   }
-  get(id, type) { return id === 0 ? undefined : this.entry(id, type).object; }
+  get(id, type) {
+    if (id === 0) return undefined;
+    const entry = this.entry(id, type);
+    if (entry.pending) throw new Error('Await preparePipelines before using this pipeline');
+    return entry.object;
+  }
   retain(id) { this.entry(id).refs++; }
   release(id) {
     const entry = this.entry(id);
@@ -95,9 +100,75 @@ export class WebGPUHost {
     this.onPresent = options.onPresent;
     this.onError = options.onError ?? (error => this.failures.push(String(error?.message ?? error)));
     for (const fn of schema.functions) this.imports[fn.name] = (...args) => this.invoke(fn, args);
+    // Avoid record construction and argument walks on every draw. Resolve handles
+    // on each call, and never retain a guest view across a memory growth.
+    const pass = id => this.table.entry(id, 'WGPURenderPassEncoder').object;
+    const buffer = id => this.table.get(id, 'WGPUBuffer');
+    const size = n => this.decode('u64', n);
+    const empty = new Uint32Array(0);
+    Object.assign(this.imports, {
+      wgpuRenderPassEncoderSetPipeline: (id, pipeline) =>
+        pass(id).setPipeline(this.table.get(pipeline, 'WGPURenderPipeline')),
+      wgpuRenderPassEncoderSetBindGroup: (id, slot, group, count, ptr) =>
+        pass(id).setBindGroup(slot, this.table.get(group, 'WGPUBindGroup'),
+          count ? new Uint32Array(this.exports.memory.buffer, ptr >>> 0, count >>> 0) : empty),
+      wgpuRenderPassEncoderSetVertexBuffer: (id, slot, handle, offset, length) =>
+        pass(id).setVertexBuffer(slot, buffer(handle), size(offset), size(length)),
+      wgpuRenderPassEncoderSetIndexBuffer: (id, handle, format, offset, length) =>
+        pass(id).setIndexBuffer(buffer(handle), this.enum('WGPUIndexFormat', format), size(offset), size(length)),
+      wgpuRenderPassEncoderDraw: (id, vertices, instances, first, base) =>
+        pass(id).draw(vertices, instances, first, base),
+      wgpuRenderPassEncoderDrawIndexed: (id, indices, instances, first, vertex, base) =>
+        pass(id).drawIndexed(indices, instances, first, vertex, base),
+      wgpuQueueWriteBuffer: (queue, handle, offset, ptr, length) =>
+        this.table.entry(queue, 'WGPUQueue').object.writeBuffer(buffer(handle),
+          this.number(BigInt.asUintN(64, BigInt(offset))), this.bytes(ptr >>> 0, length >>> 0)),
+    });
     this.imports.webgpu_cancel_future = id => this.cancelFuture(id);
     this.imports.webgpu_cancel_device_callbacks = id => this.cancelDeviceCallbacks(id);
     this.imports.webgpu_live_handles = () => this.table.size;
+  }
+  // The synchronous setup call may create, retain and release pipelines, but
+  // must not encode draws until the returned promise resolves. Descriptors are
+  // decoded while guest pointers are still valid. Discard the setup on failure.
+  async preparePipelines(setup, progress = () => {}) {
+    if (this.preparing) throw new Error('Pipeline preparation already in progress');
+    this.preparing = true;
+    const jobs = [];
+    try {
+      this.pipelineJobs = jobs;
+      let result;
+      try {
+        result = setup();
+        if (result?.then) throw new TypeError('Pipeline setup must be synchronous');
+      } finally {
+        this.pipelineJobs = undefined;
+      }
+      let done = 0;
+      progress(done, jobs.length);
+      await Promise.all(jobs.map(async job => {
+        await job;
+        progress(++done, jobs.length);
+      }));
+      return result;
+    } finally {
+      await Promise.allSettled(jobs);
+      this.preparing = false;
+    }
+  }
+
+  deferPipeline(device, descriptor, instance) {
+    const pending = device.createRenderPipelineAsync(descriptor);
+    const id = this.table.add(pending, 'WGPURenderPipeline', { instance, pending: true });
+    this.pipelineJobs.push(pending.then(pipeline => {
+      const entry = this.table.entries.get(id);
+      if (!entry) return; // The guest already released its last reference.
+      this.table.identities.delete(pending);
+      entry.object = pipeline;
+      entry.pending = false;
+      this.table.identities.set(pipeline, id);
+    }));
+    return id;
   }
   attach(instance) {
     this.exports = instance.exports ?? instance;
@@ -642,6 +713,8 @@ export class WebGPUHost {
         decoded.push(Array.from({ length: Number(raw[arg.name]) }, (_, n) => this.decode(type, this.raw(type, Number(raw[next.name]) + n * this.size(type)))));
       } else decoded.push(this.decode(arg.type, raw[arg.name]));
     }
+    if (op === 'createRenderPipeline' && this.pipelineJobs)
+      return this.deferPipeline(object, decoded[0], entry.instance);
     if (op === 'writeBuffer') {
       object.writeBuffer(this.table.get(raw.buffer, 'WGPUBuffer'), this.number(raw.bufferOffset), this.bytes(Number(raw.data), Number(raw.size)));
       return;

@@ -276,3 +276,55 @@ test('signed i64 WGPU_WHOLE_SIZE (-1n) decodes to undefined for setVertexBuffer 
   host.imports.wgpuBufferRelease(buffer);
   host.assertClean();
 });
+
+test('pipeline preparation publishes completed handles and never revives a released one', async () => {
+  const { host } = fixture()
+  const first = Promise.withResolvers(), second = Promise.withResolvers()
+  const device = { createRenderPipelineAsync: d => d.label === 'first' ? first.promise : second.promise }
+  const progress = []
+  let a, b
+  const ready = host.preparePipelines(() => {
+    a = host.deferPipeline(device, { label: 'first' }, 1)
+    b = host.deferPipeline(device, { label: 'second' }, 1)
+    return 42
+  }, (done, total) => progress.push([done, total]))
+  assert.throws(() => host.table.get(a), /Await/)
+  host.table.release(b)
+  second.resolve({})
+  const pipeline = {}
+  first.resolve(pipeline)
+  assert.equal(await ready, 42)
+  assert.equal(host.table.get(a, 'WGPURenderPipeline'), pipeline)
+  assert.throws(() => host.table.get(b), /Invalid/)
+  assert.deepEqual(progress, [[0, 2], [1, 2], [2, 2]])
+  host.table.release(a)
+  assert.equal(host.table.size, 0)
+})
+
+test('failed pipeline validation rejects preparation and clears the batch', async () => {
+  const { host } = fixture()
+  const device = { createRenderPipelineAsync: async () => { throw new Error('bad layout') } }
+  let id
+  await assert.rejects(host.preparePipelines(() => { id = host.deferPipeline(device, {}, 1) }), /bad layout/)
+  host.table.release(id)
+  assert.equal(await host.preparePipelines(() => 1), 1)
+})
+
+test('draw imports refresh dynamic offsets after memory growth and reject stale handles', () => {
+  const { host, memory } = fixture()
+  const calls = []
+  const group = {}
+  const pass = host.table.add({
+    setBindGroup(slot, value, offsets) { calls.push([slot, value, ...offsets]) },
+    drawIndexed(...args) { calls.push(args) },
+  }, 'WGPURenderPassEncoder')
+  const id = host.table.add(group, 'WGPUBindGroup')
+  host.imports.wgpuRenderPassEncoderSetBindGroup(pass, 0, id, 0, 0)
+  memory.grow(1)
+  new Uint32Array(memory.buffer, 131072, 2).set([256, 512])
+  host.imports.wgpuRenderPassEncoderSetBindGroup(pass, 1, id, 2, 131072)
+  host.imports.wgpuRenderPassEncoderDrawIndexed(pass, 3, 2, 1, -2, 4)
+  assert.deepEqual(calls, [[0, group], [1, group, 256, 512], [3, 2, 1, -2, 4]])
+  host.table.release(id)
+  assert.throws(() => host.imports.wgpuRenderPassEncoderSetBindGroup(pass, 0, id, 0, 0), /Invalid/)
+})

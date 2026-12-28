@@ -2,6 +2,17 @@
 
 Ports of [the original Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7) for [Silk](https://github.com/silk-lang/silk). Start with [Loom](loom/) for static HTML, [layout](layout/) for geometry or the [package example](examples/packages/) for a separate application. The [port inventory](porting/) maps every upstream Silk and npm manifest and lists the remaining work. These ports are partial.
 
+## Graphics quick start
+
+For [gfx3d](gfx3d/) use `tools/silk` from this checkout. It downloads Silk `11966-ba5700315b13` and its standard library on first use, checks the archive SHA-256 and runs the requested command. It supports Linux x86-64 and Apple Silicon macOS. Set `SILK_MODULES_HOME` to change the cache directory. Your default compiler stays in place.
+
+```sh
+(cd gfx3d/browser && ../../tools/silk build --target scene)
+python3 -m http.server 3000 --bind 127.0.0.1
+```
+
+Open [the scene](http://localhost:3000/gfx3d/browser/) with WebGPU enabled. See [browser setup](gfx3d/README.md#browser) for the rendering API. If a newer compiler reports errors in the WebGPU bindings or exported functions, check that you ran the wrapper from the example directory. The launcher selects one compatible version for these examples. Other packages may still need the release below.
+
 ## Quick start
 
 The commands below use Silk release [11707-89fe9cefcced](https://releases.silklang.org/releases.json). For the film, simulation and Lua packages use `11966-ba5700315b13` instead. Use the matching standard library included in the Linux x86-64 or macOS arm64 distribution. Some later compilers reject the task entry points, including `13210`.

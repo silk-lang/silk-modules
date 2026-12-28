@@ -20,16 +20,44 @@ Run it from [examples](examples/):
 ```sh
 sh gpu/prepare.sh                      # once, at the repository root: gets the WebGPU library
 cd gfx3d/examples
-silk run --target hello                # writes hello.png
-silk run --target film -- preview      # writes film00000.png and so on, small and quick
-silk run --target gallery -- street neon street.png 1280 720 24
-silk run --target model -- fox.glb fox.png Run 0.3
-silk run --target viewer -- fox.glb    # opens a window: drag to turn, scroll to come closer
+../../tools/silk run --target hello                # writes hello.png
+../../tools/silk run --target film -- preview      # writes film00000.png and so on, small and quick
+../../tools/silk run --target gallery -- street neon street.png 1280 720 24
+../../tools/silk run --target model -- fox.glb fox.png Run 0.3
+../../tools/silk run --target viewer -- fox.glb    # opens a window: drag to turn, scroll to come closer
 ```
 
 Pictures and films need no window or screen. On a machine without a GPU, point `VK_DRIVER_FILES` at a software Vulkan driver such as lavapipe or SwiftShader. macOS draws with Metal and needs nothing.
 
 For the film examples and tests use Silk `11966-ba5700315b13` with its matching standard library, as in the [repository setup](../README.md#quick-start). The [showcase](showcase/) has four dense-mesh examples: [Mirage](#mirage) for exploring a scene, [Sentinel](#sentinel) for inspecting one scan, [Inversion](#inversion) for instancing and [Vespers](#vespers) for combining carved surfaces with simulated cloth.
+
+## Browser
+
+Build the [example](browser/) from the repository root with the [pinned toolchain](../README.md#graphics-quick-start). This target uses the browser WebGPU host and needs no Dawn installation.
+
+```sh
+(cd gfx3d/browser && ../../tools/silk build --target scene)
+python3 -m http.server 3000 --bind 127.0.0.1
+```
+
+Visit [localhost:3000/gfx3d/browser/](http://localhost:3000/gfx3d/browser/) in a WebGPU browser. The example polls for an adapter and device on animation frames, connects `Device.canvasSurface("#scene")`, then draws twelve frames for temporal antialiasing. Use HTTPS when serving beyond localhost. Freestanding builds omit window, file and native timing APIs. Use in-memory assets. Dense mesh preprocessing runs on one thread.
+
+For a responsive loading screen, wrap both renderer construction and `renderer.prepare(&mut scene, format)` in the browser host's preparation scope. Pass the configured surface format for `copyTo` or zero for an offscreen scene.
+
+```js
+const ready = await host.preparePipelines(
+  () => host.call('prepare'),
+  (done, total) => { if (total) status.value = `Preparing ${done} / ${total}` }
+)
+```
+
+The callback runs synchronously and can create render pipelines. The host compiles them with `createRenderPipelineAsync`. Await completion before encoding draws. On rejection, discard the failed setup and report the error. Progress counts render pipelines in this call. Compute work and other resource creation can still take time. Preparation uses the current views, materials and effects. Repeat it after significant changes to avoid compiling newly visible variants during a frame. Native callers can use the same `prepare` method synchronously.
+
+### Small screens
+
+Set `scene.effects = g.Effects.phone()` after selecting a look. For interactive frames the preset renders at 67% of each dimension, about 45% of the internal pixels. It uses two 1024² sun shadow cascades in place of High's four 2048² cascades. Full-size output and some passes still run at display resolution. Still images use full scale.
+
+The preset disables bloom, ambient occlusion, reflections and bounce. Keep global lighting at zero to avoid tracing. Glass adds shadow passes and fog shafts add a lighting pass. Profile on the target device before raising quality or increasing the canvas size.
 
 ## Rules that never change
 
@@ -75,7 +103,8 @@ For surfaces that aren't heightfields, `g.parametric(a, columns, rows, point)` s
 
 ```silk
 var relief = g.parametric(a, 120, 80, |across, up| g.Vec3.new(across, up, 0.15f * across * up))
-scene.add(scene.mesh(relief), g.gold())
+var shape = scene.mesh(relief)
+scene.add(shape, g.gold())
 ```
 
 **Memory**: equal shapes and materials are kept once, and nodes that you remove make room for others. Meshes, textures and files stay until `scene.removeMesh(shape)`, `scene.removeTexture(texture)` or `scene.removeModel(model)`, which also free them on the GPU. For a new level you can also start a new `Scene` with the same window or renderer. A renderer holds one scene at a time, so give each its own when you draw two of them in every frame.
