@@ -2,7 +2,7 @@
 // translucent layers of every texel and the last one: their depths, and what passes the first, the first two, and all.
 // thin.silk draws it: the first layer, then the second with what is behind the first, then all others multiplied, and
 // packs it into one texture. So the first three layers get exactly what the ones before them let through.
-@group(2) @binding(0) var layerBefore: texture_depth_2d;
+@group(2) @binding(19) var layerBefore: texture_depth_2d;
 
 // What the light of the sun needs to know of a material. Its threads and dents are much finer than a texel.
 fn plainSurface(in: Point, front: bool) -> Surface {

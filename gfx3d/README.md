@@ -29,6 +29,8 @@ silk run --target viewer -- fox.glb    # opens a window: drag to turn, scroll to
 
 Pictures and films need no window or screen. On a machine without a GPU, point `VK_DRIVER_FILES` at a software Vulkan driver such as lavapipe or SwiftShader. macOS draws with Metal and needs nothing.
 
+For the film examples and tests use Silk `11966-ba5700315b13` with its matching standard library, as in the [repository setup](../README.md#quick-start). The [showcase](showcase/) has four dense-mesh examples: [Mirage](#mirage) for exploring a scene, [Sentinel](#sentinel) for inspecting one scan, [Inversion](#inversion) for instancing and [Vespers](#vespers) for combining carved surfaces with simulated cloth.
+
 ## Rules that never change
 
 - Metres, seconds and radians. `g.deg(45.0)` converts.
@@ -69,6 +71,13 @@ Pictures and films need no window or screen. On a machine without a GPU, point `
 
 **Your own meshes** are a `Geometry`: `Geometry.from(a, positions, indices)`, `tube(a, points, radius, closed)`, `lathe(a, profile, segments)`, `heightfield(a, width, depth, cells, height)`, or any shape with `shape.geometry(a)`. Change them with `.translate .rotate .scale .center .subdivide .displace .flat .with(other)`, and hand them over with `scene.mesh(geometry)`, which gives a `Shape`. `scene.updateMesh(shape, geometry)` replaces it later.
 
+For surfaces that aren't heightfields, `g.parametric(a, columns, rows, point)` samples `point(across, up)` on a shared grid. Both coordinates run from 0 to 1 and become the UVs. Each cell gives two triangles, with smooth normals and tangents. Both cell counts must be positive. The [carved arches](showcase/tracery.silk) use this with `Dense.build`.
+
+```silk
+var relief = g.parametric(a, 120, 80, |across, up| g.Vec3.new(across, up, 0.15f * across * up))
+scene.add(scene.mesh(relief), g.gold())
+```
+
 **Memory**: equal shapes and materials are kept once, and nodes that you remove make room for others. Meshes, textures and files stay until `scene.removeMesh(shape)`, `scene.removeTexture(texture)` or `scene.removeModel(model)`, which also free them on the GPU. For a new level you can also start a new `Scene` with the same window or renderer. A renderer holds one scene at a time, so give each its own when you draw two of them in every frame.
 
 ![Fifteen materials in a studio](pictures/studio-materials.jpg)
@@ -76,6 +85,8 @@ Pictures and films need no window or screen. On a machine without a GPU, point `
 **Materials**: `.roughness .metalness .emissive(color, strength) .opacity .cutout .doubleSided .clearcoat .sheen .transmission .thickness .absorption .ior .iridescence .anisotropy .subsurface`, and textures from `scene.texture(image)` with `.map .normalMap .ormMap .emissiveMap .repeat(u, v) .triplanar(metres)`. `g.unlit(color)` ignores light, for data and UI. Glass throws a light shadow that follows its colour and is dark at the rims of solid things.
 
 **Your own shading**: `scene.shader(wgsl)` takes a WGSL function `custom` that changes the surface before it is lit. It can read the seconds in `frame.eye.w` and four numbers from `material.shader(id, a, b, c, d)`.
+
+Use `try scene.loadTexture("stone.jpg")` for PNG, JPEG or HDR files and `try scene.loadShader("stone.wgsl")` for a custom surface function. The renderer compiles the shader when it draws the material. Transparent shaders can sample `sunShadow` too, as in the [light shafts](showcase/shafts.wgsl).
 
 ```wgsl
 fn custom(s: ptr<function, Surface>, params: vec4f) {
@@ -136,6 +147,8 @@ It needs no special graphics card. Up to four grids of points around the camera 
 
 ## Meshes with millions of triangles
 
+For a close look at dense meshes, [Mirage](#mirage) takes the camera through a ravine built from rock scans. Press **2** to see the pieces the GPU chose alongside the lit scene.
+
 ```silk
 var rock = g.Dense.build(a, &geometry)                 // about a second for half a million triangles
 var shape = scene.denseMesh(rock)                      // a Shape like any other
@@ -163,6 +176,10 @@ scene.effects.piecesFrom = 0.0                         // from 0 to 1, this wipe
 ![The same canyon, on the left with its pieces](pictures/pieces.jpg)
 
 Ordinary meshes are grey there, and fog, glass and particles are missing. The other half of the picture stays exactly as it was. Between 0 and 1 `pieces` fades in, and between 1 and 2 it goes over to the triangles.
+
+Set `scene.effects.pieces = 3.0` to see the levels of detail. Orange pieces use the original triangles. Each step toward blue represents another round of simplification, up to six or more. The shader follows the groups that made each piece, not its distance from the camera. The fine lines are triangle edges. Values between 2 and 3 blend the triangle and level views.
+
+For frame-accurate counts, set `renderer.trackDetail = true` before `render`. This waits for the GPU, so leave it off for timing runs. `renderer.stats.cameraPieces` and `cameraTriangles` count the dense geometry selected for the camera, including pieces recovered in the second visibility pass, without shadows or ordinary meshes. `sourcePieces` counts the selected pieces at original detail. These are selection counts, not counts of triangles that cover a pixel. See [Sentinel](#sentinel) for a filmed example.
 
 `build` uses all processors. To do it only once, keep the result: `try rock.save(a, "rock.dense")`, then `try g.Dense.load(a, "rock.dense")`. Good to know:
 
@@ -216,6 +233,20 @@ try g.saveFrames(a, &mut scene, &mut film, "out/film", { .width = 1920, .height 
 ```
 
 `move turn scale tint material light show camera target fov focus exposure hour clip call` all work this way, with `.at(seconds) .lasts(seconds) .ease(kind) .times(n) .forever() .andBack()`. A movement without `start` goes on from where the one before it ended. `saveFrames` averages several moments per frame while the shutter is open, which gives real motion blur.
+
+To time the camera and its aim together, pass `g.cameraPath` keys in strictly increasing seconds. It interpolates both positions with a continuous velocity even when the keys are unevenly spaced. It eases to rest at each end and holds the pose outside the shot. A single key gives a fixed shot; an empty path looks down −Z from the origin.
+
+```silk
+var keys: [3]g.CameraKey = {
+  { 0.0, { 0.1, 1.2, 0.4 }, { 0.0, 1.2, 0.0 } },
+  { 2.0, { 0.4, 1.3, 0.8 }, { 0.0, 1.3, 0.0 } },
+  { 9.0, { 0.0, 2.0, 6.0 }, { 0.0, 1.5, 0.0 } },
+}
+var pose = g.cameraPath(keys[..], seconds)
+scene.camera = g.Camera.at(pose.eye).lookAt(pose.target).lens(42.0)
+```
+
+For custom render loops, `try g.framePath(a, "out/shot-", 42, ".png")` returns a buffer containing `out/shot-00042.png`. The [showcases](showcase/record.silk) use this naming convention to pair GPU readings with live-rendered frames. For sampled exposures and resumable exports, see [Film](FILM.md).
 
 ## Models and characters
 
@@ -323,6 +354,115 @@ Clustered lights without a fixed limit, sun shadows in four cascades that take t
 
 ![A temple at golden hour](pictures/golden-temple.jpg)
 
+## Mirage
+
+![A traveler in red at the foot of a ruined stair beneath a veiled colossus](pictures/mirage.jpg)
+
+Follow a stream through a rock passage to a traveler at the foot of a ruined stair. The camera climbs past the columns as daylight fades and stones lift from the gorge. Press **1** to keep the sunlight and turn off the supernatural effects.
+
+| The shallows | The GPU's pieces on the left | The ascent |
+|---|---|---|
+| ![Shafts of sunlight falling across the shallow stream](pictures/mirage-stream.jpg) | ![The dense geometry of the pass and sanctuary](pictures/mirage-pieces.jpg) | ![The veiled guardian in the fading light](pictures/mirage-awake.jpg) |
+
+Use the [Silk release this repository builds with](../README.md#quick-start). From the repository root:
+
+```sh
+sh gpu/prepare.sh
+cd gfx3d/showcase
+sh fetch.sh mirage                              # about 299 MB, once
+silk run --target mirage                        # 36-second loop in a window
+silk run --target mirage -- 3 stream.png 1920 1080 12
+silk run --target mirage -- 20 shrine.png 1440 810 12
+silk run --target mirage -- 10 pieces.png 1440 810 6 1
+silk run --target mirage -- 35 guardian.png 1920 1080 12
+silk run --target mirage -- film build/frames 1920 1080
+silk run --target mirage -- split build/split 1920 1080
+ffmpeg -framerate 24 -i build/frames/%05d.png -pix_fmt yuv420p mirage.mp4
+ffmpeg -framerate 24 -i build/split/%05d.png -pix_fmt yuv420p mirage-split.mp4
+```
+
+In the window use **W A S D** or the right mouse button to take over the camera, **Space** to restart the shot, **2** for the split view, **3** for bounced light, **4** for the canyon light shafts, **F** for full screen and **Escape** to leave. For a picture, the arguments are seconds, file, width, height, samples and optionally `1` for pieces, `2` for triangles or `3` for detail levels.
+
+Both `film` and `split` write 864 numbered PNGs at 24 fps to a new or empty folder. `film` keeps the lit view throughout. In `split`, the GPU's pieces wipe in from the left at 5 seconds, cover half the picture from 6 to 11.5 seconds, then slide away by 12.5 seconds, before the camera tilts up.
+
+[The ravine](showcase/ravine.silk) uses eight rock scans and a statue, about 2.75 million triangles before placing copies. Each glTF model goes through `scene.makeDense` once per launch. Silk generates the [streambed and shale chips](showcase/sandstone.silk), [worn steps and fluted columns](showcase/sanctuary.silk) and [guardian's collar and sun disc](showcase/regalia.silk) and caches their dense meshes in `build/`.
+
+The [camera](showcase/mirage.silk) follows the same path in the window, stills and film. As it climbs, focus settles on the guardian's eye. Press **2** here to inspect the raised metalwork. The relief is geometry; the [patina shader](showcase/patina.wgsl) adds the pitting, tarnish and dust.
+
+The [stream shader](showcase/stream.wgsl) traces reflections and refraction against the depth of the rendered scene. Look down to see the stones through the ripples, or along the water to see the gorge reflected in it. Reflections outside the picture fall back to the light probes and sky. The farther light travels through water, the more red it loses. The banks and stones darken at the waterline.
+
+Watch the dust just above the stream as it drifts across a gap between the cliffs. The [light shafts](showcase/shafts.wgsl) and individual dust particles use the same sun shadow maps as the rocks. The shader samples the dusty air along each view ray, stopping at the first solid surface or the edge of the pass. Press **4** to see the particles alone against the ordinary height fog.
+
+The [asset manifest](showcase/mirage-assets.txt) pins the files from [Poly Haven (CC0)](https://polyhaven.com/license):
+
+- [Gothic Statue](https://polyhaven.com/a/gothic_statue) by Benny Weimer and [Evening Road 01 (Pure Sky)](https://polyhaven.com/a/evening_road_01_puresky) by Sergej Majboroda and Jarod Guest.
+- Namaqualand [Cliff 01](https://polyhaven.com/a/namaqualand_cliff_01), [Cliff 02](https://polyhaven.com/a/namaqualand_cliff_02), [Boulder 02](https://polyhaven.com/a/namaqualand_boulder_02), [04](https://polyhaven.com/a/namaqualand_boulder_04), [05](https://polyhaven.com/a/namaqualand_boulder_05) and [Mountainside](https://polyhaven.com/a/mountainside) by Jenelle van Heerden, Dario Barresi, Rico Cilliers and Greg Zaal.
+- [Sand Rocks Small 01](https://polyhaven.com/a/sand_rocks_small_01) and [Coast Land Rocks 02](https://polyhaven.com/a/coast_land_rocks_02) by Rob Tuytel and Rico Cilliers, [Dry Ground Rocks](https://polyhaven.com/a/dry_ground_rocks) and [Rock 08](https://polyhaven.com/a/rock_08) by Rob Tuytel and [Red Sand](https://polyhaven.com/a/red_sand) by Rohit Seervi.
+
+## Sentinel
+
+![The Bayon lion, with the selected detail levels on the left and lit stone on the right](pictures/sentinel.jpg)
+
+[Sentinel](showcase/sentinel.silk) moves a 42 mm camera from a distant view of the [Bayon lion at the Musée Guimet](https://threedscans.com/uncategorized/lion/) to one carved eye in 25 seconds. The source is Oliver Laric's Three D Scans archive. The conversion keeps all 1,500,006 triangles. Only the lion uses dense geometry, so the numbers describe the sculpture alone. Watch the fraction of full-detail clusters rise even as the body leaves the frame and the total triangle count falls.
+
+After the [Mirage setup](#mirage), from `gfx3d/showcase`, with Python 3, Pillow and FFmpeg:
+
+```sh
+python3 lion.py
+silk run --target sentinel -- build/sentinel-frames > build/Sentinel.csv
+python3 sentinel.py build/sentinel-frames build/Sentinel.csv build/Sentinel.mp4
+```
+
+The first command fetches the scan and checks its digest. The second builds the dense mesh on first use, renders 600 frames at 1080p into an empty folder and prints one row of GPU readings per frame. Pass `24` after the folder for one proof frame per second instead. The last command needs the full sequence: it adds the labels and counters from the CSV and encodes the film at 24 fps. The split and the geometry colors are drawn by gfx3d.
+
+## Inversion
+
+![The Bayon lion and its solar crown above a processional road](pictures/inversion.jpg)
+
+[Inversion](showcase/inversion.silk) starts at the carved eye and pulls back in one 42-second shot. The camera drops through a colonnade, passes a traveler in red, then rolls as a second kingdom descends. The stone comes from the [Mirage](#mirage) rock scans and [Sentinel](#sentinel) lion. The [citadel](showcase/citadel.silk) uses 1,750 instances of the same 1,500,006-triangle scan, not 1,750 copies in memory.
+
+From `gfx3d/showcase`, with Python 3, Pillow and FFmpeg:
+
+```sh
+sh fetch.sh mirage
+python3 lion.py
+silk run --target inversion -- film build/inversion-frames > build/Inversion.csv
+python3 inversion.py build/inversion-frames build/Inversion.csv build/Inversion.mp4
+silk run --target inversion -- split build/inversion-debug > build/Inversion-Split.csv
+python3 inversion.py build/inversion-debug build/Inversion-Split.csv build/Inversion-Split.mp4
+```
+
+Use empty frame folders. Each cut produces 1,008 frames at 1920 × 960 and 24 fps. To scout the shot, append `24` after the folder in either `silk run` command for one frame per second. The encoder expects the full sequence.
+
+In `split`, the GPU colors individual triangles, then detail levels (orange at source resolution, blue at the coarsest level), then cluster IDs during the roll. The first counter is the source triangle count for the lions alone. The other three cover **all** dense geometry selected for the camera: triangles, clusters and the percentage of clusters at source resolution. Shadow passes and ordinary meshes are excluded. The Python step adds the labels and counters using the matching CSV row; it doesn't generate the geometry views.
+
+## Vespers
+
+![Wind lifting a silk curtain in a carved stone window above a mountain valley](pictures/vespers.jpg)
+
+[Vespers](showcase/vespers.silk) opens on a single petal. Over 35 seconds the camera pulls back past a row of rosettes and through the curtains, then holds still for the last 4½ seconds. The portrait shot frames one arch; the wide shot reveals all three.
+
+The [stonework](showcase/tracery.silk) uses one 506,880-triangle rosette in 144 places. Watch the same carving on the way out in `wide split`: the left half shows individual triangles first, then the level of detail selected by the GPU. Orange means source resolution; blue means coarse. The counters cover dense geometry selected for the camera, not shadows or ordinary meshes. The encoder adds labels and numbers from the CSV, not the debug colors.
+
+The two light [curtains](showcase/curtains.silk) use the cloth solver and wind field from [One Thread](#one-thread). Each is pinned at the top and at its tieback. The heavier outer drapes stay still. The first run caches the cloth motion and stone meshes in `build/`.
+
+From `gfx3d/showcase` after `sh gpu/prepare.sh` at the repository root, with FFmpeg and Python 3 with Pillow:
+
+```sh
+sh fetch.sh vespers
+mkdir -p build
+silk run --target vespers -- portrait film build/vespers-portrait > build/Vespers-Portrait.csv
+ffmpeg -framerate 24 -i build/vespers-portrait/%05d.png -c:v libx264 -crf 15 -preset fast -vf scale=out_color_matrix=bt709 -pix_fmt yuv420p -colorspace bt709 -movflags +faststart build/Vespers-Portrait.mp4
+silk run --target vespers -- wide film build/vespers-wide > build/Vespers.csv
+python3 vespers.py build/vespers-wide build/Vespers.csv build/Vespers.mp4
+silk run --target vespers -- wide split build/vespers-debug > build/Vespers-Split.csv
+python3 vespers.py build/vespers-debug build/Vespers-Split.csv build/Vespers-Split.mp4
+```
+
+Use a fresh frame folder for each take. Each produces 840 frames at 24 fps, 1080 × 1920 or 1920 × 1080. To preview a single frame, append a stride and a starting frame, for example `840 780` for the view at 32.5 seconds. The encoders need the full sequence.
+
+The [asset list](showcase/vespers-assets.txt) includes Poly Haven's [Gothic Statue](https://polyhaven.com/a/gothic_statue) and [Rock 08](https://polyhaven.com/a/rock_08) maps (CC0). The distant valley is a [mountain photograph from Unsplash](https://images.unsplash.com/photo-1464822759023-fed622ff2c3b) with a haze shader.
+
 ## One Thread
 
 ![Silks in a dyers' courtyard, with the sun behind them](pictures/one-thread-silks.jpg)
@@ -352,7 +492,7 @@ The models of tools, pots and plants and the textures of stone, wood and plaster
 
 ## Not there yet
 
-The pictures above were drawn by a software GPU, and frame times on real graphics cards have not been measured.
+The Mirage, Sentinel, Inversion and Vespers pictures were drawn on Metal. The other pictures above were drawn by a software GPU. Frame times on real graphics cards have not been measured.
 
 ## Checks
 

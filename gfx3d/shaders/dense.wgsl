@@ -10,7 +10,7 @@ struct Plan {
   // The batches of this pass, and the view that the last frame had.
   first: u32, batches: u32, past: u32,
   // The depth picture.
-  wide: u32, high: u32, levels: u32, pad: u32,
+  wide: u32, high: u32, levels: u32, trackDetail: u32,
 }
 struct Sight {
   viewProj: mat4x4f,
@@ -41,7 +41,10 @@ const WAITING = 4u;
 const PIECES = 5u;
 const EXPANDED = 6u;
 const DRAWN = 7u;
-const HEAD = 8u;
+const CAMERA_PIECES = 8u;
+const CAMERA_TRIANGLES = 9u;
+const SOURCE_PIECES = 10u;
+const HEAD = 11u;
 // Places in `calls`: two dispatches, then five numbers for each batch.
 const CALLS = 8u;
 const LEAF = 0x80000000u;
@@ -131,7 +134,13 @@ fn hidden(r: Rows, c: vec3f, e: vec3f) -> bool {
 fn show(it: vec4u, piece: u32) {
   let slot = atomicAdd(&counts[PIECES], 1u);
   let batch = it.z + plan.first;
-  let start = atomicAdd(&counts[HEAD + batch * 2u], words[piece + 10u] & 255u);
+  let triangles = words[piece + 10u] & 255u;
+  let start = atomicAdd(&counts[HEAD + batch * 2u], triangles);
+  if (plan.trackDetail != 0u && it.w == 0u) {
+    atomicAdd(&counts[CAMERA_PIECES], 1u);
+    atomicAdd(&counts[CAMERA_TRIANGLES], triangles);
+    if (words[piece + 7u] == 0u) { atomicAdd(&counts[SOURCE_PIECES], 1u); }
+  }
   // Whoever reads the counts makes more room.
   if (slot < plan.pieces) { seen[slot] = vec4u(it.x, piece, start, batch); }
 }

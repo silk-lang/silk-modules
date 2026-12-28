@@ -1,8 +1,20 @@
 #!/bin/sh
-# Gets the models and textures of the showcase from polyhaven.com (CC0) into the folder `assets` next to this file.
+# Gets the showcase assets into the folder `assets` next to this file.
 # Files that are there and complete stay as they are, so it can be run again at any time.
 cd "$(dirname "$0")" || exit 1
-sum() { if command -v md5sum >/dev/null; then md5sum <"$1" | cut -d ' ' -f 1; else md5 -q "$1"; fi; }
+case "${1:-showcase}" in
+  showcase) manifest=assets.txt ;;
+  mirage) manifest=mirage-assets.txt ;;
+  vespers) manifest=vespers-assets.txt ;;
+  *) echo 'usage: sh fetch.sh [showcase|mirage|vespers]' >&2; exit 1 ;;
+esac
+sum() {
+  if command -v md5sum >/dev/null; then
+    md5sum <"$1" | cut -d ' ' -f 1
+  else
+    md5 -q "$1"
+  fi
+}
 right() { [ -f "$1" ] && [ "$(sum "$1")" = "$2" ]; }
 bad=0
 while read -r md5 size path url; do
@@ -18,6 +30,6 @@ while read -r md5 size path url; do
     rm -f "$file.part"
     bad=1
   fi
-done <assets.txt
+done <"$manifest" || exit 1
 [ $bad = 0 ] && echo "all files are there"
 exit $bad
