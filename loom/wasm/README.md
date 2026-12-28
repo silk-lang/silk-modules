@@ -9,8 +9,22 @@ Down shortcuts. The browser DOM preserves native button behavior.
 
 ## Build and test
 
-Run from the silk-modules repository root. Set `SILK` to a current self-hosted
-Silk with `wasmHostImports`. LLVM WebAssembly needs the compiler fix that
+Run from the silk-modules repository root with a current self-hosted Silk
+compiler. The Direct DOM and Feed builds require only Silk. The
+[build task](build.silk) compiles the Wasm guest, adapts its browser imports
+and copies the matching page, styles and host into `build/wasm/direct`.
+
+```sh
+silk task loom-wasm
+silk task loom-wasm feed
+silk task loom-wasm all --out-dir build/demo
+silk task loom-wasm --help
+```
+
+The default guest is the DOM counter. `all` builds both the counter and the
+virtual message list. The existing `sh loom/wasm/build.sh direct [dom|feed]`
+commands delegate to this task. The optional shell launchers accept a
+compiler path in `SILK`. LLVM WebAssembly needs the compiler fix that
 declares imported function pointers as functions when materializing
 aggregates. An older compiler may fail linking `counter.route` with
 `WASM_SYMBOL_TYPE_DATA`. LLVM also needs `wasm-ld` on PATH or the
@@ -18,7 +32,6 @@ aggregates. An older compiler may fail linking `counter.route` with
 
 ```sh
 export SILK=silk
-sh loom/wasm/build.sh direct
 sh loom/wasm/build_canvas.sh direct
 sh loom/wasm/build.sh llvm
 sh loom/wasm/build_canvas.sh llvm
@@ -90,10 +103,12 @@ focused or active rows using each port's IDs. Geometry uses the original
 still requires an application host.
 
 The [original JavaScript host](web/silk-ui-dom.js) and its two Node tests
-are copied from `loom/modules/loom/dom/js`. The [import adapter](imports.mjs)
+are copied from `loom/modules/loom/dom/js`. The [Silk import adapter](imports.silk)
 changes the module of Silk's freestanding browser imports from `env` to
-`dom`, preserving all Wasm section lengths. Both the worker and the main
-thread use the same guest.
+`dom`, preserving all Wasm section lengths. To adapt a separately built
+guest in place, run `silk task loom-imports path/to/guest.wasm`. Repeating the
+command on an adapted guest leaves its bytes unchanged. Both the worker and
+the main thread use the same guest.
 
 ## Virtual message list
 

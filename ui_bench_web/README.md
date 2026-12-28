@@ -2,7 +2,7 @@
 
 The Silk port of the keyed Silk UI entry for [js-framework-benchmark](https://github.com/krausest/js-framework-benchmark) uses Loom's runtime, Wasm page and original DOM host. Both modes use real HTML controls and table elements. The default browser host runs the program in a worker. With prerendering enabled the host adopts the generated HTML on the main thread.
 
-Run from the silk-modules root with `silk` on PATH or set `SILK` to the compiler executable. The page build needs Node. The browser test needs Playwright and Chromium, with `CHROMIUM` pointing to the executable if it is outside `/usr/bin`.
+Run from the silk-modules root with `silk` on PATH or set `SILK` to the compiler executable. The build script uses the Silk tasks `loom-imports` and `ui-bench-page` to prepare the guest and assemble the HTML. The browser test needs Node, Playwright and Chromium, with `CHROMIUM` pointing to the executable if it is outside `/usr/bin`.
 
 ```sh
 sh ui_bench_web/build.sh

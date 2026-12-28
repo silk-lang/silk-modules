@@ -33,17 +33,13 @@ case "$backend" in
     ;;
   *) echo 'BACKEND must be direct or llvm' >&2; exit 2 ;;
 esac
-node loom/wasm/imports.mjs "$guest"
+"$silk" task loom-imports "$guest"
 : >"$dir/shell"
 if [ "${PRERENDER:-0}" = 1 ]; then
   "$silk" --root . --backend="$backend" -O2 -o "$dir/ui-bench-web" "$src/main.silk"
   "$dir/ui-bench-web" shell >"$dir/shell"
 fi
-node - "$src/page/index.html" "$dir/shell" "$out/index.html" <<'JS'
-const fs = require('node:fs');
-const [page,shell,out] = process.argv.slice(2);
-fs.writeFileSync(out,fs.readFileSync(page,'utf8').replace('<!--shell-->',() => fs.readFileSync(shell,'utf8')));
-JS
+"$silk" task ui-bench-page "$dir/shell" "$out/index.html"
 cp "$src/page/package.json" "$src/page/package-lock.json" "$out/"
 cp "$guest" loom/wasm/web/silk-ui-dom.js "$out/dist/"
 echo "$out"

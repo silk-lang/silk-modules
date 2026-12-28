@@ -2,6 +2,9 @@
 set -eu
 silk=${SILK:-silk}
 backend=${1:-direct}
+if [ "$backend" = direct ]; then
+  exec "$silk" task loom-wasm "${2:-dom}"
+fi
 out=build/wasm/$backend
 src=loom/wasm
 case ${2:-dom} in
@@ -12,10 +15,6 @@ esac
 guest=$out/$name.wasm
 mkdir -p "$out"
 case "$backend" in
-  direct)
-    "$silk" --root . --backend=direct --target wasm32-unknown-unknown --cfg wasmHostImports \
-      -O3 -o "$guest" "$src/$entry.silk"
-    ;;
   llvm)
     dir=$(mktemp -d "$out/loom-dom.XXXXXX")
     trap 'rm -rf "$dir"' EXIT
@@ -28,6 +27,6 @@ case "$backend" in
     ;;
   *) echo 'usage: sh loom/wasm/build.sh direct|llvm' >&2; exit 2 ;;
 esac
-node "$src/imports.mjs" "$guest"
+"$silk" task loom-imports "$guest"
 cp "$src/web/silk-ui-dom.js" "$src/web/app.css" "$src/web/theme.css" "$src/web/$name.html" "$out/"
 echo "$guest"
