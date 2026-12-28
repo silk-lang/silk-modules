@@ -1,0 +1,133 @@
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import webgpu { Device, Handle, GpuError }
+import webgpu_sys as sys
+import camera { Camera }
+import errors { Error, gpu }
+import image { Image }
+
+pub enum Shutter : u8 { Sharp, Start, Midpoint }
+
+pub struct Shake {
+  pub metres: f32,
+  pub hz: f32,
+  pub seed: u32,
+}
+
+fn offset(seed: u32, tick: u32) -> f32 {
+  var bits = seed ^ (tick * 0x9e3779b1u32)
+  bits = (bits ^ (bits >> 16)) * 0x7feb352du32
+  bits = (bits ^ (bits >> 15)) * 0x846ca68bu32
+  return @cast<f32>(bits >> 8) / 8388608.0f - 1.0f
+}
+
+fn drift(seed: u32, tick: u32, weight: f32) -> f32 {
+  return offset(seed, tick) * (1.0f - weight) + offset(seed, tick + 1) * weight
+}
+
+impl Shake {
+  fn validate(self: Self) -> Result<bool, Error> {
+    if (!(self.metres >= 0.0 && self.metres <= 100.0)) return .Err(.Image("shake metres must be 0 to 100"))
+    if (!(self.hz >= 0.0 && self.hz <= 1000.0)) return .Err(.Image("shake hz must be 0 to 1000"))
+    return .Ok(true)
+  }
+
+  pub fn at(self: Self, camera: Camera, time: f32) -> Camera {
+    if (self.metres == 0.0 || !(time >= 0.0 && time <= 1000001.0)) return camera
+    if let .Err(_) = self.validate() { return camera }
+    var phase = @cast<f64>(time) * @cast<f64>(self.hz == 0.0 ? 2.0f : self.hz)
+    var tick = @cast<u32>(phase)
+    var part = @cast<f32>(phase - @cast<f64>(tick))
+    var weight = part * part * (3.0f - 2.0f * part)
+    var right = self.metres * drift(self.seed, tick, weight)
+    var up = self.metres * drift(self.seed ^ 0xa511e9b3u32, tick, weight)
+    var moved = camera
+    moved.position = camera.position.addScaled(camera.right(), right).addScaled(camera.up(), up)
+    return moved
+  }
+}
+
+pub struct Exposure {
+  pub time: f32,
+  pub samples: u32,
+  pub duration: f32,
+  pub shutter: Shutter,
+  pub shake: Shake,
+}
+
+impl Exposure {
+  pub fn count(self: Self) -> u32 { return self.samples == 0 ? 1 : self.samples }
+
+  pub fn sampleTime(self: Self, index: u32) -> f32 {
+    if (self.shutter == .Sharp) return self.time
+    var part = @cast<f64>(index) + (self.shutter == .Midpoint ? 0.5 : 0.0)
+    return @cast<f32>(@cast<f64>(self.time) + @cast<f64>(self.duration) * part / @cast<f64>(self.count()))
+  }
+
+  pub fn validate(self: Self) -> Result<bool, Error> {
+    if (!(self.time >= 0.0 && self.time <= 1000000.0)) return .Err(.Image("exposure time must be 0 to 1000000 seconds"))
+    if (self.samples > 1024) return .Err(.Image("exposure samples must be at most 1024"))
+    try self.shake.validate()
+    if (!(self.duration >= 0.0 && self.duration <= 1.0)) return .Err(.Image("exposure duration must be 0 to 1 second"))
+    if (self.shutter == .Sharp) return .Ok(true)
+    if (self.duration == 0.0) return .Err(.Image("set a positive exposure duration or select Sharp"))
+
+    var previous = self.shutter == .Midpoint ? self.time : -1.0f
+    for (var index: u32 = 0; index < self.count(); index++) {
+      var stamp = self.sampleTime(index)
+      if (stamp <= previous || stamp >= self.time + self.duration) {
+        return .Err(.Image("exposure times overlap at f32 precision; shorten the timeline or reduce samples"))
+      }
+      previous = stamp
+    }
+    return .Ok(true)
+  }
+}
+
+fn copyLinear(device: &mut Device, texture: Handle, buffer: Handle, width: u32, height: u32, pitch: u32, bytes: &mut [u8]) -> Result<bool, GpuError> {
+  try device.begin()
+  try device.copyRegionToBuffer({ .texture = texture, .aspect = sys.WGPUTextureAspect_All },
+    { .buffer = buffer, .layout = { 0, pitch, height } }, { width, height, 1 })
+  try device.submit()
+  try device.readBuffer(buffer, 0, bytes)
+  return device.checkErrors()
+}
+
+fn channel(bytes: &[u8], at: usize) -> f32 {
+  var bits = @cast<u32>(bytes[at]) | (@cast<u32>(bytes[at + 1]) << 8)
+  if (bits == 0x8000) return 0.0f
+  if (bits >= 0x7c00) return -1.0f
+  if (bits < 0x400) return @cast<f32>(bits) / 16777216.0f
+  return @bitcast<f32>((bits + (112u32 << 10)) << 13)
+}
+
+pub fn readLinear(heap: AllocRef, device: &mut Device, texture: Handle, width: u32, height: u32) -> Result<Image, Error> {
+  var pitch = (width * 8 + 255) & 0xffffff00u32
+  var size = @cast<usize>(pitch) * height
+  var bytes = match Vec<u8>.zeroed(heap, size) { .Ok(data) => data, .Err(_) => { return .Err(.OutOfMemory) } }
+  var buffer = try gpu(device.buffer(@cast<u64>(size), sys.WGPUBufferUsage_CopyDst | sys.WGPUBufferUsage_MapRead))
+  var done = copyLinear(device, texture, buffer, width, height, pitch, bytes.asMutSlice())
+  device.discard()
+  device.release(buffer)
+  try gpu(done)
+
+  var hdr = Vec<f32>.new(heap)
+  var count = @cast<usize>(width) * height * 4
+  if let .Err(_) = hdr.reserveExact(count) { return .Err(.OutOfMemory) }
+  if let .Err(_) = hdr.pushRepeated(0.0, count) { return .Err(.OutOfMemory) }
+  var source = bytes.asSlice()
+  var pixels = hdr.asMutSlice()
+  for (var row: usize = 0; row < height; row++) {
+    for (var column: usize = 0; column < width; column++) {
+      var start = row * pitch + column * 8
+      var pixel = (row * width + column) * 4
+      for (var component: usize = 0; component < 3; component++) {
+        var value = channel(source, start + component * 2)
+        if (value < 0.0) return .Err(.Image("invalid linear RGB; check negative or overflowing scene light"))
+        pixels[pixel + component] = value
+      }
+      pixels[pixel + 3] = 1.0
+    }
+  }
+  return .Ok({ width, height, Vec<u32>.new(heap), hdr })
+}

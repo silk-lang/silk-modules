@@ -1,0 +1,212 @@
+import errors { Error }
+import image { Image }
+import std.collections.bytes { ByteBuf }
+import std.encoding.endian { readU64Le, writeU32Le, writeU64Le }
+import std.fs.basic { emptyOsStat }
+import std.mem { AllocRef }
+import std.mem.layout { AllocError }
+import std.os.fs as os
+import std.path { parent }
+
+pub enum FrameFormat : u8 { Png, Linear, Both }
+pub enum FramePolicy { New, Resume, Overwrite }
+
+fn allocated<T>(result: Result<T, AllocError>) -> Result<T, Error> {
+  return match result { .Ok(value) => .Ok(value), .Err(_) => .Err(.OutOfMemory) }
+}
+
+pub fn checkPrefix(heap: AllocRef, prefix: str) -> Result<bool, Error> {
+  if (prefix.len == 0 || prefix.len + 32 >= os.PATH_MAX_LEN) return .Err(.File("use a nonempty, shorter frame prefix"))
+  for (var index: usize = 0; index < prefix.len; index++) {
+    if (prefix[index] == 0) return .Err(.File("the frame prefix contains a NUL byte"))
+  }
+  var folder = prefix[prefix.len - 1] == '/' ? prefix : parent(prefix)
+  if (folder.len == 0) return .Ok(true)
+  var buffer = try allocated(ByteBuf.fromStr(heap, folder))
+  var name = try allocated(buffer.asCStr())
+  var info = emptyOsStat()
+  if (!unsafe { os.statPath(name, &mut info) } || !info.isDir) return .Err(.File("create the frame prefix directory first"))
+  return .Ok(true)
+}
+
+pub fn framePath(heap: AllocRef, prefix: str, index: u32, suffix: str) -> Result<ByteBuf, Error> {
+  var path = try allocated(ByteBuf.fromStr(heap, prefix))
+  for (var place: u32 = 10000; place > 1 && place > index; place /= 10) try allocated(path.push('0'))
+  try allocated(path.pushU64(index))
+  try allocated(path.pushStr(suffix))
+  return .Ok(path)
+}
+
+pub fn pfm(heap: AllocRef, linear: &Image) -> Result<ByteBuf, Error> {
+  var width = @cast<usize>(linear.width)
+  var height = @cast<usize>(linear.height)
+  var rgba = linear.hdr.asSlice()
+  if (width == 0 || height == 0 || rgba.len != width * height * 4) return .Err(.Image("expected a linear frame for PFM"))
+  var buffer = try allocated(ByteBuf.withCapacity(heap, 32 + width * height * 12))
+  try allocated(buffer.pushStr("PF\n"))
+  try allocated(buffer.pushU64(width))
+  try allocated(buffer.push(' '))
+  try allocated(buffer.pushU64(height))
+  try allocated(buffer.pushStr("\n-1.0\n"))
+  var offset = buffer.len()
+  try allocated(buffer.pushRepeated(0, width * height * 12))
+  var data = buffer.asMutBytes()
+  for (var row = height; row > 0; row--) {
+    var start = (row - 1) * width * 4
+    for (var at = start; at < start + width * 4; at += 4) {
+      writeU32Le(data, offset, @bitcast<u32>(rgba[at]))
+      writeU32Le(data, offset + 4, @bitcast<u32>(rgba[at + 1]))
+      writeU32Le(data, offset + 8, @bitcast<u32>(rgba[at + 2]))
+      offset += 12
+    }
+  }
+  return .Ok(buffer)
+}
+
+fn writeAll(fd: i32, data: &[u8]) -> bool {
+  var offset: usize = 0
+  while (offset < data.len) {
+    var size = unsafe { os.write(fd, @cast<*const void>(data.ptr + offset), data.len - offset) }
+    if (size < 0 && unsafe { os.errno() } == os.EINTR) continue
+    if (size <= 0) return false
+    offset += @cast<usize>(size)
+  }
+  return unsafe { os.fsync(fd) } == 0
+}
+
+fn publish(heap: AllocRef, path: &mut ByteBuf, bytes: &[u8], replace: bool) -> Result<bool, Error> {
+  var dest = try allocated(path.asCStr())
+  var temp = try allocated(ByteBuf.fromStr(heap, path.asStr()))
+  try allocated(temp.pushStr(".partial."))
+  var base = temp.len()
+  var flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC
+  for (var attempt: u64 = 0; attempt < 1024; attempt++) {
+    temp.truncate(base)
+    try allocated(temp.pushU64(attempt))
+    var name = try allocated(temp.asCStr())
+    var fd = unsafe { os.open(name, flags, 0o644) }
+    if (fd < 0) {
+      if (unsafe { os.errno() } == os.EEXIST) continue
+      return .Err(.File("cannot create a temporary frame; check path and permissions"))
+    }
+    var wrote = writeAll(fd, bytes)
+    var closed = unsafe { os.close(fd) } == 0
+    if (wrote && closed) {
+      if (replace && unsafe { os.rename(name, dest) } == 0) return .Ok(true)
+      if (!replace && unsafe { os.link(name, dest) } == 0) {
+        _ = unsafe { os.unlink(name) }
+        return .Ok(true)
+      }
+    }
+    _ = unsafe { os.unlink(name) }
+    return .Err(.File("cannot publish frame; check space, permissions, file conflicts and hard-link support"))
+  }
+  return .Err(.File("no free temporary frame names; choose another prefix"))
+}
+
+const BASIS: u64 = 14695981039346656037u64
+
+pub fn checksum(data: &[u8], seed: u64) -> u64 {
+  var hash = seed
+  for (var index: usize = 0; index < data.len; index++) hash = (hash ^ data[index]) * 1099511628211u64
+  return hash
+}
+
+fn exists(path: &mut ByteBuf) -> Result<bool, Error> {
+  var name = try allocated(path.asCStr())
+  var info = emptyOsStat()
+  if (!unsafe { os.lstatPath(name, &mut info) }) {
+    if (unsafe { os.errno() } == os.ENOENT) return .Ok(false)
+    return .Err(.File("cannot inspect the frame prefix; check path and permissions"))
+  }
+  if (!info.isFile) return .Err(.File("expected regular frame files, not directories or links"))
+  return .Ok(true)
+}
+
+fn readChecked(path: &mut ByteBuf, size: u64, buffer: &mut [u8]) -> Result<u64, Error> {
+  var name = try allocated(path.asCStr())
+  var fd = unsafe { os.open(name, os.O_RDONLY | os.O_CLOEXEC, 0) }
+  if (fd < 0) return .Err(.File("cannot read an existing frame file"))
+  var info = emptyOsStat()
+  var valid = unsafe { os.fstatFd(fd, &mut info) } && info.isFile && info.size == size
+  var hash = BASIS
+  var remaining = @cast<usize>(size)
+  var used: usize = 0
+  while (valid && remaining > 0) {
+    var available = buffer.len - used
+    var limit = remaining < available ? remaining : available
+    var count = unsafe { os.read(fd, @cast<*void>(buffer.ptr + used), limit) }
+    if (count < 0 && unsafe { os.errno() } == os.EINTR) continue
+    if (count <= 0) break
+    remaining -= @cast<usize>(count)
+    used += @cast<usize>(count)
+    if (used == buffer.len || remaining == 0) {
+      hash = checksum(buffer[0..used], hash)
+      used = 0
+    }
+  }
+  _ = unsafe { os.close(fd) }
+  if (!valid || remaining != 0) return .Err(.File("wrong frame length or incomplete read; overwrite the frame"))
+  return .Ok(hash)
+}
+
+fn verify(path: &mut ByteBuf, size: u64, digest: u64, limit: u64) -> Result<bool, Error> {
+  if (size == 0 || size > limit) return .Err(.File("invalid frame length in receipt; overwrite the frame"))
+  var chunk: [16384]u8 = {}
+  var actual = try readChecked(path, size, chunk[0..16384])
+  if (actual != digest) return .Err(.File("frame checksum mismatch; overwrite the frame"))
+  return .Ok(true)
+}
+
+pub struct Slot<'a> {
+  pub heap: AllocRef, pub prefix: str<'a>, pub index: u32, pub format: FrameFormat,
+  pub policy: FramePolicy, pub stamp: u64, pub pixels: u64,
+}
+
+impl Slot {
+  pub fn complete(self: Self) -> Result<bool, Error> {
+    var png = try framePath(self.heap, self.prefix, self.index, ".png")
+    var pf = try framePath(self.heap, self.prefix, self.index, ".pfm")
+    var receipt = try framePath(self.heap, self.prefix, self.index, ".frame")
+    var hasPng = self.format != .Linear && try exists(&mut png)
+    var hasLinear = self.format != .Png && try exists(&mut pf)
+    var hasReceipt = try exists(&mut receipt)
+    if (self.policy == .Overwrite || (!hasPng && !hasLinear && !hasReceipt)) return .Ok(false)
+    if (self.policy == .New) return .Err(.File("frame already exists; choose a new prefix, Resume or Overwrite"))
+    if (!hasReceipt || hasPng != (self.format != .Linear) || hasLinear != (self.format != .Png)) {
+      return .Err(.File("incomplete frame or different format; overwrite the frame or use a new prefix"))
+    }
+    var tag: [56]u8 = {}
+    _ = try readChecked(&mut receipt, 56, tag[0..56])
+    if (readU64Le(tag, 48) != checksum(tag[0..48], BASIS)) return .Err(.File("damaged frame receipt; overwrite the frame"))
+    if (readU64Le(tag, 0) != self.index || readU64Le(tag, 8) != self.stamp) {
+      return .Err(.File("frame index, settings or revision changed; choose a new prefix or Overwrite"))
+    }
+    if (hasPng) try verify(&mut png, readU64Le(tag, 16), readU64Le(tag, 24), self.pixels * 8 + 8192)
+    if (hasLinear) try verify(&mut pf, readU64Le(tag, 32), readU64Le(tag, 40), self.pixels * 12 + 32)
+    return .Ok(true)
+  }
+
+  pub fn save(self: Self, png: &[u8], linear: &[u8]) -> Result<bool, Error> {
+    var replace = self.policy == .Overwrite
+    var tag: [56]u8 = {}
+    writeU64Le(tag, 0, self.index)
+    writeU64Le(tag, 8, self.stamp)
+    if (self.format != .Linear) {
+      var name = try framePath(self.heap, self.prefix, self.index, ".png")
+      writeU64Le(tag, 16, png.len)
+      writeU64Le(tag, 24, checksum(png, BASIS))
+      try publish(self.heap, &mut name, png, replace)
+    }
+    if (self.format != .Png) {
+      var name = try framePath(self.heap, self.prefix, self.index, ".pfm")
+      writeU64Le(tag, 32, linear.len)
+      writeU64Le(tag, 40, checksum(linear, BASIS))
+      try publish(self.heap, &mut name, linear, replace)
+    }
+    var check = checksum(tag[0..48], BASIS)
+    writeU64Le(tag, 48, check)
+    var receipt = try framePath(self.heap, self.prefix, self.index, ".frame")
+    return publish(self.heap, &mut receipt, tag[0..56], replace)
+  }
+}

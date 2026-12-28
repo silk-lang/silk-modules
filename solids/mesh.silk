@@ -1,0 +1,191 @@
+import field { Field, Grid, SolidError }
+import gfx_math { Vec3 }
+import std.collections.vec { Vec }
+import std.math as math
+import std.mem { AllocRef }
+
+const MAX_MESH_BYTES: u64 = 256 * 1024 * 1024
+
+pub struct Surface {
+  points: Vec<Vec3>, directions: Vec<Vec3>, triangles: Vec<u32>,
+}
+
+impl Surface {
+  pub fn positions(self: &Self) -> &[Vec3] { return self.points.asSlice() }
+  pub fn normals(self: &Self) -> &[Vec3] { return self.directions.asSlice() }
+  pub fn indices(self: &Self) -> &[u32] { return self.triangles.asSlice() }
+}
+
+fn closed(grid: Grid, values: &[f32]) -> bool {
+  for (var depth: usize = 0; depth < grid.nz; depth++) for (var row: usize = 0; row < grid.ny; row++) {
+    var start = (depth * grid.ny + row) * grid.nx
+    if (values[start] <= 0 || values[start + grid.nx - 1] <= 0) return false
+    if (depth == 0 || depth + 1 == grid.nz || row == 0 || row + 1 == grid.ny) {
+      for (var column: usize = 1; column + 1 < grid.nx; column++) {
+        if (values[start + column] <= 0) return false
+      }
+    }
+  }
+  return true
+}
+
+fn columnMask(values: &[f32], start: usize, width: usize, layer: usize) -> u32 {
+  var bits: u32 = values[start] < 0 ? 1 : 0
+  if (values[start + width] < 0) bits |= 4
+  if (values[start + layer] < 0) bits |= 16
+  if (values[start + layer + width] < 0) bits |= 64
+  return bits
+}
+
+fn slope(corners: &[f32], bit: u32) -> f64 {
+  var sum: f64 = 0
+  for (var corner: u32 = 0; corner < 8; corner++) {
+    if ((corner & bit) == 0) sum += @cast<f64>(corners[corner | bit]) - corners[corner]
+  }
+  return sum
+}
+
+fn gradient(corners: &[f32], fallback: Vec3) -> Vec3 {
+  var dx = slope(corners, 1)
+  var dy = slope(corners, 2)
+  var dz = slope(corners, 4)
+  var length = math.sqrt(dx * dx + dy * dy + dz * dz)
+  if (length == 0) return fallback
+  return Vec3.new(@cast<f32>(dx / length), @cast<f32>(dy / length), @cast<f32>(dz / length))
+}
+
+fn separateCoincidentEdges(mean: Vec3) -> Vec3 {
+  var margin = 0.0001f
+  var limit = 0.5f - margin
+  var edge = mean.sub(Vec3.splat(0.5f)).abs()
+  var nearX = edge.x >= limit
+  var nearY = edge.y >= limit
+  var nearZ = edge.z >= limit
+  if ((nearX && nearY) || (nearZ && (nearX || nearY))) {
+    return mean.clamp(Vec3.splat(margin), Vec3.splat(1.0f - margin))
+  }
+  return mean
+}
+
+fn crossingMean(corners: &[f32], fallback: &mut Vec3) -> Vec3 {
+  var sum = Vec3.zero()
+  var count: f32 = 0
+  for (var corner: u32 = 0; corner < 8; corner++) for (var bit: u32 = 1; bit <= 4; bit *= 2) {
+    if ((corner & bit) != 0) continue
+    var low = @cast<f64>(corners[corner])
+    var high = @cast<f64>(corners[corner | bit])
+    if ((low < 0) == (high < 0)) continue
+    var axis = bit == 1 ? Vec3.unitX() : bit == 2 ? Vec3.unitY() : Vec3.unitZ()
+    var base = Vec3.new(@cast<f32>(corner & 1), @cast<f32>((corner >> 1) & 1), @cast<f32>(corner >> 2))
+    sum = sum.add(base.addScaled(axis, @cast<f32>(low / (low - high))))
+    if (count == 0) *fallback = low < 0 ? axis : axis.neg()
+    count += 1.0f
+  }
+  return separateCoincidentEdges(sum.scale(1.0f / count))
+}
+
+fn coordinate(origin: f32, cell: f32, index: usize, offset: f32) -> f32 {
+  return @cast<f32>(@cast<f64>(origin) + @cast<f64>(cell) * (@cast<f64>(index) + 0.5 + offset))
+}
+
+struct Cube { column: usize, row: usize, depth: usize }
+
+fn vertex(out: &mut Surface, index: usize, grid: Grid, cube: Cube, values: &[f32], start: usize) {
+  var upper = start + grid.nx * grid.ny
+  var corners: [8]f32 = {
+    values[start], values[start + 1], values[start + grid.nx], values[start + grid.nx + 1],
+    values[upper], values[upper + 1], values[upper + grid.nx], values[upper + grid.nx + 1],
+  }
+  var fallback = Vec3.zero()
+  var offset = crossingMean(corners[..], &mut fallback)
+  out.points.asMutSlice()[index] = Vec3.new(coordinate(grid.origin.x, grid.cell, cube.column, offset.x),
+    coordinate(grid.origin.y, grid.cell, cube.row, offset.y), coordinate(grid.origin.z, grid.cell, cube.depth, offset.z))
+  out.directions.asMutSlice()[index] = gradient(corners[..], fallback)
+}
+
+fn quad(out: &mut Surface, index: usize, first: u32, second: u32, third: u32, fourth: u32, forward: bool) {
+  var points = out.positions()
+  var flip = points[first].distance(points[third]) > points[second].distance(points[fourth])
+  var left = forward ? second : fourth
+  var right = forward ? fourth : second
+  var indices = out.triangles.asMutSlice()
+  indices[index] = first
+  indices[index + 1] = left
+  indices[index + 2] = flip ? right : third
+  indices[index + 3] = flip ? left : first
+  indices[index + 4] = third
+  indices[index + 5] = right
+}
+
+struct Counts { vertices: usize, indices: usize }
+
+fn scan(grid: Grid, values: &[f32], out: &mut Surface, ids: &mut [u32]) -> Counts {
+  var layer = grid.nx * grid.ny
+  var emit = ids.len != 0
+  var counts: Counts = { 0, 0 }
+  for (var depth: usize = 0; depth + 1 < grid.nz; depth++) {
+    var current = (depth & 1) * layer
+    var previous = layer - current
+    for (var row: usize = 0; row + 1 < grid.ny; row++) {
+      var start = depth * layer + row * grid.nx
+      var right = columnMask(values, start, grid.nx, layer)
+      for (var column: usize = 0; column + 1 < grid.nx; column++) {
+        var left = right
+        right = columnMask(values, start + column + 1, grid.nx, layer)
+        var mask = left | (right << 1)
+        if (mask == 0 || mask == 255) continue
+
+        var offset = row * grid.nx + column
+        var here = current + offset
+        var back = previous + offset
+        if (emit) {
+          ids[here] = @cast<u32>(counts.vertices)
+          vertex(out, counts.vertices, grid, { column, row, depth }, values, start + column)
+        }
+        counts.vertices++
+
+        var inside = (mask & 1) != 0
+        if (inside != ((mask & 2) != 0)) {
+          if (emit) quad(out, counts.indices, ids[back - grid.nx], ids[back], ids[here], ids[here - grid.nx], inside)
+          counts.indices += 6
+        }
+        if (inside != ((mask & 4) != 0)) {
+          if (emit) quad(out, counts.indices, ids[back - 1], ids[here - 1], ids[here], ids[back], inside)
+          counts.indices += 6
+        }
+        if (inside != ((mask & 16) != 0)) {
+          if (emit) quad(out, counts.indices, ids[here - grid.nx - 1], ids[here - grid.nx], ids[here], ids[here - 1], inside)
+          counts.indices += 6
+        }
+      }
+    }
+  }
+  return counts
+}
+
+fn fill<T>(buffer: &mut Vec<T>, count: usize, value: T) -> Result<bool, SolidError> {
+  if let .Err(_) = buffer.reserveExact(count) { return .Err(.Allocation) }
+  if let .Err(_) = buffer.pushRepeated(value, count) { return .Err(.Allocation) }
+  return .Ok(true)
+}
+
+pub fn mesh(heap: AllocRef, field: &Field) -> Result<Surface, SolidError> {
+  var grid = field.grid()
+  var values = field.values()
+  if (!closed(grid, values)) return .Err(.OpenBoundary)
+  var out: Surface = { Vec<Vec3>.new(heap), Vec<Vec3>.new(heap), Vec<u32>.new(heap) }
+  var ids = Vec<u32>.new(heap)
+  var counts = scan(grid, values, &mut out, ids.asMutSlice())
+  if (counts.vertices == 0) return .Ok(out)
+
+  var scratch = grid.nx * grid.ny * 2
+  var vertexBytes = @cast<u64>(counts.vertices) * 2 * Type.sizeOf<Vec3>()
+  var indexBytes = @cast<u64>(counts.indices + scratch) * Type.sizeOf<u32>()
+  if (vertexBytes + indexBytes > MAX_MESH_BYTES) return .Err(.MeshLimit)
+  try fill(&mut out.points, counts.vertices, Vec3.zero())
+  try fill(&mut out.directions, counts.vertices, Vec3.zero())
+  try fill(&mut out.triangles, counts.indices, 0u32)
+  try fill(&mut ids, scratch, 0u32)
+  _ = scan(grid, values, &mut out, ids.asMutSlice())
+  return .Ok(out)
+}

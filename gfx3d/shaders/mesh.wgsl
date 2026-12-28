@@ -293,7 +293,15 @@ fn surfaceAt(in: Point, front: bool) -> Surface {
   s.transmit = m.transmit;
   if (m.cloth.x > 0.0) {
     let wide = max(length(uvX * m.uv.xy), length(uvY * m.uv.xy)) * frame.size.x * frame.whole.z;
-    weaveAt(&s, m, in.uv * m.uv.xy + m.uv.zw, wide, in.tangent.w, front);
+    var weaveUV = in.uv * m.uv.xy + m.uv.zw;
+    if (m.weaveAngle != 0.0) {
+      let along = cos(m.weaveAngle);
+      let across = sin(m.weaveAngle);
+      weaveUV = vec2f(along * weaveUV.x - across * weaveUV.y, across * weaveUV.x + along * weaveUV.y);
+      let bitangent = cross(n, s.tangent) * (in.tangent.w * facing);
+      s.tangent = s.tangent * along - bitangent * across;
+    }
+    weaveAt(&s, m, weaveUV, wide, in.tangent.w, front);
   }
   //CUSTOM custom(&s, m.custom);
   // Normals that change within a pixel would sparkle. Roughness hides it.
@@ -323,6 +331,15 @@ struct Depths { @location(0) normal: vec4f, @location(1) motion: vec2f }
   let old = in.old.xy / in.old.w;
   return Depths(vec4f(s.normal, s.rough), (now - old) * vec2f(0.5, -0.5));
 }
+fn slabDistance(thickness: f32, ior: f32, cosine: f32) -> f32 {
+  return thickness / sqrt(1.0 - (1.0 - cosine * cosine) / (ior * ior));
+}
+fn slabTransmission(absorb: vec4f, path: f32) -> vec3f {
+  if (path <= 0.0 || absorb.w <= 0.0) { return vec3f(1.0); }
+  let passes = absorb.rgb > vec3f(0.0);
+  let tint = select(vec3f(1.0), absorb.rgb, passes);
+  return select(vec3f(0.0), pow(tint, vec3f(path / absorb.w)), passes);
+}
 // The share of light that glass holds back. Solid glass bends light away from its rims, so they are dark.
 fn heldBack(m: Material, in: Point, a: vec4f) -> f32 {
   let p = eyeView.viewProj;
@@ -331,7 +348,8 @@ fn heldBack(m: Material, in: Point, a: vec4f) -> f32 {
   let ray = cross(vec3f(p[0].x, p[1].x, p[2].x) - w * (c.x / c.w), vec3f(p[0].y, p[1].y, p[2].y) - w * (c.y / c.w));
   let slant = 1.0 - saturate1(abs(dot(normalize(in.normal), normalize(ray))));
   var color = a.rgb;
-  if (m.absorb.w > 0.0) { color *= pow(max(m.absorb.rgb, vec3f(1e-4)), vec3f(m.thick / m.absorb.w)); }
+  if (m.slab > 0.0) { color *= slabTransmission(m.absorb, slabDistance(m.thick, m.ior, 1.0 - slant)); }
+  else if (m.absorb.w > 0.0) { color *= pow(max(m.absorb.rgb, vec3f(1e-4)), vec3f(m.thick / m.absorb.w)); }
   let through = m.transmit * (1.0 - m.metal) * luma(color) * 0.92;
   return 1.0 - through * (1.0 - pow(slant, select(5.0, 2.5, m.thick > 0.0)));
 }

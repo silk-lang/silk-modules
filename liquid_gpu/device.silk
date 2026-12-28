@@ -1,0 +1,276 @@
+import gfx_math { Vec3 }
+import liquid { Cell, Frame }
+import model { BATCH, Budget, Config, WaterError }
+import shader { FLOW }
+import std.collections.vec { Vec }
+import std.mem { AllocRef }
+import std.num { f32IsFinite }
+import webgpu { BindingRange, ComputePipelineOptions, Device, DeviceRequest, GpuError, Handle }
+import webgpu_sys as sys
+test import webgpu { Diagnostics }
+
+const KINDS: usize = 10
+const NAMES: [KINDS]str<'static> = {
+  "clear", "arrive", "weigh", "press", "settle", "carry", "count", "show", "compact", "attributes",
+}
+
+pub struct Spawn { pub point: Vec3, pub dye: f32, pub height: f32 }
+pub enum Mode { Advance, Fill, Inspect }
+pub struct Batch { pub words: [2048]u32, pub count: u32, pub slots: u32 }
+pub struct Ledger {
+  pub active: u32, pub added: u32, pub removed: u32, pub dyeActive: u64, pub dyeIn: u64, pub dyeOut: u64,
+}
+
+static assert(Type.sizeOf<Spawn>() == 20)
+static assert(Type.sizeOf<Cell>() == 20)
+static assert(BATCH * 64 == 2048)
+
+fn bytes<T>(values: &[T]) -> &[u8] {
+  var result: &[u8] = {
+    .ptr = unsafe { @cast<*const u8>(values.ptr) }, .len = values.len * Type.sizeOf<T>()
+  }
+  return result
+}
+
+fn gpu<T>(result: Result<T, GpuError>) -> Result<T, WaterError> {
+  return match result {
+    .Ok(value) => .Ok(value),
+    .Err(reason) => {
+      if (reason == .Allocation) return .Err(.Allocation)
+      return .Err(.Gpu(reason))
+    },
+  }
+}
+
+pub struct Adapter {
+  pub maxBufferBytes: u64, pub maxStorageBytes: u64, pub storageBindings: u32,
+  pub maxWorkgroups: u32, pub baselineCompute: bool,
+}
+
+impl Adapter {
+  pub fn supports(self: Self, cfg: Config) -> bool {
+    var cost = match cfg.preflight() { .Ok(value) => value, .Err(_) => { return false } }
+    return self.fits(cfg, cost)
+  }
+
+  fn fits(self: Self, cfg: Config, cost: Budget) -> bool {
+    var cells = cfg.grid.bytes() / 4
+    return self.baselineCompute && self.storageBindings >= 8 && self.maxStorageBytes >= cost.largestBinding
+      && self.maxBufferBytes >= cost.largestBinding && self.maxBufferBytes >= cells * 20 + 64
+      && self.maxBufferBytes >= BATCH * 256 && self.maxWorkgroups >= (cells + 63) / 64
+      && self.maxWorkgroups >= (cfg.capacity + 63) / 64
+  }
+}
+
+fn adapter(limits: sys.WGPULimits) -> Adapter {
+  var baseline = limits.maxUniformBufferBindingSize >= 256 && limits.maxDynamicUniformBuffersPerPipelineLayout >= 1
+    && limits.minUniformBufferOffsetAlignment > 0 && 256 % limits.minUniformBufferOffsetAlignment == 0
+    && limits.maxBindGroups >= 1 && limits.maxBindingsPerBindGroup >= 9
+    && limits.maxUniformBuffersPerShaderStage >= 1 && limits.maxComputeInvocationsPerWorkgroup >= 64
+    && limits.maxComputeWorkgroupSizeX >= 64
+  return {
+    limits.maxBufferSize, limits.maxStorageBufferBindingSize, limits.maxStorageBuffersPerShaderStage,
+    limits.maxComputeWorkgroupsPerDimension, baseline
+  }
+}
+
+fn startAdapter(heap: AllocRef, path: str) -> Result<DeviceRequest, WaterError> {
+  if (path.len == 0) return .Err(.Gpu(.MissingLibrary))
+  for (var index: usize = 0; index < path.len; index++) if (path[index] == 0) return .Err(.Gpu(.MissingLibrary))
+  var request = try gpu(DeviceRequest.start(heap, path, { .powerPreference = sys.WGPUPowerPreference_HighPerformance }))
+  try gpu(request.wait())
+  return .Ok(request)
+}
+
+pub fn inspectAdapter(heap: AllocRef, path: str) -> Result<Adapter, WaterError> {
+  var request = try startAdapter(heap, path)
+  return .Ok(adapter(try gpu(request.adapterLimits())))
+}
+
+fn openDevice(heap: AllocRef, path: str, cfg: Config, cost: Budget) -> Result<Device, WaterError> {
+  var request = try startAdapter(heap, path)
+  var able = try gpu(request.adapterLimits())
+  if (!adapter(able).fits(cfg, cost)) return .Err(.Unsupported)
+  var limits = sys.WGPULimits.init()
+  limits.maxBufferSize = able.maxBufferSize
+  limits.maxStorageBufferBindingSize = able.maxStorageBufferBindingSize
+  var none: &[u32] = {}
+  try gpu(request.startDeviceWith({ .features = none, .requiredLimits = .Some(&limits) }))
+  try gpu(request.wait())
+  var device = try gpu(request.finish())
+  if (!adapter(device.limits).fits(cfg, cost)) return .Err(.Unsupported)
+  return .Ok(device)
+}
+
+struct Resources {
+  numbers: Handle, walls: Handle, output: Handle, ledger: Handle, spawns: Handle, staging: Handle,
+  pipelines: [KINDS]Handle, groups: [2]Handle,
+}
+
+fn resources(device: &mut Device, cells: u64, capacity: u64) -> Result<Resources, GpuError> {
+  var list: [9]sys.WGPUBindGroupLayoutEntry = {}
+  for (var index: u32 = 0; index < 9; index++) {
+    list[index].binding = index
+    list[index].visibility = sys.WGPUShaderStage_Compute
+    list[index].buffer.kind = index == 4 || index == 8 ? sys.WGPUBufferBindingType_ReadOnlyStorage : sys.WGPUBufferBindingType_Storage
+  }
+  list[0].buffer.kind = sys.WGPUBufferBindingType_Uniform
+  list[0].buffer.hasDynamicOffset = 1
+  var layouts: [1]Handle = { try device.bindGroupLayout(list, "liquid") }
+  var layout = try device.pipelineLayout(layouts, 0, "liquid")
+  var shader = try device.createShader("liquid", FLOW)
+  try device.checkErrors()
+  var result: Resources = {}
+  for (var index: usize = 0; index < KINDS; index++) {
+    var options: ComputePipelineOptions = {
+      .label = NAMES[index], .layout = layout,
+      .compute = { .shader = shader, .entry = NAMES[index] }
+    }
+    result.pipelines[index] = try device.createComputePipeline(&options)
+  }
+  try device.checkErrors()
+
+  var store = sys.WGPUBufferUsage_Storage | sys.WGPUBufferUsage_CopyDst | sys.WGPUBufferUsage_CopySrc
+  result.numbers = try device.buffer(BATCH * 256, sys.WGPUBufferUsage_Uniform | sys.WGPUBufferUsage_CopyDst)
+  var particles = try device.buffer(capacity * 80, store)
+  var next = try device.buffer(capacity * 80, store)
+  var grid = try device.buffer(cells * 20, store)
+  var speed = try device.buffer(cells * 16, store)
+  result.walls = try device.buffer(cells * 4, store)
+  result.output = try device.buffer(cells * 20, store)
+  result.ledger = try device.buffer(64, store)
+  result.spawns = try device.buffer(capacity * 20, store)
+  result.staging = try device.buffer(cells * 20 + 64, sys.WGPUBufferUsage_MapRead | sys.WGPUBufferUsage_CopyDst)
+  try device.checkErrors()
+
+  var bound: [9]BindingRange = {
+    { 0, result.numbers, 0, 256 }, { 1, particles, 0, 0 }, { 2, grid, 0, 0 },
+    { 3, speed, 0, 0 }, { 4, result.walls, 0, 0 }, { 5, result.output, 0, 0 }, { 6, next, 0, 0 },
+    { 7, result.ledger, 0, 0 }, { 8, result.spawns, 0, 0 }
+  }
+  result.groups[0] = try device.bindGroupRanges(layouts[0], bound)
+  bound[1] = { 1, next, 0, 0 }
+  bound[6] = { 6, particles, 0, 0 }
+  result.groups[1] = try device.bindGroupRanges(layouts[0], bound)
+  try device.checkErrors()
+  return .Ok(result)
+}
+
+fn wide(words: &[u32], index: usize) -> u64 {
+  return @cast<u64>(words[index]) | (@cast<u64>(words[index + 1]) << 32)
+}
+
+pub struct Engine {
+  device: Device, buffers: Resources, flipped: usize, cells: usize, scratch: Vec<u32>, pub spawns: Vec<Spawn>,
+}
+
+impl Engine {
+  pub fn open(heap: AllocRef, path: str, cfg: Config, cost: Budget) -> Result<Self, WaterError> {
+    var device = try openDevice(heap, path, cfg, cost)
+    var cells = cfg.grid.bytes() / 4
+    var buffers = try gpu(resources(&mut device, cells, cfg.capacity))
+    var scratch = Vec<u32>.new(heap)
+    var words = cells * 5 + 16
+    if let .Err(_) = scratch.reserveExact(words) { return .Err(.Allocation) }
+    if let .Err(_) = scratch.pushRepeated(@bitcast<u32>(1000000.0f), words) { return .Err(.Allocation) }
+    try gpu(device.writeBuffer(buffers.walls, 0, bytes(scratch.asSlice()[..cells])))
+    try gpu(device.checkErrors())
+    var spawns = Vec<Spawn>.new(heap)
+    if let .Err(_) = spawns.reserveExact(cfg.capacity) { return .Err(.Allocation) }
+    var empty: Spawn = {}
+    if let .Err(_) = spawns.pushRepeated(empty, cfg.capacity) { return .Err(.Allocation) }
+    return .Ok({ device, buffers, 0, cells, scratch, spawns })
+  }
+
+  pub fn upload(self: &mut Self, distances: &[f32], spacing: f32) -> Result<bool, WaterError> {
+    if (distances.len != self.cells) return .Err(.GridMismatch)
+    var values = self.scratch.asMutSlice()
+    for (var index: usize = 0; index < distances.len; index++) {
+      var value = distances[index] / spacing
+      if (!f32IsFinite(value)) return .Err(.Walls)
+      values[index] = @bitcast<u32>(value)
+    }
+    try gpu(self.device.writeBuffer(self.buffers.walls, 0, bytes(self.scratch.asSlice()[..self.cells])))
+    return gpu(self.device.checkErrors())
+  }
+
+  fn submit(self: &mut Self, batch: &Batch, mode: Mode) -> Result<bool, GpuError> {
+    var buffers = self.buffers
+    var group = buffers.groups[self.flipped]
+    var tiles = @cast<u32>((self.cells + 63) / 64)
+    var device = &mut self.device
+    try device.writeBuffer(buffers.numbers, 0, bytes(batch.words[..batch.count * 64]))
+    if (batch.slots > 0) try device.writeBuffer(buffers.spawns, 0, bytes(self.spawns.asSlice()[..batch.slots]))
+    try device.begin()
+    try device.clearBuffer(buffers.ledger, 0, 64)
+    {
+      var pass = try device.beginComputePass()
+      for (var tick: u32 = 0; tick < batch.count; tick++) {
+        var offset: [1]u32 = { tick * 256 }
+        var particles = (batch.words[tick * 64 + 3] + 63) / 64
+        var arrivals = (batch.words[tick * 64 + 17] + 63) / 64
+        try pass.setBindGroup(0, group, offset)
+        if (mode == .Advance || mode == .Fill) {
+          var work: [6]u32 = { tiles, arrivals, particles, particles, tiles, particles }
+          for (var kind: usize = 0; kind < 6; kind++) {
+            if (work[kind] == 0 || (mode == .Fill && kind != 1)) continue
+            try pass.setPipeline(buffers.pipelines[kind])
+            pass.dispatchWorkgroups(work[kind], 1, 1)
+          }
+        }
+        if (tick + 1 != batch.count) continue
+        if (mode == .Inspect) {
+          var kinds: [4]usize = { 0, 6, 9, 7 }
+          var sizes: [4]u32 = { tiles, particles, particles, tiles }
+          for (var index: usize = 0; index < 4; index++) {
+            if (sizes[index] == 0) continue
+            try pass.setPipeline(buffers.pipelines[kinds[index]])
+            pass.dispatchWorkgroups(sizes[index], 1, 1)
+          }
+        } else if (particles > 0) {
+          try pass.setPipeline(buffers.pipelines[8])
+          pass.dispatchWorkgroups(particles, 1, 1)
+        }
+      }
+    }
+    try device.copyBuffer(buffers.ledger, 0, buffers.staging, 0, 64)
+    var size: usize = 64
+    if (mode == .Inspect) {
+      try device.copyBuffer(buffers.output, 0, buffers.staging, 64, self.cells * 20)
+      size += self.cells * 20
+    }
+    try device.submit()
+    var dst: &mut [u8] = { .ptr = unsafe { @cast<*u8>(self.scratch.asMutSlice().ptr) }, .len = size }
+    try device.readBuffer(buffers.staging, 0, dst)
+    return device.checkErrors()
+  }
+
+  pub fn run(self: &mut Self, batch: &Batch, mode: Mode) -> Result<Ledger, WaterError> {
+    if let .Err(reason) = self.submit(batch, mode) {
+      self.device.discard()
+      return .Err(.Gpu(reason))
+    }
+    self.flipped = 1 - self.flipped
+    var words = self.scratch.asSlice()
+    if ((words[3] & 1) != 0) return .Err(.Spawn)
+    if (words[3] != 0) return .Err(.Numeric)
+    return .Ok({
+      words[0], words[1], words[2], wide(words, 4), wide(words, 6), wide(words, 8)
+    })
+  }
+
+  pub fn copyFrame(self: &Self, frame: &mut Frame) -> Result<bool, WaterError> {
+    var values: &[Cell] = {
+      .ptr = unsafe { @cast<*const Cell>(self.scratch.asSlice().ptr + 16) }, .len = self.cells
+    }
+    if let .Err(_) = frame.replace(values) { return .Err(.Numeric) }
+    return .Ok(true)
+  }
+}
+
+static if (Build.isTest) {
+  pub fn injectLoss(engine: &mut Engine) -> Result<Diagnostics, GpuError> {
+    try engine.device.simulateUnexpectedLossForTest(42, "injected device loss")
+    return .Ok(engine.device.diagnostics())
+  }
+}

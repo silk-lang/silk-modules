@@ -139,13 +139,74 @@ Springs and dampers, tyres that slide and lock, an engine with a torque curve an
 
 ## Cloth, ropes and jelly
 
+Start with the [live scarf and sliding curtain](cloth_examples/README.md). The scarf needs no recorder. The curtain uses the same sheet view for a live simulation and a reopened take. With `physics` imported as `p`, `Transform` and `Vec3` from `gfx_math`, and a world and allocator:
+
 ```silk
-var flag = p.Soft.cloth(alloc, Transform.identity(), 3.0, 2.0, 30, 20)
-flag.pinWhere(|i: u32, at: Vec3| at.x < -1.49)
-flag.wind = { 8.0, 0.0, 2.0 }
-flag.step(&mut world, dt)                // before world.step
-// Draw flag.points with flag.triangles.
+var scarf = p.Soft.cloth(alloc, Transform.identity(), 1.6, 0.45, 24, 8)
+if (scarf.failed() || !scarf.pinCorners(.Top)) return 1
+scarf.wind = Vec3.new(0.4, 0, 1)
+scarf.step(&mut world, dt)
+if (scarf.failed()) return 1
+var view = scarf.sheet()
 ```
+
+### Choose and move points
+
+`Soft.cloth` starts upright, facing +Z, centred at the transform, at 0.2 kg/m². Give positive sizes in metres. `columns` and `rows` count **cells**. The scarf has 25 × 9 points. `scarf.grid()` copies the cell counts; `grid.count()` gives the point count. A zero input count still means one cell for compatibility. The index limits are 16,777,215 cells per axis and 715,827,882 cells overall, not a memory budget. Keep grids small enough for the points, triangles, links and solver workspace to fit.
+
+- `grid.at(column, row)` starts at `(0, 0)` in the top left and ends at `(columns, rows)`. Rows run down the original sheet, even after it rotates.
+- `grid.edge(.Top, offset)` and `.Bottom` go left to right; `.Left` and `.Right` go top to bottom. `pinCorners(side)` holds both ends; `pinEdge(side)` holds the whole edge.
+- `grid.nearest(across, down)` maps fractions in `[0, 1]` to the nearest point, rounding ties towards the larger index. All three selectors return `Option<u32>`: invalid inputs give `.None` before rounding. Pass the index to `pin`, `place`, `tie` or `free`.
+
+```silk
+var grid = scarf.grid()
+if let .Some(index) = grid.edge(.Top, 0) {
+  scarf.place(index, Vec3.new(-0.65, 0.225, 0))
+}
+```
+
+`place` sets a world-space position, not a velocity or a new rest shape. Move a pinned point before each step. Use `tie` to follow a moving body with its velocity. `isPinned(index)` reports a **zero inverse mass now** (also a fixed or kinematic tie once prepared), not membership in the tie list. A dynamic tie can have nonzero inverse mass. Out-of-range indices return false.
+
+`sheet()` returns a `p.SheetView` with the original `width`, `height`, `columns`, `rows` and a borrowed, read-only slice of world-space `positions` in row-major order. `view.grid()` works on live and replay views. Consume or copy positions before mutating, stepping or dropping the owner. A failed soft body, a non-cloth object or a sheet already stepped with tearing enabled has an empty view and no selectable grid. Disabling tearing later cannot reconstruct an intact sheet. Use the existing `points` and `triangles` to draw a torn mesh.
+
+[Cloth recording](../cloth_bake/README.md) requires a fixed grid with `tearAt = 0` throughout. If recording rejects a sheet after a tearing step, discard the unfinished take, recreate the cloth with tearing off, reapply its setup and restart from preroll. Don't resume from the rejected frame: the new simulation needs its earlier motion.
+
+### Gather a curtain and weight its hem
+
+Set the starting positions, edit the rest lengths **once**, then move the supports during the simulation:
+
+```silk
+var curtain = p.Soft.cloth(alloc, Transform.identity(), 2, 2, 40, 40)
+if (curtain.failed()) return 1
+if (!curtain.placeGrid(|point: p.ClothPoint| {
+  var ridge = point.column % 2 == 0 ? 0.0f : 0.03f
+  return Vec3.new(1.6f * (point.across - 0.5f), 1.0f - 2.0f * point.down, ridge)
+})) return 1
+if (!curtain.gather(|from: p.ClothPoint, to: p.ClothPoint| {
+  var top = from.row == 0 && to.row == 0
+  var scale = from.row == to.row ? 1.0f : 1.002f
+  return p.RestEdit { .blend = top ? 1.0f : 0.0f, .scale = scale }
+})) return 1
+if (!curtain.pinEdge(.Top)) return 1
+if (!curtain.massProfile(|point: p.ClothPoint| point.down == 1.0f ? 3.0f : 1.0f)) return 1
+curtain.localDamping = 4.0f
+```
+
+`ClothPoint` gives `index`, `column`, `row` and normalized `across`, `down`. Callbacks run synchronously; they are not retained. Return finite world positions from `placeGrid`. It moves **all** points, including held ones, without resetting velocities.
+
+`gather` visits each stretch and bend connection, including diagonals. It multiplies the existing rest length by a positive `scale`, then blends it towards the distance between the two placed points. `blend` must be in `[0, 1]`: 1 adopts the placed distance, 0 keeps the scaled length. Use `{ .blend = 0, .scale = 1 }` to leave a connection alone. The result must be finite and positive. Repeating a partial blend or scale compounds it. This edits distance constraints only, not the `firm` shape target or self-collision reference positions. Don't depend on visit order.
+
+`massProfile` replaces each free point's mass with its **dry mass × positive factor**. Total mass changes; there is no normalization. Applying the same profile twice has the same effect as applying it once. A factor of 1 restores that point. The first profile snapshots the current distribution. `weigh(kg)` starts a new uniform dry distribution, and `free(index, kg)` gives that point a new dry mass. Pins and body ties are skipped. Use these calls rather than mixing profiles with raw changes to `weights`.
+
+Grid edits return `false` without partially applying a bad profile. Check the grid, finite values, scales and blend range, correct the callback and retry. If `failed()` is true instead, stop and recreate the sheet with valid dimensions and sufficient storage. The sheet owns its buffers; keep its allocator alive until drop. Recreate it to restart from rest. Placement and mass edits take linear time; the dry snapshot retains one `f32` per point. Gathering costs linear time and a temporary `f32` per connection. No graphics or file access is involved.
+
+### Calm local vibration
+
+`localDamping` is a rate in s⁻¹ for intact cloth, **off by default**. Try 4, then check the unfiltered motion at your actual step size. Zero, negative and nonfinite values do nothing. Once per outer step, each horizontal or vertical neighbour pair exchanges a fraction `-expm1(-8 × rate × dt) / 8` of its relative velocity. The lighter point takes that fraction; the heavier takes proportionally less. The exchange uses one velocity snapshot, preserves free-pair momentum, leaves fixed points alone and cannot slow uniform translation. Each point has at most four neighbours and receives at most half its velocity from them. It reuses solver scratch and costs linear time. `drag` still slows the whole sheet, `air` interacts with wind and `damping` controls stretching.
+
+In the [gust regression](src/cloth_tests.silk), a 10 × 16 sheet hangs by its top edge in a 0.25 s gust, then still air. We measured the RMS change between successive raw accelerations at the middle and hem over seconds 0.5–3, the first hem peak and the time between downward zero crossings. At 60 Hz, 4/s lowered jitter from 1.72 to 0.82 m/s²; at 96 Hz, from 25.84 to 3.31 m/s². Peak displacement and period changed by less than 4% in both cases. These figures held with self-collision on and off; this upright sheet did not fold onto itself. **More is not always smoother**: 12/s gave 0.68 at 60 Hz but 33.38 at 96 Hz. Compare rates at a fixed solver step, not at playback frame rate.
+
+### Other soft bodies
 
 `Soft.rope(from, to, pieces, mass)`, `Soft.ball` and `Soft.mesh` work the same way. The fields are `stretch stiff firm pressure tearAt thickness friction drag damping gravity wind gusts selfCollide substeps mask`. `tie` holds a point to a body, which feels the pull. They push bodies and are pushed by them.
 

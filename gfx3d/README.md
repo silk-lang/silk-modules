@@ -35,7 +35,7 @@ Pictures and films need no window or screen. On a machine without a GPU, point `
 - Right-handed, Y up. A camera or light looks along -Z.
 - Colours are written the way designers write them, `"#ffb84d"`, and light is added up linearly.
 - A light of intensity 1 makes a white surface that faces it exactly white, one metre away for lamps. A lamp 4 metres away needs 16.
-- Building a scene never fails with an error to handle. A call that cannot work does nothing, and `scene.problem()` says what went wrong first. Only files and the GPU return a `Result`.
+- Check `scene.problem()` for the first rejected scene edit. File and GPU operations return a `Result`, as do checked operations such as configuring [textiles](TEXTILES.md) or [optics](OPTICS.md) and [developing a frame](DEVELOP.md).
 - `Node`, `Shape`, `Material`, `Light` and `Camera` are plain values. Copy them freely.
 
 ## For agents: from a prompt to a good picture

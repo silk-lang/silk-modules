@@ -15,6 +15,7 @@ struct Cloth {
   warp: Yarn, weft: Yarn,
   // Reflection of a single fibre, the share of light that goes every way, and light through the cloth.
   gloss: f32, chalk: f32, thin: f32,
+  throughTint: vec3f,
   // Threads that stand up from the cloth, like the pile of velvet.
   pile: bool,
 }
@@ -58,7 +59,7 @@ fn clothThrough(c: Cloth, l: vec3f, sun: bool) -> vec3f {
   // Where a fold turns away, there is more thread on the way to the eye.
   let slant = mix(0.35, 1.1, smoothstep(0.3, 1.0, saturate1(dot(c.n, c.v))));
   let sent = select(0.7 + 1.6 * forward, CLOTH_EVEN * slant + CLOTH_AHEAD * forward, sun);
-  return color * sqrt(color) * (saturate1(-dot(c.n, l)) * c.thin * sent / PI);
+  return color * sqrt(color) * (saturate1(-dot(c.n, l)) * c.thin * sent / PI) * c.throughTint;
 }
 
 // The surroundings, seen in a few places on the cone of each thread.
@@ -95,9 +96,11 @@ fn litCloth(s: Surface, m: Material, v: vec3f, pixel: vec2f, receives: bool, sol
   c.gloss = m.yarn.w;
   c.chalk = m.yarn.x;
   c.thin = m.thin;
+  c.throughTint = m.throughTint;
   let weft = normalize(s.tangent - s.normal * dot(s.tangent, s.normal));
   let warp = cross(s.normal, weft);
-  let tint = s.color * (1.0 + s.weave.x);
+  var tint = s.color * (1.0 + s.weave.x);
+  if (m.textile > 0.0) { tint = max(tint, vec3f(0.0)); }
   c.warp = Yarn(normalize(warp + s.normal * s.weave.y), s.weave.w, tint * m.warp.rgb, m.warp.w);
   c.pile = m.cloth.y > 1.0;
   if (c.pile) {
@@ -177,6 +180,10 @@ fn litCloth(s: Surface, m: Material, v: vec3f, pixel: vec2f, receives: bool, sol
   let many = max(vec3f(open), ((open * (2.0404 * color - 0.3324) + (-4.7951 * color + 0.6417)) * open + (2.7552 * color + 0.6903)) * open);
   light += (yarnAround(c, c.warp, s.smoothNormal, near) * c.warp.share + yarnAround(c, c.weft, s.smoothNormal, near) * c.weft.share) * many * mix(open, 1.0, 0.5);
   light += color * (near.soft * many * c.chalk + bounce);
-  if (m.thin > 0.0) { light += color * sqrt(color) * near.back * (m.thin * 0.7 * open); }
+  if (m.thin > 0.0) { light += color * sqrt(color) * near.back * (m.thin * 0.7 * open) * c.throughTint; }
+  if (m.edgeFuzz > 0.0) {
+    let rim = 1.0 - saturate1(abs(dot(s.smoothNormal, v)));
+    light += (light * 0.65 + near.soft * color * (0.2 * open)) * (m.edgeFuzz * rim * rim);
+  }
   return vec4f(light * (1.0 - s.hidden) + s.glow, s.alpha);
 }

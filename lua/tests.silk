@@ -1,0 +1,277 @@
+import lib { Runtime, Options }
+import std.env
+import std.io
+import std.mem { AllocRef, SystemAllocator, Allocator, Layout, AllocError }
+import std.mem.metrics { MeteredAllocator }
+import std.time { Instant }
+test import std.testing { expectOk, expectTrue, expectEqual, expectErr, markUncacheable, skip, testAlloc }
+
+extern fn printf(format: *const char, ...) -> i32
+
+test "reject absent paths and invalid limit options" {
+  expectTrue(expectErr(Runtime.open(testAlloc(), "")).code == .Library)
+  expectTrue(expectErr(Runtime.open(testAlloc(), "/absent/lua/lib")).code == .Library)
+  expectTrue(expectErr(Runtime.open(testAlloc(), "not\0lib")).code == .Library)
+  var limits = Options.defaults()
+  limits.bytes = 65535
+  expectTrue(expectErr(limits.validate()).code == .Limits)
+  limits.bytes = 65536
+  limits.instructions = 100000001
+  expectTrue(expectErr(limits.validate()).code == .Limits)
+}
+
+test "an incompatible library is rejected before state creation" {
+  markUncacheable()
+  var path = expectOk(env.get(testAlloc(), "SILK_LUA_INCOMPATIBLE"))
+  if let .Some(value) = &path {
+    expectTrue(expectErr(Runtime.open(testAlloc(), value.asStr())).code == .Incompatible)
+  } else {
+    skip("set SILK_LUA_INCOMPATIBLE to an existing incompatible library, e.g. LuaJIT")
+    return
+  }
+}
+
+fn withLua(run: fn(str)) {
+  markUncacheable()
+  var path = expectOk(env.get(testAlloc(), "SILK_LUA"))
+  if let .Some(value) = &path { run (value.asStr()) } else {
+    skip("set SILK_LUA to the PUC Lua 5.5 shared library")
+    return
+  }
+}
+
+fn basic(path: str) {
+  var vm = expectOk(Runtime.open(testAlloc(), path))
+  var result = vm.run("sum.lua", "local n=0; for i=1,6 do n=n+i end; return n")
+  if let .Err(problem) = result { io.eprintln(problem.message()) }
+  _ = expectOk(result)
+  expectEqual<f64>(expectOk(vm.number()), 21)
+}
+
+test "evaluate real Lua" { withLua(basic) }
+
+const PRELUDE: str =
+"local co, line = coroutine, sourceLine\n"
+"coroutine, sourceLine = nil, nil\n"
+"function track(body) thread=co.create(body) end\n"
+"function emit(text) result={{line(2),text}} end\n"
+"function finish() local ok,msg=co.resume(thread); if not ok then error(msg,0) end; return result end\n"
+
+fn wrapped(path: str) {
+  var vm = expectOk(Runtime.open(testAlloc(), path))
+  var opts = Options.defaults()
+  var result = vm.runWith("route.lua", "track(function()\n emit('hello')\nend)", PRELUDE, "return finish()", opts)
+  if let .Err(problem) = result { io.eprintln(problem.message()) }
+  _ = expectOk(result)
+  expectEqual<usize>(expectOk(vm.rows()), 1)
+  expectEqual<f64>(expectOk(vm.numberAt(1, 1)), 2)
+  expectTrue(expectOk(vm.textAt(1, 2)) == "hello")
+  var err = expectErr(vm.runWith("route.lua", "track(function()\n error('bad')\nend)", PRELUDE, "return finish()", opts))
+  expectEqual<u32>(err.line, 2)
+  expectTrue(err.message() == "route.lua:2: bad")
+  opts.instructions = 3000
+  var loop = expectErr(vm.runWith("route.lua", "track(function() while true do end end)", PRELUDE, "return finish()", opts))
+  expectTrue(loop.code == .Instructions)
+}
+
+test "coroutine labels, result rows, errors and shared instruction limit" { withLua(wrapped) }
+
+fn inventory(path: str) {
+  var vm = expectOk(Runtime.open(testAlloc(), path))
+  var opts = Options.defaults()
+  opts.seed = 17
+  var before = "rows={}; function item(name,n) rows[#rows+1]={name,n,sourceLine(2)} end"
+  var source = "item('nuts',6)\nitem('bolts',3*4)"
+  _ = expectOk(vm.runWith("stock.lua", source, before, "return rows", opts))
+  expectEqual<usize>(expectOk(vm.rows()), 2)
+  expectTrue(expectOk(vm.textAt(2, 1)) == "bolts")
+  expectEqual<f64>(expectOk(vm.numberAt(2, 2)), 12)
+  expectEqual<f64>(expectOk(vm.numberAt(2, 3)), 2)
+}
+
+test "collect rows from a host-defined Lua function with call site line numbers" { withLua(inventory) }
+
+fn environment(path: str) {
+  var vm = expectOk(Runtime.open(testAlloc(), path))
+  var source: str =
+  "assert(_VERSION=='Lua 5.5')\n"
+  "assert(not io and not os and not debug and not package and not require)\n"
+  "assert(not getmetatable and not setmetatable and not print and not warn)\n"
+  "assert(not loadfile and not dofile and not load and not pcall and not xpcall)\n"
+  "assert(not math.randomseed and not string.dump and not leftover)\n"
+  "leftover=true; return math.random()"
+  var opts = Options.defaults()
+  opts.seed = 17
+  _ = expectOk(vm.runWith("a", source, "", "", opts))
+  var first = expectOk(vm.number())
+  opts.seed = 18
+  _ = expectOk(vm.runWith("b", source, "", "", opts))
+  expectTrue(first != expectOk(vm.number()))
+  opts.seed = 17
+  _ = expectOk(vm.runWith("a", source, "", "", opts))
+  expectEqual<f64>(first, expectOk(vm.number()))
+}
+
+test "fresh isolated globals and deterministic seed without ambient host access" { withLua(environment) }
+
+fn stack(path: str) {
+  var vm = expectOk(Runtime.open(testAlloc(), path))
+  expectTrue(expectErr(vm.number()).code == .ResultType)
+  _ = expectOk(vm.run("cells", "return {{'17',3.5},false,{'a'..string.char(0)..'b'}}"))
+  var saved = expectOk(vm.textAt(3, 1))
+  for (var index = 0; index < 2048; index++) {
+    expectTrue(expectErr(vm.numberAt(1, 1)).code == .ResultType)
+    expectTrue(expectErr(vm.textAt(1, 2)).code == .ResultType)
+    expectTrue(expectErr(vm.textAt(2, 1)).code == .Index)
+    expectEqual<f64>(expectOk(vm.numberAt(1, 2)), 3.5)
+  }
+  expectTrue(saved == "a\0b")
+  expectTrue(expectErr(vm.textAt(1, 0)).code == .Index)
+  expectTrue(expectErr(vm.numberAt(0, 1)).code == .Index)
+  expectTrue(expectErr(vm.textAt(4, 1)).code == .Index)
+  vm.clear()
+  expectTrue(expectErr(vm.rows()).code == .ResultType)
+  _ = expectOk(vm.run("again", "return 'ok'"))
+  expectTrue(expectOk(vm.text()) == "ok")
+}
+
+test "typed access preserves stack depth and views across failed and successful lookups" { withLua(stack) }
+
+fn cancelNow(steps: u32) -> bool { return steps > 0 }
+fn cancelLater(steps: u32) -> bool { return steps < 2000 }
+
+fn limits(path: str) {
+  var vm = expectOk(Runtime.open(testAlloc(), path))
+  var opts = Options.defaults()
+  opts.progress = .Some(cancelNow)
+  expectTrue(expectErr(vm.runWith("never", "bad syntax", "", "", opts)).code == .Cancelled)
+  opts.progress = .Some(cancelLater)
+  var loop: str = "local co=coroutine.create(function() repeat until false end); coroutine.resume(co); return 7"
+  expectTrue(expectErr(vm.runWith("loop", loop, "", "", opts)).code == .Cancelled)
+  opts.progress = .None
+  opts.instructions = 2000
+  expectTrue(expectErr(vm.runWith("loop", loop, "", "", opts)).code == .Instructions)
+  var split = "for i=1,20 do coroutine.resume(coroutine.create(function() for j=1,250 do end end)) end"
+  expectTrue(expectErr(vm.runWith("split", split, "", "", opts)).code == .Instructions)
+  var spin = expectErr(vm.runWith("spin", "\nwhile true do end", "", "", opts))
+  expectTrue(spin.code == .Instructions && spin.line == 2)
+  opts.bytes = 65536
+  var large = expectErr(vm.runWith("memory", "return string.rep('abc',50000)", "", "", opts))
+  expectTrue(large.code == .Memory)
+  expectTrue(vm.peakBytes() <= opts.bytes)
+  _ = expectOk(vm.run("retry", "return 4"))
+  expectEqual<f64>(expectOk(vm.number()), 4)
+}
+
+test "entry, main and coroutine interruption including a swallowed resume failure; memory limit and retry" { withLua(limits) }
+
+fn errors(path: str) {
+  var vm = expectOk(Runtime.open(testAlloc(), path))
+  var bad = expectErr(vm.run("bad.lua", "local a=1\nreturn )"))
+  expectTrue(bad.code == .Syntax && bad.line == 2)
+  expectTrue(expectErr(vm.run("", "")).code == .Name)
+  expectTrue(expectErr(vm.run("bad\0name", "")).code == .Name)
+  expectTrue(expectErr(vm.run("binary", "\x1bLua")).code == .Syntax)
+  expectTrue(expectErr(vm.run("table", "error({})")).code == .Execution)
+  var truncated = expectErr(vm.run("long", "error(string.rep('!',1000))"))
+  expectTrue(truncated.message().len == 256 && truncated.message()[253..] == "...")
+  var bytes: [65537]u8 = {}
+  var source: str = { .ptr = bytes[..].ptr, .len = 65537 }
+  expectTrue(expectErr(vm.run("large", source)).code == .Source)
+  _ = expectOk(vm.run("retry", "return 1"))
+  expectTrue(bad.message()[..10] == "bad.lua:2:")
+}
+
+test "text only, bounded inputs, copied source diagnostics outlive failed runs" { withLua(errors) }
+
+fn lifetime(path: str) {
+  var backing = SystemAllocator.new()
+  var meter = MeteredAllocator.new(&mut backing)
+  var heap = AllocRef.from(&mut meter)
+  var start = Instant.now()
+  var chunk: str = "local total=0; for i=1,100 do total=total+i end; return total"
+  for (var index = 0; index < 100; index++) {
+    {
+      var vm = expectOk(Runtime.open(heap, path))
+      _ = expectOk(vm.run("loop", chunk))
+      expectEqual<f64>(expectOk(vm.number()), 5050)
+    }
+    expectEqual<usize>(meter.snapshot().liveBytes, 0)
+  }
+  var reopened = start.elapsed().asNs()
+  var warm: u64 = 0
+  {
+    var vm = expectOk(Runtime.open(heap, path))
+    var empty = meter.snapshot().liveBytes
+    start = Instant.now()
+    for (var index = 0; index < 100; index++) {
+      _ = expectOk(vm.run("loop", chunk))
+      vm.clear()
+      expectEqual<usize>(meter.snapshot().liveBytes, empty)
+    }
+    warm = start.elapsed().asNs()
+  }
+  var metrics = meter.snapshot()
+  expectEqual<usize>(metrics.liveBytes, 0)
+  expectTrue(metrics.peakBytes > 0 && metrics.peakBytes < 8388608)
+  var report = expectOk(env.get(testAlloc(), "SILK_LUA_BENCH"))
+  if let .Some(_) = &report {
+    unsafe {
+      _ = printf("100 open/run/drop %llu ns; 100 run/clear %llu ns; peak %llu B; live %llu B\n", reopened, warm, metrics.peakBytes, metrics.liveBytes)
+    }
+  }
+}
+
+test "100 load and unload cycles and 100 fresh runs return caller memory" { withLua(lifetime) }
+
+struct Gate { heap: AllocRef, allowed: usize }
+
+impl Allocator for Gate {
+  fn alloc(self: &mut Self, layout: Layout) -> Result<*void, AllocError> {
+    if (self.allowed == 0) return .Err(.OutOfMemory)
+    self.allowed--
+    return self.heap.allocZeroed(layout)
+  }
+  fn allocZeroed(self: &mut Self, layout: Layout) -> Result<*void, AllocError> { return self.alloc(layout) }
+  unsafe fn realloc(self: &mut Self, raw: *void, old: Layout, next: Layout) -> Result<*void, AllocError> {
+    if (self.allowed == 0) return .Err(.OutOfMemory)
+    self.allowed--
+    return self.heap.realloc(raw, old, next)
+  }
+  unsafe fn resizeInPlace(self: &mut Self, raw: *void, old: Layout, next: Layout) -> bool { return false }
+  unsafe fn free(self: &mut Self, raw: *void, layout: Layout) { self.heap.free(raw, layout) }
+}
+
+fn allocations(path: str) {
+  var backing = SystemAllocator.new()
+  var meter = MeteredAllocator.new(&mut backing)
+  var gate: Gate = { AllocRef.from(&mut meter), 0 }
+  var heap = AllocRef.from(&mut gate)
+  expectTrue(expectErr(Runtime.open(heap, path)).code == .Allocation)
+  gate.allowed = 1000
+  {
+    var vm = expectOk(Runtime.open(heap, path))
+    var baseline = meter.snapshot().liveBytes
+    var failures: usize = 0
+    for (var permitted: usize = 0; permitted < 512; permitted++) {
+      gate.allowed = permitted
+      var attempt = vm.run("pressure", "local result={}; for i=1,32 do result[i]={i} end; return result")
+      if let .Err(problem) = attempt {
+        expectTrue(problem.code == .Allocation)
+        failures++
+      } else {
+        expectEqual<usize>(expectOk(vm.rows()), 32)
+        if (gate.allowed > 0) break
+        vm.clear()
+      }
+      expectEqual<usize>(meter.snapshot().liveBytes, baseline)
+    }
+    expectTrue(failures > 10 && failures < 512)
+    gate.allowed = 1000
+    _ = expectOk(vm.run("after", "return 42"))
+    expectEqual<f64>(expectOk(vm.number()), 42)
+  }
+  expectEqual<usize>(meter.snapshot().liveBytes, 0)
+}
+
+test "allocator refusal during state creation, libraries, load and execution always permits retry" { withLua(allocations) }

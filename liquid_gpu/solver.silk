@@ -1,0 +1,301 @@
+import device { Batch, Engine, Mode, Spawn }
+import gfx_math { Vec3 }
+import liquid { Frame }
+import model {
+  BATCH, VERSION, Config, Counters, Inlet, Lattice, Slot, WaterError, inside, lattice, local
+}
+import solids { Field, Grid }
+import std.mem { AllocRef }
+
+fn vector(words: &mut [u32], start: usize, value: Vec3) {
+  words[start] = @bitcast<u32>(value.x)
+  words[start + 1] = @bitcast<u32>(value.y)
+  words[start + 2] = @bitcast<u32>(value.z)
+}
+
+fn parameters(words: &mut [u32], cfg: Config, layer: Lattice) {
+  var grid = cfg.grid
+  var spacing = grid.cell
+  var dt = 1.0f / @cast<f32>(cfg.hz)
+  words[0] = @cast<u32>(grid.nx)
+  words[1] = @cast<u32>(grid.ny)
+  words[2] = @cast<u32>(grid.nz)
+  vector(words, 4, cfg.gravity.scale(dt * dt / spacing))
+  words[7] = @bitcast<u32>(cfg.sound)
+  words[8] = @bitcast<u32>(cfg.tension * dt * dt / (spacing * spacing * spacing))
+  words[9] = @bitcast<u32>(cfg.viscosity * dt / (spacing * spacing))
+  words[10] = @bitcast<u32>(cfg.friction)
+  words[11] = @bitcast<u32>(cfg.adhesion * dt * dt / spacing)
+  words[15] = @bitcast<u32>(spacing / dt)
+  if let .Some(jet) = cfg.inlet {
+    vector(words, 12, jet.velocity.scale(dt / spacing))
+    vector(words, 20, layer.up)
+    if (jet.followBed) words[23] = @bitcast<u32>(20.0f)
+    words[31] = @bitcast<u32>(0.12f)
+  }
+  match cfg.outlet {
+    .Open => { words[32] = 63 },
+    .Closed => {},
+    .Disk(center, normal, radius) => {
+      vector(words, 24, local(grid, center))
+      words[27] = @bitcast<u32>(radius / spacing)
+      vector(words, 28, normal.normalized())
+    },
+  }
+}
+
+fn digest(words: &[u32], seed: u64) -> u64 {
+  var result = seed
+  for (var index: usize = 0; index < words.len; index++) result = (result ^ words[index]) * 1099511628211u64
+  return result
+}
+
+fn sameGrid(left: Grid, right: Grid) -> bool {
+  return left.nx == right.nx && left.ny == right.ny && left.nz == right.nz && left.cell == right.cell
+    && left.origin.x == right.origin.x && left.origin.y == right.origin.y && left.origin.z == right.origin.z
+}
+
+fn emit(slots: &mut [Spawn], layer: Lattice, seconds: f32, spacing: f32,
+  profile: fn(Slot) -> Option<f32>) -> Result<bool, WaterError> {
+  for (var index: u32 = 0; index < slots.len; index++) {
+    var column = index % layer.columns
+    var row = index / layer.columns
+    var lateral = (@cast<f32>(column) + 0.5f - 0.5f * @cast<f32>(layer.columns)) * 0.5f
+    var height = (@cast<f32>(row) + 0.5f) * 0.5f
+    var info: Slot = { seconds, lateral * spacing, height * spacing, column, row }
+    var dye = -1.0f
+    if let .Some(value) = profile(info) {
+      if (!(value >= 0 && value <= 1)) return .Err(.Dye)
+      dye = value
+    }
+    slots[index] = { layer.origin.addScaled(layer.across, lateral), dye, height }
+  }
+  return .Ok(true)
+}
+
+pub struct Solver {
+  cfg: Config, engine: Engine, counts: Counters, phase: f64, sequence: u64, dyeUnits: u64,
+  hasWalls: bool, wallRevision: u64, invalid: bool, lost: bool,
+}
+
+impl Solver {
+  pub fn open(heap: AllocRef, path: str, cfg: Config) -> Result<Self, WaterError> {
+    var cost = try cfg.preflight()
+    var engine = try Engine.open(heap, path, cfg, cost)
+    return .Ok({ cfg, engine, {}, 0, cfg.seed, 0, false, 0, false, false })
+  }
+
+  pub fn counters(self: &Self) -> Counters { return self.counts }
+
+  pub fn revision(self: &Self, sourceRevision: u64) -> u64 {
+    if (sourceRevision == 0) return 0
+    var cfg = self.cfg
+    var words: [36]u32 = {}
+    vector(&mut words, 0, cfg.grid.origin)
+    words[3] = @bitcast<u32>(cfg.grid.cell)
+    words[4] = @cast<u32>(cfg.grid.nx)
+    words[5] = @cast<u32>(cfg.grid.ny)
+    words[6] = @cast<u32>(cfg.grid.nz)
+    words[7] = cfg.hz
+    words[8] = cfg.capacity
+    words[9] = cfg.seed
+    vector(&mut words, 10, cfg.gravity)
+    words[13] = @bitcast<u32>(cfg.sound)
+    words[14] = @bitcast<u32>(cfg.tension)
+    words[15] = @bitcast<u32>(cfg.viscosity)
+    words[16] = @bitcast<u32>(cfg.friction)
+    words[17] = @bitcast<u32>(cfg.adhesion)
+    if let .Some(jet) = cfg.inlet {
+      vector(&mut words, 18, jet.position)
+      vector(&mut words, 21, jet.velocity)
+      vector(&mut words, 24, jet.across)
+      words[27] = @bitcast<u32>(jet.width)
+      words[28] = @bitcast<u32>(jet.depth)
+      words[29] = @bitcast<u32>(jet.dye)
+      words[30] = jet.followBed ? 2 : 1
+    }
+    words[31] = @cast<u32>(self.wallRevision & 0xffffffffu64)
+    words[32] = @cast<u32>(self.wallRevision >> 32)
+    words[33] = @cast<u32>(sourceRevision & 0xffffffffu64)
+    words[34] = @cast<u32>(sourceRevision >> 32)
+    words[35] = self.hasWalls ? 1 : 0
+    var outlet: [8]u32 = {}
+    if let .Open = cfg.outlet { outlet[0] = 1 }
+    if let .Disk(center, normal, radius) = cfg.outlet {
+      outlet[0] = 2
+      vector(&mut outlet, 1, center)
+      vector(&mut outlet, 4, normal)
+      outlet[7] = @bitcast<u32>(radius)
+    }
+    var result = digest(outlet, digest(words, 14695981039346656037u64 ^ VERSION))
+    return result == 0 ? 1 : result
+  }
+
+  pub fn reset(self: &mut Self, seed: u32) -> Result<bool, WaterError> {
+    if (self.lost) return .Err(.ResetRequired)
+    self.counts = {}
+    self.phase = 0
+    self.sequence = seed
+    self.cfg.seed = seed
+    self.dyeUnits = 0
+    self.invalid = false
+    return .Ok(true)
+  }
+
+  pub fn inlet(self: &mut Self, value: Option<Inlet>) -> Result<bool, WaterError> {
+    if (self.invalid) return .Err(.ResetRequired)
+    var next = self.cfg
+    next.inlet = value
+    _ = try next.preflight()
+    self.cfg = next
+    self.phase = 0
+    return .Ok(true)
+  }
+
+  pub fn walls(self: &mut Self, field: &Field) -> Result<bool, WaterError> {
+    if (self.invalid) return .Err(.ResetRequired)
+    if (self.counts.ticks != 0 || self.counts.active != 0) return .Err(.Walls)
+    if (!sameGrid(self.cfg.grid, field.grid())) return .Err(.GridMismatch)
+    var distances = field.values()
+    if let .Err(reason) = self.engine.upload(distances, self.cfg.grid.cell) {
+      if let .Gpu(_) = reason {
+        self.invalid = true
+        self.lost = true
+      }
+      return .Err(reason)
+    }
+    var bits: &[u32] = { .ptr = unsafe { @cast<*const u32>(distances.ptr) }, .len = distances.len }
+    self.wallRevision = digest(bits, 14695981039346656037u64)
+    self.hasWalls = true
+    return .Ok(true)
+  }
+
+  fn execute(self: &mut Self, batch: &Batch, mode: Mode) -> Result<bool, WaterError> {
+    self.invalid = true
+    var ledger = match self.engine.run(batch, mode) {
+      .Ok(value) => value,
+      .Err(reason) => {
+        if let .Gpu(_) = reason { self.lost = true }
+        return .Err(reason)
+      },
+    }
+    if (ledger.added > batch.slots || ledger.active > self.cfg.capacity
+      || self.counts.active + ledger.added != ledger.active + ledger.removed
+      || self.dyeUnits + ledger.dyeIn != ledger.dyeActive + ledger.dyeOut) return .Err(.Numeric)
+    self.counts.active = ledger.active
+    self.counts.supplied += ledger.added
+    self.counts.removed += ledger.removed
+    self.dyeUnits = ledger.dyeActive
+    self.counts.dyeActive = @cast<f64>(ledger.dyeActive) / 1048576.0
+    self.counts.dyeIn += @cast<f64>(ledger.dyeIn) / 1048576.0
+    self.counts.dyeOut += @cast<f64>(ledger.dyeOut) / 1048576.0
+    self.invalid = false
+    return .Ok(true)
+  }
+
+  pub fn fill(self: &mut Self, low: Vec3, high: Vec3, dye: f32) -> Result<bool, WaterError> {
+    if (self.invalid) return .Err(.ResetRequired)
+    if (!(dye >= 0 && dye <= 1)) return .Err(.Dye)
+    var cfg = self.cfg
+    var start = local(cfg.grid, low)
+    var end = local(cfg.grid, high)
+    if (self.counts.active != 0 || self.counts.ticks != 0 || !inside(cfg.grid, start, 2)
+      || !inside(cfg.grid, end, 2)) return .Err(.Fill)
+    var span = end.sub(start).scale(2).add(Vec3.splat(0.00001))
+    if (span.x < 1 || span.y < 1 || span.z < 1) return .Err(.Fill)
+    var nx = @cast<u32>(span.x)
+    var ny = @cast<u32>(span.y)
+    var nz = @cast<u32>(span.z)
+    if (nx > cfg.capacity / ny / nz) return .Err(.Overflow)
+    var count = nx * ny * nz
+    var slots = self.engine.spawns.asMutSlice()
+    for (var index: u32 = 0; index < count; index++) {
+      var coord = Vec3.new(@cast<f32>(index % nx), @cast<f32>((index / nx) % ny), @cast<f32>(index / nx / ny))
+      slots[index] = { start.add(Vec3.splat(0.25)).addScaled(coord, 0.5), dye, 0 }
+    }
+    var batch: Batch = {}
+    batch.count = 1
+    batch.slots = count
+    cfg.inlet = .None
+    parameters(&mut batch.words, cfg, {})
+    batch.words[3] = count
+    batch.words[17] = count
+    return self.execute(&batch, .Fill)
+  }
+
+  pub fn step(self: &mut Self, ticks: u32) -> Result<bool, WaterError> {
+    var dye = match self.cfg.inlet { .Some(jet) => jet.dye, .None => 0.0f }
+    return self.stepWith(ticks, |slot: Slot| Option<f32>.Some(dye))
+  }
+
+  pub fn stepWith(self: &mut Self, ticks: u32, profile: fn(Slot) -> Option<f32>) -> Result<bool, WaterError> {
+    if (self.invalid) return .Err(.ResetRequired)
+    if (ticks > 0xffffffffu32 - self.counts.ticks) return .Err(.Clock)
+    var cfg = self.cfg
+    var layer: Lattice = {}
+    if let .Some(jet) = cfg.inlet {
+      if (jet.followBed && !self.hasWalls) return .Err(.Walls)
+      layer = try lattice(cfg, jet)
+    }
+    var size = layer.columns * layer.rows
+    var dt = 1.0f / @cast<f32>(cfg.hz)
+    var until = self.counts.ticks + ticks
+    while (self.counts.ticks < until) {
+      var batch: Batch = {}
+      var phase = self.phase
+      var active = self.counts.active
+      while (batch.count < BATCH && self.counts.ticks + batch.count < until) {
+        var added: u32 = phase + layer.rate >= 1.0 ? size : 0
+        if (added > cfg.capacity - active) break
+        var start = @cast<usize>(batch.count) * 64
+        var words = batch.words[start..start + 64]
+        parameters(words, cfg, layer)
+        words[3] = active + added
+        words[16] = active
+        words[17] = added
+        words[18] = batch.slots
+        words[19] = @cast<u32>((self.sequence + batch.slots) & 0xffffffffu64)
+        phase += layer.rate
+        if (added > 0) {
+          var slots = self.engine.spawns.asMutSlice()[batch.slots..batch.slots + added]
+          var seconds = @cast<f32>(self.counts.ticks + batch.count) * dt
+          try emit(slots, layer, seconds, cfg.grid.cell, profile)
+          phase -= 1.0
+        }
+        active += added
+        batch.slots += added
+        batch.count++
+      }
+      if (batch.count == 0) return .Err(.Overflow)
+      try self.execute(&batch, .Advance)
+      self.phase = phase
+      self.sequence += batch.slots
+      self.counts.ticks += batch.count
+    }
+    return .Ok(true)
+  }
+
+  pub fn readInto(self: &mut Self, frame: &mut Frame) -> Result<bool, WaterError> {
+    if (self.invalid) return .Err(.ResetRequired)
+    if let .Err(_) = frame.checkGrid(self.cfg.grid) { return .Err(.GridMismatch) }
+    var batch: Batch = {}
+    batch.count = 1
+    parameters(&mut batch.words, self.cfg, {})
+    batch.words[3] = self.counts.active
+    try self.execute(&batch, .Inspect)
+    if let .Err(reason) = self.engine.copyFrame(frame) {
+      self.invalid = true
+      return .Err(reason)
+    }
+    return .Ok(true)
+  }
+
+  pub fn frame(self: &mut Self, heap: AllocRef) -> Result<Frame, WaterError> {
+    if (self.invalid) return .Err(.ResetRequired)
+    var frame = match Frame.new(heap, self.cfg.grid) {
+      .Ok(value) => value, .Err(_) => { return .Err(.Allocation) },
+    }
+    try self.readInto(&mut frame)
+    return .Ok(frame)
+  }
+}

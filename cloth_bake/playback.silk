@@ -1,0 +1,164 @@
+import gfx_math { Vec3 }
+import model { Take, Grid, BakeError, allocated, matches, sameGrids, maskSize, pinned, buffer }
+import files { Input }
+import physics { SheetView }
+import std.collections.vec { Vec }
+import std.math { round }
+import std.mem { AllocRef }
+import std.mem.ops { swap }
+import std.num { f64IsFinite }
+import storage { Layout, readHeader, readFrame }
+
+pub struct SheetSize { pub columns: u32, pub rows: u32, pub width: f32, pub height: f32 }
+
+struct Scratch { tap: Vec<Vec3>, pins: Vec<u8>, center: Vec<u8> }
+
+pub struct ClothPose {
+  grids: Vec<Grid>, positions: Vec<Vec3>, left: Vec<Vec3>, right: Vec<Vec3>, scratch: Scratch, ready: bool,
+}
+
+impl ClothPose {
+  pub fn sheet<'a>(self: &'a Self, index: usize) -> Result<SheetView<'a>, BakeError> {
+    if (index >= self.grids.len()) return .Err(.Range)
+    if (!self.ready) return .Err(.Incomplete)
+    var grid = self.grids.asSlice()[index]
+    var start = @cast<usize>(grid.offset)
+    var view = SheetView { grid.columns, grid.rows, grid.width, grid.height, self.positions.asSlice()[start..start + grid.points()] }
+    return .Ok(view)
+  }
+}
+
+pub struct ClothClip {
+  layout: Layout, file: Option<Input>, frames: Vec<Vec3>, masks: Vec<u8>,
+}
+
+pub fn memoryClip(spec: Take, grids: Vec<Grid>, points: usize, frames: Vec<Vec3>, masks: Vec<u8>) -> ClothClip {
+  var layout: Layout = { spec, grids, points }
+  return { layout, .None, frames, masks }
+}
+
+fn mix(left: f32, right: f32, weight: f64) -> f32 {
+  return @cast<f32>(@cast<f64>(left) * (1.0 - weight) + @cast<f64>(right) * weight)
+}
+
+impl ClothClip {
+  pub fn inspect(heap: AllocRef, path: str) -> Result<Self, BakeError> {
+    var file = try Input.open(heap, path)
+    var layout = try readHeader(heap, &file)
+    var clip: Self = { layout, .Some(file), Vec<Vec3>.new(heap), Vec<u8>.new(heap) }
+    return .Ok(clip)
+  }
+
+  pub fn open(heap: AllocRef, path: str, spec: Take) -> Result<Self, BakeError> {
+    try spec.validate()
+    var clip = try ClothClip.inspect(heap, path)
+    if (!matches(spec, clip.take())) return .Err(.Stale)
+    return .Ok(clip)
+  }
+
+  pub fn take(self: &Self) -> Take { return self.layout.spec }
+  pub fn count(self: &Self) -> usize { return self.layout.grids.len() }
+
+  pub fn dimensions(self: &Self, index: usize) -> Result<SheetSize, BakeError> {
+    if (index >= self.count()) return .Err(.Range)
+    var grid = self.layout.grids.asSlice()[index]
+    return .Ok(SheetSize { grid.columns, grid.rows, grid.width, grid.height })
+  }
+
+  pub fn pose(self: &Self, heap: AllocRef) -> Result<ClothPose, BakeError> {
+    var grids = try allocated(Vec<Grid>.fromSlice(heap, self.layout.grids.asSlice()))
+    var positions = try buffer(heap, self.layout.points)
+    var left = try buffer(heap, self.layout.points)
+    var right = try buffer(heap, self.layout.points)
+    var mask = maskSize(self.layout.points, self.layout.spec.smooth)
+    var tap = try buffer(heap, self.layout.spec.smooth ? self.layout.points : 0)
+    var pins = try allocated(Vec<u8>.zeroed(heap, mask))
+    var center = try allocated(Vec<u8>.zeroed(heap, mask))
+    var scratch: Scratch = { tap, pins, center }
+    var pose: ClothPose = { grids, positions, left, right, scratch, false }
+    return .Ok(pose)
+  }
+
+  fn load(self: &Self, frame: i32, positions: &mut [Vec3], pins: &mut [u8]) -> Result<bool, BakeError> {
+    var spec = self.take()
+    if (frame < spec.start() || frame >= spec.stop()) return .Err(.Range)
+    var ordinal = @cast<usize>(frame - spec.start())
+    if let .Some(file) = &self.file { return readFrame(file, self.count(), ordinal, frame, positions, pins) }
+    var start = ordinal * positions.len
+    var frames = self.frames.asSlice()
+    for (var index: usize = 0; index < positions.len; index++) positions[index] = frames[start + index]
+    var masks = self.masks.asSlice()
+    for (var index: usize = 0; index < pins.len; index++) pins[index] = masks[ordinal * pins.len + index]
+    return .Ok(true)
+  }
+
+  fn resolve(self: &Self, frame: i32, raw: bool, result: &mut [Vec3], scratch: &mut Scratch) -> Result<bool, BakeError> {
+    var spec = self.take()
+    if (raw || !spec.smooth) return self.load(frame, result, scratch.pins.asMutSlice())
+    if (frame < spec.first || frame >= spec.end) return .Err(.Range)
+    var kernel: [9]f32 = { 1, 8, 28, 56, 70, 56, 28, 8, 1 }
+    for (var tap: usize = 0; tap < 9; tap++) {
+      try self.load(frame - 4 + @cast<i32>(tap), scratch.tap.asMutSlice(), scratch.pins.asMutSlice())
+      if (tap == 4) swap(&mut scratch.center, &mut scratch.pins)
+      var positions = scratch.tap.asSlice()
+      var center = scratch.center.asSlice()
+      for (var index: usize = 0; index < result.len; index++) {
+        if (tap >= 4 && pinned(center, index)) {
+          if (tap == 4) result[index] = positions[index]
+          continue
+        }
+        var term = positions[index].scale(kernel[tap] / 256.0f)
+        result[index] = tap == 0 ? term : result[index].add(term)
+        if (tap == 8 && !result[index].isFinite()) return .Err(.NonFinite)
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn sample(self: &Self, frame: i32, weight: f64, raw: bool, pose: &mut ClothPose) -> Result<bool, BakeError> {
+    if (pose.scratch.pins.len() != maskSize(self.layout.points, self.layout.spec.smooth)) return .Err(.WrongPose)
+    if (!sameGrids(self.layout.grids.asSlice(), pose.grids.asSlice())) return .Err(.WrongPose)
+    try self.resolve(frame, raw, pose.left.asMutSlice(), &mut pose.scratch)
+    if (weight > 0.0) {
+      try self.resolve(frame + 1, raw, pose.right.asMutSlice(), &mut pose.scratch)
+      var left = pose.left.asMutSlice()
+      var right = pose.right.asSlice()
+      for (var index: usize = 0; index < left.len; index++) {
+        var low = left[index]
+        var high = right[index]
+        left[index] = Vec3.new(mix(low.x, high.x, weight), mix(low.y, high.y, weight), mix(low.z, high.z, weight))
+      }
+    }
+    swap(&mut pose.positions, &mut pose.left)
+    pose.ready = true
+    return .Ok(true)
+  }
+
+  pub fn frameInto(self: &Self, frame: i32, pose: &mut ClothPose) -> Result<bool, BakeError> {
+    return self.sample(frame, 0.0, false, pose)
+  }
+
+  pub fn rawInto(self: &Self, frame: i32, pose: &mut ClothPose) -> Result<bool, BakeError> {
+    return self.sample(frame, 0.0, true, pose)
+  }
+
+  pub fn sampleInto(self: &Self, seconds: f64, pose: &mut ClothPose) -> Result<bool, BakeError> {
+    var spec = self.take()
+    if (!f64IsFinite(seconds) || seconds < spec.time(spec.first) || seconds > spec.time(spec.end - 1)) return .Err(.Range)
+    var nearest = @cast<i32>(round((seconds - spec.origin) * @cast<f64>(spec.fps)))
+    var time = spec.time(nearest)
+    if (time == seconds) return self.frameInto(nearest, pose)
+    var frame = seconds < time ? nearest - 1 : nearest
+    var start = spec.time(frame)
+    var weight = (seconds - start) / (spec.time(frame + 1) - start)
+    return self.sample(frame, weight, false, pose)
+  }
+
+  pub fn clampInto(self: &Self, seconds: f64, pose: &mut ClothPose) -> Result<bool, BakeError> {
+    if (!f64IsFinite(seconds)) return .Err(.Range)
+    var spec = self.take()
+    if (seconds < spec.time(spec.first)) return self.frameInto(spec.first, pose)
+    if (seconds > spec.time(spec.end - 1)) return self.frameInto(spec.end - 1, pose)
+    return self.sampleInto(seconds, pose)
+  }
+}

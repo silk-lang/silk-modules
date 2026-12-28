@@ -1,0 +1,166 @@
+import gfx_math { Vec3 }
+import model { Error, Ledger }
+import physics { Soft, World }
+import std.collections.vec { Vec }
+import std.mem { AllocRef }
+import std.num { f32IsFinite, f64IsFinite }
+
+fn finite(value: Vec3) -> bool {
+  return f32IsFinite(value.x) && f32IsFinite(value.y) && f32IsFinite(value.z)
+}
+
+fn same(first: Vec3, second: Vec3) -> bool {
+  return first.x == second.x && first.y == second.y && first.z == second.z
+}
+
+fn combine(first: Vec3, firstMass: f64, second: Vec3, secondMass: f64) -> Vec3 {
+  return {
+    @cast<f32>(firstMass * first.x + secondMass * second.x),
+    @cast<f32>(firstMass * first.y + secondMass * second.y),
+    @cast<f32>(firstMass * first.z + secondMass * second.z),
+  }
+}
+
+fn storage<T>(heap: AllocRef, count: usize, value: T) -> Result<Vec<T>, Error> {
+  var values = Vec<T>.new(heap)
+  if let .Err(_) = values.reserveExact(count) { return .Err(.Allocation) }
+  if let .Err(_) = values.pushRepeated(value, count) { return .Err(.Allocation) }
+  return .Ok(values)
+}
+
+fn validLayout(sheet: &Soft) -> bool {
+  var view = sheet.sheet()
+  var count = view.positions.len
+  return count > 0 && view.width > 0 && view.height > 0 && sheet.tearAt == 0 &&
+    sheet.weights.len() == count && sheet.speeds.len() == count &&
+    sheet.triangles.len() == 6 * view.columns * view.rows
+}
+
+struct Node { dry: f32, weight: f32, remainder: f64 }
+
+impl Node {
+  fn mass(self: Self) -> f64 { return self.dry == 0 ? 0.0 : 1.0 / @cast<f64>(self.dry) }
+
+  fn balance(self: &mut Self, stock: f64, change: f64) -> Result<f64, Error> {
+    var sum = stock + change
+    var added = sum - stock
+    var carry = (stock - (sum - added)) + (change - added) + self.remainder
+    var updated = sum + carry
+    if (!f64IsFinite(updated) || updated < -1e-12 * stock) return .Err(.Numeric)
+    self.remainder = updated <= 0 ? 0.0 : carry - (updated - sum)
+    return .Ok(updated <= 0 ? 0.0 : updated)
+  }
+}
+
+pub struct Cloth {
+  nodes: Vec<Node>, water: Vec<f64>, area: Vec<f64>, before: Vec<Vec3>, faces: Vec<u32>,
+}
+
+impl Cloth {
+  pub fn new(heap: AllocRef, sheet: &Soft) -> Result<Self, Error> {
+    if (!validLayout(sheet)) return .Err(.Sheet)
+    var count = sheet.points.len()
+    if (count > 16384) return .Err(.TooLarge)
+    var nodes = try storage(heap, count, Node {})
+    var water = try storage(heap, count, 0.0)
+    var area = try storage(heap, count, 0.0)
+    var before = try storage(heap, count, Vec3.zero())
+
+    var faces = Vec<u32>.new(heap)
+    if let .Err(_) = faces.pushSlice(sheet.triangles.asSlice()) { return .Err(.Allocation) }
+    var view = sheet.sheet()
+    var share = @cast<f64>(view.width) * view.height / @cast<f64>(faces.len())
+    for (var corner: usize = 0; corner < faces.len(); corner++) {
+      var index = faces.asSlice()[corner]
+      if (index >= count) return .Err(.Sheet)
+      area.asMutSlice()[index] += share
+    }
+    for (var index: usize = 0; index < count; index++) {
+      var weight = sheet.weights.asSlice()[index]
+      if (!f32IsFinite(weight) || weight < 0 || area.asSlice()[index] == 0) return .Err(.Sheet)
+      nodes.asMutSlice()[index] = { weight, weight, 0 }
+      before.asMutSlice()[index] = sheet.points.asSlice()[index]
+    }
+    var cloth = Cloth { nodes, water, area, before, faces }
+    if (!cloth.validMotion(sheet)) return .Err(.Sheet)
+    return .Ok(cloth)
+  }
+
+  pub fn previous(self: &Self) -> &[Vec3] { return self.before.asSlice() }
+  pub fn held(self: &Self) -> &[f64] { return self.water.asSlice() }
+  pub fn areas(self: &Self) -> &[f64] { return self.area.asSlice() }
+
+  pub fn dryMass(self: &Self, index: u32) -> f64 {
+    return index < self.nodes.len() ? self.nodes.asSlice()[index].mass() : 0.0
+  }
+
+  fn validMotion(self: &Self, sheet: &Soft) -> bool {
+    for (var index: usize = 0; index < self.nodes.len(); index++) {
+      var node = self.nodes.asSlice()[index]
+      var position = sheet.points.asSlice()[index]
+      var velocity = sheet.speeds.asSlice()[index]
+
+      if (!finite(position) || !finite(velocity)) return false
+      if (sheet.weights.asSlice()[index] != node.weight) return false
+      if (node.dry == 0 && (!same(velocity, Vec3.zero()) || !same(position, self.previous()[index]))) return false
+    }
+    return true
+  }
+
+  pub fn advance(self: &mut Self, sheet: &mut Soft, world: &mut World, dt: f32) -> Result<bool, Error> {
+    if (world.failed() || !validLayout(sheet) || sheet.points.len() != self.nodes.len()) return .Err(.Sheet)
+    if (sheet.triangles.len() != self.faces.len() || !self.validMotion(sheet)) return .Err(.Sheet)
+    for (var corner: usize = 0; corner < self.faces.len(); corner++) {
+      if (sheet.triangles.asSlice()[corner] != self.faces.asSlice()[corner]) return .Err(.Sheet)
+    }
+    for (var index: usize = 0; index < self.nodes.len(); index++) {
+      self.before.asMutSlice()[index] = sheet.points.asSlice()[index]
+    }
+    sheet.step(world, dt)
+    if (sheet.failed() || world.failed()) return .Err(.Allocation)
+    if (!self.validMotion(sheet)) return .Err(.Numeric)
+    return .Ok(true)
+  }
+
+  fn transfer(self: &mut Self, sheet: &mut Soft, index: u32, change: f64, coupled: bool) -> Result<bool, Error> {
+    var node = &mut self.nodes.asMutSlice()[index]
+    var updated = try node.balance(self.water.asSlice()[index], change)
+    if (coupled && node.dry != 0) {
+      node.weight = updated == 0 ? node.dry : @cast<f32>(1.0 / (node.mass() + updated))
+      if (!(node.weight > 0 && f32IsFinite(node.weight))) return .Err(.Numeric)
+      sheet.weights.asMutSlice()[index] = node.weight
+    }
+    self.water.asMutSlice()[index] = updated
+    return .Ok(true)
+  }
+
+  pub fn attach(self: &mut Self, sheet: &mut Soft, index: u32, kg: f64, velocity: Vec3,
+    coupled: bool, ledger: &mut Ledger) -> Result<bool, Error> {
+    if (index >= self.nodes.len() || !(kg >= 0) || !finite(velocity)) return .Err(.Numeric)
+    if (kg == 0) return .Ok(true)
+    var dry = self.dryMass(index)
+    var prior = dry + self.held()[index]
+    _ = try self.transfer(sheet, index, kg, coupled)
+    if (!coupled) {
+      ledger.passiveImpulse = ledger.passiveImpulse.add(velocity.scale(@cast<f32>(kg)))
+    } else if (dry == 0) {
+      ledger.supportImpulse = ledger.supportImpulse.add(velocity.scale(@cast<f32>(kg)))
+    } else {
+      var old = sheet.speeds.asSlice()[index]
+      var total = prior + kg
+      var mixed = combine(old, prior / total, velocity, kg / total)
+      var reduced = prior * kg / total
+      var impulse = combine(velocity, reduced, old, -reduced)
+      if (!finite(mixed)) return .Err(.Numeric)
+      sheet.speeds.asMutSlice()[index] = mixed
+      ledger.impactImpulse = ledger.impactImpulse.add(impulse)
+    }
+    return .Ok(true)
+  }
+
+  pub fn detach(self: &mut Self, sheet: &mut Soft, index: u32, kg: f64, coupled: bool) -> Result<Vec3, Error> {
+    if (index >= self.nodes.len() || !(kg >= 0)) return .Err(.Numeric)
+    if (kg > 0) _ = try self.transfer(sheet, index, -kg, coupled)
+    return .Ok(sheet.speeds.asSlice()[index])
+  }
+}

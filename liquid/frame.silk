@@ -1,0 +1,217 @@
+import gfx_math { Vec3 }
+import solids { Grid, SolidError }
+import std.collections.vec { Vec }
+import std.math { sqrt }
+import std.mem { AllocRef }
+import std.num { f32IsFinite, f64IsFinite }
+
+pub enum FrameError {
+  InvalidGrid, TooLarge, Allocation, GridMismatch, LengthMismatch, OutOfBounds,
+  InvalidFill, InvalidDye, InvalidVelocity, InvalidVacuum, InvalidFraction,
+  InvalidThreshold, OpenBoundary, MeshLimit,
+}
+
+impl FrameError {
+  pub fn message(self: Self) -> str<'static> {
+    return match self {
+      .InvalidGrid => "check grid origin, spacing and precision; use at least two cells per axis",
+      .TooLarge => "frame exceeds 256 MiB; use fewer cells or increase spacing",
+      .Allocation => "not enough memory; use a coarser grid or a larger allocator",
+      .GridMismatch => "use the same grid origin, cell size and dimensions for every input",
+      .LengthMismatch => "provide one cell per grid sample, X fastest then Y then Z",
+      .OutOfBounds => "use an in-range index or a finite world point within the grid faces",
+      .InvalidFill => "fill must be finite and nonnegative; values above one are allowed",
+      .InvalidDye => "dye must be a finite concentration from zero to one",
+      .InvalidVelocity => "provide finite world velocity components in metres per second",
+      .InvalidVacuum => "zero fill requires zero concentration and zero velocity",
+      .InvalidFraction => "interpolation fraction must be finite and between zero and one",
+      .InvalidThreshold => "choose a finite, positive fill threshold",
+      .OpenBoundary => "keep every outer sample below the fill threshold; expand the domain",
+      .MeshLimit => "surface exceeds the 256 MiB mesh budget; simplify or coarsen the field",
+    }
+  }
+}
+
+pub struct Cell { pub fill: f32, pub dye: f32, pub velocity: Vec3 }
+
+pub fn frameBytes(grid: Grid) -> Result<usize, FrameError> {
+  if let .Err(problem) = Grid.new(grid.origin, grid.cell, grid.nx, grid.ny, grid.nz) {
+    if (problem == SolidError.TooLarge) return .Err(.TooLarge)
+    return .Err(.InvalidGrid)
+  }
+  var count = grid.nx * grid.ny * grid.nz
+  if (count > 268435456 / Type.sizeOf<Cell>()) return .Err(.TooLarge)
+  return .Ok(count * Type.sizeOf<Cell>())
+}
+
+impl Cell {
+  fn validate(self: Self) -> Result<bool, FrameError> {
+    if (!f32IsFinite(self.fill) || self.fill < 0) return .Err(.InvalidFill)
+    if (!f32IsFinite(self.dye) || self.dye < 0 || self.dye > 1) return .Err(.InvalidDye)
+    var speed = self.velocity
+    if (!speed.isFinite()) return .Err(.InvalidVelocity)
+    if (self.fill == 0 && (self.dye != 0 || speed.x != 0 || speed.y != 0 || speed.z != 0)) return .Err(.InvalidVacuum)
+    return .Ok(true)
+  }
+
+  pub fn valid(self: Self) -> bool {
+    if let .Err(_) = self.validate() { return false }
+    return true
+  }
+}
+
+pub struct Stats { pub volume: f64, pub dyeVolume: f64, pub peakFill: f32, pub maxSpeed: f64 }
+
+struct Weighted { fill: f64, dye: f64, momentumX: f64, momentumY: f64, momentumZ: f64 }
+
+impl Weighted {
+  fn add(self: &mut Self, cell: Cell, weight: f64) {
+    var mass = weight * cell.fill
+    self.fill += mass
+    self.dye += mass * cell.dye
+    self.momentumX += mass * cell.velocity.x
+    self.momentumY += mass * cell.velocity.y
+    self.momentumZ += mass * cell.velocity.z
+  }
+
+  fn cell(self: Self) -> Cell {
+    var fill = @cast<f32>(self.fill)
+    if (fill == 0) return { 0, 0, Vec3.zero() }
+    var velocity = Vec3.new(@cast<f32>(self.momentumX / self.fill), @cast<f32>(self.momentumY / self.fill),
+      @cast<f32>(self.momentumZ / self.fill))
+    return { fill, @cast<f32>(self.dye / self.fill), velocity }
+  }
+}
+
+pub fn mix(left: Cell, right: Cell, fraction: f64) -> Cell {
+  if (fraction == 0) return left
+  if (fraction == 1) return right
+  var sum: Weighted = { 0, 0, 0, 0, 0 }
+  sum.add(left, 1.0 - fraction)
+  sum.add(right, fraction)
+  return sum.cell()
+}
+
+struct Axis { base: usize, fraction: f64 }
+
+fn axis(point: f32, origin: f32, cell: f32, count: usize) -> Axis {
+  var offset = (@cast<f64>(point) - origin) / cell - 0.5
+  if (offset <= 0) return { 0, 0 }
+  if (offset >= @cast<f64>(count - 1)) return { count - 2, 1 }
+  var base = @cast<usize>(offset)
+  var center = @cast<f64>(base) + 0.5
+  if (point == @cast<f32>(@cast<f64>(origin) + center * cell)) return { base, 0 }
+  if (point == @cast<f32>(@cast<f64>(origin) + (center + 1.0) * cell)) return { base, 1 }
+  return { base, offset - @cast<f64>(base) }
+}
+
+pub struct Frame { domain: Grid, samples: Vec<Cell> }
+
+impl Frame {
+  pub fn new(heap: AllocRef, grid: Grid) -> Result<Self, FrameError> {
+    var bytes = try frameBytes(grid)
+    var count = bytes / Type.sizeOf<Cell>()
+    var samples = Vec<Cell>.new(heap)
+    if let .Err(_) = samples.reserveExact(count) { return .Err(.Allocation) }
+    if let .Err(_) = samples.pushRepeated({ 0, 0, Vec3.zero() }, count) { return .Err(.Allocation) }
+    return .Ok({ grid, samples })
+  }
+
+  pub fn grid(self: &Self) -> Grid { return self.domain }
+  pub fn cells(self: &Self) -> &[Cell] { return self.samples.asSlice() }
+
+  pub fn checkGrid(self: &Self, grid: Grid) -> Result<bool, FrameError> {
+    var own = self.domain
+    if (own.nx != grid.nx || own.ny != grid.ny || own.nz != grid.nz || own.cell != grid.cell
+      || own.origin.x != grid.origin.x || own.origin.y != grid.origin.y || own.origin.z != grid.origin.z) {
+      return .Err(.GridMismatch)
+    }
+    return .Ok(true)
+  }
+
+  fn index(self: &Self, ix: usize, iy: usize, iz: usize) -> Result<usize, FrameError> {
+    var grid = self.domain
+    if (ix >= grid.nx || iy >= grid.ny || iz >= grid.nz) return .Err(.OutOfBounds)
+    return .Ok((iz * grid.ny + iy) * grid.nx + ix)
+  }
+
+  pub fn at(self: &Self, ix: usize, iy: usize, iz: usize) -> Result<Cell, FrameError> {
+    var index = try self.index(ix, iy, iz)
+    return .Ok(self.cells()[index])
+  }
+
+  pub fn set(self: &mut Self, ix: usize, iy: usize, iz: usize, value: Cell) -> Result<bool, FrameError> {
+    var index = try self.index(ix, iy, iz)
+    try value.validate()
+    self.samples.asMutSlice()[index] = value
+    return .Ok(true)
+  }
+
+  pub fn clear(self: &mut Self) {
+    var values = self.samples.asMutSlice()
+    for (var index: usize = 0; index < values.len; index++) values[index] = { 0, 0, Vec3.zero() }
+  }
+
+  pub fn replace(self: &mut Self, cells: &[Cell]) -> Result<bool, FrameError> {
+    if (cells.len != self.samples.len()) return .Err(.LengthMismatch)
+    for (var index: usize = 0; index < cells.len; index++) try cells[index].validate()
+    var values = self.samples.asMutSlice()
+    for (var index: usize = 0; index < cells.len; index++) values[index] = cells[index]
+    return .Ok(true)
+  }
+
+  pub fn interpolate(self: &mut Self, left: &Frame, right: &Frame, fraction: f64) -> Result<bool, FrameError> {
+    if (!f64IsFinite(fraction) || fraction < 0 || fraction > 1) return .Err(.InvalidFraction)
+    try self.checkGrid(left.grid())
+    try self.checkGrid(right.grid())
+    var first = left.cells()
+    var last = right.cells()
+    var values = self.samples.asMutSlice()
+    for (var index: usize = 0; index < values.len; index++) values[index] = mix(first[index], last[index], fraction)
+    return .Ok(true)
+  }
+
+  pub fn sample(self: &Self, point: Vec3) -> Result<Cell, FrameError> {
+    var grid = self.domain
+    var low = grid.origin
+    var high = grid.upper()
+    if (!point.isFinite() || point.x < low.x || point.y < low.y || point.z < low.z
+      || point.x > high.x || point.y > high.y || point.z > high.z) return .Err(.OutOfBounds)
+
+    var alongX = axis(point.x, low.x, grid.cell, grid.nx)
+    var alongY = axis(point.y, low.y, grid.cell, grid.ny)
+    var alongZ = axis(point.z, low.z, grid.cell, grid.nz)
+    var start = (alongZ.base * grid.ny + alongY.base) * grid.nx + alongX.base
+    var cells = self.cells()
+    var sum: Weighted = { 0, 0, 0, 0, 0 }
+    for (var corner: usize = 0; corner < 8; corner++) {
+      var weightX = (corner & 1) == 0 ? 1.0 - alongX.fraction : alongX.fraction
+      var weightY = (corner & 2) == 0 ? 1.0 - alongY.fraction : alongY.fraction
+      var weightZ = (corner & 4) == 0 ? 1.0 - alongZ.fraction : alongZ.fraction
+      var row = (corner >> 2) * grid.ny + ((corner >> 1) & 1)
+      sum.add(cells[start + row * grid.nx + (corner & 1)], weightX * weightY * weightZ)
+    }
+    return .Ok(sum.cell())
+  }
+
+  pub fn stats(self: &Self) -> Stats {
+    var cells = self.cells()
+    var total: f64 = 0
+    var dye: f64 = 0
+    var peak: f32 = 0
+    var speedSquared: f64 = 0
+    for (var index: usize = 0; index < cells.len; index++) {
+      var cell = cells[index]
+      total += cell.fill
+      dye += @cast<f64>(cell.fill) * cell.dye
+      if (cell.fill > peak) peak = cell.fill
+      var velocity = cell.velocity
+      var squared = @cast<f64>(velocity.x) * velocity.x + @cast<f64>(velocity.y) * velocity.y
+        + @cast<f64>(velocity.z) * velocity.z
+      if (squared > speedSquared) speedSquared = squared
+    }
+    var spacing = @cast<f64>(self.domain.cell)
+    var volume = spacing * spacing * spacing
+    return { total * volume, dye * volume, peak, sqrt(speedSquared) }
+  }
+}

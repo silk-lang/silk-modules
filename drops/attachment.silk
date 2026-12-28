@@ -1,0 +1,166 @@
+import model { Config, DropError, Event, Ledger, Pose, Profile, Step }
+import core { Core, maxDt, normalize }
+import wetness { Edge, Film }
+import std.math { abs, ceil, max }
+
+struct Grid { start: f64, end: f64, count: u32, dt: f64, kg: f64 }
+
+impl Grid {
+  fn of(step: Step) -> Self {
+    var count = @cast<f64>(step.substeps)
+    return {
+      step.start, step.end, step.substeps, (step.end - step.start) / count, step.added / count
+    }
+  }
+
+  fn time(self: Self, tick: u32) -> f64 {
+    return tick == self.count ? self.end : self.start + @cast<f64>(tick) * self.dt
+  }
+}
+
+fn interpolate(first: &mut Profile, next: &Profile, portion: f64, density: f64) -> Result<bool, DropError> {
+  first.mass += portion * (next.mass - first.mass)
+  for (var index: usize = 0; index < 57; index++) {
+    var ring = &mut first.rings[index]
+    ring.depth += portion * (next.rings[index].depth - ring.depth)
+    ring.radius += portion * (next.rings[index].radius - ring.radius)
+  }
+  if (!normalize(first, density, 0)) return .Err(.Numeric)
+  return .Ok(true)
+}
+
+struct State { core: Core, latest: Event, released: Profile }
+
+impl State {
+  fn pose(self: &Self, time: f64) -> Pose {
+    var falling = self.released
+    if (self.latest.id > 0) {
+      var depth = self.latest.depthAt(time)
+      for (var index: usize = 0; index < 57; index++) falling.rings[index].depth += depth
+    }
+    return { self.core.shape(), falling }
+  }
+
+  fn run(self: &mut Self, grid: Grid, ticks: u32, gravity: f64) -> Result<Option<Event>, DropError> {
+    var before = self.latest.id
+    for (var index: u32 = 1; index <= ticks; index++) {
+      var result = try self.core.advance(grid.dt, grid.kg)
+      if let .Some(drop) = result {
+        if (self.latest.id != before) return .Err(.StepLimit)
+        self.latest = {
+          before + 1, grid.time(index), drop.profile.mass, drop.depth, drop.velocity, gravity
+        }
+        self.released = drop.profile
+      }
+    }
+    if (self.latest.id == before) return .Ok(.None)
+    return .Ok(.Some(self.latest))
+  }
+}
+
+struct Sum { kg: f64, error: f64 }
+
+impl Sum {
+  fn add(self: &mut Self, kg: f64) {
+    var adjusted = kg - self.error
+    var total = self.kg + adjusted
+    self.error = (total - self.kg) - adjusted
+    self.kg = total
+  }
+}
+
+pub struct Attachment {
+  cfg: Config, previous: State, current: State, last: Step,
+  supplied: Sum, emitted: Sum, fromFilm: bool,
+}
+
+fn fresh(cfg: Config) -> Attachment {
+  var state: State = { Core.new(cfg), {}, {} }
+  var first: Step = { 0, 0, 0, 0, 0, .None }
+  return { cfg, state, state, first, {}, {}, false }
+}
+
+impl Attachment {
+  pub fn new(cfg: Config) -> Result<Self, DropError> {
+    _ = try cfg.validate()
+    if (!(maxDt(cfg) >= 0.001 / 127)) return .Err(.Rate)
+    return .Ok(fresh(cfg))
+  }
+
+  pub fn reset(self: &mut Self) { *self = fresh(self.cfg) }
+  pub fn lastStep(self: &Self) -> Step { return self.last }
+
+  pub fn ledger(self: &Self) -> Ledger {
+    return {
+      self.cfg.initial, self.supplied.kg, self.current.core.shape().mass, self.emitted.kg,
+      self.last.end, self.last.id, self.current.latest.id
+    }
+  }
+
+  fn commit(self: &mut Self, end: f64, kg: f64, fromFilm: bool) -> Result<Step, DropError> {
+    var dt = end - self.last.end
+    var noise = 4e-16 * end
+    if (!(dt + noise >= 1e-9 && end <= 3600)) return .Err(.Time)
+    var count = max(1.0, ceil((dt - noise) / maxDt(self.cfg)))
+    if (count > 128) return .Err(.StepLimit)
+    if (!(kg >= 0 && kg <= self.cfg.maxFlow() * (dt + noise))) return .Err(.Mass)
+    var tick: Step = { self.last.id + 1, self.last.end, end, kg, @cast<u32>(count), .None }
+    var candidate = self.current
+    tick.event = try candidate.run(Grid.of(tick), tick.substeps, self.cfg.gravity)
+
+    var supplied = self.supplied
+    var emitted = self.emitted
+    supplied.add(kg)
+    if let .Some(event) = tick.event { emitted.add(event.mass) }
+    var total = self.cfg.initial + supplied.kg
+    if (!(abs(candidate.core.shape().mass + emitted.kg - total) <= total * 1e-8)) return .Err(.Numeric)
+
+    self.previous = self.current
+    self.current = candidate
+    self.last = tick
+    self.supplied = supplied
+    self.emitted = emitted
+    self.fromFilm = fromFilm
+    return .Ok(tick)
+  }
+
+  pub fn step(self: &mut Self, dt: f64, kg: f64) -> Result<Step, DropError> {
+    if (self.fromFilm) return .Err(.Sequence)
+    return self.commit(self.last.end + dt, kg, false)
+  }
+
+  pub fn feed(self: &mut Self, film: &Film, edge: Edge, first: usize, end: usize) -> Result<Step, DropError> {
+    var source = film.lastStep()
+    if ((self.last.id > 0 && !self.fromFilm) || source.id != self.last.id + 1 || source.start != self.last.end) {
+      return .Err(.Sequence)
+    }
+    var strip = film.outlet(edge)
+    if (first >= end || end > strip.len) return .Err(.Outlet)
+    var selected: Sum = {}
+    for (var index = first; index < end; index++) selected.add(strip[index])
+    return self.commit(source.end, selected.kg, true)
+  }
+
+  pub fn sample(self: &Self, time: f64) -> Result<Pose, DropError> {
+    if (!(time >= self.last.start && time <= self.last.end)) return .Err(.Sample)
+    if (time == self.last.end) return .Ok(self.current.pose(time))
+    var grid = Grid.of(self.last)
+    var ticks: u32 = 0
+    while (grid.time(ticks + 1) <= time) ticks++
+    var copy = self.previous
+    _ = try copy.run(grid, ticks, self.cfg.gravity)
+    var pose = copy.pose(time)
+    var start = grid.time(ticks)
+    if (time > start) {
+      var portion = (time - start) / (grid.time(ticks + 1) - start)
+      if (pose.attached.mass == 0) {
+        _ = try copy.core.partial(grid.dt * portion, grid.kg * portion)
+        return .Ok(copy.pose(time))
+      }
+      _ = try copy.core.partial(grid.dt, grid.kg)
+      var intact = copy.core.shape()
+      _ = try interpolate(&mut pose.attached, &intact, portion, self.cfg.density)
+    }
+    return .Ok(pose)
+  }
+}

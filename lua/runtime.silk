@@ -1,0 +1,183 @@
+import model { Code, Failure, Options }
+import native { Api, resolve }
+import control { Budget, allocate, attach, destroy, stopped, BOOT }
+import std.mem { AllocRef }
+import std.os.dl { DynamicLib, RTLD_NOW, RTLD_LOCAL }
+
+const NUMBER: i32 = 3
+const STRING: i32 = 4
+const TABLE: i32 = 5
+
+pub owned struct Runtime {
+  library: DynamicLib, api: Api, budget: *Budget, state: *void,
+}
+
+impl Runtime {
+  pub fn open(heap: AllocRef, path: str) -> Result<Self, Failure> {
+    var library = match DynamicLib.open(heap, path, RTLD_NOW | RTLD_LOCAL) {
+      .Ok(value) => value,
+      .Err(reason) => {
+        if (reason == .AllocFailed) return .Err(Failure.new(.Allocation, "cannot copy the Lua library path"))
+        return .Err(Failure.new(.Library, "cannot open the supplied Lua library path"))
+      },
+    }
+    var api = try resolve(&library)
+    var budget = try Budget.create(heap)
+    var host: Self = { library, api, budget, nullptr }
+    return .Ok(host)
+  }
+
+  pub fn clear(self: &mut Self) {
+    if (self.state != nullptr) {
+      unsafe { self.api.close(self.state) }
+      self.state = nullptr
+    }
+  }
+
+  pub fn peakBytes(self: &Self) -> usize { return unsafe { (*self.budget).peak } }
+
+  fn stringValue(self: &Self) -> str {
+    var count: usize = 0
+    var data = unsafe { self.api.text(self.state, -1, &mut count) }
+    return { .ptr = data, .len = count }
+  }
+
+  fn checked(self: &Self, status: i32) -> Result<bool, Failure> {
+    var budget = unsafe { *self.budget }
+    if (budget.cancelled || budget.exhausted) {
+      var issue = budget.cancelled ? Failure.new(.Cancelled, "Lua execution cancelled")
+      : Failure.new(.Instructions, "Lua instruction limit reached")
+      if (status != 0 && unsafe { self.api.kind(self.state, -1) } == STRING) {
+        issue.line = Failure.new(issue.code, self.stringValue()).line
+      }
+      return .Err(issue)
+    }
+    if (status == 0) return .Ok(true)
+    if (status == 4) {
+      if (budget.denied) return .Err(Failure.new(.Memory, "Lua byte limit reached"))
+      return .Err(Failure.new(.Allocation, "allocator rejected a Lua allocation"))
+    }
+    var code: Code = status == 3 ? .Syntax : .Execution
+    if (unsafe { self.api.kind(self.state, -1) } != STRING) {
+      return .Err(Failure.new(code, "Lua raised a non-string error"))
+    }
+    return .Err(Failure.new(code, self.stringValue()))
+  }
+
+  fn execute(self: &Self, label: str, source: str, boot: bool, seed: u32) -> Result<bool, Failure> {
+    var mode: str = "t\0"
+    var state = self.state
+    unsafe {
+      self.api.setTop(state, 0)
+      try self.checked(self.api.load(state, source.ptr, source.len, label.ptr, mode.ptr))
+      if (boot) {
+        for (var index: usize = 0; index < 7; index++) self.api.push(state, self.api.modules[index], 0)
+        self.api.push(state, stopped, 0)
+        self.api.integer(state, @cast<i64>(seed))
+      }
+      return self.checked(self.api.call(state, boot ? 9 : 0, 1, 0, 0, nullptr))
+    }
+  }
+
+  fn evaluate(self: &mut Self, label: str, source: str, before: str, after: str, options: Options) -> Result<bool, Failure> {
+    unsafe {
+      if ((*self.budget).poll()) return self.checked(0)
+      self.state = self.api.create(allocate, @cast<*void>(self.budget), options.seed)
+      if (self.state == nullptr) return self.checked(4)
+      attach(self.state, self.budget)
+    }
+    if let .Err(problem) = self.execute("=bootstrap\0", BOOT, true, options.seed) {
+      if (problem.code == .Execution) return .Err(Failure.new(.Incompatible, problem.message()))
+      return .Err(problem)
+    }
+    if (before.len != 0) try self.execute("=prelude\0", before, false, 0)
+    try self.execute(label, source, false, 0)
+    if (after.len != 0) try self.execute("=postlude\0", after, false, 0)
+    return .Ok(true)
+  }
+
+  pub fn runWith(self: &mut Self, name: str, source: str, before: str, after: str, options: Options) -> Result<bool, Failure> {
+    self.clear()
+    unsafe { (*self.budget).reset(options) }
+    try options.validate()
+    if (source.len > 65536 || before.len > 65536 || after.len > 65536) {
+      return .Err(Failure.new(.Source, "each Lua text chunk must fit in 64 KiB"))
+    }
+    if (name.len == 0 || name.len > 96) return .Err(Failure.new(.Name, "use a Lua source name of 1 to 96 bytes"))
+    var bytes: [98]u8 = {}
+    bytes[0] = 64
+    for (var index: usize = 0; index < name.len; index++) {
+      if (name[index] < 32 || name[index] == 127) return .Err(Failure.new(.Name, "remove controls from the source name"))
+      bytes[index + 1] = name[index]
+    }
+    var label: str = { .ptr = bytes[..].ptr, .len = name.len + 2 }
+    var result = self.evaluate(label, source, before, after, options)
+    if let .Err(_) = result { self.clear() }
+    return result
+  }
+
+  pub fn run(self: &mut Self, name: str, source: str) -> Result<bool, Failure> {
+    return self.runWith(name, source, "", "", Options.defaults())
+  }
+
+  fn require(self: &Self, kind: i32) -> Result<bool, Failure> {
+    if (self.state == nullptr) return .Err(Failure.new(.ResultType, "run a Lua chunk before reading a result"))
+    if (unsafe { self.api.kind(self.state, 1) } != kind) {
+      return .Err(Failure.new(.ResultType, "Lua return value has the wrong type"))
+    }
+    return .Ok(true)
+  }
+
+  pub fn number(self: &Self) -> Result<f64, Failure> {
+    try self.require(NUMBER)
+    return .Ok(unsafe { self.api.number(self.state, 1, nullptr) })
+  }
+
+  pub fn text(self: &Self) -> Result<str, Failure> {
+    try self.require(STRING)
+    return .Ok(self.stringValue())
+  }
+
+  pub fn rows(self: &Self) -> Result<usize, Failure> {
+    try self.require(TABLE)
+    return .Ok(@cast<usize>(unsafe { self.api.length(self.state, 1) }))
+  }
+
+  fn select(self: &Self, row: usize, column: usize, kind: i32) -> Result<bool, Failure> {
+    var count = try self.rows()
+    if (row == 0 || row > count || column == 0) return .Err(Failure.new(.Index, "use 1-based Lua row and column indices"))
+    unsafe {
+      var table = self.api.get(self.state, 1, @cast<i64>(row))
+      if (table != TABLE || column > self.api.length(self.state, 2)) {
+        self.api.setTop(self.state, 1)
+        return .Err(Failure.new(.Index, "missing Lua row or column"))
+      }
+      if (self.api.get(self.state, 2, @cast<i64>(column)) != kind) {
+        self.api.setTop(self.state, 1)
+        return .Err(Failure.new(.ResultType, "Lua cell has the wrong type"))
+      }
+    }
+    return .Ok(true)
+  }
+
+  pub fn numberAt(self: &Self, row: usize, column: usize) -> Result<f64, Failure> {
+    try self.select(row, column, NUMBER)
+    var value = unsafe { self.api.number(self.state, 3, nullptr) }
+    unsafe { self.api.setTop(self.state, 1) }
+    return .Ok(value)
+  }
+
+  pub fn textAt(self: &Self, row: usize, column: usize) -> Result<str, Failure> {
+    try self.select(row, column, STRING)
+    var value = self.stringValue()
+    unsafe { self.api.setTop(self.state, 1) }
+    return .Ok(value)
+  }
+}
+
+impl Drop for Runtime {
+  fn drop(self: &mut Self) {
+    self.clear()
+    unsafe { destroy(self.budget) }
+  }
+}

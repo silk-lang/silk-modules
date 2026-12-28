@@ -4,7 +4,9 @@ Ports of [the original Silk modules at f87d615](https://github.com/silk-lang/mod
 
 ## Quick start
 
-Use Silk release [11707-89fe9cefcced](https://releases.silklang.org/releases.json) or newer. Silk statements end at line breaks. Keep both semicolons in classic `for` headers. The Linux x86-64 and macOS arm64 distributions include the matching standard library. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
+The commands below use Silk release [11707-89fe9cefcced](https://releases.silklang.org/releases.json). For the film, simulation and Lua packages use `11966-ba5700315b13` instead. Use the matching standard library included in the Linux x86-64 or macOS arm64 distribution. Some later compilers reject the task entry points, including `13210`.
+
+Silk statements end at line breaks. Keep both semicolons in classic `for` headers. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh -s -- --release 11707-89fe9cefcced
@@ -105,7 +107,7 @@ are separate from the offline suite.
 | [compression](compression/) | DEFLATE, zlib, gzip, Brotli, Zstandard, CRC-32 and Adler-32 |
 | [native_compression](native_compression/) | Streaming zlib, gzip, raw DEFLATE, Brotli and Zstandard, dictionaries and background jobs |
 | [gpu](gpu/) | Dawn WebGPU, X11 surfaces, readback, compute, indexed rendering and streaming passes |
-| [gfx3d](gfx3d/) | Scenes in 3D for pictures, films, tools and games: materials, lights, sky, fog, reflections, timelines and PNG export |
+| [gfx3d](gfx3d/) | Scenes in 3D for pictures, films, tools and games: materials, lights, sky, fog, reflections, timelines and [resumable PNG and scene-linear frame export](gfx3d/FILM.md) |
 | [gfx](gfx/) | Math, transforms, projections, retained scenes and sprites, bounds, culling, BVH picking, glTF loading, animation, CPU skinning, [SK3D engine](gfx/engine/) and [canvas bridge](gfx/ui_bridge/) |
 | [gfx_gpu](gfx_gpu/) | Generation-checked handles, staging memory and padded RGBA readback |
 | [motion_export](motion_export/) | Frame timing, linear-light shutter blending, PNG export and pixel comparisons |
@@ -117,6 +119,15 @@ are separate from the offline suite.
 | [gamepad](gamepad/) | Buttons, sticks and triggers of gamepads on Linux |
 | [audio](audio/) | Mixer with 3D sound and rooms, sounds made from a description, tunes written as text, WAV files and sound cards |
 | [physics](physics/) | Rigid bodies, joints, queries, characters, cars, ragdolls, cloth, ropes, jelly, water and wind, on several threads with exact replays |
+| [cloth_bake](cloth_bake/) | Record cloth motion, reopen it and sample any frame without running physics again. [Live scarf and sliding curtain examples](physics/cloth_examples/) |
+| [solids](solids/) | Build a signed distance field, check clearance and extract a triangle mesh from the same samples. [Drilled bracket and open vat](solids/example/) |
+| [liquid](liquid/) | Inspect fill, dye and velocity, extract a surface or [record and scrub a take](liquid/REPLAY.md) without a GPU |
+| [liquid_gpu](liquid_gpu/) | Simulate a dyed jet with custom walls and outlets. [Start with a tank, then record and relight a tilted pour](liquid_gpu/example/) |
+| [wetness](wetness/) | Track how much water stays on a surface and where it runs off. Try [sloping stone](wetness/stone/) or [wicking along fabric fibres](wetness/fabric/). |
+| [drops](drops/) | Grow a drop at a fixed attachment, sample its shape and catch the release event. Feed it from a [spout](drops/spout/) or a [draining hem](drops/hem/). |
+| [exchange](exchange/) | Catch water on moving cloth, transfer its weight and momentum, and follow the runoff. Compare a [scarf](exchange/scarf/) and a [collecting sling](exchange/sling/). |
+| [lua](lua/) | Run trusted scripts with a caller-supplied Lua 5.5 library and explicit memory and instruction limits. No graphics dependency. |
+| [director](director/) | Compile [Lua tracks](director/SCRIPT.md) into a Silk timeline. [Pause a rover while the camera moves](director/robot/) or [retime a recorded curtain](director/curtain/). |
 | [nav](nav/) | Ways over ground with storeys, stairs and obstacles, flows to a shared goal, and crowds |
 | [polygon](polygon/) | Closed outlines with holes and crossings, cut into triangles |
 | [lettering](lettering/) | Text from any font and SVG pictures as solid 3D shapes |
@@ -154,6 +165,72 @@ silk task bench fonts both
 silk task timings svg both > timings.csv
 ```
 
-`check` uses `-O0` and `optimized` uses `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. Use `silk task packages` separately to run seventeen package projects on both backends. The [X11 tests](window/X11.md), [native WebGPU](gpu/), [streaming and background compression](native_compression/), [D-Bus daemon example](dbus/), [HTTPS adapter](silkjs_pm/network/) and [JavaScript differential tests](silkjs/differential.sh) have additional requirements. The base suite does not download Dawn or require a display.
+`check` uses `-O0` and `optimized` uses `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. Use `silk task packages` separately to run package consumers and package tests on both backends. The [X11 tests](window/X11.md), [native WebGPU](gpu/), [streaming and background compression](native_compression/), [D-Bus daemon example](dbus/), [HTTPS adapter](silkjs_pm/network/) and [JavaScript differential tests](silkjs/differential.sh) have additional requirements. The base suite does not download Dawn or require a display.
+
+For the [cloth](physics/cloth_examples/), [solids](solids/example/), [liquid](liquid_gpu/example/) and [film](gfx3d/film_example/) examples, use Silk `11966-ba5700315b13` with its matching standard library. Run `silk test --backend=direct` and `silk test --backend=llvm` in `physics/`, `cloth_bake/`, `solids/` or `liquid/` to test that package without a GPU. To try the clearance checks and mesh extraction, run `silk run --target check -O3` in `solids/example/`.
+
+For a fixed surface, [wetness](wetness/) runs on the CPU with the same compiler. Check how slope changes runoff and how rotating the weave changes the spread, without preparing Dawn:
+
+```sh
+(cd wetness && silk test --backend=direct && silk test --backend=llvm)
+(cd wetness/stone && silk run -O3 -- check)
+(cd wetness/fabric && silk run -O3 -- check)
+```
+
+To follow a drop through separation, start with a measured flow or collect runoff from the fabric. These checks also run without a GPU:
+
+```sh
+(cd drops && silk test --backend=direct && silk test --backend=llvm)
+(cd drops/spout && silk run -O3 -- check)
+(cd drops/hem && silk run -O3 -- check)
+```
+
+For a moving sheet, [exchange](exchange/) uses CPU point parcels. Compare dry cloth, water that follows the cloth without pushing it, and two-way contact. The checks need no GPU:
+
+```sh
+(cd exchange && silk test --backend=direct && silk test --backend=llvm)
+(cd exchange/scarf && silk run -O3 -- check)
+(cd exchange/sling && silk run -O3 -- check)
+```
+
+Use [liquid_gpu](liquid_gpu/) for a bulk liquid with pressure in a fixed domain. It does not use the moving-cloth model. [Prepare Dawn](gpu/) first. From the repository root on macOS:
+
+```sh
+export SILK_DAWN="$PWD/build/gpu/libsilk_dawn.dylib"
+(cd liquid_gpu/example && silk run --target tiny -O3 -- "$SILK_DAWN")
+(cd liquid_gpu && silk test --backend=direct -O3 -- --no-cache)
+(cd liquid_gpu && silk test --backend=llvm -O3 -- --no-cache)
+```
+
+The example takes the library path as an argument. The test suite reads `SILK_DAWN` and skips device tests when it is unset. [Playback](liquid/REPLAY.md) only needs the saved take.
+
+To try [scripted direction](director/) without a GPU, set `SILK_LUA` to the absolute path of a stock PUC Lua 5.5 shared library (default ABI, not the interpreter or LuaJIT). Use Silk `11966-ba5700315b13`. The first command prints `21`; the next checks the moving camera during a robot stop. The last two bake a curtain once and check a forward, hold and reverse edit against the same file.
+
+```sh
+out=$(mktemp -d)
+(cd lua/example && silk run -O3 -- "$SILK_LUA")
+(cd director/robot && silk run -O3 -- check "$SILK_LUA" route.lua)
+(cd physics/cloth_examples/curtain && silk run -O3 -- bake "$out/curtain.take")
+(cd director/curtain && silk run -O3 -- check "$SILK_LUA" sweep.lua "$out/curtain.take")
+```
+
+Pass the library path explicitly to the examples. Only the package tests look up `SILK_LUA` themselves. Use trusted scripts: the limits are not a sandbox. Lua runs when you load a script, not when you seek. Ordinary `gfx3d` timelines do not depend on Lua.
+
+With the same `SILK_DAWN` setting, render a [desk timer](gfx3d/film_example/) without a window. Open `cover-00006.png` in the output directory. The example also shows how to stop at a camera cut and resume without replacing completed frames.
+
+```sh
+out=$(mktemp -d)
+(cd gfx3d/film_example && silk run -O3 -- still "$out/cover-")
+echo "$out"
+```
+
+To see how light passes through materials, try a [pleated silk lamp](gfx3d/fabric_example/) and a [glass of blue water](gfx3d/optics_example/). Both generate their geometry. The lamp lets you rotate [the weave](gfx3d/TEXTILES.md) without moving the folds. The tumbler uses a cutaway because [the refraction model](gfx3d/OPTICS.md) samples the opaque background, not a second transparent surface.
+
+```sh
+out=$(mktemp -d)
+(cd gfx3d/fabric_example && silk run -O3 -- still "$out/lamp-")
+(cd gfx3d/optics_example && silk run -O3 -- "$SILK_DAWN" dye "$out/blue.png" 20)
+echo "$out"
+```
 
 `bench` runs optimized benchmarks. `timings` measures fresh and unchanged builds. Workloads include `layout`, `fonts`, `svg`, `loom`, `graphics`, `css`, `webfonts`, `crdt_text`, `crdt_sync`, `sqlite_store`, `silkui` and `silkjs`. See [results and methodology](benchmarks/) and the [JPEG comparison](codec/JPEG.md). The [differential suite](benchmarks/differential/) measures every subsystem against the Silk originals; its [results table](benchmarks/differential/RESULTS.md) is the performance half of the parity goal.

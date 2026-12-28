@@ -1,0 +1,160 @@
+import gfx_math { Vec3 }
+import model { Take, Grid, BakeError, MAX_POINTS, MAX_SHEETS, allocated, maskSize, buffer }
+import files { Output }
+import physics { Soft }
+import playback { ClothClip, memoryClip }
+import std.collections.vec { Vec }
+import std.mem { AllocRef }
+import std.mem.ops { replace }
+import storage { writeHeader, writeFrame }
+
+fn describe(sheet: &Soft, offset: usize) -> Result<Grid, BakeError> {
+  if (sheet.failed() || sheet.tearAt != 0.0f) return .Err(.InvalidSheet)
+  var view = sheet.sheet()
+  var grid: Grid = { view.columns, view.rows, view.width, view.height, @cast<u32>(offset) }
+  var count = grid.points()
+  if (count == 0 || count != view.positions.len) return .Err(.InvalidSheet)
+  if (count > MAX_POINTS - offset) return .Err(.Limit)
+  return .Ok(grid)
+}
+
+fn single(sheet: &Soft) -> &[Soft] {
+  unsafe {
+    var sheets: &[Soft] = { .ptr = @cast<*const Soft>(sheet), .len = 1 }
+    return sheets
+  }
+}
+
+pub struct ClothBake {
+  heap: AllocRef, spec: Take, next: i32, closed: bool, output: Option<Output>,
+  grids: Vec<Grid>, points: usize, positions: Vec<Vec3>, pins: Vec<u8>, frames: Vec<Vec3>, masks: Vec<u8>,
+}
+
+impl ClothBake {
+  pub fn memory(heap: AllocRef, spec: Take) -> Result<Self, BakeError> {
+    try spec.validate()
+    var bake: Self = {
+      heap, spec, spec.start(), false, .None, Vec<Grid>.new(heap), 0,
+      Vec<Vec3>.new(heap), Vec<u8>.new(heap), Vec<Vec3>.new(heap), Vec<u8>.new(heap),
+    }
+    return .Ok(bake)
+  }
+
+  pub fn create(heap: AllocRef, path: str, spec: Take) -> Result<Self, BakeError> {
+    var bake = try ClothBake.memory(heap, spec)
+    bake.output = .Some(try Output.create(heap, path))
+    return .Ok(bake)
+  }
+
+  pub fn nextFrame(self: &Self) -> i32 { return self.next }
+
+  pub fn prepare(self: &mut Self, sheet: &Soft) -> Result<bool, BakeError> {
+    return self.prepareAll(single(sheet))
+  }
+
+  pub fn prepareAll(self: &mut Self, sheets: &[Soft]) -> Result<bool, BakeError> {
+    if (self.closed) return .Err(.Closed)
+    if (self.points != 0) return .Err(.Order)
+    if (sheets.len == 0) return .Err(.InvalidSheet)
+    if (sheets.len > MAX_SHEETS) return .Err(.Limit)
+    var grids = try allocated(Vec<Grid>.withCapacity(self.heap, sheets.len))
+    var points: usize = 0
+    for (var index: usize = 0; index < sheets.len; index++) {
+      var grid = try describe(&sheets[index], points)
+      try allocated(grids.push(grid))
+      points += grid.points()
+    }
+    var mask = maskSize(points, self.spec.smooth)
+    if let .None = &self.output {
+      var count = @cast<usize>(self.spec.stop() - self.spec.start())
+      if ((points * 12 + mask) * count > 512 * 1024 * 1024) return .Err(.Limit)
+      try allocated(self.frames.reserveExact(points * count))
+      try allocated(self.masks.reserveExact(mask * count))
+    }
+    self.positions = try buffer(self.heap, points)
+    self.pins = try allocated(Vec<u8>.zeroed(self.heap, mask))
+    self.points = points
+    self.grids = grids
+    if let .Some(out) = &self.output {
+      if let .Err(reason) = writeHeader(out, self.spec, self.grids.asSlice(), points) {
+        self.cancel()
+        return .Err(reason)
+      }
+    }
+    return .Ok(true)
+  }
+
+  fn capture(self: &mut Self, sheets: &[Soft]) -> Result<bool, BakeError> {
+    if (sheets.len != self.grids.len()) return .Err(.InvalidSheet)
+    var positions = self.positions.asMutSlice()
+    var pins = self.pins.asMutSlice()
+    for (var byte: usize = 0; byte < pins.len; byte++) pins[byte] = 0
+    for (var index: usize = 0; index < sheets.len; index++) {
+      var grid = self.grids.asSlice()[index]
+      var sheet = &sheets[index]
+      var other = try describe(sheet, grid.offset)
+      if (!grid.matches(other)) return .Err(.InvalidSheet)
+      var view = sheet.sheet()
+      for (var point: usize = 0; point < view.positions.len; point++) {
+        var position = view.positions[point]
+        if (!position.isFinite()) return .Err(.NonFinite)
+        var at = @cast<usize>(grid.offset) + point
+        positions[at] = position
+        if (self.spec.smooth && sheet.isPinned(@cast<u32>(point))) pins[at / 8] |= 1u8 << @cast<u8>(at % 8)
+      }
+    }
+    return .Ok(true)
+  }
+
+  pub fn record(self: &mut Self, frame: i32, sheet: &Soft) -> Result<bool, BakeError> {
+    return self.recordAll(frame, single(sheet))
+  }
+
+  pub fn recordAll(self: &mut Self, frame: i32, sheets: &[Soft]) -> Result<bool, BakeError> {
+    if (self.closed) return .Err(.Closed)
+    if (frame != self.next || frame >= self.spec.stop()) return .Err(.Order)
+    if (self.points == 0) try self.prepareAll(sheets)
+    try self.capture(sheets)
+    if let .Some(out) = &self.output {
+      if let .Err(reason) = writeFrame(out, frame, self.positions.asSlice(), self.pins.asSlice()) {
+        self.cancel()
+        return .Err(reason)
+      }
+    } else {
+      try allocated(self.frames.pushSlice(self.positions.asSlice()))
+      try allocated(self.masks.pushSlice(self.pins.asSlice()))
+    }
+    self.next++
+    return .Ok(true)
+  }
+
+  pub fn cancel(self: &mut Self) {
+    self.closed = true
+    if let .Some(out) = &mut self.output { out.cancel() }
+  }
+
+  pub fn finish(self: &mut Self) -> Result<bool, BakeError> {
+    if (self.closed) return .Err(.Closed)
+    if (self.next != self.spec.stop()) return .Err(.Incomplete)
+    if let .Some(out) = &mut self.output {
+      self.closed = true
+      if let .Err(reason) = out.publish() {
+        out.cancel()
+        return .Err(reason)
+      }
+      return .Ok(true)
+    }
+    return .Err(.WrongMode)
+  }
+
+  pub fn clip(self: &mut Self) -> Result<ClothClip, BakeError> {
+    if (self.closed) return .Err(.Closed)
+    if (self.next != self.spec.stop()) return .Err(.Incomplete)
+    if let .Some(_) = &self.output { return .Err(.WrongMode) }
+    self.closed = true
+    var grids = replace(&mut self.grids, Vec<Grid>.new(self.heap))
+    var frames = replace(&mut self.frames, Vec<Vec3>.new(self.heap))
+    var masks = replace(&mut self.masks, Vec<u8>.new(self.heap))
+    return .Ok(memoryClip(self.spec, grids, self.points, frames, masks))
+  }
+}

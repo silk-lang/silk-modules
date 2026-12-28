@@ -1,0 +1,295 @@
+import lib { Take, BakeError, LiquidBake, LiquidClip, Frame, Cell }
+import solids { Grid }
+import std.env
+import std.fs as fs
+import std.mem { AllocRef }
+import std.mem.metrics { MeteredAllocator }
+import std.mem.system { SystemAllocator }
+import std.time { Instant }
+test import std.testing { testAlloc, tempDir, expectTrue, expectEqual, expectOk, expectErr }
+
+extern fn printf(format: *const char, ...) -> i32
+
+fn fixture() -> Take {
+  var grid = expectOk(Grid.new({ -0.25, 1.0, -0.5 }, 0.125, 5, 3, 2))
+  var spec = Take.new(grid, -1, 2, 24, 96, 0x1314151617181920u64)
+  spec.origin = -0.125
+  spec.seed = 0x0123456789abcdefu64
+  spec.solver = 0x9988776655443322u64
+  spec.preroll = 192
+  return spec
+}
+
+test "preflight rejects invalid or oversized takes before allocating" {
+  var spec = fixture()
+  expectEqual<u64>(expectOk(spec.bytes()), 112 + 3 * (8 + 20 * 30))
+  spec.hz = 100
+  expectTrue(expectErr(spec.validate()) == BakeError.InvalidRate)
+  spec.hz = 96
+  spec.revision = 0
+  expectTrue(expectErr(spec.validate()) == BakeError.InvalidRevision)
+  spec.revision = 1
+  spec.end = spec.first
+  expectTrue(expectErr(spec.validate()) == BakeError.InvalidRange)
+  spec.end = 999999
+  expectTrue(expectErr(LiquidBake.memory(testAlloc(), spec)) == BakeError.Limit)
+  spec.grid.nx = 0
+  expectTrue(expectErr(spec.bytes()) == BakeError.InvalidGrid)
+}
+
+fn track(index: i32) -> Cell {
+  var speed = @cast<f32>(index)
+  return { speed + 2, 0.25, { speed, -speed, 2 * speed } }
+}
+
+fn recordVolumes(heap: AllocRef, path: str, spec: Take, frame: &mut Frame) {
+  var bake = expectOk(LiquidBake.create(heap, path, spec))
+  for (var index = spec.first; index < spec.end; index++) {
+    expectTrue(expectOk(frame.set(4, 1, 1, track(index))))
+    expectTrue(expectOk(bake.record(index, frame)))
+  }
+  expectTrue(expectOk(bake.finish()))
+}
+
+fn recordTrack(path: str, spec: Take) {
+  var heap = testAlloc()
+  var frame = expectOk(Frame.new(heap, spec.grid))
+  recordVolumes(heap, path, spec, &mut frame)
+}
+
+test "memory recording copies frames and conserves dye and momentum through vacuum" {
+  var heap = testAlloc()
+  var spec = fixture()
+  var bake = expectOk(LiquidBake.memory(heap, spec))
+  var frame = expectOk(Frame.new(heap, spec.grid))
+  var shifted = spec.grid
+  shifted.origin.z += 1
+  var wrong = expectOk(Frame.new(heap, shifted))
+  expectTrue(expectErr(bake.record(0, &frame)) == BakeError.Order)
+  expectTrue(expectErr(bake.record(-1, &wrong)) == BakeError.WrongGrid)
+  expectTrue(bake.next() == -1)
+  expectTrue(expectOk(bake.record(-1, &frame)))
+  expectTrue(expectErr(bake.clip()) == BakeError.Incomplete)
+  expectTrue(expectOk(frame.set(1, 1, 1, { 1, 1, { -2, 8, 4 } })))
+  expectTrue(expectOk(bake.record(0, &frame)))
+  expectTrue(expectOk(frame.set(1, 1, 1, { 3, 0, { 2, 0, 4 } })))
+  expectTrue(expectOk(bake.record(1, &frame)))
+  expectTrue(expectErr(bake.finish()) == BakeError.WrongMode)
+  var clip = expectOk(bake.clip())
+  expectTrue(expectErr(bake.clip()) == BakeError.Closed)
+  expectTrue(expectErr(clip.frameInto(0, &mut wrong)) == BakeError.WrongGrid)
+
+  frame.clear()
+  expectTrue(expectOk(clip.sampleInto(spec.origin + 0.5 / 24.0, &mut frame)))
+  var half = expectOk(frame.at(1, 1, 1))
+  expectTrue(half.fill == 2 && half.dye == 0.25f)
+  expectTrue(half.velocity.x == 1 && half.velocity.y == 2 && half.velocity.z == 4)
+  expectTrue(expectOk(clip.sampleInto(spec.origin - 0.5 / 24.0, &mut frame)))
+  var first = expectOk(frame.at(1, 1, 1))
+  expectTrue(first.fill == 0.5f && first.dye == 1 && first.velocity.x == -2)
+  expectTrue(expectOk(clip.clampInto(-5, &mut frame)))
+  expectTrue(frame.stats().volume == 0)
+  expectTrue(expectOk(clip.clampInto(5, &mut frame)))
+  expectTrue(frame.stats().peakFill == 3)
+}
+
+test "indexed disk replay reconstructs the SI grid, absolute times and fractional seams" {
+  var heap = testAlloc()
+  var dir = expectOk(tempDir())
+  var name = expectOk(dir.join("grid.take"))
+  var path = name.asStr()
+  var spec = fixture()
+  spec.end = 49
+  recordTrack(path, spec)
+  var clip = expectOk(LiquidClip.open(heap, path, spec))
+  var frame = expectOk(clip.frame(heap))
+  expectTrue(expectOk(frame.checkGrid(spec.grid)))
+  var order: [5]i32 = { 48, 0, 24, 48, -1 }
+  for (var visit: usize = 0; visit < 5; visit++) {
+    var index = order[visit]
+    expectTrue(expectOk(clip.sampleInto(spec.time(index), &mut frame)))
+    var actual = frame.cells()[24]
+    var expected = track(index)
+    expectTrue(actual.fill == expected.fill && actual.dye == expected.dye)
+    expectTrue(actual.velocity.x == expected.velocity.x && actual.velocity.y == expected.velocity.y)
+    expectEqual<f32>(actual.velocity.z, expected.velocity.z)
+  }
+
+  var seam = spec.origin + 0.5 / 24.0
+  expectTrue(expectOk(clip.sampleInto(seam, &mut frame)))
+  var half = expectOk(frame.at(4, 1, 1))
+  expectTrue(half.fill == 2.5f && half.dye == 0.25f && half.velocity.x == 0.6f)
+  var split = expectOk(LiquidClip.inspect(heap, path))
+  expectTrue(expectOk(split.sampleInto(seam, &mut frame)))
+  expectEqual<f32>(frame.cells()[24].velocity.x, half.velocity.x)
+  expectTrue(expectErr(clip.frameInto(49, &mut frame)) == BakeError.Range)
+  expectTrue(expectErr(clip.sampleInto(spec.time(-2), &mut frame)) == BakeError.Range)
+  expectTrue(expectErr(clip.clampInto(@bitcast<f64>(0x7ff8000000000000u64), &mut frame)) == BakeError.Range)
+  expectEqual<f32>(frame.cells()[24].fill, half.fill)
+}
+
+test "stale simulation identity differs from missing and unsupported files" {
+  var heap = testAlloc()
+  var dir = expectOk(tempDir())
+  var name = expectOk(dir.join("identity.take"))
+  var path = name.asStr()
+  var spec = fixture()
+  expectTrue(expectErr(LiquidClip.inspect(heap, path)) == BakeError.Missing)
+  expectTrue(expectErr(LiquidBake.create(heap, "", spec)) == BakeError.InvalidPath)
+  recordTrack(path, spec)
+  var changed = spec
+  changed.seed++
+  expectTrue(expectErr(LiquidClip.open(heap, path, changed)) == BakeError.Stale)
+  changed = spec
+  changed.solver++
+  expectTrue(expectErr(LiquidClip.open(heap, path, changed)) == BakeError.Stale)
+  changed = spec
+  changed.revision++
+  expectTrue(expectErr(LiquidClip.open(heap, path, changed)) == BakeError.Stale)
+  changed = spec
+  changed.grid.cell *= 2
+  expectTrue(expectErr(LiquidClip.open(heap, path, changed)) == BakeError.Stale)
+  changed = spec
+  changed.preroll++
+  expectTrue(expectErr(LiquidClip.open(heap, path, changed)) == BakeError.Stale)
+}
+
+test "interrupted writers do not publish; existing readers survive atomic replacement" {
+  var heap = testAlloc()
+  var dir = expectOk(tempDir())
+  var name = expectOk(dir.join("publish.take"))
+  var path = name.asStr()
+  var spec = fixture()
+  recordTrack(path, spec)
+  var other = spec
+  other.revision++
+  var frame = expectOk(Frame.new(heap, spec.grid))
+  {
+    var dropped = expectOk(LiquidBake.create(heap, path, other))
+    expectTrue(expectOk(dropped.record(-1, &frame)))
+    expectTrue(expectErr(dropped.finish()) == BakeError.Incomplete)
+  }
+  var stopped = expectOk(LiquidBake.create(heap, path, other))
+  expectTrue(expectOk(stopped.record(-1, &frame)))
+  stopped.cancel()
+  stopped.cancel()
+  expectTrue(expectErr(stopped.record(0, &frame)) == BakeError.Closed)
+  var bake = expectOk(LiquidBake.create(heap, path, other))
+  for (var index = other.first; index < other.end; index++) expectTrue(expectOk(bake.record(index, &frame)))
+  expectTrue(expectErr(bake.clip()) == BakeError.WrongMode)
+  var old = expectOk(LiquidClip.open(heap, path, spec))
+  expectTrue(expectOk(bake.finish()))
+  expectTrue(expectErr(bake.finish()) == BakeError.Closed)
+  var fresh = expectOk(LiquidClip.open(heap, path, other))
+  expectTrue(expectOk(old.frameInto(1, &mut frame)))
+  expectTrue(frame.stats().peakFill == 3)
+  expectTrue(expectOk(fresh.frameInto(1, &mut frame)))
+  expectTrue(frame.stats().peakFill == 0)
+}
+
+test "header checks reject incompatible channels, damaged metadata and incorrect lengths" {
+  var heap = testAlloc()
+  var dir = expectOk(tempDir())
+  var name = expectOk(dir.join("header.take"))
+  var path = name.asStr()
+  var spec = fixture()
+  recordTrack(path, spec)
+  var data = expectOk(fs.readFile(heap, path))
+  var length = data.len()
+  expectTrue(length == expectOk(spec.bytes()))
+  expectTrue(expectOk(fs.writeFile(heap, path, data.asBytes()[0..length - 1])))
+  expectTrue(expectErr(LiquidClip.inspect(heap, path)) == BakeError.Incomplete)
+  expectTrue(expectOk(data.push(0)))
+  expectTrue(expectOk(fs.writeFile(heap, path, data.asBytes())))
+  expectTrue(expectErr(LiquidClip.inspect(heap, path)) == BakeError.Corrupt)
+  data.truncate(length)
+  data.asMutBytes()[8] ^= 1
+  expectTrue(expectOk(fs.writeFile(heap, path, data.asBytes())))
+  expectTrue(expectErr(LiquidClip.inspect(heap, path)) == BakeError.Incompatible)
+  data.asMutBytes()[8] ^= 1
+  data.asMutBytes()[84] ^= 1
+  expectTrue(expectOk(fs.writeFile(heap, path, data.asBytes())))
+  expectTrue(expectErr(LiquidClip.inspect(heap, path)) == BakeError.Corrupt)
+}
+
+test "corrupt neighbor or short read never partially replaces the last good frame" {
+  var heap = testAlloc()
+  var dir = expectOk(tempDir())
+  var name = expectOk(dir.join("sample.take"))
+  var path = name.asStr()
+  var spec = fixture()
+  recordTrack(path, spec)
+  var data = expectOk(fs.readFile(heap, path))
+  var last = data.len() - 1
+  var finalFill = data.len() - 20
+  data.asMutBytes()[finalFill + 3] ^= 0x40
+  expectTrue(expectOk(fs.writeFile(heap, path, data.asBytes())))
+  var clip = expectOk(LiquidClip.inspect(heap, path))
+  var frame = expectOk(clip.frame(heap))
+  expectTrue(expectOk(clip.frameInto(-1, &mut frame)))
+  expectTrue(expectErr(clip.sampleInto(spec.origin + 0.5 / 24.0, &mut frame)) == BakeError.Corrupt)
+  expectTrue(expectErr(clip.frameInto(1, &mut frame)) == BakeError.Corrupt)
+  expectTrue(frame.cells()[24].fill == 1 && frame.cells()[24].velocity.x == -1)
+  expectTrue(expectOk(clip.frameInto(0, &mut frame)))
+  expectTrue(expectOk(fs.writeFile(heap, path, data.asBytes()[0..last])))
+  expectTrue(expectErr(clip.frameInto(1, &mut frame)) == BakeError.Incomplete)
+  expectTrue(frame.cells()[24].fill == 2 && frame.cells()[24].velocity.x == 0)
+}
+
+fn denseFrame(heap: AllocRef, grid: Grid) -> Frame {
+  var frame = expectOk(Frame.new(heap, grid))
+  var size = frame.cells().len
+  for (var index: usize = 0; index < size; index++) {
+    var row = index / grid.nx
+    expectTrue(expectOk(frame.set(index % grid.nx, row % grid.ny, row / grid.ny, track(0))))
+  }
+  return frame
+}
+
+test "disk recording and repeated fractional seeks use at most three live volumes including output" {
+  var dir = expectOk(tempDir())
+  var name = expectOk(dir.join("volumes.take"))
+  var path = name.asStr()
+  var grid = expectOk(Grid.new({ 0, 0, 0 }, 0.001, 32, 20, 16))
+  var report = false
+  if let .Some(_) = expectOk(env.get(testAlloc(), "LIQUID_REPLAY_BENCH")) {
+    grid = expectOk(Grid.new({ 0, 0, 0 }, 0.001, 241, 75, 112))
+    report = true
+  }
+  var spec = Take.new(grid, 0, 6, 24, 96, 1)
+  var payload = grid.bytes() * 5
+  var system = SystemAllocator.new()
+  var meter = MeteredAllocator.new(&mut system)
+  var heap = AllocRef.from(&mut meter)
+  {
+    var frame = denseFrame(heap, grid)
+    var start = Instant.now()
+    recordVolumes(heap, path, spec, &mut frame)
+    var recordMs = start.elapsed().asMs()
+    expectTrue(meter.snapshot().peakBytes < payload + 4096)
+    var clip = expectOk(LiquidClip.open(heap, path, spec))
+    expectEqual<usize>(meter.snapshot().liveBytes, payload)
+    start = Instant.now()
+    expectTrue(expectOk(clip.frameInto(5, &mut frame)))
+    var exactMs = start.elapsed().asMs()
+    expectEqual<usize>(meter.snapshot().liveBytes, payload * 2)
+    start = Instant.now()
+    var order: [4]i32 = { 4, 0, 2, 4 }
+    for (var visit: usize = 0; visit < 4; visit++) {
+      var index = order[visit]
+      var seconds = spec.time(index) + 0.5 / 24.0
+      expectTrue(expectOk(clip.sampleInto(seconds, &mut frame)))
+      expectEqual<f32>(expectOk(frame.at(4, 1, 1)).fill, @cast<f32>(index) + 2.5f)
+    }
+    var sampleMs = start.elapsed().asMs()
+    var peak = meter.snapshot().peakBytes
+    expectEqual<usize>(peak, payload * 3)
+    if (report) {
+      unsafe {
+        _ = printf("6 records + finish %llu ms; exact %llu ms; 4 fractional %llu ms; peak %llu B\n",
+          recordMs, exactMs, sampleMs, peak)
+      }
+    }
+  }
+  expectEqual<usize>(meter.snapshot().liveBytes, 0)
+}

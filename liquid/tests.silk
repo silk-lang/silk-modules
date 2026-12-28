@@ -1,0 +1,216 @@
+import lib { Cell, Frame, FrameError, frameBytes, surface }
+import take_tests
+import gfx_math { Vec3 }
+import solids { Grid, sample }
+import std.math { abs }
+import std.mem.allocator { Allocator, AllocRef }
+import std.mem.layout { AllocError, Layout }
+import std.mem.metrics { MeteredAllocator }
+import std.mem.system { SystemAllocator }
+import std.num { f64IsFinite }
+test import std.testing { testAlloc, expectTrue, expectEqual, expectOk, expectErr }
+
+fn near(actual: f64, expected: f64) { expectTrue(abs(actual - expected) < 0.000001) }
+
+fn analytic(column: f32, row: f32, layer: f32) -> Cell {
+  var fill = 1.0f + column + 2.0f * row + 3.0f * layer
+  return { fill, (column + 1.0f) / fill, { row / fill, -layer / fill, column / fill } }
+}
+
+test "world points and collision fields share centres, origin, spacing and X-fastest layout" {
+  var grid = expectOk(Grid.new({ -0.25, 0.125, 0.75 }, 0.125, 7, 5, 3))
+  var walls = expectOk(sample(testAlloc(), grid, |point: Vec3| point.y - 0.375f))
+  var frame = expectOk(Frame.new(testAlloc(), grid))
+  expectTrue(expectOk(frame.checkGrid(walls.grid())))
+  for (var iz: usize = 0; iz < 3; iz++) for (var iy: usize = 0; iy < 5; iy++) for (var ix: usize = 0; ix < 7; ix++) {
+    var value = analytic(@cast<f32>(ix), @cast<f32>(iy), @cast<f32>(iz))
+    expectTrue(expectOk(frame.set(ix, iy, iz, value)))
+  }
+  var cells = frame.cells()
+  for (var index: usize = 0; index < 105; index++) {
+    var point = expectOk(grid.center(index % 7, (index / 7) % 5, index / 35))
+    var value = expectOk(frame.sample(point))
+    expectEqual<f32>(walls.values()[index], point.y - 0.375f)
+    expectEqual<f32>(value.fill, cells[index].fill)
+    expectEqual<f32>(value.dye, cells[index].dye)
+    expectEqual<f32>(value.velocity.z, cells[index].velocity.z)
+  }
+
+  var between = expectOk(frame.sample({ -0.03125, 0.5, 0.90625 }))
+  var target = analytic(1.25, 2.5, 0.75)
+  near(between.fill, target.fill)
+  near(between.dye, target.dye)
+  near(between.velocity.x, target.velocity.x)
+  near(between.velocity.y, target.velocity.y)
+  near(between.velocity.z, target.velocity.z)
+  near(expectOk(frame.sample(grid.origin)).fill, 1)
+  near(expectOk(frame.sample(grid.upper())).fill, 21)
+  expectTrue(expectErr(frame.sample({ -0.251, 0.25, 0.8 })) == FrameError.OutOfBounds)
+  expectTrue(expectErr(frame.at(0, 5, 0)) == FrameError.OutOfBounds)
+  grid.origin.z += 0.001f
+  expectTrue(expectErr(frame.checkGrid(grid)) == FrameError.GridMismatch)
+}
+
+test "overfull and dry cells preserve integrated dye and momentum in space and time" {
+  var heap = testAlloc()
+  var grid = expectOk(Grid.new(Vec3.zero(), 0.5, 2, 2, 2))
+  var left = expectOk(Frame.new(heap, grid))
+  var right = expectOk(Frame.new(heap, grid))
+  var output = expectOk(Frame.new(heap, grid))
+  var light: Cell = { 0.5, 0, { -4, 3, 0 } }
+  var heavy: Cell = { 1.5, 1, { 4, -1, 2 } }
+  expectTrue(expectOk(left.set(0, 0, 0, light)))
+  expectTrue(expectOk(right.set(0, 0, 0, heavy)))
+  expectTrue(expectOk(right.set(1, 0, 0, light)))
+  var stats = right.stats()
+  near(stats.volume, 0.25)
+  near(stats.dyeVolume, 0.1875)
+  near(stats.peakFill, 1.5)
+  near(stats.maxSpeed, 5)
+
+  expectTrue(expectOk(output.interpolate(&left, &right, 0.5)))
+  var mixed = expectOk(output.at(0, 0, 0))
+  near(mixed.fill, 1)
+  near(mixed.dye, 0.75)
+  near(mixed.velocity.x, 2)
+  near(mixed.velocity.y, 0)
+  near(mixed.velocity.z, 1.5)
+  var across = expectOk(right.sample({ 0.5, 0.25, 0.25 }))
+  near(across.fill, mixed.fill)
+  near(across.dye, mixed.dye)
+  near(across.velocity.x, mixed.velocity.x)
+  var edge = expectOk(right.sample({ 0.25, 0.5, 0.25 }))
+  near(edge.fill, 0.75)
+  near(edge.dye, heavy.dye)
+  near(edge.velocity.x, heavy.velocity.x)
+  near(output.stats().dyeVolume, 0.09375)
+  near(output.stats().volume, 0.15625)
+  near(expectOk(output.at(1, 0, 0)).velocity.x, -4)
+  expectTrue(expectOk(output.at(1, 1, 1)).valid())
+
+  grid.cell = 0.25
+  var other = expectOk(Frame.new(heap, grid))
+  expectTrue(expectErr(output.interpolate(&left, &other, 0)) == FrameError.GridMismatch)
+  expectTrue(expectErr(output.interpolate(&left, &right, 1.1)) == FrameError.InvalidFraction)
+  expectTrue(expectErr(output.interpolate(&left, &right, @bitcast<f64>(0x7ff8000000000000u64))) == FrameError.InvalidFraction)
+  near(output.stats().volume, 0.15625)
+  expectTrue(expectOk(output.interpolate(&left, &right, 0)))
+  near(output.stats().volume, left.stats().volume)
+  expectTrue(expectOk(output.interpolate(&left, &right, 1)))
+  near(output.stats().volume, right.stats().volume)
+}
+
+test "invalid channels reject the whole update, valid retries reuse one allocation" {
+  var system = SystemAllocator.new()
+  var meter = MeteredAllocator.new(&mut system)
+  var grid = expectOk(Grid.new(Vec3.zero(), 1, 2, 2, 2))
+  var infinity = @bitcast<f32>(0x7f800000u32)
+  var nan = @bitcast<f32>(0x7fc00000u32)
+  {
+    var frame = expectOk(Frame.new(AllocRef.from(&mut meter), grid))
+    var values: [8]Cell = {}
+    values[0] = { 2, 0.5, Vec3.one() }
+    values[7] = { 0, 1, Vec3.zero() }
+    expectTrue(expectErr(frame.replace(values)) == FrameError.InvalidVacuum)
+    expectTrue(expectErr(frame.replace(values[0..7])) == FrameError.LengthMismatch)
+    expectTrue(expectErr(frame.set(0, 0, 0, { -1, 0, Vec3.zero() })) == FrameError.InvalidFill)
+    expectTrue(expectErr(frame.set(0, 0, 0, { infinity, 0, Vec3.zero() })) == FrameError.InvalidFill)
+    var aboveOne = @bitcast<f32>(0x3f800001u32)
+    expectTrue(expectErr(frame.set(0, 0, 0, { 1, aboveOne, Vec3.zero() })) == FrameError.InvalidDye)
+    expectTrue(expectErr(frame.set(0, 0, 0, { 1, nan, Vec3.zero() })) == FrameError.InvalidDye)
+    expectTrue(expectErr(frame.set(0, 0, 0, { 1, 0, { 0, nan, 0 } })) == FrameError.InvalidVelocity)
+    expectTrue(expectErr(frame.set(0, 0, 0, { 0, 0, Vec3.one() })) == FrameError.InvalidVacuum)
+    expectTrue(expectErr(frame.set(~0usize, 0, 0, values[0])) == FrameError.OutOfBounds)
+    expectTrue(expectErr(frame.sample({ nan, 0, 0 })) == FrameError.OutOfBounds)
+    near(frame.stats().volume, 0)
+
+    values[7] = { 1, 0, Vec3.zero() }
+    expectTrue(expectOk(frame.replace(values)))
+    values[0].fill = 17
+    near(frame.stats().volume, 3)
+    frame.clear()
+    expectTrue(expectOk(frame.replace(values)))
+    near(frame.stats().volume, 18)
+    expectEqual<u64>(meter.snapshot().acquired, 1)
+    expectEqual<usize>(meter.snapshot().peakBytes, 160)
+  }
+  expectEqual<usize>(meter.snapshot().liveBytes, 0)
+}
+
+test "finite extremes avoid overflow in weighted momenta, speed and volume" {
+  var grid = expectOk(Grid.new(Vec3.zero(), 1e30f, 2, 2, 2))
+  var frame = expectOk(Frame.new(testAlloc(), grid))
+  var largest = @bitcast<f32>(0x7f7fffffu32)
+  expectTrue(expectOk(frame.set(0, 0, 0, { largest, 1, Vec3.splat(largest) })))
+  var stats = frame.stats()
+  expectTrue(f64IsFinite(stats.volume) && stats.volume > 1e128)
+  expectTrue(f64IsFinite(stats.maxSpeed) && stats.maxSpeed > largest)
+  var mixed = expectOk(frame.sample(Vec3.splat(grid.cell)))
+  expectEqual<f32>(mixed.velocity.z, largest)
+  expectTrue(mixed.valid())
+}
+
+struct Denied { calls: usize }
+
+impl Allocator for Denied {
+  fn alloc(self: &mut Self, layout: Layout) -> Result<*void, AllocError> {
+    self.calls++
+    return .Err(.OutOfMemory)
+  }
+  fn allocZeroed(self: &mut Self, layout: Layout) -> Result<*void, AllocError> { return self.alloc(layout) }
+  unsafe fn realloc(self: &mut Self, ptr: *void, old: Layout, next: Layout) -> Result<*void, AllocError> {
+    return self.alloc(next)
+  }
+  unsafe fn resizeInPlace(self: &mut Self, ptr: *void, old: Layout, next: Layout) -> bool { return false }
+  unsafe fn free(self: &mut Self, ptr: *void, layout: Layout) {}
+}
+
+test "preflight rejects overflow and bad geometry before allocator refusal" {
+  var denied: Denied = {}
+  var heap = AllocRef.from(&mut denied)
+  var grid = expectOk(Grid.new(Vec3.zero(), 1, 512, 512, 52))
+  expectTrue(expectErr(Frame.new(heap, grid)) == FrameError.TooLarge)
+  grid.nx = ~0usize
+  expectTrue(expectErr(Frame.new(heap, grid)) == FrameError.TooLarge)
+  grid.nx = 1
+  expectTrue(expectErr(Frame.new(heap, grid)) == FrameError.InvalidGrid)
+  grid.nx = 5
+  expectEqual<usize>(expectOk(frameBytes(grid)), 5 * 512 * 52 * 20)
+  expectTrue(denied.calls == 0)
+  expectTrue(expectErr(Frame.new(heap, grid)) == FrameError.Allocation)
+  expectTrue(denied.calls == 1)
+}
+
+test "preview rejects clipped boundaries and invalid thresholds without changing the frame" {
+  var heap = testAlloc()
+  var grid = expectOk(Grid.new({ -0.18, 0.07, 0.12 }, 0.08, 7, 5, 3))
+  var frame = expectOk(Frame.new(heap, grid))
+  var denied: Denied = {}
+  var refusal = AllocRef.from(&mut denied)
+  expectTrue(expectErr(surface(refusal, &frame, 0)) == FrameError.InvalidThreshold)
+  expectTrue(expectErr(surface(refusal, &frame, @bitcast<f32>(0x7fc00000u32))) == FrameError.InvalidThreshold)
+  expectTrue(denied.calls == 0)
+  expectTrue(expectErr(surface(refusal, &frame, 1)) == FrameError.Allocation)
+  expectTrue(expectOk(frame.set(6, 2, 1, { 1, 0, Vec3.zero() })))
+  expectTrue(expectErr(surface(heap, &frame, 1)) == FrameError.OpenBoundary)
+  var empty = expectOk(surface(heap, &frame, 2))
+  expectEqual<usize>(empty.indices().len, 0)
+  near(frame.stats().peakFill, 1)
+}
+
+test "single cell preview is independent of the source frame" {
+  var heap = testAlloc()
+  var grid = expectOk(Grid.new({ -1, 0, 2 }, 0.125, 5, 4, 6))
+  var frame = expectOk(Frame.new(heap, grid))
+  expectTrue(expectOk(frame.set(3, 1, 2, { 2, 0.75, { 3, 4, 0 } })))
+  var skin = expectOk(surface(heap, &frame, 1))
+  frame.clear()
+  expectEqual<usize>(skin.positions().len, 8)
+  expectEqual<usize>(skin.indices().len, 36)
+  var center = expectOk(grid.center(3, 1, 2))
+  for (var index: usize = 0; index < 8; index++) {
+    var delta = skin.positions()[index].sub(center)
+    expectTrue(delta.dot(skin.normals()[index]) > 0)
+  }
+  expectTrue(frame.stats().volume == 0)
+}

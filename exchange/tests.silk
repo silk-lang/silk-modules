@@ -1,0 +1,191 @@
+import lib as exchange
+import behavior_tests
+import gfx_math { Transform }
+import liquid { Frame }
+import physics { Soft, World }
+import solids { Grid }
+import std.env
+import std.math { abs }
+import std.mem { Allocator, AllocError, AllocRef, Layout, SystemAllocator }
+import std.mem.metrics { MeteredAllocator }
+import std.time { Instant }
+test import std.testing { expectErr, expectOk, expectTrue, testAlloc }
+
+extern fn printf(format: *const char, ...) -> i32
+
+const DT: f32 = 1.0f / 256
+const NAN: f32 = @bitcast<f32>(0x7fc00000u32)
+
+fn sheet() -> Soft {
+  var patch = Soft.cloth(testAlloc(), Transform.identity(), 0.125, 0.125, 8, 8)
+  expectTrue(patch.pinEdge(.Top))
+  return patch
+}
+
+fn config() -> exchange.Config {
+  return exchange.Config.new(expectOk(Grid.new({ -0.125, -0.125, -0.125 }, 0.015625, 16, 16, 16)))
+}
+
+test "configuration and sheet guards reject unsupported edits before allocation or motion" {
+  var cfg = config()
+  cfg.capacity = 4097
+  expectTrue(expectErr(cfg.validate()) == .TooLarge)
+  cfg.capacity = 1
+  cfg.retention = -1
+  expectTrue(expectErr(cfg.validate()) == .Config)
+  cfg.retention = 0
+  cfg.grid.cell = NAN
+  expectTrue(expectErr(cfg.validate()) == .Grid)
+  cfg.grid = expectOk(Grid.new({}, 0.001, 256, 128, 129))
+  expectTrue(expectErr(cfg.validate()) == .TooLarge)
+
+  var patch = sheet()
+  var world = World.new(testAlloc())
+  patch.tearAt = 1.1f
+  expectTrue(expectErr(exchange.Session.new(testAlloc(), &patch, config())) == .Sheet)
+  patch.tearAt = 0
+  var run = expectOk(exchange.Session.new(testAlloc(), &patch, config()))
+  world.setGravity({ 0, -1001, 0 })
+  expectTrue(expectErr(run.step(&mut patch, &mut world, DT)) == .Config)
+  world.setGravity({ 0, -9.81, 0 })
+  var prior = patch.weights.asSlice()[40]
+  patch.weights.asMutSlice()[40] = 0
+  expectTrue(expectErr(run.step(&mut patch, &mut world, DT)) == .Sheet)
+  patch.weights.asMutSlice()[40] = prior
+  _ = expectOk(run.step(&mut patch, &mut world, DT))
+  expectTrue(run.ledger().steps == 1 && run.ledger().supplied == 0)
+}
+
+test "wrong cloth, invalid edits and elapsed time fail before motion" {
+  var patch = sheet()
+  var other = sheet()
+  var world = World.new(testAlloc())
+  var run = expectOk(exchange.Session.new(testAlloc(), &patch, config()))
+  expectTrue(expectErr(run.step(&mut other, &mut world, DT)) == .Sheet)
+  expectTrue(expectErr(run.step(&mut patch, &mut world, NAN)) == .Time)
+  expectTrue(expectErr(run.step(&mut patch, &mut world, 0)) == .Time)
+  expectTrue(expectErr(run.emit({}, {}, 0)) == .Mass)
+  expectTrue(expectErr(run.emit({}, { NAN, 0, 0 }, 1e-6)) == .Velocity)
+  expectTrue(expectErr(run.emit({ 0.125, 0, 0 }, {}, 1e-6)) == .Outside)
+  expectTrue(run.ledger().steps == 0 && run.ledger().supplied == 0 && !run.failed())
+  expectTrue(expectOk(run.emit({ -0.125, 0, 0 }, {}, 1e-6)) == 1)
+  _ = expectOk(run.step(&mut patch, &mut world, DT))
+  expectTrue(run.ledger().steps == 1 && run.ledger().inFlight == 1e-6)
+}
+
+test "capacity rejects new supply without charging it and exit frees the slot" {
+  var patch = sheet()
+  var world = World.new(testAlloc())
+  world.setGravity({})
+  var cfg = config()
+  cfg.capacity = 1
+  var run = expectOk(exchange.Session.new(testAlloc(), &patch, cfg))
+  _ = expectOk(run.emit({ 0, 0, 0.124 }, { 0, 0, 2 }, 1e-6))
+  expectTrue(expectErr(run.emit({}, {}, 2e-6)) == .Capacity)
+  expectTrue(run.ledger().supplied == 1e-6 && run.ledger().inFlight == 1e-6)
+  _ = expectOk(run.step(&mut patch, &mut world, DT))
+  expectTrue(run.parcels().len == 0 && run.ledger().lost == 1e-6)
+  expectTrue(abs(@cast<f64>(run.ledger().lostMomentum.z) - 2e-6) < 1e-12)
+  expectTrue(expectOk(run.emit({}, {}, 2e-6)) == 2)
+}
+
+test "frame inspection preserves free stock and velocity including an occupied cell" {
+  var patch = sheet()
+  var cfg = config()
+  var run = expectOk(exchange.Session.new(testAlloc(), &patch, cfg))
+  var frame = expectOk(Frame.new(testAlloc(), cfg.grid))
+  var other = cfg.grid
+  other.cell *= 2
+  var wrong = expectOk(Frame.new(testAlloc(), other))
+  _ = expectOk(run.emit({}, { 0, 0, 1 }, 1e-6))
+  _ = expectOk(run.emit({}, { 0, 0, -1 }, 3e-6))
+  expectTrue(expectErr(run.readInto(&mut wrong)) == .Frame)
+  _ = expectOk(run.readInto(&mut frame))
+  _ = expectOk(run.readInto(&mut frame))
+  expectTrue(abs(frame.stats().volume * cfg.density - 4e-6) < 4e-11)
+  var cell = expectOk(frame.at(8, 8, 8))
+  expectTrue(cell.dye == 0 && cell.velocity.z == -0.5f)
+  expectTrue(run.parcels().len == 2 && run.ledger().steps == 0)
+}
+
+struct Gate { heap: AllocRef, remaining: usize }
+
+impl Allocator for Gate {
+  fn alloc(self: &mut Self, layout: Layout) -> Result<*void, AllocError> {
+    if (self.remaining == 0) return .Err(.OutOfMemory)
+    self.remaining--
+    return self.heap.allocZeroed(layout)
+  }
+  fn allocZeroed(self: &mut Self, layout: Layout) -> Result<*void, AllocError> { return self.alloc(layout) }
+  unsafe fn realloc(self: &mut Self, raw: *void, old: Layout, next: Layout) -> Result<*void, AllocError> {
+    if (self.remaining == 0) return .Err(.OutOfMemory)
+    self.remaining--
+    return self.heap.realloc(raw, old, next)
+  }
+  unsafe fn resizeInPlace(self: &mut Self, raw: *void, old: Layout, next: Layout) -> bool { return false }
+  unsafe fn free(self: &mut Self, raw: *void, layout: Layout) { self.heap.free(raw, layout) }
+}
+
+test "each failed reservation releases prior session storage" {
+  var backing = SystemAllocator.new()
+  var meter = MeteredAllocator.new(&mut backing)
+  var gate: Gate = { AllocRef.from(&mut meter), 0 }
+  var heap = AllocRef.from(&mut gate)
+  var patch = sheet()
+  var complete = false
+  for (var limit: usize = 0; limit < 64 && !complete; limit++) {
+    gate.remaining = limit
+    match exchange.Session.new(heap, &patch, config()) {
+      .Ok(run) => { complete = run.held().len == 81 },
+      .Err(issue) => { expectTrue(issue == .Allocation) },
+    }
+    expectTrue(meter.snapshot().liveBytes == 0)
+  }
+  expectTrue(complete && meter.snapshot().peakBytes > 0)
+}
+
+test "failure inside the cloth solver requires a fresh take" {
+  var gate: Gate = { testAlloc(), 1024 }
+  var patch = Soft.cloth(AllocRef.from(&mut gate), Transform.identity(), 0.125, 0.125, 8, 8)
+  var world = World.new(testAlloc())
+  var run = expectOk(exchange.Session.new(testAlloc(), &patch, config()))
+  var frame = expectOk(Frame.new(testAlloc(), config().grid))
+  _ = expectOk(run.emit({}, {}, 1e-6))
+  gate.remaining = 0
+  expectTrue(expectErr(run.step(&mut patch, &mut world, DT)) == .Allocation)
+  expectTrue(run.failed() && patch.failed() && run.ledger().steps == 0)
+  expectTrue(expectErr(run.emit({}, {}, 1e-6)) == .ResetRequired)
+  expectTrue(expectErr(run.readInto(&mut frame)) == .ResetRequired)
+  expectTrue(expectErr(run.step(&mut patch, &mut world, DT)) == .ResetRequired)
+}
+
+test "steady 9 by 9 exchange reuses its reservations through repeated emissions and reads" {
+  var backing = SystemAllocator.new()
+  var meter = MeteredAllocator.new(&mut backing)
+  var gate: Gate = { AllocRef.from(&mut meter), 64 }
+  var patch = sheet()
+  var world = World.new(testAlloc())
+  var frame = expectOk(Frame.new(testAlloc(), config().grid))
+  var report = expectOk(env.get(testAlloc(), "EXCHANGE_BENCH"))
+  {
+    var run = expectOk(exchange.Session.new(AllocRef.from(&mut gate), &patch, config()))
+    gate.remaining = 0
+    var start = Instant.now()
+    for (var tick = 0; tick < 240; tick++) {
+      if (tick % 10 == 0) _ = expectOk(run.emit({ 0, 0, 0.02 }, { 0, 0, -1 }, 35e-6))
+      _ = expectOk(run.step(&mut patch, &mut world, 1.0f / 240))
+      _ = expectOk(run.readInto(&mut frame))
+    }
+    var elapsed = start.elapsed().asNs()
+    var book = run.ledger()
+    expectTrue(book.hits > 0 && book.returned > 0 && book.lost > 0)
+    expectTrue(abs(book.retained + book.inFlight + book.lost - 840e-6) <= 840e-14)
+    if let .Some(_) = &report {
+      unsafe {
+        _ = printf("240 ticks %llu ns; session peak %llu B; %llu hits; kept %.12g kg; flying %.12g kg; lost %.12g kg; returned %.12g kg\n",
+          elapsed, meter.snapshot().peakBytes, book.hits, book.retained, book.inFlight, book.lost, book.returned)
+      }
+    }
+  }
+  expectTrue(meter.snapshot().liveBytes == 0)
+}

@@ -1,0 +1,314 @@
+import model { lattice }
+import gfx_math { Vec3 }
+import solids { Grid, sample, block, subtract }
+import lib { Adapter, Config, Counters, Inlet, Slot, Solver, inspectAdapter }
+import liquid { Frame }
+import std.env as env
+import std.math { abs }
+import std.mem { AllocRef }
+import std.mem.metrics { MeteredAllocator }
+import std.mem.system { SystemAllocator }
+import std.num { f64IsFinite }
+import std.time { Instant }
+import kernel_tests as kernelTests
+test import device { Engine, Batch, injectLoss }
+test import webgpu { Diagnostics }
+test import std.testing { expectTrue, expectEqual, expectOk, expectErr, testAlloc, skip, markUncacheable }
+
+extern fn printf(format: *const char, ...) -> i32
+
+test "budget validates editable descriptors before device selection" {
+  var cfg = Config.tank()
+  var cost = expectOk(cfg.preflight())
+  expectEqual<u64>(cost.gpuBytes, 32768 * 80 + 65536 * 180 + 8320)
+  expectEqual<u64>(cost.hostBytes, 32768 * 20 + 65536 * 20 + 64)
+  expectEqual<u64>(cost.largestBinding, 65536 * 80)
+  expectTrue(cost.maxStepSeconds >= 1.0f / 240.0f)
+  cfg.capacity = 0
+  if let .Capacity = expectErr(cfg.preflight()) {} else { expectTrue(false) }
+  cfg.capacity = 65536
+  cfg.hz = 12
+  if let .Rate = expectErr(cfg.preflight()) {} else { expectTrue(false) }
+  cfg.hz = 240
+  cfg.grid.nx = 1000000
+  if let .Grid = expectErr(cfg.preflight()) {} else { expectTrue(false) }
+  cfg.grid.nx = 32
+  cfg.outlet = .Disk(Vec3.zero(), Vec3.unitY(), 0.03)
+  if let .Outlet = expectErr(cfg.preflight()) {} else { expectTrue(false) }
+  cfg.outlet = .Closed
+  cfg.friction = 0.51
+  if let .Material = expectErr(cfg.preflight()) {} else { expectTrue(false) }
+  cfg.friction = 0
+  _ = expectOk(cfg.preflight())
+}
+
+test "oriented layer uses half-cell centres and a right-handed depth axis" {
+  var grid = expectOk(Grid.new({ -0.03, -0.02, -0.04 }, 0.002, 50, 25, 40))
+  var cfg = Config.new(grid, 1200, 4096)
+  var jet = Inlet.new({ 0.05, 0, 0 }, { -0.2, 0, 0 }, { 0, 0, -1 }, 0.031, 0.0055, 0.3)
+  jet.followBed = true
+  var layer = expectOk(lattice(cfg, jet))
+  expectEqual<u32>(layer.columns, 31)
+  expectEqual<u32>(layer.rows, 6)
+  expectEqual<f32>(layer.up.y, 1.0)
+  jet.across = Vec3.unitX()
+  cfg.inlet = .Some(jet)
+  if let .Inlet = expectErr(cfg.preflight()) {} else { expectTrue(false) }
+}
+
+test "unsupported adapters and missing libraries are rejected before allocating solver buffers" {
+  var cfg = Config.tank()
+  var cost = expectOk(cfg.preflight())
+  var limits: Adapter = { cost.largestBinding, cost.largestBinding, 8, 1024, true }
+  expectTrue(limits.supports(cfg))
+  limits.maxStorageBytes--
+  expectTrue(!limits.supports(cfg))
+  limits.maxStorageBytes++
+  limits.storageBindings--
+  expectTrue(!limits.supports(cfg))
+  limits.storageBindings++
+  limits.maxWorkgroups--
+  expectTrue(!limits.supports(cfg))
+  if let .Gpu(reason) = expectErr(Solver.open(testAlloc(), "/no/such/dawn", cfg)) {
+    expectTrue(reason == .MissingLibrary)
+  } else { expectTrue(false) }
+}
+
+fn withGpu(scenario: fn(str)) {
+  markUncacheable()
+  var path = expectOk(env.get(testAlloc(), "SILK_DAWN"))
+  if let .Some(library) = &path { scenario(library.asStr()) } else {
+    skip("set SILK_DAWN to the prepared WebGPU library")
+    return
+  }
+}
+
+fn loss(path: str) {
+  var observer = expectOk(Diagnostics.make(testAlloc()))
+  {
+    var cfg = Config.tank()
+    var engine = expectOk(Engine.open(testAlloc(), path, cfg, expectOk(cfg.preflight())))
+    observer = expectOk(injectLoss(&mut engine))
+    static if (Build.cfg("allocChecks")) { expectTrue(observer.liveHandles() > 20) }
+    var batch: Batch = {}
+    batch.count = 1
+    batch.words[0] = 32
+    batch.words[1] = 32
+    batch.words[2] = 32
+    if let .Gpu(reason) = expectErr(engine.run(&batch, .Inspect)) {
+      expectTrue(reason == .DeviceLost)
+    } else { expectTrue(false) }
+  }
+  expectEqual<usize>(observer.liveHandles(), 0)
+}
+
+test "GPU injected device loss returns a typed error and drop frees every native handle" { withGpu(loss) }
+
+fn balanced(frame: &Frame, counts: Counters) {
+  var stats = frame.stats()
+  var spacing = @cast<f64>(frame.grid().cell)
+  var perParticle = spacing * spacing * spacing / 8.0
+  expectTrue(f64IsFinite(stats.maxSpeed))
+  expectEqual<u64>(counts.supplied, counts.removed + counts.active)
+  expectTrue(abs(counts.dyeIn - counts.dyeOut - counts.dyeActive) < 0.00001)
+  expectTrue(abs(stats.volume / perParticle - @cast<f64>(counts.active)) < 0.05)
+  expectTrue(abs(stats.dyeVolume / perParticle - counts.dyeActive) < 0.05)
+}
+
+fn tiny(path: str) {
+  var backing = SystemAllocator.new()
+  var meter = MeteredAllocator.new(&mut backing)
+  var heap = AllocRef.from(&mut meter)
+  var cfg = Config.tank()
+  var adapter = expectOk(inspectAdapter(heap, path))
+  expectTrue(adapter.supports(cfg))
+  expectEqual<usize>(meter.snapshot().liveBytes, 0)
+  var report = expectOk(env.get(testAlloc(), "LIQUID_GPU_BENCH"))
+  for (var attempt: u32 = 0; attempt < 2; attempt++) {
+    {
+      var start = Instant.now()
+      var solver = expectOk(Solver.open(heap, path, cfg))
+      var setup = start.elapsed().asNs()
+      var frame = expectOk(solver.frame(heap))
+      var live = meter.snapshot().liveBytes
+      var identity = solver.revision(1)
+      expectEqual<u64>(solver.revision(0), 0)
+      expectTrue(identity != solver.revision(2))
+      for (var iteration: u32 = 0; iteration < 3; iteration++) {
+        _ = expectOk(solver.reset(iteration % 2))
+        expectTrue((solver.revision(1) == identity) == (iteration != 1))
+        if (iteration > 0) expectTrue(frame.stats().volume > 0)
+        _ = expectOk(solver.readInto(&mut frame))
+        expectEqual<f64>(frame.stats().volume, 0)
+        start = Instant.now()
+        _ = expectOk(solver.step(240))
+        var step = start.elapsed().asNs()
+        start = Instant.now()
+        _ = expectOk(solver.readInto(&mut frame))
+        var read = start.elapsed().asNs()
+        var counts = solver.counters()
+        expectEqual<u32>(counts.ticks, 240)
+        expectTrue(counts.active > 0 && counts.removed == 0)
+        balanced(&frame, counts)
+        expectTrue(frame.stats().maxSpeed > 0.1 && frame.stats().maxSpeed <= 0.84001)
+        expectEqual<usize>(meter.snapshot().liveBytes, live)
+        if let .Some(_) = &report {
+          var stats = frame.stats()
+          unsafe {
+            _ = printf("setup %llu ns; 240 ticks %llu ns; snapshot %llu ns; peak %llu B; %u active; %.9g m3; %.9g dye; %.9g m/s\n",
+              setup, step, read, meter.snapshot().peakBytes, counts.active, stats.volume, stats.dyeVolume, stats.maxSpeed)
+          }
+        }
+      }
+    }
+    expectEqual<usize>(meter.snapshot().liveBytes, 0)
+  }
+}
+
+test "GPU reset preserves snapshots, releases resources and does not grow solver storage" { withGpu(tiny) }
+
+fn still(path: str) {
+  var cfg = Config.new({ { -0.10, 0, -0.10 }, 0.01, 20, 21, 22 }, 480, 4096)
+  cfg.gravity = Vec3.zero()
+  cfg.tension = 0
+  var solver = expectOk(Solver.open(testAlloc(), path, cfg))
+  var low = Vec3.new(-0.03, 0.05, -0.02)
+  var high = Vec3.new(0.03, 0.09, 0.02)
+  _ = expectOk(solver.fill(low, high, 1))
+  var first = expectOk(solver.frame(testAlloc()))
+  expectEqual<u32>(solver.counters().active, 6 * 4 * 4 * 8)
+  _ = expectOk(solver.step(96))
+  var next = expectOk(solver.frame(testAlloc()))
+  balanced(&next, solver.counters())
+  expectTrue(next.stats().maxSpeed < 0.00001)
+  for (var index: usize = 0; index < next.cells().len; index++) {
+    var cell = next.cells()[index]
+    expectTrue(abs(@cast<f64>(cell.fill) - first.cells()[index].fill) < 0.00001)
+    if (cell.fill > 0) expectEqual<f32>(cell.dye, 1)
+  }
+  _ = expectOk(solver.reset(7))
+  _ = expectOk(solver.fill(low, high, 0))
+  _ = expectOk(solver.readInto(&mut next))
+  expectEqual<f64>(next.stats().dyeVolume, 0)
+  var other = expectOk(Frame.new(testAlloc(), Config.tank().grid))
+  if let .GridMismatch = expectErr(solver.readInto(&mut other)) {} else { expectTrue(false) }
+  _ = expectOk(solver.readInto(&mut next))
+  balanced(&next, solver.counters())
+}
+
+test "GPU still water retains rest fill and fully saturated or clear dye" { withGpu(still) }
+
+fn wall(path: str) {
+  var cfg = Config.new({ { 0, 0, 0 }, 0.01, 20, 24, 20 }, 480, 4096)
+  var solver = expectOk(Solver.open(testAlloc(), path, cfg))
+  var plain = solver.revision(12)
+  {
+    var bed = expectOk(sample(testAlloc(), cfg.grid, |point: Vec3| point.y - 0.07f))
+    _ = expectOk(solver.walls(&bed))
+    expectTrue(plain != solver.revision(12))
+  }
+  if let .Spawn = expectErr(solver.fill({ 0.08, 0.03, 0.08 }, { 0.12, 0.05, 0.12 }, 0.4)) {} else { expectTrue(false) }
+  if let .ResetRequired = expectErr(solver.step(1)) {} else { expectTrue(false) }
+  _ = expectOk(solver.reset(12))
+  _ = expectOk(solver.fill({ 0.08, 0.14, 0.08 }, { 0.12, 0.18, 0.12 }, 0.4))
+  _ = expectOk(solver.step(120))
+  var frame = expectOk(solver.frame(testAlloc()))
+  balanced(&frame, solver.counters())
+  var contact = 0.0
+  for (var index: usize = 0; index < frame.cells().len; index++) {
+    var row = (index / cfg.grid.nx) % cfg.grid.ny
+    if (row < 6) expectEqual<f32>(frame.cells()[index].fill, 0)
+    if (row == 7 || row == 8) contact += frame.cells()[index].fill
+  }
+  expectTrue(contact > 1.0)
+}
+
+test "GPU wall rejects solid injection and stops a falling volume without deep leakage" { withGpu(wall) }
+
+fn mask(slot: Slot) -> Option<f32> {
+  if (slot.column == 0) return .None
+  return .Some(slot.row == 0 ? 0.0f : 1.0f)
+}
+
+fn drain(path: str) {
+  var cfg = Config.new({ { 0, 0, 0 }, 0.01, 20, 24, 20 }, 400, 4096)
+  var jet = Inlet.new({ 0.10, 0.18, 0.10 }, { 0, -0.8, 0 }, { 1, 0, 0 }, 0.02, 0.01, 0.4)
+  cfg.inlet = .Some(jet)
+  cfg.outlet = .Disk({ 0.10, 0.12, 0.10 }, { 0, -1, 0 }, 0.06)
+  var solver = expectOk(Solver.open(testAlloc(), path, cfg))
+  if let .Dye = expectErr(solver.stepWith(30, |slot: Slot| Option<f32>.Some(1.1f))) {} else { expectTrue(false) }
+  expectEqual<u32>(solver.counters().ticks, 0)
+  _ = expectOk(solver.stepWith(60, mask))
+  var counts = solver.counters()
+  expectTrue(counts.supplied > 0 && counts.removed > 0 && counts.active > 0)
+  expectEqual<f64>(counts.dyeIn * 2.0, @cast<f64>(counts.supplied))
+  var frame = expectOk(solver.frame(testAlloc()))
+  balanced(&frame, counts)
+  _ = expectOk(solver.inlet(.None))
+  _ = expectOk(solver.step(60))
+  _ = expectOk(solver.readInto(&mut frame))
+  balanced(&frame, solver.counters())
+  expectEqual<u64>(solver.counters().removed, counts.supplied)
+  expectEqual<f64>(frame.stats().volume, 0)
+}
+
+test "GPU patterned flow balances emitted, retained and drained water and dye" { withGpu(drain) }
+
+fn openFaces(path: str) {
+  var cfg = Config.new({ { 0, 0, 0 }, 0.01, 12, 14, 16 }, 400, 2048)
+  cfg.outlet = .Open
+  var solver = expectOk(Solver.open(testAlloc(), path, cfg))
+  _ = expectOk(solver.fill({ 0.04, 0.06, 0.04 }, { 0.08, 0.09, 0.08 }, 0.5))
+  _ = expectOk(solver.step(96))
+  var frame = expectOk(solver.frame(testAlloc()))
+  var counts = solver.counters()
+  balanced(&frame, counts)
+  expectEqual<u64>(counts.removed, 384)
+  expectEqual<f64>(counts.dyeOut, 192.0)
+  expectEqual<f64>(frame.stats().volume, 0.0)
+}
+
+test "GPU open bottom reports every exiting particle and its dye" { withGpu(openFaces) }
+
+fn shell(point: Vec3) -> f32 {
+  var center = point.sub({ 0, 0.05, 0 })
+  return subtract(block(center, { 0.14, 0.12, 0.10 }, 0.022), block(center, { 0.12, 0.10, 0.08 }, 0.012), 0)
+}
+
+fn tilted(path: str) {
+  var cfg = Config.new({ { -0.08, -0.02, -0.06 }, 0.005, 32, 28, 24 }, 1200, 16384)
+  cfg.seed = 17
+  cfg.inlet = .Some(Inlet.new({ -0.035, 0.08, 0 }, { 0.42, -0.55, 0 }, { 0, 0, 1 }, 0.024, 0.015, 0.7))
+  var tank = expectOk(sample(testAlloc(), cfg.grid, shell))
+  var solver = expectOk(Solver.open(testAlloc(), path, cfg))
+  _ = expectOk(solver.walls(&tank))
+  var frame = expectOk(solver.frame(testAlloc()))
+  for (var index: u32 = 0; index < 12; index++) {
+    _ = expectOk(solver.step(50))
+    _ = expectOk(solver.readInto(&mut frame))
+    balanced(&frame, solver.counters())
+    expectTrue(frame.stats().maxSpeed <= 2.10001)
+  }
+  expectEqual<u32>(solver.counters().active, 8280)
+  expectEqual<u64>(solver.counters().removed, 0)
+}
+
+test "GPU tilted spout reads every 70 percent dye snapshot including thin edges" { withGpu(tilted) }
+
+fn overflow(path: str) {
+  var cfg = Config.tank()
+  cfg.capacity = 48
+  var solver = expectOk(Solver.open(testAlloc(), path, cfg))
+  if let .Overflow = expectErr(solver.step(12)) {} else { expectTrue(false) }
+  var counts = solver.counters()
+  expectEqual<u32>(counts.active, 48)
+  expectTrue(counts.ticks > 0 && counts.ticks < 12)
+  _ = expectOk(solver.inlet(.None))
+  _ = expectOk(solver.step(12 - counts.ticks))
+  var frame = expectOk(solver.frame(testAlloc()))
+  balanced(&frame, solver.counters())
+  expectEqual<u32>(solver.counters().ticks, 12)
+  expectEqual<u32>(solver.counters().active, 48)
+}
+
+test "GPU capacity failure commits only complete ticks; stopping the inlet resumes safely" { withGpu(overflow) }

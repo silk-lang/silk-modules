@@ -47,6 +47,8 @@ struct Material {
   // Threads: colour and width of the band of light. Cloth: threads per metre, share of the warp, creases, holes.
   // Yarn: share of light that goes every way, how far threads bow, grain, gloss.
   warp: vec4f, weft: vec4f, cloth: vec4f, yarn: vec4f,
+  throughTint: vec3f, edgeFuzz: f32,
+  weaveAngle: f32, slab: f32, textile: f32, pad3: f32,
 }
 
 fn saturate1(x: f32) -> f32 { return clamp(x, 0.0, 1.0); }

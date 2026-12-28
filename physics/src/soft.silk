@@ -1,6 +1,7 @@
 // Cloth, ropes and squashy things: points held together by links. They run
 // next to the world, collide with its bodies and push back on them.
 import gfx_math { Aabb, Vec3, Quat, Transform }
+import cloth { ClothEdge, ClothGrid, ClothPoint, RestEdit, SheetView }
 import math { HUGE, vec, abs, min, max, clamp, madd, neg, len, len2, sqrt, unitOr, rotate, normQ, finite3, PI }
 import std.math.single as sf
 import body { ALL_LAYERS, BodyId }
@@ -16,6 +17,7 @@ import std.collections.hashmap { HashMap }
 import std.mem { makeSystemAllocator }
 import std.mem.allocator { AllocRef }
 import std.mem.layout { AllocError }
+import std.num { f32IsFinite }
 
 pub struct SoftLink { pub a: u32, pub b: u32, pub rest: f32, pub bend: bool, pub torn: bool, triA: u32, triB: u32, }
 
@@ -81,6 +83,7 @@ pub struct Soft {
   pub drag: f32,
   /// How fast stretching dies out, from 0 (rubber) to 1 (cotton).
   pub damping: f32,
+  pub localDamping: f32,
   pub gravity: f32,
   /// Metres per second, and how much it varies (0 to 1).
   pub wind: Vec3,
@@ -96,6 +99,10 @@ pub struct Soft {
   pub mask: u32,
 
   rest: Vec<Vec3>,
+  layout: ClothGrid,
+  width: f32,
+  height: f32,
+  dry: Vec<f32>,
   volume: f32,
   spin: Quat,
   clock: f32,
@@ -116,6 +123,24 @@ pub struct Soft {
 }
 
 fn least(a: usize, b: usize) -> usize { return a < b ? a : b }
+
+fn clothPoint(grid: ClothGrid, index: u32) -> ClothPoint {
+  var column = index % (grid.columns + 1)
+  var row = index / (grid.columns + 1)
+  var across = @cast<f32>(column) / @cast<f32>(grid.columns)
+  var down = @cast<f32>(row) / @cast<f32>(grid.rows)
+  return ClothPoint { index, column, row, across, down }
+}
+
+fn positive(value: f32) -> bool { return value > 0.0f && f32IsFinite(value) }
+
+fn exchange(before: &[Vec3], after: &mut [Vec3], inverse: &[f32], left: usize, right: usize, share: f32) {
+  var lightest = max(inverse[left], inverse[right])
+  if (lightest == 0.0f) return
+  var difference = before[right].sub(before[left])
+  after[left] = madd(after[left], difference, share * (inverse[left] / lightest))
+  after[right] = madd(after[right], difference, -share * (inverse[right] / lightest))
+}
 
 fn edgeKey(a: u32, b: u32) -> u64 { return a < b ? (@cast<u64>(a) << 32) | b : (@cast<u64>(b) << 32) | a }
 
@@ -152,6 +177,7 @@ impl Soft {
       .substeps = 8, .mask = 0xffffffffu32, .rest = Vec<Vec3>.new(alloc), .volume = 0.0f, .spin = Quat { 0.0f, 0.0f, 0.0f, 1.0f }, .clock = 0.0f,
       .scratch = Vec<Vec3>.new(alloc), .pins = Vec<Pin>.new(alloc), .colors = Vec<u32>.new(alloc), .colored = 0, .blown = false, .base = 0,
       .apart = false, .low = o, .high = o, .ragged = false,
+      .layout = ClothGrid { 0, 0 }, .width = 0.0f, .height = 0.0f, .dry = Vec<f32>.new(alloc), .localDamping = 0.0f,
       .bench = Bench {
         Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc), Vec<Vec3>.new(alloc),
         Vec<f32>.new(alloc), Vec<f32>.new(alloc), Vec<u32>.new(alloc), Vec<u32>.new(alloc), Vec<u32>.new(alloc), Vec<u32>.new(alloc), Vec<Run>.new(alloc),
@@ -242,33 +268,44 @@ impl Soft {
   /// Memory ran out or the input was broken. It then does nothing.
   pub fn failed(self: &Self) -> bool { return self.broken }
 
+  fn invalid(alloc: AllocRef) -> Soft {
+    var soft = Soft.empty(alloc)
+    soft.broken = true
+    return soft
+  }
+
   /// A sheet with its middle at `at`, upright and facing +Z. 200 grams per
   /// square metre. Turn `at` to lay it flat. Point `row * (columns + 1) +
   /// column` counts from the top left.
   pub fn cloth(alloc: AllocRef, at: Transform, width: f32, height: f32, columns: u32, rows: u32) -> Soft {
+    var grid = ClothGrid { columns == 0 ? 1 : columns, rows == 0 ? 1 : rows }
+    if (grid.count() == 0 || !f32IsFinite(width * height)) return Soft.invalid(alloc)
     var points = Vec<Vec3>.new(alloc)
     var triangles = Vec<u32>.new(alloc)
-    var nx = max(@cast<f32>(columns), 1.0f)
-    var ny = max(@cast<f32>(rows), 1.0f)
-    var across = @cast<u32>(nx)
-    var down = @cast<u32>(ny)
-    var ok = true
+    var across = grid.columns
+    var down = grid.rows
+    if let .Err(_) = points.reserveExact(grid.count()) { return Soft.invalid(alloc) }
+    if let .Err(_) = triangles.reserveExact(across * down * 6) { return Soft.invalid(alloc) }
+    var nx = @cast<f32>(across)
+    var ny = @cast<f32>(down)
     for (var r: u32 = 0; r <= down; r++) {
       for (var c: u32 = 0; c <= across; c++) {
         var p = vec((@cast<f32>(c) / nx - 0.5f) * width, (0.5f - @cast<f32>(r) / ny) * height, 0.0f)
-        match points.push(at.apply(p)) { .Ok(_) => {}, .Err(_) => { ok = false } }
+        if let .Err(_) = points.push(at.apply(p)) { return Soft.invalid(alloc) }
         if (r == down || c == across) continue
         var a = r * (across + 1) + c
         var b = a + across + 1
         // Turn every other diagonal, so that folds have no favourite side.
         var quad: [6]u32 = { a, b, a + 1, a + 1, b, b + 1 }
         if (((r + c) & 1) != 0) quad = { a, b, b + 1, a, b + 1, a + 1 }
-        match triangles.pushSlice(quad[..]) { .Ok(_) => {}, .Err(_) => { ok = false } }
+        if let .Err(_) = triangles.pushSlice(quad[..]) { return Soft.invalid(alloc) }
       }
     }
     var s = Soft.mesh(alloc, points.asSlice(), triangles.asSlice(), max(0.2f * width * height, 1e-4f))
+    s.layout = grid
+    s.width = width
+    s.height = height
     s.thickness = min(0.02f, 0.5f * min(width / nx, height / ny))
-    if (!ok) s.broken = true
     return s
   }
 
@@ -339,6 +376,103 @@ impl Soft {
 
   // -- Holding points -------------------------------------------------------
 
+  pub fn grid(self: &Self) -> ClothGrid {
+    if (self.broken || self.ragged || self.layout.count() != self.points.len()) return ClothGrid { 0, 0 }
+    return self.layout
+  }
+
+  pub fn sheet<'a>(self: &'a Self) -> SheetView<'a> {
+    var grid = self.grid()
+    if (grid.columns == 0) return SheetView { 0, 0, 0.0f, 0.0f, self.points.asSlice()[..0] }
+    return SheetView { grid.columns, grid.rows, self.width, self.height, self.points.asSlice() }
+  }
+
+  pub fn isPinned(self: &Self, index: u32) -> bool {
+    if (index >= self.weights.len()) return false
+    return self.weights.asSlice()[index] == 0.0f
+  }
+
+  fn holdEdge(self: &mut Self, side: ClothEdge, corners: bool) -> bool {
+    var grid = self.grid()
+    if (grid.columns == 0) return false
+    var last = side == .Top || side == .Bottom ? grid.columns : grid.rows
+    var stride = corners ? last : 1
+    for (var offset: u32 = 0; offset <= last; offset += stride) {
+      if let .Some(index) = grid.edge(side, offset) { self.pin(index) }
+    }
+    return true
+  }
+
+  pub fn pinCorners(self: &mut Self, side: ClothEdge) -> bool { return self.holdEdge(side, true) }
+
+  pub fn pinEdge(self: &mut Self, side: ClothEdge) -> bool { return self.holdEdge(side, false) }
+
+  pub fn placeGrid(self: &mut Self, position: fn(ClothPoint) -> Vec3) -> bool {
+    var grid = self.grid()
+    if (grid.columns == 0) return false
+    var staged = self.scratch.asMutSlice()
+    for (var index: u32 = 0; index < staged.len; index++) {
+      var point = position(clothPoint(grid, index))
+      if (!finite3(point)) return false
+      staged[index] = point
+    }
+    var points = self.points.asMutSlice()
+    for (var index: usize = 0; index < points.len; index++) points[index] = staged[index]
+    return true
+  }
+
+  pub fn massProfile(self: &mut Self, scale: fn(ClothPoint) -> f32) -> bool {
+    var grid = self.grid()
+    if (grid.columns == 0) return false
+    if (self.dry.len() == 0) {
+      var saved = self.dry.pushSlice(self.weights.asSlice())
+      self.note(saved)
+      if (self.broken) return false
+    }
+    var dry = self.dry.asSlice()
+    var staged = self.scratch.asMutSlice()
+    var weights = self.weights.asMutSlice()
+    var ties = self.pins.asSlice()
+    for (var index: usize = 0; index < weights.len; index++) staged[index].x = weights[index]
+    for (var index: usize = 0; index < ties.len; index++) staged[ties[index].i].x = 0.0f
+    for (var index: u32 = 0; index < weights.len; index++) {
+      if (staged[index].x == 0.0f) continue
+      var factor = scale(clothPoint(grid, index))
+      if (!positive(factor)) return false
+      staged[index].x = dry[index] / factor
+      if (!positive(staged[index].x)) return false
+    }
+    for (var index: usize = 0; index < weights.len; index++) {
+      if (staged[index].x != 0.0f) weights[index] = staged[index].x
+    }
+    return true
+  }
+
+  pub fn gather(self: &mut Self, profile: fn(ClothPoint, ClothPoint) -> RestEdit) -> bool {
+    var grid = self.grid()
+    if (grid.columns == 0) return false
+    var staged = Vec<f32>.new(self.alloc)
+    var storage = staged.pushRepeated(0.0f, self.links.len())
+    self.note(storage)
+    if (self.broken) return false
+    var points = self.points.asSlice()
+    var links = self.links.asMutSlice()
+    for (var index: usize = 0; index < links.len; index++) {
+      var link = links[index]
+      var edit = profile(clothPoint(grid, link.a), clothPoint(grid, link.b))
+      if (!(edit.blend >= 0.0f && edit.blend <= 1.0f) || !positive(edit.scale)) return false
+      var rest = link.rest * edit.scale
+      if (edit.blend > 0.0f) {
+        var placed = len(points[link.a].sub(points[link.b]))
+        rest = placed * edit.blend + rest * (1.0f - edit.blend)
+      }
+      if (!positive(rest)) return false
+      staged.asMutSlice()[index] = rest
+    }
+    for (var index: usize = 0; index < links.len; index++) links[index].rest = staged.asSlice()[index]
+    return true
+  }
+
   /// Hold a point where it is. Move it with `place`.
   pub fn pin(self: &mut Self, i: u32) {
     if (i >= self.points.len()) return
@@ -362,6 +496,7 @@ impl Soft {
   /// Share out a new mass in kilograms. Silk for scarves has 40 to 100 grams
   /// per square metre, a cotton sheet 150, denim 400. Held points stay held.
   pub fn weigh(self: &mut Self, mass: f32) {
+    self.dry.clear()
     var each = @cast<f32>(self.points.len()) / max(mass, 1e-6f)
     var w = self.weights.asMutSlice()
     for (var i: usize = 0; i < w.len; i++) if (w[i] > 0.0f) w[i] = each
@@ -370,6 +505,7 @@ impl Soft {
   pub fn free(self: &mut Self, i: u32, mass: f32) {
     if (i >= self.points.len()) return
     self.weights.asMutSlice()[i] = 1.0f / max(mass, 1e-6f)
+    if (i < self.dry.len()) self.dry.asMutSlice()[i] = self.weights.asSlice()[i]
     for (var k = self.pins.len(); k > 0; k--) if (self.pins.asSlice()[k - 1].i == i) _ = self.pins.swapRemove(k - 1)
   }
 
@@ -396,6 +532,21 @@ impl Soft {
   }
 
   // -- Moving ---------------------------------------------------------------
+
+  fn diffuse(self: &mut Self, dt: f32) {
+    var grid = self.grid()
+    if (grid.columns == 0 || !positive(self.localDamping)) return
+    var share = -sf.expm1(-8.0f * self.localDamping * dt) * 0.125f
+    var stride = @cast<usize>(grid.columns) + 1
+    var inverse = self.weights.asSlice()
+    var before = self.scratch.asMutSlice()
+    var speeds = self.speeds.asMutSlice()
+    for (var index: usize = 0; index < speeds.len; index++) before[index] = speeds[index]
+    for (var index: usize = 0; index < speeds.len; index++) {
+      if (index % stride != 0) exchange(before, speeds, inverse, index - 1, index, share)
+      if (index >= stride) exchange(before, speeds, inverse, index - stride, index, share)
+    }
+  }
 
   /// Push with air that moves differently from place to place: `flow` gives
   /// its speed at a point. Call it before `step`, which then leaves out `wind`.
@@ -1167,6 +1318,7 @@ unsafe fn substeps(softs: *Soft, count: usize, world: &mut World, dt: f32) -> Re
       p[i] = c.now[(*soft).base + i]
       v[i] = c.speed[(*soft).base + i]
     }
+    if ((*soft).localDamping > 0.0f) (*soft).diffuse(dt)
     (*soft).answer(world, dt)
   }
   return .Ok(true)

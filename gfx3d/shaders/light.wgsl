@@ -466,8 +466,14 @@ fn litSurface(s: Surface, m: Material, pixel: vec2f, receives: bool, solid: bool
     // Looks through the surface at what is behind it, bent and blurred.
     let bent = refract(-v, s.normal, 1.0 / m.ior);
     // Solid things bend light once more on the way out, by about as much.
-    let out = normalize(mix(bent, bent * 2.0 + v, saturate1(m.thick * 2.0)));
-    let exit = s.world + bent * m.thick + out * m.thick * 2.0;
+    var out = normalize(mix(bent, bent * 2.0 + v, saturate1(m.thick * 2.0)));
+    var exit = s.world + bent * m.thick + out * m.thick * 2.0;
+    var path = m.thick;
+    if (m.slab > 0.0) {
+      path = slabDistance(m.thick, m.ior, saturate1(dot(s.normal, v)));
+      exit = s.world + bent * path;
+      out = -v;
+    }
     let c = frame.viewProj * vec4f(exit, 1.0);
     let uv = c.xy / c.w * vec2f(0.5, -0.5) + 0.5;
     let off = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
@@ -475,7 +481,8 @@ fn litSurface(s: Surface, m: Material, pixel: vec2f, receives: bool, solid: bool
     var behind = textureSampleLevel(behindMap, smooth_, clamp(uv, vec2f(0.002), vec2f(0.998)), lod).rgb;
     let beyond = textureSampleLevel(glossyCube, smooth_, out, s.rough * 6.0).rgb;
     behind = mix(behind, beyond, select(smoothstep(0.42, 0.52, off), 1.0, c.w <= 0.0));
-    if (m.absorb.w > 0.0) { behind *= pow(max(m.absorb.rgb, vec3f(1e-4)), vec3f(m.thick / m.absorb.w)); }
+    if (m.slab > 0.0) { behind *= slabTransmission(m.absorb, path); }
+    else if (m.absorb.w > 0.0) { behind *= pow(max(m.absorb.rgb, vec3f(1e-4)), vec3f(m.thick / m.absorb.w)); }
     light += behind * s.color * s.transmit * (1.0 - s.metal) * (1.0 - mirrored);
   }
   if (k.coat > 0.0) {

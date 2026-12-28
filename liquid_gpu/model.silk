@@ -1,0 +1,165 @@
+import gfx_math { Vec3 }
+import solids { Grid }
+import std.math.single as math
+import std.num { f32IsFinite }
+import webgpu { GpuError }
+
+pub const VERSION: u64 = 1
+pub const BATCH: u32 = 32
+const LIMIT: u32 = 4194240
+
+pub enum WaterError {
+  Grid, Capacity, Rate, Material, Inlet, Dye, Outlet, Fill, Walls, GridMismatch,
+  Overflow, Clock, Allocation, Unsupported, Gpu(GpuError), Spawn, Numeric, ResetRequired,
+}
+
+impl WaterError {
+  pub fn message(self: Self) -> str<'static> {
+    return match self {
+      .Grid => "use 1e-7 to 1e4 m cells, at least 6 per axis and at most 4,194,240 total",
+      .Capacity => "set capacity between 1 and 4,194,240 and large enough for an inlet layer",
+      .Rate => "increase hz to meet acceleration and 0.35-cell inlet limits; use 1 to 1,000,000 Hz",
+      .Material => "check sound, friction, tension, viscosity and adhesion; increase hz for stronger forces",
+      .Inlet => "fit a positive spout inside the two-cell margin with perpendicular across and velocity axes",
+      .Dye => "use a finite concentration from zero to one",
+      .Outlet => "use a positive disk radius, nonzero normal and centre inside the two-cell margin",
+      .Fill => "fill an empty solver before stepping; keep a half-cell or more per axis inside the margins",
+      .Walls => "upload finite wall distances on an empty solver before stepping or following a bed",
+      .GridMismatch => "use exactly the same grid for the solver, walls and frame",
+      .Overflow => "particle capacity reached; stop the inlet or reopen with a larger capacity",
+      .Clock => "tick counter would overflow; reset before starting a new run",
+      .Allocation => "not enough host memory; reduce the grid or capacity",
+      .Unsupported => "adapter lacks required buffers or compute limits; reduce size or choose another device",
+      .Gpu(reason) => match reason {
+        .MissingLibrary => "cannot open the supplied Dawn library path",
+        .Incompatible => "supply the matching Dawn build from gpu/prepare.sh",
+        .NoAdapter => "no WebGPU adapter available",
+        .OutOfMemory => "device ran out of memory; reduce grid or capacity and reopen",
+        .DeviceLost => "device lost; reopen the solver",
+        _ => "WebGPU operation failed; check adapter and driver, then reopen the solver",
+      },
+      .Spawn => "source entered a wall or left the domain; reset and reposition the source",
+      .Numeric => "invalid solver state or accumulator overflow; reset with less compression or higher hz",
+      .ResetRequired => "reset after an invalid batch, or reopen after a device failure",
+    }
+  }
+}
+
+pub struct Inlet {
+  pub position: Vec3, pub velocity: Vec3, pub across: Vec3,
+  pub width: f32, pub depth: f32, pub dye: f32, pub followBed: bool,
+}
+
+impl Inlet {
+  pub fn new(position: Vec3, velocity: Vec3, across: Vec3, width: f32, depth: f32, dye: f32) -> Self {
+    return { position, velocity, across, width, depth, dye, false }
+  }
+}
+
+pub enum Outlet { Closed, Open, Disk(Vec3, Vec3, f32) }
+
+pub struct Slot {
+  pub seconds: f32, pub lateral: f32, pub height: f32, pub column: u32, pub row: u32,
+}
+
+pub struct Counters {
+  pub ticks: u32, pub active: u32, pub supplied: u64, pub removed: u64,
+  pub dyeIn: f64, pub dyeOut: f64, pub dyeActive: f64,
+}
+
+pub struct Budget {
+  pub gpuBytes: u64, pub hostBytes: u64, pub largestBinding: u64, pub maxStepSeconds: f32,
+}
+
+pub struct Config {
+  pub grid: Grid, pub hz: u32, pub capacity: u32, pub seed: u32,
+  pub gravity: Vec3, pub inlet: Option<Inlet>, pub outlet: Outlet,
+  pub sound: f32, pub tension: f32, pub viscosity: f32, pub friction: f32, pub adhesion: f32,
+}
+
+pub fn local(grid: Grid, point: Vec3) -> Vec3 {
+  return point.sub(grid.origin).scale(1.0f / grid.cell)
+}
+
+pub fn inside(grid: Grid, point: Vec3, margin: f32) -> bool {
+  return point.x >= margin && point.y >= margin && point.z >= margin
+    && point.x <= @cast<f32>(grid.nx) - margin && point.y <= @cast<f32>(grid.ny) - margin
+    && point.z <= @cast<f32>(grid.nz) - margin
+}
+
+pub struct Lattice {
+  pub origin: Vec3, pub across: Vec3, pub up: Vec3, pub columns: u32, pub rows: u32, pub rate: f32,
+}
+
+pub fn lattice(cfg: Config, jet: Inlet) -> Result<Lattice, WaterError> {
+  if (!(jet.dye >= 0 && jet.dye <= 1)) return .Err(.Dye)
+  var spacing = cfg.grid.cell
+  var width = jet.width / spacing
+  var depth = jet.depth / spacing
+  var axis = jet.velocity.normalized()
+  var across = jet.across.normalized()
+  var speed = jet.velocity.length()
+  if (!(width > 0 && depth > 0 && width <= LIMIT && depth <= LIMIT && speed > 0 && f32IsFinite(speed)
+    && axis.length() > 0.99f && across.length() > 0.99f && math.abs(axis.dot(across)) < 0.0001f)) {
+    return .Err(.Inlet)
+  }
+  var up = across.cross(axis).normalized()
+  var origin = local(cfg.grid, jet.position)
+  if (!jet.followBed) origin = origin.addScaled(up, -0.5f * depth)
+  var columns = @cast<u32>(math.ceil(width * 2.0f))
+  var rows = @cast<u32>(math.ceil(depth * 2.0f))
+  if (columns == 0 || rows == 0 || columns > cfg.capacity / rows) return .Err(.Capacity)
+  var span = across.scale(@cast<f32>(columns - 1) * 0.25f)
+  var top = origin.addScaled(up, @cast<f32>(rows) * 0.5f - 0.25f)
+  if (!inside(cfg.grid, origin.sub(span), 2.06f) || !inside(cfg.grid, origin.add(span), 2.06f)
+    || !inside(cfg.grid, top.sub(span), 2.06f) || !inside(cfg.grid, top.add(span), 2.06f)) return .Err(.Inlet)
+  var rate = speed * (1.0f / @cast<f32>(cfg.hz)) / spacing * 2.0f
+  if (!(rate > 0 && rate <= 0.7f)) return .Err(.Rate)
+  return .Ok({ origin, across, up, columns, rows, rate })
+}
+
+impl Config {
+  pub fn new(grid: Grid, hz: u32, capacity: u32) -> Self {
+    return {
+      grid, hz, capacity, 0, { 0, -9.81, 0 }, .None, .Closed, 0.24, 0.000072, 0.000001, 0.0045, 0
+    }
+  }
+
+  pub fn tank() -> Self {
+    var cfg = Self.new({ { 0, 0, 0 }, 0.01, 32, 32, 32 }, 240, 65536)
+    cfg.inlet = .Some(Inlet.new({ 0.16, 0.25, 0.16 }, { 0, -0.6, 0 }, { 1, 0, 0 }, 0.04, 0.03, 0.7))
+    return cfg
+  }
+
+  pub fn preflight(self: Self) -> Result<Budget, WaterError> {
+    var grid = self.grid
+    var cells = @cast<u64>(grid.bytes() / 4)
+    if (grid.nx < 6 || grid.ny < 6 || grid.nz < 6 || cells == 0 || cells > LIMIT
+      || grid.cell < 1e-7f || grid.cell > 1e4f) return .Err(.Grid)
+    if (self.hz == 0 || self.hz > 1000000 || !self.gravity.isFinite()) return .Err(.Rate)
+    if (self.capacity == 0 || self.capacity > LIMIT) return .Err(.Capacity)
+    if (!(self.sound > 0 && self.sound <= 0.35f && self.friction >= 0 && self.friction <= 0.5f
+      && self.tension >= 0 && self.viscosity >= 0 && self.adhesion >= 0)) return .Err(.Material)
+    var spacing = grid.cell
+    var maxStep = 1.0f
+    var accel = self.gravity.length() + self.adhesion
+    if (accel > 0) maxStep = math.min(maxStep, math.sqrt(0.08f * spacing / accel))
+    if (self.tension > 0) maxStep = math.min(maxStep, math.sqrt(0.05f * spacing * spacing * spacing / self.tension))
+    if (self.viscosity > 0) maxStep = math.min(maxStep, 0.05f * spacing * spacing / self.viscosity)
+    if let .Some(jet) = self.inlet {
+      _ = try lattice(self, jet)
+      maxStep = math.min(maxStep, 0.35f * spacing / jet.velocity.length())
+    }
+    if (!(1.0f / @cast<f32>(self.hz) <= maxStep)) return .Err(.Rate)
+    if let .Disk(center, normal, radius) = self.outlet {
+      if (!inside(grid, local(grid, center), 2.0f) || !(normal.normalized().length() > 0.99f)
+        || !(radius > 0 && radius / spacing <= LIMIT)) return .Err(.Outlet)
+    }
+
+    var capacity = @cast<u64>(self.capacity)
+    var largest = capacity * 80 > cells * 20 ? capacity * 80 : cells * 20
+    var host = cells * 20 + 64 + capacity * 20
+    var gpu = cells * 60 + capacity * 160 + @cast<u64>(BATCH) * 256 + 64 + host
+    return .Ok({ gpu, host, largest, maxStep })
+  }
+}

@@ -1,0 +1,161 @@
+import develop { Develop }
+import errors { Error }
+import exposure { Exposure, Shake, Shutter }
+import frame_files { Slot, FrameFormat, FramePolicy, checkPrefix, checksum, pfm }
+import renderer { Renderer }
+import scene { Scene }
+import timeline { Timeline }
+import std.collections.bytes { ByteBuf }
+import std.collections.vec { Vec }
+import std.encoding.endian { writeU32Le }
+import std.mem { AllocRef }
+
+pub struct Film {
+  pub width: u32,
+  pub height: u32,
+  pub fps: u32,
+  // Seconds to begin and to end. An end of 0 means the end of the timeline.
+  pub begin: f32,
+  pub end: f32,
+  // Pictures averaged per frame. 0 means 16.
+  pub samples: u32,
+  // Share of the frame during which the shutter is open. 0 means 0.5, as in cinema.
+  pub shutter: f32,
+}
+
+pub struct FrameRange<'a> {
+  pub prefix: str<'a>,
+  pub first: u32,
+  pub end: u32,
+  pub look: Develop,
+  pub seed: u32,
+  pub shake: Shake,
+  pub shutter: Shutter,
+  pub format: FrameFormat,
+  pub policy: FramePolicy,
+  pub revision: str<'a>,
+  pub progress: Option<*fn(u32, bool) -> bool>,
+}
+
+pub struct FrameReport { pub written: u32, pub skipped: u32, pub next: u32, pub cancelled: bool }
+pub struct FrameError { pub frame: u32, pub cause: Error }
+
+impl FrameError {
+  pub fn message(self: Self) -> str<'static> { return self.cause.message() }
+}
+
+fn atFrame<T>(frame: u32, result: Result<T, Error>) -> Result<T, FrameError> {
+  return match result { .Ok(value) => .Ok(value), .Err(cause) => .Err({ frame, cause }) }
+}
+
+fn settings(input: Film) -> Result<Film, Error> {
+  var film = input
+  if (film.begin != 0 || film.end != 0) return .Err(.Image("use FrameRange indices instead of Film.begin or Film.end"))
+  if (film.width == 0) film.width = 1280
+  if (film.height == 0) film.height = 720
+  if (film.fps == 0) film.fps = 30
+  if (film.samples == 0) film.samples = 16
+  if (film.shutter == 0.0) film.shutter = 0.5
+  if (film.width > 4096 || film.height > 4096 || film.width * film.height > 8847360) {
+    return .Err(.Image("Film width or height exceeds 4096 or total pixels exceed 4096 x 2160"))
+  }
+  if (film.fps > 1000) return .Err(.Image("Film.fps exceeds 1000"))
+  if (!(film.shutter > 0.0 && film.shutter <= 1.0)) return .Err(.Image("Film.shutter must be a fraction from 0 to 1"))
+  return .Ok(film)
+}
+
+impl<'a> FrameRange<'a> {
+  pub fn new(prefix: str<'a>, first: u32, end: u32) -> Self {
+    return { .prefix = prefix, .first = first, .end = end, .look = Develop.neutral(),
+      .shutter = .Midpoint, .format = .Png, .policy = .New, .revision = "", .progress = .None }
+  }
+
+  fn validate(self: Self, heap: AllocRef) -> Result<bool, Error> {
+    if (self.first >= self.end || self.end > 1000000) return .Err(.Image("expected first < end and end <= 1000000"))
+    if (self.policy == .Resume && self.revision.len == 0) return .Err(.File("set the same nonempty revision on the first export and Resume"))
+    try self.look.validate()
+    return checkPrefix(heap, self.prefix)
+  }
+
+  fn stamp(self: Self, film: Film) -> u64 {
+    var look = self.look
+    var words: [27]u32 = {
+      1, film.width, film.height, film.fps, film.samples, @bitcast<u32>(film.shutter),
+      @cast<u32>(self.shutter), @bitcast<u32>(self.shake.metres), @bitcast<u32>(self.shake.hz), self.shake.seed,
+      @cast<u32>(self.format), self.seed, @cast<u32>(look.tone), @bitcast<u32>(look.stops),
+      @bitcast<u32>(look.balance.r), @bitcast<u32>(look.balance.g), @bitcast<u32>(look.balance.b),
+      @bitcast<u32>(look.contrast), @bitcast<u32>(look.saturation), @bitcast<u32>(look.vignette),
+      @bitcast<u32>(look.diffusion), @bitcast<u32>(look.radius), @bitcast<u32>(look.glow.r),
+      @bitcast<u32>(look.glow.g), @bitcast<u32>(look.glow.b), @bitcast<u32>(look.threshold), @bitcast<u32>(look.grain),
+    }
+    var bytes: [108]u8 = {}
+    for (var index: usize = 0; index < 27; index++) writeU32Le(bytes, index * 4, words[index])
+    return checksum(self.revision, checksum(bytes, 14695981039346656037u64))
+  }
+
+  fn exposure(self: Self, film: Film, index: u32) -> Exposure {
+    var fps = @cast<f32>(film.fps)
+    return { .time = @cast<f32>(index) / fps, .duration = film.shutter / fps,
+      .shutter = self.shutter, .samples = film.samples, .shake = self.shake }
+  }
+
+  fn inspect(self: Self, film: Film, slot: Slot) -> Result<bool, Error> {
+    var moment = self.exposure(film, slot.index)
+    try moment.validate()
+    var next = @cast<f32>(slot.index + 1) / @cast<f32>(film.fps)
+    if (moment.sampleTime(moment.count() - 1) >= next) {
+      return .Err(.Image("shutter reaches the next frame at f32 precision; reduce samples or shutter"))
+    }
+    return slot.complete()
+  }
+
+  fn render(self: Self, renderer: &mut Renderer, scene: &mut Scene, timeline: &mut Timeline,
+      film: Film, slot: Slot) -> Result<bool, Error> {
+    var linear = try renderer.capture(scene, timeline, self.exposure(film, slot.index))
+    var png = Vec<u8>.new(slot.heap)
+    var raw = ByteBuf.new(slot.heap)
+    if (self.format != .Linear) {
+      var display = try self.look.apply(slot.heap, &linear, slot.index, self.seed)
+      png = try display.encodePng(slot.heap)
+    }
+    if (self.format != .Png) raw = try pfm(slot.heap, &linear)
+    return slot.save(png.asSlice(), raw.asBytes())
+  }
+}
+
+pub fn saveFramesWith(heap: AllocRef, scene: &mut Scene, timeline: &mut Timeline,
+    options: Film, job: FrameRange) -> Result<FrameReport, FrameError> {
+  var film = try atFrame(job.first, settings(options))
+  try atFrame(job.first, job.validate(heap))
+  if (scene.problem().len != 0) return .Err({ job.first, .Image(scene.problem()) })
+  var slot: Slot = { heap, job.prefix, job.first, job.format, job.policy, job.stamp(film), film.width * film.height }
+  var complete = match Vec<u8>.zeroed(heap, job.end - job.first) {
+    .Ok(value) => value, .Err(_) => { return .Err({ job.first, .OutOfMemory }) }
+  }
+  var missing = job.end
+  for (var index = job.first; index < job.end; index++) {
+    slot.index = index
+    if (try atFrame(index, job.inspect(film, slot))) complete.asMutSlice()[index - job.first] = 1
+    else if (missing == job.end) missing = index
+  }
+  var renderer: Option<Renderer> = .None
+  if (missing != job.end) renderer = .Some(try atFrame(missing, Renderer.open(heap, film.width, film.height, {})))
+  var report: FrameReport = { .next = job.first }
+  for (var index = job.first; index < job.end; index++) {
+    var skip = complete.asSlice()[index - job.first] != 0
+    if (skip) report.skipped++
+    else if let .Some(active) = &mut renderer {
+      slot.index = index
+      try atFrame(index, job.render(active, scene, timeline, film, slot))
+      report.written++
+    }
+    report.next = index + 1
+    if let .Some(progress) = job.progress {
+      if (!progress(index, skip)) {
+        report.cancelled = report.next < job.end
+        break
+      }
+    }
+  }
+  return .Ok(report)
+}
