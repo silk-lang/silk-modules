@@ -1,0 +1,410 @@
+import model as Ai
+import scripted as Testing { Round }
+import std.testing { expectOk, expect, expectErr, expectStrEqual, testAlloc }
+import std.effects { with }
+import std.schema as S
+import tool as Tool
+import chat as Chat
+import core as c { Part, Entry }
+import protocol as wire { Api }
+import events { Parser }
+import std.collections { ByteBuf }
+import std.json { JsonDoc }
+import rpc as Adapter
+import std.rpc as Rpc
+import std.rpc.server as RpcServer
+import std.http.security { Identity }
+import telemetry { Metrics }
+import std.trace { Recorder }
+import providers as P
+import std.mem.allocator { AllocRef }
+import decision as Decision
+import skill as Skill
+import embedding as Embedding
+import transcription as Audio
+import tokenizer { Tokenizer }
+import identity { Cache }
+import std.http.api.testing { Local }
+import std.http.web as Web
+import std.mem.system { SystemAllocator }
+import mcp as Mcp
+
+struct Ticket<'a> { pub title: str<'a>, pub priority: u8 }
+const TicketSchema = S.Struct<Ticket>({ .title = S.String |> S.required(), .priority = S.Int |> S.between(1, 3) })
+effect fn triage(prompt: str) -> u8 ! Ai.Error ? Ai.LanguageModel {
+  const reply = run Ai.generateObject(prompt, TicketSchema)
+  const ticket = try Ai.read(TicketSchema, &reply)
+  if (ticket.title != "Cache") { fail Ai.Error.InvalidOutput }
+  return ticket.priority
+}
+effect fn demo() -> bool ! Ai.Error {
+  const rounds: &[Round] = { { "{\"title\":\"Cache\",\"priority\":2}", {} }, { "abc", {} } }
+  var model = Testing.scripted(testAlloc(), rounds)
+  const p = run (triage("issue") |> with(&mut model))
+  const reply = run (Ai.generateText("test") |> with(&mut model))
+  return p == 2 && reply.text() == "abc"
+}
+test "structured record and service" {
+  expect(expectOk(run demo() |> Effect.result()), "triage")
+}
+
+pub struct Lookup { pub id: u32 }
+pub struct User { pub id: u32 }
+const LookupSchema = S.Struct<Lookup>({ .id = S.Int |> S.atLeast(1) })
+const GetUser = Tool.make("get_user") |> Tool.parameters(LookupSchema) |> Tool.success(S.Struct<User>({}))
+fn findUser(q: &Lookup) -> Result<User, Tool.Empty> { return .Ok({ q.id }) }
+const Calls: &'static [Part<'static>] = {
+  { .ToolCall, "{\"id\":1}", "t1", "get_user", .Stop, {} },
+  { .Finish, "", "", "", .Tools, {} },
+}
+const Answers: &'static [Part<'static>] = {
+  { .TextDelta, "Ada", "", "", .Stop, {} }, { .Finish, "", "", "", .Stop, {} },
+}
+effect fn consume(t: &mut Chat.Turn) -> u32 ! Ai.Error ? Ai.LanguageModel {
+  var n = 0u32
+  while (run Chat.advance(t)) { n++ }
+  return n
+}
+effect fn conversation(ch: &mut Chat.Chat, tools: &[Entry], prompt: str) -> u32 ! Ai.Error {
+  const rounds: &[Round] = { { "", Calls }, { "", Answers } }
+  var script = Testing.scripted(testAlloc(), rounds)
+  var turn = try Chat.streamText(ch, Ai.withTools(Ai.request(prompt), tools), { 2 })
+  return run (consume(&mut turn) |> with(&mut script))
+}
+test "two rounds validate tool arguments before publishing a result" {
+  const lookup = Tool.bind(GetUser, findUser)
+  const tools: &[Entry] = { lookup.entry() }
+  var chat = Chat.empty(testAlloc())
+  const count = expectOk(run conversation(&mut chat, tools, "who?") |> Effect.result())
+  expect(count == 5 && chat.history().len == 4, "two rounds")
+  expectStrEqual(chat.history()[2].text.asStr(), "{\"id\":1}")
+  expectStrEqual(chat.history()[3].text.asStr(), "Ada")
+  _ = expectErr(Tool.apply(lookup.entry(), testAlloc(), "{\"id\":0}", true))
+}
+test "approval pauses dispatch and cannot be transferred or replayed" {
+  const lookup = Tool.bind(Tool.mode(GetUser, .Approval), findUser)
+  const tools: &[Entry] = { lookup.entry() }
+  var chat = expectOk(Chat.session(testAlloc(), "abc", "Alice"))
+  _ = expectOk(run conversation(&mut chat, tools, "who?") |> Effect.result())
+  expect(chat.stop == Chat.Stop.Approval && chat.history().len == 2, "pending")
+  const rev = chat.revision
+  const bytes = expectOk(Chat.snapshot(&chat))
+  const restored = expectOk(Chat.restore(testAlloc(), "abc", "Alice", bytes.asStr()))
+  expect(restored.stop == Chat.Stop.Uncertain, "never replay pending side effects")
+  _ = expectErr(Chat.restore(testAlloc(), "abc", "Bob", bytes.asStr()))
+  _ = expectErr(chat.decide(tools, "abc", "Bob", "t1", rev, true))
+  _ = expectOk(chat.decide(tools, "abc", "Alice", "t1", rev, true))
+  _ = expectErr(chat.decide(tools, "abc", "Alice", "t1", rev, true))
+}
+
+test "provider formats and closed optional fields" {
+  const a = testAlloc()
+  const lookup = Tool.bind(GetUser, findUser)
+  const tools: &[Entry] = { lookup.entry() }
+  var r = Ai.withTools(Ai.withImage(Ai.request("x"), .Png, "test"), tools)
+  r.output = "{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"n\":{\"anyOf\":[{\"type\":\"null\"},{\"type\":\"string\"}]}},\"required\":[]}"
+  const apis: [3]Api = { .Completions, .Messages, .Responses }
+  for (var i = 0usize; i < 3; i++) {
+    var b = ByteBuf.new(a)
+    _ = expectOk(wire.write(a, apis[i], "model", &r, true, &mut b))
+    const d = expectOk(c.parse(a, b.asStr()))
+    expect(d.arrayLen(c.get(&d, d.root(), "tools")) == 1, "tools")
+    const format = c.get(&d, d.root(), i == 0 ? "response_format" : (i == 1 ? "output_config" : "text"))
+    const shape = c.get(&d, c.get(&d, format, i == 0 ? "json_schema" : "format"), "schema")
+    expect(d.arrayLen(c.get(&d, shape, "required")) == 1, "strict")
+  }
+  const reply = expectOk(wire.decode(a, .Responses, "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"yes\"}]}]}"))
+  expectStrEqual(reply.text(), "yes")
+}
+fn feed(p: &mut Parser, data: str) {
+  for (var i = 0usize; i < data.len; i++) {
+    var at = 0usize
+    _ = expectOk(p.consume(data[i..i + 1], &mut at))
+  }
+}
+test "SSE fragments correlate interleaved arguments and terminal usage" {
+  var p = Parser.new(testAlloc(), .Completions)
+  feed(&mut p, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"a\",\"index\":0,\"function\":{\"name\":\"foo\",\"arguments\":\"{\"}},{\"id\":\"b\",\"index\":1,\"function\":{\"name\":\"foo\",\"arguments\":\"{}\"}}]}}]}\r\n\r\n"
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"id\\\":3}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+    "data: {\"choices\":[],\"usage\":{\"completion_tokens\":7}}\n\ndata: [DONE]\n\n")
+  var f = c.Frame.new(testAlloc())
+  var n = 0usize
+  while (p.pop(&mut f)) {
+    if (f.kind == c.Kind.ToolCall) {
+      expectStrEqual(f.data.asStr(), n == 0 ? "{\"id\":3}" : "{}")
+      n++
+    }
+  }
+  expect(n == 2 && f.kind == c.Kind.Finish && Type.payload(&f.usage.output, .Some) == 7, "finish")
+}
+
+const RpcLookup = Rpc.method("user.get") |> Rpc.payload(LookupSchema) |> Rpc.success(S.Struct<User>({}))
+fn rpcFind(q: &Lookup) -> Result<User, Rpc.Empty> { return .Ok({ q.id }) }
+fn deny(ctx: &RpcServer.Context) -> bool { return ctx.principal == "staff" }
+test "selected RPC tools require a verified caller" {
+  const binding = RpcServer.bind(RpcLookup, rpcFind)
+  const identity = Identity.new()
+  var policy = RpcServer.Policy.defaults()
+  policy.authorize = .Some(deny)
+  _ = expectErr(Adapter.select(&binding, RpcServer.Context.new("", &identity), policy))
+  const selected = expectOk(Adapter.select(&binding, RpcServer.Context.new("staff", &identity), policy))
+  const data = expectOk(Tool.apply(selected.entry("get_user", .Local), testAlloc(), "{\"id\":1}", true))
+  expectStrEqual(data.asStr(), "{\"id\":1}")
+}
+fn writeTiny(name: str, r: &Ai.Request, stream: bool, out: &mut [u8]) -> Result<usize, Ai.Error> {
+  if (out.len < 520) return .Err(.NoSpace)
+  out[0] = 77
+  return .Ok(1)
+}
+test "a reusable destination retries no space and metrics preserve unknown usage" {
+  const a = testAlloc()
+  var buf = ByteBuf.new(a)
+  const req = Ai.request("hi")
+  _ = expectOk(P.encodeInto(a, .Messages, "id", &req, false, .Some(writeTiny), &mut buf))
+  expectStrEqual(buf.asStr(), "M")
+  var metrics = Metrics.new()
+  metrics.observe(Answers[0])
+  metrics.observe(Answers[1])
+  var recorder = Recorder.new(a)
+  _ = expectOk(metrics.record(&mut recorder, "fake", "id"))
+  expect(recorder.len() == 1 && Type.isVariant(&metrics.tokens.input, .None), "one span")
+}
+fn custom(a: AllocRef, raw: str, out: &mut ByteBuf) -> Result<bool, Ai.Error> { return c.put(out, raw) }
+test "dynamic schemas validate before callbacks" {
+  const t = expectOk(Tool.Dynamic.new(testAlloc(), "{\"type\":\"object\",\"required\":[\"id\"]}", custom))
+  const entry = t.entry("lookup", "test", .Local)
+  _ = expectErr(Tool.apply(entry, testAlloc(), "{}", true))
+  _ = expectOk(Tool.apply(entry, testAlloc(), "{\"id\":1}", true))
+}
+
+fn replyVectors(ctx: &mut Web.Context) -> Web.Reply {
+  return ctx.send(200, "application/json", "{\"data\":[{\"index\":1,\"embedding\":[2,3]},{\"index\":0,\"embedding\":[4,5]}]}")
+}
+fn replyWords(ctx: &mut Web.Context) -> Web.Reply {
+  return ctx.send(200, "application/json", "{\"text\":\"words\"}")
+}
+test "embedding order and recording endpoints over a local transport" {
+  var sys = SystemAllocator.new()
+  var app = expectOk(Web.App.build(sys.syncAllocRef(), { Web.post("/vectors", replyVectors), Web.post("/speech", replyWords) }))
+  var local: Local = { testAlloc(), &mut app }
+  const values: &[str] = { "a", "b" }
+  var embedder: Embedding.Client<Local> = { testAlloc(), &mut local, "/vectors", "", "small" }
+  const vectors = expectOk(run (Embedding.embedMany(values, 2) |> with(&mut embedder)) |> Effect.result())
+  expect(vectors.data.asSlice()[0] == 4.0 && vectors.data.asSlice()[2] == 2.0, "ordered")
+  _ = expectErr(Embedding.openai(testAlloc(), &mut local, "/vectors", "", "small", values, 3))
+  var speech: Audio.Client<Local> = { testAlloc(), &mut local, "/speech", "", "tiny", .None }
+  const words = expectOk(run (Audio.transcribe({ "abc", .Wav }) |> with(&mut speech)) |> Effect.result())
+  expectStrEqual(words.asStr(), "words")
+}
+test "settled decisions preserve good answers independently" {
+  const labels: &[str] = { "blue", "green" }
+  const questions: &[Decision.Question] = { { "color", "choose", .Classify(labels) }, { "p", "confidence", .Probability } }
+  const doc = expectOk(c.parse(testAlloc(), "{\"color\":\"blue\",\"p\":2}"))
+  const vals = expectOk(Decision.decode(testAlloc(), &doc, questions, true))
+  expect(Type.isVariant(&vals.asSlice()[0], .Label) && Type.isVariant(&vals.asSlice()[1], .Invalid), "individual results")
+  _ = expectErr(Decision.decode(testAlloc(), &doc, questions, false))
+}
+fn token(out: &mut ByteBuf) -> Result<u64, Ai.Error> {
+  try c.put(out, "dummy")
+  return .Ok(1000)
+}
+fn length(data: str) -> Result<usize, Ai.Error> { return .Ok(data.len) }
+test "history trimming never leaves a detached tool result" {
+  const a = testAlloc()
+  const lookup = Tool.bind(GetUser, findUser)
+  const tools: &[Entry] = { lookup.entry() }
+  var ch = Chat.empty(a)
+  _ = expectOk(run conversation(&mut ch, tools, "who?") |> Effect.result())
+  const t: Tokenizer = { length, 0 }
+  expect(expectOk(t.trim(ch.history(), 12)).len == 0, "drop whole turn")
+  const data = expectOk(Chat.snapshot(&ch))
+  const restored = expectOk(Chat.restore(a, "", "", data.asStr()))
+  expect(restored.history().len == 4 && restored.stop == Chat.Stop.Complete, "completed history")
+}
+test "skill file preserves frontmatter and rejects parent paths" {
+  var skill = expectOk(Skill.parse(testAlloc(), "---\nname: example\ndescription: Example tool\n---\nRead this."))
+  _ = expectErr(skill.add(testAlloc(), "../output", "secret"))
+  const data = expectOk(skill.render(testAlloc()))
+  const other = expectOk(Skill.parse(testAlloc(), data.asStr()))
+  expectStrEqual(other.instructions.asStr(), "Read this.")
+}
+test "credential callback appends without replacing authorization scheme" {
+  var cache = Cache.new(testAlloc(), token)
+  var b = expectOk(c.copy(testAlloc(), "Bearer "))
+  _ = expectOk(cache.credential(&mut b))
+  expectStrEqual(b.asStr(), "Bearer dummy")
+}
+
+fn mcpRoute(ctx: &mut Web.Context) -> Web.Reply {
+  const lookup = Tool.bind(GetUser, findUser)
+  const tools: &[Entry] = { lookup.entry() }
+  const pages: &[Mcp.Resource] = { { "ui://lookup", "get_user", "text/html;profile=mcp-app", "<p>user</p>" } }
+  const prompts: &[Mcp.Prompt] = { { "lookup", "Find a user" } }
+  return Mcp.post(ctx, { tools, pages, prompts })
+}
+test "MCP negotiates, imports only a selected tool and routes calls over POST" {
+  var sys = SystemAllocator.new()
+  var app = expectOk(Web.App.build(sys.syncAllocRef(), { Web.post("/mcp", mcpRoute) }))
+  var local: Local = { testAlloc(), &mut app }
+  var client = Mcp.client(testAlloc(), "/mcp", &mut local)
+  _ = expectErr(client.request("tools/list", "{}"))
+  _ = expectOk(client.initialize())
+  const list = expectOk(client.request("tools/list", "{}"))
+  const remote = expectOk(Mcp.importTool(testAlloc(), &list, "get_user"))
+  _ = expectErr(Tool.apply(remote.entry(), testAlloc(), "{\"id\":0}", false))
+  const d = expectOk(client.call("get_user", "{\"id\":1}"))
+  const arr = c.get(&d, c.get(&d, d.root(), "result"), "content")
+  expectStrEqual(c.field(&d, c.at(&d, arr, 0), "text"), "{\"id\":1}")
+  _ = expectErr(client.call("admin", "{}"))
+  _ = expectOk(client.request("resources/read", "{\"uri\":\"ui://lookup\"}"))
+  _ = expectOk(client.request("prompts/get", "{\"name\":\"lookup\"}"))
+}
+
+fn fast(raw: str) -> Result<Lookup, Ai.Error> {
+  if (raw.len != 1 || raw[0] < '0' || raw[0] > '9') return .Err(.InvalidOutput)
+  return .Ok({ @cast<u32>(raw[0] - '0') })
+}
+test "specialized decoders cannot bypass validation and replies keep their backing storage" {
+  var reply = c.Reply.new(testAlloc())
+  _ = expectOk(c.put(&mut reply.content, "0"))
+  _ = expectErr(Ai.readWith(LookupSchema, &reply, fast))
+  var acquired = c.Reply.new(testAlloc())
+  _ = expectOk(c.put(&mut acquired.content, "{\"title\":\"Cache\",\"priority\":2}"))
+  const first = expectOk(Ai.object(acquired))
+  const ticket = expectOk(Ai.read(TicketSchema, &first))
+  const bad = expectOk(wire.decode(testAlloc(), .Messages, "{\"stop_reason\":\"max_tokens\",\"content\":[]}"))
+  const err = expectErr(Ai.object(bad))
+  expect(Type.isVariant(&err, .Truncated), "truncated")
+  expectStrEqual(ticket.title, "Cache")
+}
+test "a stream that ends without a finish fails even after delivering text" {
+  var partial = expectOk(c.source<Testing.Cursor>(testAlloc(), { Answers[..1], 0 }))
+  expect(expectOk(partial.advance()), "first")
+  const err = expectErr(partial.advance())
+  expect(Type.isVariant(&err, .Truncated), "must finish")
+  partial.cancel()
+  expect(!expectOk(partial.advance()), "closed")
+}
+effect fn interrupt(turn: &mut Chat.Turn) -> bool ! Ai.Error ? Ai.LanguageModel {
+  if (!(run Chat.advance(turn))) return false
+  turn.cancel()
+  return true
+}
+effect fn stopEarly(chat: &mut Chat.Chat) -> bool ! Ai.Error {
+  const rounds: &[Round] = { { "", Answers } }
+  var m = Testing.scripted(testAlloc(), rounds)
+  var turn = try Chat.streamText(chat, Ai.request("say hello"), { 1 })
+  return run (interrupt(&mut turn) |> with(&mut m))
+}
+test "interrupted output stays separate from complete messages" {
+  var chat = Chat.empty(testAlloc())
+  _ = expectOk(run stopEarly(&mut chat) |> Effect.result())
+  expect(chat.stop == Chat.Stop.Incomplete && chat.history().len == 1, "interrupted")
+  expectStrEqual(chat.interruptedText(), "Ada")
+}
+test "chat choices reject unknown names before encoding" {
+  const r = Ai.request("do it") |> Ai.toolChoice(.Named("missing"))
+  _ = expectErr(c.check(&r))
+}
+test "provider refusal and quota failures remain distinct" {
+  const a = testAlloc()
+  const refusal = expectOk(wire.decode(a, .Responses, "{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"refusal\"}]}]}"))
+  expect(Type.isVariant(expectErr(Ai.object(refusal)), .Refused), "refusal")
+  expect(Type.isVariant(P.status(429, "insufficient_quota"), .Quota), "quota")
+  expect(Type.isVariant(P.status(429, ""), .RateLimited), "rate limit")
+}
+
+pub struct Directory { pub offset: u32 }
+impl Directory {
+  pub fn handle(self: &Self, q: &Lookup) -> Result<User, User> {
+    if (q.id > 10) return .Err({ 404 })
+    return .Ok({ self.offset + q.id })
+  }
+}
+test "bound services expose only declared errors" {
+  const directory: Directory = { 2 }
+  const spec = Tool.failure(GetUser, S.Struct<User>({}))
+  const binding = Tool.bindWith(spec, &directory)
+  const ok = expectOk(Tool.apply(binding.entry(), testAlloc(), "{\"id\":1}", true))
+  expectStrEqual(ok.asStr(), "{\"id\":3}")
+  const failed = expectOk(Tool.apply(binding.entry(), testAlloc(), "{\"id\":11}", true))
+  expectStrEqual(failed.asStr(), "{\"error\":{\"id\":404}}")
+}
+test "provider calls wait for explicit results and completed calls survive restore" {
+  const lookup = Tool.bind(Tool.mode(GetUser, .Provider), findUser)
+  const tools: &[Entry] = { lookup.entry() }
+  var chat = expectOk(Chat.session(testAlloc(), "abc", "Alice"))
+  _ = expectOk(run conversation(&mut chat, tools, "who?") |> Effect.result())
+  expect(chat.stop == Chat.Stop.Provider && chat.history().len == 2, "external call")
+  _ = expectErr(chat.resolve("t2", "{}"))
+  _ = expectOk(chat.resolve("t1", "{\"id\":1}"))
+  _ = expectErr(chat.resolve("t1", "{}"))
+  const data = expectOk(Chat.snapshot(&chat))
+  const restored = expectOk(Chat.restore(testAlloc(), "abc", "Alice", data.asStr()))
+  expect(restored.stop == Chat.Stop.Budget && restored.history().len == 3, "resumable")
+  expect(Type.isVariant(restored.pending(), .None), "no pending calls")
+}
+effect fn failingTurn(ch: &mut Chat.Chat) -> bool ! Ai.Error {
+  const rounds: &[Round] = { { "", Answers[..1] }, { "", Answers } }
+  var script = Testing.scripted(testAlloc(), rounds)
+  var turn = try Chat.start(ch, Ai.request("retry?"))
+  const ignored = run (consume(&mut turn) |> with(&mut script)) |> Effect.result()
+  if let .Ok(_) = ignored { return false }
+  const again = run (consume(&mut turn) |> with(&mut script))
+  return again == 0 && script.count == 1
+}
+test "a failed turn cannot dispatch another model call" {
+  var chat = Chat.empty(testAlloc())
+  expect(expectOk(run failingTurn(&mut chat) |> Effect.result()), "closed")
+  expect(chat.stop == Chat.Stop.Incomplete, "partial")
+}
+effect fn pick() -> bool ! Ai.Error {
+  const rounds: &[Round] = { { "{\"p\":0.5}", {} } }
+  var script = Testing.scripted(testAlloc(), rounds)
+  const questions: &[Decision.Question] = { { "p", "confidence", .Probability } }
+  const answers = run (Decision.decide(testAlloc(), "sample", questions) |> with(&mut script))
+  return Type.isVariant(&answers.asSlice()[0], .Probability)
+}
+test "decision effects use the provided model" {
+  expect(expectOk(run pick() |> Effect.result()), "decision")
+}
+
+struct Estimate { pub count: Option<u8> }
+const EstimateSchema = S.Struct<Estimate>({ .count = S.Int |> S.atMost(5) |> S.fromKey("n") })
+fn estimate(raw: str) -> Result<Estimate, Ai.Error> {
+  var value = Ai.Reply.new(testAlloc())
+  try c.put(&mut value.content, raw)
+  const parsed = try Ai.object(value)
+  return Ai.read(EstimateSchema, &parsed)
+}
+test "nullable aliases round trip through model schemas and retain local checks" {
+  const shape = expectOk(Ai.schemaBytes(testAlloc(), EstimateSchema))
+  var r = Ai.request("estimate")
+  r.output = shape.asStr()
+  var out = ByteBuf.new(testAlloc())
+  _ = expectOk(wire.write(testAlloc(), .Messages, "model", &r, false, &mut out))
+  const d = expectOk(c.parse(testAlloc(), out.asStr()))
+  const format = c.get(&d, c.get(&d, d.root(), "output_config"), "format")
+  const schema = c.get(&d, format, "schema")
+  const field = c.get(&d, c.get(&d, schema, "properties"), "n")
+  expect(d.arrayLen(c.get(&d, field, "anyOf")) == 2, "nullable")
+  expect(d.arrayLen(c.get(&d, schema, "required")) == 1, "required")
+  const absent = expectOk(estimate("{\"n\":null}"))
+  expect(Type.isVariant(&absent.count, .None), "null")
+  _ = expectOk(estimate("{\"n\":4}"))
+  _ = expectErr(estimate("{\"n\":6}"))
+  _ = expectErr(estimate("{\"n\":1,\"n\":2}"))
+  _ = expectErr(estimate("{\"count\":1}"))
+  _ = expectErr(estimate("prefix {\"n\":1}"))
+}
+test "denying an approval closes the request" {
+  const binding = Tool.bind(Tool.mode(GetUser, .Approval), findUser)
+  const tools: &[Entry] = { binding.entry() }
+  var chat = expectOk(Chat.session(testAlloc(), "abc", "Alice"))
+  _ = expectOk(run conversation(&mut chat, tools, "who?") |> Effect.result())
+  const rev = chat.revision
+  _ = expectErr(chat.decide(tools, "abc", "Alice", "t1", rev + 1, true))
+  expect(!expectOk(chat.decide(tools, "abc", "Alice", "t1", rev, false)), "denied")
+  expect(chat.stop == Chat.Stop.Denied && Type.isVariant(chat.pending(), .None), "no work")
+  _ = expectErr(chat.decide(tools, "abc", "Alice", "t1", rev, true))
+}

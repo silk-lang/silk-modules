@@ -1,0 +1,363 @@
+import std.mem.ops { replace }
+import core as c {
+  LanguageModel, Error, Entry, Mode, Request, Kind, Finish, Part, Frame, Source, Message, Reply, Role
+}
+import model
+import tool
+import std.collections { Vec, ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.time { Instant }
+// A turn owns its stream and exclusively borrows the chat. Only complete
+// rounds enter history. Pending calls are checkpointed before dispatch.
+pub enum Stop { Running, Complete, Budget, Approval, Manual, Provider, Incomplete, Denied, Uncertain }
+pub struct Options { pub maxSteps: u32 }
+pub type Authorize = *fn(str, str, str) -> bool
+pub owned struct Chat {
+  pub a: AllocRef,
+  messages: Vec<Message>,
+  user: ByteBuf,
+  session: ByteBuf,
+  pub authorize: Option<Authorize>,
+  pub stop: Stop,
+  pub revision: u64,
+  cursor: usize,
+  end: usize,
+  expires: u64,
+  previous: ByteBuf,
+  provider: ByteBuf,
+  modelName: ByteBuf,
+  prefix: usize,
+  pub continuation: bool,
+  total: usize,
+  partial: ByteBuf,
+}
+pub fn empty(a: AllocRef) -> Chat {
+  return {
+    a, Vec<Message>.new(a), ByteBuf.new(a), ByteBuf.new(a), .None, .Complete, 0,
+    0, 0, 0, ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a), 0, false, 0, ByteBuf.new(a)
+  }
+}
+pub fn session(a: AllocRef, conversation: str, principal: str) -> Result<Chat, Error> {
+  var chat = empty(a)
+  if (conversation == "" || principal == "") return .Err(.Denied)
+  try c.put(&mut chat.session, conversation)
+  try c.put(&mut chat.user, principal)
+  return .Ok(chat)
+}
+impl Chat {
+  pub fn interruptedText(self: &Self) -> str { return self.partial.asStr() }
+  pub fn history(self: &Self) -> &[Message] { return self.messages.asSlice() }
+  pub fn pending(self: &Self) -> Option<&Message> {
+    if (self.cursor >= self.end) return .None
+    return .Some(&self.messages.asSlice()[self.cursor])
+  }
+  fn append(self: &mut Self, m: Message) -> Result<bool, Error> {
+    if (self.messages.len() >= 1024 || m.text.len() > 1048576 || m.text.len() > 16777216 - self.total) return .Err(.Limit)
+    const size = m.text.len()
+    if let .Err(_) = self.messages.push(m) { return .Err(.Memory) }
+    self.total += size
+    self.revision++
+    return .Ok(true)
+  }
+  fn allowed(self: &Self, name: str, args: str) -> bool {
+    if let .Some(f) = self.authorize { return f(self.user.asStr(), name, args) }
+    return true
+  }
+  fn dispatch(self: &mut Self, tools: &[Entry], approved: bool, frame: &mut Frame) -> Result<bool, Error> {
+    const call = &self.messages.asSlice()[self.cursor]
+    const t = try tool.find(tools, call.name.asStr())
+    if (!self.allowed(t.name, call.text.asStr())) return .Err(.Denied)
+    if (!approved && t.mode != Mode.Local) {
+      if (t.mode == Mode.Approval && self.session.isEmpty()) return .Err(.Denied)
+      self.stop = t.mode == Mode.Approval ? Stop.Approval : (t.mode == Mode.Provider ? Stop.Provider : Stop.Manual)
+      self.expires = Instant.now().ns + 300000000000
+      const kind = t.mode == Mode.Approval ? Kind.Approval : (t.mode == Mode.Provider ? Kind.Provider : Kind.Manual)
+      return frame.set(kind, call.text.asStr(), call.id.asStr(), t.name)
+    }
+    // Any error after this point requires explicit reconciliation.
+    self.stop = .Uncertain
+    const out = try tool.apply(t, self.a, call.text.asStr(), true)
+    return self.record(out.asStr(), frame)
+  }
+  fn record(self: &mut Self, result: str, frame: &mut Frame) -> Result<bool, Error> {
+    const call = &self.messages.asSlice()[self.cursor]
+    try frame.set(.ToolResult, result, call.id.asStr(), call.name.asStr())
+    const msg = try c.message(self.a, .Tool, result, call.id.asStr(), call.name.asStr())
+    try self.append(msg)
+    self.cursor++
+    self.stop = .Running
+    return .Ok(true)
+  }
+  pub fn decide(self: &mut Self, tools: &[Entry], conversation: str, principal: str, id: str, revision: u64, yes: bool) -> Result<bool, Error> {
+    if (self.stop != Stop.Approval || self.cursor >= self.end || self.revision != revision) return .Err(.Conflict)
+    if (self.session.isEmpty() || self.session.asStr() != conversation || self.user.asStr() != principal ||
+      self.messages.asSlice()[self.cursor].id.asStr() != id || Instant.now().ns >= self.expires) return .Err(.Denied)
+    var frame = Frame.new(self.a)
+    if (!yes) {
+      // Close every outstanding call so a later prompt cannot run a sibling.
+      while (self.cursor < self.end) {
+        try self.record("{\"error\":\"denied\"}", &mut frame)
+      }
+      self.stop = .Denied
+      return .Ok(false)
+    }
+    const entry = try tool.find(tools, self.messages.asSlice()[self.cursor].name.asStr())
+    if (entry.mode != Mode.Approval) return .Err(.Denied)
+    return self.dispatch(tools, true, &mut frame)
+  }
+  pub fn resolve(self: &mut Self, id: str, result: str) -> Result<bool, Error> {
+    if ((self.stop != Stop.Manual && self.stop != Stop.Provider && self.stop != Stop.Uncertain) || self.cursor >= self.end ||
+      self.messages.asSlice()[self.cursor].id.asStr() != id) return .Err(.Conflict)
+    if (result.len > 1048576) return .Err(.Limit)
+    _ = try c.parse(self.a, result)
+    var frame = Frame.new(self.a)
+    const uncertain = self.stop == Stop.Uncertain
+    try self.record(result, &mut frame)
+    if (uncertain && self.cursor < self.end) self.stop = .Uncertain
+    return .Ok(true)
+  }
+}
+pub owned struct Turn<'a> {
+  chat: &'a mut Chat,
+  req: Request<'a>,
+  remaining: u32,
+  stream: Option<Source>,
+  round: Reply,
+  event: Frame,
+  finishing: bool,
+  done: bool,
+}
+impl<'a> Drop for Turn<'a> {
+  fn drop(self: &mut Self) { self.cancel() }
+}
+impl<'a> Turn<'a> {
+  pub fn part(self: &Self) -> Part { return self.event.view() }
+  pub fn cancel(self: &mut Self) {
+    if (self.done) return
+    if (!self.finishing) {
+      self.chat.partial = replace(&mut self.round.content, ByteBuf.new(self.chat.a))
+    }
+    self.stream = .None
+    self.done = true
+    if (self.chat.stop == Stop.Running && self.chat.cursor == self.chat.end) self.chat.stop = .Incomplete
+  }
+  fn commit(self: &mut Self) -> Result<bool, Error> {
+    const ch = self.chat
+    if (self.round.calls.len() != 0 && self.round.finish != Finish.Tools) return .Err(.Truncated)
+    if (self.round.calls.len() == 0 && self.round.finish == Finish.Tools) return .Err(.Protocol)
+    for (var i = 0usize; i < self.round.calls.len(); i++) {
+      const m = &self.round.calls.asSlice()[i]
+      if let .None = self.req.choice { return .Err(.Denied) }
+      if let .Named(wanted) = self.req.choice { if (wanted != m.name.asStr()) return .Err(.Denied) }
+      const t = try tool.find(self.req.tools, m.name.asStr())
+      if (!ch.allowed(t.name, m.text.asStr())) return .Err(.Denied)
+      _ = try tool.apply(t, ch.a, m.text.asStr(), false)
+    }
+    var added = self.round.content.len()
+    for (var i = 0usize; i < self.round.calls.len(); i++) {
+      added += self.round.calls.asSlice()[i].text.len()
+    }
+    if (added > 16777216 - ch.total) return .Err(.Limit)
+    if (ch.messages.len() + 1 + self.round.calls.len() * 2 > 1024) return .Err(.Limit)
+    if let .Err(_) = ch.messages.reserve(1 + self.round.calls.len() * 2) { return .Err(.Memory) }
+    if (!self.round.content.isEmpty()) {
+      try ch.append(try c.message(ch.a, .Assistant, self.round.text(), "", ""))
+    }
+    ch.cursor = ch.messages.len()
+    while (!self.round.calls.isEmpty()) {
+      if let .Some(call) = self.round.calls.remove(0) { try ch.append(call) }
+    }
+    ch.end = ch.messages.len()
+    ch.prefix = ch.end
+    ch.previous = try c.copy(ch.a, self.req.system == "" ? self.round.id.asStr() : "")
+    self.finishing = true
+    self.stream = .None
+    return .Ok(true)
+  }
+  fn receive(self: &mut Self) -> Result<bool, Error> {
+    if let .Some(s) = &mut self.stream {
+      if (!(try s.advance())) return .Err(.Truncated)
+      const p = s.frame.view()
+      if (p.kind == Kind.TextDelta) {
+        if (p.text.len > 1048576 - self.round.content.len()) return .Err(.Limit)
+        try c.put(&mut self.round.content, p.text)
+      }
+      if (p.kind == Kind.ToolCall) try self.round.call(p.name, p.id, p.text)
+      if (p.kind == Kind.Finish) {
+        self.round.finish = p.finish
+        self.round.usage = p.usage
+        try c.put(&mut self.round.id, p.id)
+        return .Ok(false)
+      }
+      try self.event.set(p.kind, p.text, p.id, p.name)
+      self.event.usage = p.usage
+      return .Ok(true)
+    }
+    return .Err(.Protocol)
+  }
+  fn finish(self: &mut Self) -> Result<bool, Error> {
+    self.finishing = false
+    try self.event.set(.Finish, "", self.round.id.asStr(), "")
+    self.event.finish = self.round.finish
+    self.event.usage = self.round.usage
+    if (self.chat.stop == Stop.Running) {
+      if (self.round.finish == Finish.Stop) self.chat.stop = .Complete
+      else if (self.round.finish != Finish.Tools) self.chat.stop = .Incomplete
+      else if (self.remaining == 0) self.chat.stop = .Budget
+    }
+    self.done = self.chat.stop != Stop.Running
+    self.round = Reply.new(self.chat.a)
+    return .Ok(true)
+  }
+}
+
+pub fn start<'a>(chat: &'a mut Chat, req: Request<'a>) -> Result<Turn<'a>, Error> {
+  return streamText(chat, req, { .maxSteps = 1 })
+}
+pub fn streamText<'a>(chat: &'a mut Chat, req: Request<'a>, options: Options) -> Result<Turn<'a>, Error> {
+  if (req.previous != "") return .Err(.Unsupported)
+  if let .Some(_) = req.image { return .Err(.Unsupported) }
+  if (options.maxSteps == 0 || options.maxSteps > 64 || req.history.len != 0) return .Err(.InvalidInput)
+  if (chat.stop == Stop.Denied && chat.cursor < chat.end) return .Err(.Denied)
+  if (chat.stop == Stop.Uncertain || chat.stop == Stop.Approval || chat.stop == Stop.Manual || chat.stop == Stop.Provider) return .Err(.Conflict)
+  if (req.prompt != "") {
+    if (chat.cursor < chat.end) return .Err(.Conflict)
+    try c.check(&req)
+    try chat.append(try c.message(chat.a, .User, req.prompt, "", ""))
+  } else if (chat.messages.isEmpty() || (chat.stop != Stop.Running && chat.stop != Stop.Budget)) return .Err(.Conflict)
+  chat.stop = .Running
+  chat.partial.clear()
+  const a = chat.a
+  const t: Turn = { chat, req, options.maxSteps, .None, Reply.new(a), Frame.new(a), false, false }
+  return .Ok(t)
+}
+pub effect fn advance(t: &mut Turn) -> bool ! Error ? LanguageModel {
+  if (t.done) return false
+  const result = run step(t) |> Effect.result()
+  if let .Err(e) = result {
+    t.cancel()
+    fail e
+  }
+  return try result
+}
+effect fn step(t: &mut Turn) -> bool ! Error ? LanguageModel {
+  if (t.chat.stop == Stop.Uncertain) { fail Error.Conflict }
+  if (t.req.deadline != 0 && Instant.now().ns >= t.req.deadline) { fail Error.Timeout }
+  if (t.chat.cursor < t.chat.end && t.chat.stop == Stop.Running) {
+    return try t.chat.dispatch(t.req.tools, false, &mut t.event)
+  }
+  if (t.finishing) return try t.finish()
+  if let .None = t.stream {
+    const info = LanguageModel.describe()
+    var r = t.req
+    r.prompt = ""
+    r.history = t.chat.messages.asSlice()
+    if (t.chat.continuation && info.continuation && r.system == "" && !t.chat.previous.isEmpty() && info.provider == t.chat.provider.asStr() &&
+      info.model == t.chat.modelName.asStr() && t.chat.prefix < r.history.len) {
+      r.previous = t.chat.previous.asStr()
+      r.history = r.history[t.chat.prefix..]
+    }
+    try model.validate(info, &r, true)
+    const provider = try c.copy(t.chat.a, info.provider)
+    const name = try c.copy(t.chat.a, info.model)
+    var s = try LanguageModel.stream(&r)
+    t.chat.previous.clear()
+    t.chat.provider = provider
+    t.chat.modelName = name
+    s.deadline = r.deadline
+    t.stream = .Some(s)
+    t.remaining--
+  }
+  if (try t.receive()) return true
+  try t.commit()
+  if (t.chat.cursor < t.chat.end) return try t.chat.dispatch(t.req.tools, false, &mut t.event)
+  return try t.finish()
+}
+
+// Storage implementations must compare the expected revision atomically.
+// Never import a transcript as an authorization grant.
+pub type Load = *fn(AllocRef, str, str) -> Result<ByteBuf, Error>
+pub type Save = *fn(str, str, u64, u64, str) -> Result<bool, Error>
+pub struct Store { pub load: Load, pub save: Save }
+
+pub fn snapshot(ch: &Chat) -> Result<ByteBuf, Error> {
+  var out = ByteBuf.new(ch.a)
+  try c.put(&mut out, "{\"version\":1,\"conversation\":")
+  try c.quote(&mut out, ch.session.asStr())
+  try c.put(&mut out, ",\"principal\":")
+  try c.quote(&mut out, ch.user.asStr())
+  try c.put(&mut out, ",\"revision\":")
+  try c.num(&mut out, ch.revision)
+  try c.put(&mut out, ",\"resume\":")
+  try c.put(&mut out, ch.stop == Stop.Budget || ch.stop == Stop.Running ? "true" : "false")
+  try c.put(&mut out, ",\"messages\":[")
+  const names: [4]str = { "user", "assistant", "call", "tool" }
+  for (var i = 0usize; i < ch.history().len; i++) {
+    const m = &ch.history()[i]
+    if (i != 0) try c.put(&mut out, ",")
+    try c.put(&mut out, "{\"role\":")
+    try c.quote(&mut out, names[@cast<usize>(m.role)])
+    try c.put(&mut out, ",\"text\":")
+    try c.quote(&mut out, m.text.asStr())
+    try c.put(&mut out, ",\"id\":")
+    try c.quote(&mut out, m.id.asStr())
+    try c.put(&mut out, ",\"name\":")
+    try c.quote(&mut out, m.name.asStr())
+    try c.put(&mut out, "}")
+    if (out.len() > 33554432) return .Err(.Limit)
+  }
+  try c.put(&mut out, "]}")
+  return .Ok(out)
+}
+pub fn restore(a: AllocRef, conversation: str, principal: str, data: str) -> Result<Chat, Error> {
+  if (data.len > 33554432) return .Err(.Limit)
+  const d = try c.parse(a, data)
+  const root = d.root()
+  if (c.field(&d, root, "conversation") != conversation || c.field(&d, root, "principal") != principal) return .Err(.Denied)
+  const version = match d.getU64(root, "version") { .Some(v) => v, _ => { return .Err(.Protocol) }, }
+  if (version != 1) return .Err(.Unsupported)
+  const list = c.get(&d, root, "messages")
+  if (d.kind(list) != .Array || d.arrayLen(list) > 1024) return .Err(.InvalidInput)
+  var ch = empty(a)
+  try c.put(&mut ch.session, conversation)
+  try c.put(&mut ch.user, principal)
+  for (var i = 0usize; i < d.arrayLen(list); i++) {
+    const row = c.at(&d, list, i)
+    const r = c.field(&d, row, "role")
+    var role = Role.User
+    if (r == "assistant") role = Role.Assistant
+    else if (r == "call") role = Role.Call
+    else if (r == "tool") role = Role.Tool
+    else if (r != "user") return .Err(.InvalidInput)
+    const name = c.field(&d, row, "name")
+    const id = c.field(&d, row, "id")
+    const text = match d.getStr(row, "text") { .Some(v) => v, _ => { return .Err(.InvalidInput) }, }
+    if (id.len > 512 || name.len > 128) return .Err(.Limit)
+    if (role == Role.Call) {
+      if (id == "" || name == "" || (ch.cursor != ch.end && ch.end != i)) return .Err(.InvalidInput)
+      if (ch.cursor == ch.end) ch.cursor = i
+      ch.end = i + 1
+      _ = try c.parse(a, text)
+    } else if (role == Role.Tool) {
+      if (ch.cursor >= ch.end || ch.history()[ch.cursor].id.asStr() != id || ch.history()[ch.cursor].name.asStr() != name) return .Err(.InvalidInput)
+      ch.cursor++
+      _ = try c.parse(a, text)
+    } else if (ch.cursor < ch.end) return .Err(.InvalidInput)
+    try ch.append(try c.message(a, role, text, id, name))
+  }
+  const rev = match d.getU64(root, "revision") { .Some(v) => v, _ => { return .Err(.InvalidInput) }, }
+  if (rev != ch.revision) return .Err(.Conflict)
+  if let .Some(resume) = d.getBool(root, "resume") { if (resume) ch.stop = .Budget }
+  if (ch.cursor < ch.end) ch.stop = .Uncertain
+  return .Ok(ch)
+}
+pub fn save(ch: &Chat, store: Store, expected: u64) -> Result<bool, Error> {
+  if (ch.session.isEmpty() || expected > ch.revision) return .Err(.Conflict)
+  const data = try snapshot(ch)
+  if (!(try store.save(ch.session.asStr(), ch.user.asStr(), expected, ch.revision, data.asStr()))) return .Err(.Conflict)
+  return .Ok(true)
+}
+pub fn load(a: AllocRef, store: Store, conversation: str, principal: str) -> Result<Chat, Error> {
+  const data = try store.load(a, conversation, principal)
+  return restore(a, conversation, principal, data.asStr())
+}

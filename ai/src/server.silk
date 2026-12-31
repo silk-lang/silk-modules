@@ -1,0 +1,188 @@
+import core as c { Error, Kind, Part, put, quote }
+import std.http.web as Web
+import std.http.codec
+import std.http.head { HttpError }
+import std.http.stream { Producer, State, Wait, Wake, Progress }
+import std.collections { Vec, ByteBuf }
+import std.mem.allocator { AllocRef, SyncAllocRef, allocRawArray, freeRawArray }
+import std.mem.ops { read, take }
+import std.sync { Arc, Condvar, Mutex }
+import std.thread { JoinHandle, spawnWith }
+import std.time { Instant }
+import std.text
+// The HTTP loop only copies input and consumes ready events. Each producer
+// owns a receiver until its State.finish callback, including on disconnect.
+owned struct Queue {
+  items: Vec<ByteBuf>, wake: Option<Wake>, closed: bool, ended: bool,
+}
+owned struct Pipe { queue: Mutex<Queue>, space: Condvar }
+pub owned struct Sender {
+  pub a: SyncAllocRef,
+  pipe: Arc<Pipe>,
+  pub deadline: u64,
+}
+impl Sender {
+  pub fn cancelled(self: &Self) -> bool {
+    if (Instant.now().ns >= self.deadline) return true
+    const guard = self.pipe.get().queue.lock()
+    return guard.get().closed
+  }
+  pub fn send(self: &Self, data: str) -> Result<bool, Error> {
+    if (data.len > 65536 || data.len == 0 || Type.isVariant(text.findByte(data, 10, 0), .Some) ||
+      Type.isVariant(text.findByte(data, 13, 0), .Some)) return .Err(.Limit)
+    const line = try c.copy(self.a.asAllocRef(), data)
+    const p = self.pipe.get()
+    var signal: Option<Wake> = .None
+    {
+      var guard = p.queue.lock()
+      while (guard.get().items.len() >= 8 && !guard.get().closed) {
+        const now = Instant.now().ns
+        if (now >= self.deadline) return .Err(.Timeout)
+        _ = p.space.waitTimeoutNs(&mut guard, self.deadline - now)
+      }
+      if (guard.get().closed) return .Err(.Cancelled)
+      if (Instant.now().ns >= self.deadline) return .Err(.Timeout)
+      if let .Err(_) = guard.getMut().items.push(line) { return .Err(.Memory) }
+      signal = take(&mut guard.getMut().wake)
+    }
+    if let .Some(w) = signal { _ = w.wake() }
+    return .Ok(true)
+  }
+  pub fn part(self: &Self, p: Part) -> Result<bool, Error> {
+    var b = ByteBuf.new(self.a.asAllocRef())
+    const names: [14]str = {
+      "start", "text", "text-end", "arguments", "tool-call", "tool-result",
+      "approval", "manual", "provider", "usage", "finish", "refusal", "source", "metadata"
+    }
+    try put(&mut b, "{\"type\":")
+    try quote(&mut b, names[@cast<usize>(p.kind)])
+    try put(&mut b, ",\"text\":")
+    try quote(&mut b, p.text)
+    try put(&mut b, ",\"id\":")
+    try quote(&mut b, p.id)
+    try put(&mut b, ",\"name\":")
+    try quote(&mut b, p.name)
+    try put(&mut b, "}")
+    return self.send(b.asStr())
+  }
+}
+impl Drop for Sender {
+  fn drop(self: &mut Self) {
+    var signal: Option<Wake> = .None
+    {
+      var guard = self.pipe.get().queue.lock()
+      guard.getMut().ended = true
+      signal = take(&mut guard.getMut().wake)
+    }
+    if let .Some(w) = signal { _ = w.wake() }
+  }
+}
+fn finish(state: &mut State, complete: bool) {
+  // Exactly one Arc moved into this allocation at submit. State is owned.
+  const ptr = unsafe { @cast<*Arc<Pipe>>(state.index) }
+  const receiver = unsafe { read<Arc<Pipe>>(ptr) }
+  unsafe { freeRawArray<Arc<Pipe>>(state.alloc, ptr, 1) }
+  {
+    var guard = receiver.get().queue.lock()
+    guard.getMut().closed = true
+    guard.getMut().wake = .None
+  }
+  receiver.get().space.notifyAll()
+}
+fn poll(state: &mut State, out: &mut ByteBuf, wait: &mut Wait) -> Result<Progress, HttpError> {
+  const receiver = unsafe { &*@cast<*const Arc<Pipe>>(state.index) }
+  const p = receiver.get()
+  var guard = p.queue.lock()
+  if let .Some(piece) = guard.getMut().items.remove(0) {
+    p.space.notifyOne()
+    if let .Err(_) = out.pushBytes(piece.asBytes()) { return .Err(.OutOfMemory) }
+    return .Ok(.Piece)
+  }
+  if (guard.get().ended) return .Ok(.End)
+  guard.getMut().wake = .Some(try wait.park())
+  return .Ok(.Pending)
+}
+pub type Run = *fn(&Sender, str, str) -> Result<bool, Error>
+owned struct Job { tx: Sender, who: str<'static>, data: ByteBuf }
+owned struct Jobs { list: Vec<Job>, closed: bool }
+owned struct Workers { jobs: Mutex<Jobs>, ready: Condvar, run: Run }
+pub owned struct Bridge {
+  a: SyncAllocRef, pool: Arc<Workers>, workers: Vec<JoinHandle<bool>>, capacity: usize, timeout: u64,
+}
+impl Drop for Bridge {
+  fn drop(self: &mut Self) {
+    {
+      var guard = self.pool.get().jobs.lock()
+      guard.getMut().closed = true
+      guard.getMut().list.clear()
+    }
+    self.pool.get().ready.notifyAll()
+    while (true) {
+      const handle = match self.workers.pop() { .Some(h) => h, _ => { break }, }
+      _ = handle.join()
+    }
+  }
+}
+fn next(pool: &Workers) -> Option<Job> {
+  var guard = pool.jobs.lock()
+  while (guard.get().list.isEmpty() && !guard.get().closed) pool.ready.wait(&mut guard)
+  return guard.getMut().list.remove(0)
+}
+fn worker(pool: Arc<Workers>) -> bool {
+  while (true) {
+    const job = match next(pool.get()) { .Some(j) => j, _ => { break }, }
+    if (job.tx.cancelled()) continue
+    if let .Err(_) = pool.get().run(&job.tx, job.who, job.data.asStr()) {
+      _ = job.tx.send("{\"type\":\"error\",\"message\":\"generation failed\"}")
+    }
+  }
+  return true
+}
+impl Bridge {
+  pub fn new(a: SyncAllocRef, workers: usize, capacity: usize, timeoutMs: u32, run: Run) -> Result<Self, Error> {
+    if (workers == 0 || capacity == 0 || timeoutMs == 0) return .Err(.InvalidInput)
+    const pool: Workers = {
+      Mutex<Jobs>.new({ Vec<Job>.new(a.asAllocRef()), false }), Condvar.new(), run
+    }
+    const shared = match Arc<Workers>.new(a, pool) { .Ok(v) => v, _ => { return .Err(.Memory) }, }
+    var out: Bridge = {
+      a, shared, Vec<JoinHandle<bool>>.new(a.asAllocRef()), capacity, @cast<u64>(timeoutMs) * 1000000
+    }
+    if let .Err(_) = out.workers.reserve(workers) { return .Err(.Memory) }
+    for (var i = 0usize; i < workers; i++) {
+      const handle = match spawnWith<Arc<Workers>, bool>(a, out.pool.clone(), worker) {
+        .Ok(h) => h, _ => { return .Err(.Limit) },
+      }
+      _ = out.workers.push(handle)
+    }
+    return .Ok(out)
+  }
+  pub fn post<'a>(self: &'a Self, path: str<'a>) -> Web.Route<'a> {
+    return Web.route("POST", path, .Bound(unsafe { Web.action(self, submit) }))
+  }
+}
+unsafe fn submit(ptr: *const void, ctx: &mut Web.Context) -> Web.Reply {
+  const bridge = unsafe { &*@cast<*const Bridge>(ptr) }
+  if (!ctx.is("application/json")) return .Err(codec.unsupported)
+  if (ctx.request.body().len > 1048576) return .Err(codec.tooLarge)
+  const a = bridge.a.asAllocRef()
+  const bytes = match ByteBuf.fromStr(a, ctx.request.body()) { .Ok(v) => v, _ => { return .Err(codec.internal) }, }
+  const pipe: Pipe = {
+    Mutex<Queue>.new({ Vec<ByteBuf>.new(a), .None, false, false }), Condvar.new()
+  }
+  const shared = match Arc<Pipe>.new(bridge.a, pipe) { .Ok(v) => v, _ => { return .Err(codec.internal) }, }
+  const receiver = match allocRawArray<Arc<Pipe>>(a, 1) { .Ok(v) => v, _ => { return .Err(codec.internal) }, }
+  unsafe { *receiver = shared.clone() }
+  var p = Producer.asynchronous(a, .Events, poll)
+  p.state.index = @cast<u64>(receiver)
+  p.state.finish = .Some(finish)
+  p.maxTotal = 16777216
+  const job: Job = { { bridge.a, shared, Instant.now().ns + bridge.timeout }, ctx.principal, bytes }
+  {
+    var guard = bridge.pool.get().jobs.lock()
+    if (guard.get().closed || guard.get().list.len() >= bridge.capacity) return ctx.empty(503)
+    if let .Err(_) = guard.getMut().list.push(job) { return .Err(codec.internal) }
+  }
+  bridge.pool.get().ready.notifyOne()
+  return ctx.stream(p)
+}

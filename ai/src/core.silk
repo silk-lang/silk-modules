@@ -1,0 +1,296 @@
+import std.collections { ByteBuf, Vec }
+import std.mem.allocator { AllocRef, allocRawArray, freeRawArray }
+import std.mem.ops as ops
+import std.json { JsonDoc, JsonId, JsonBufWriter }
+import std.time { Instant }
+// No network dependency. All returned strings borrow a reply, message or frame.
+pub enum Error {
+  Memory, InvalidInput, Unsupported, UnsupportedSchema, UnsupportedField(str<'static>), InvalidOutput, Refused, Truncated,
+  Transport, Timeout, Authentication, RateLimited, Quota, Http(u16), Protocol,
+  Limit, Cancelled, Tool, Denied, Conflict, NoSpace,
+}
+
+pub fn put(b: &mut ByteBuf, s: str) -> Result<bool, Error> {
+  if let .Err(_) = b.pushStr(s) { return .Err(.Memory) }
+  return .Ok(true)
+}
+pub fn quote(b: &mut ByteBuf, s: str) -> Result<bool, Error> {
+  var w = JsonBufWriter.new(b)
+  if let .Err(_) = w.strVal(s) { return .Err(.Memory) }
+  return .Ok(true)
+}
+pub fn num(b: &mut ByteBuf, n: u64) -> Result<bool, Error> {
+  if let .Err(_) = b.pushU64(n) { return .Err(.Memory) }
+  return .Ok(true)
+}
+pub fn copy(a: AllocRef, s: str) -> Result<ByteBuf, Error> {
+  return match ByteBuf.fromStr(a, s) { .Ok(b) => .Ok(b), _ => .Err(.Memory), }
+}
+pub fn get(d: &JsonDoc, obj: JsonId, name: str) -> JsonId {
+  return match d.get(obj, name) { .Some(v) => v, _ => JsonId.none(), }
+}
+pub fn field<'a>(d: &'a JsonDoc, obj: JsonId, name: str) -> str<'a> {
+  return match d.getStr(obj, name) { .Some(v) => v, _ => "", }
+}
+pub fn at(d: &JsonDoc, arr: JsonId, i: usize) -> JsonId {
+  return match d.arrayGet(arr, i) { .Some(v) => v, _ => JsonId.none(), }
+}
+pub fn parse(a: AllocRef, s: str) -> Result<JsonDoc, Error> {
+  return match JsonDoc.parse(a, s) { .Ok(v) => .Ok(v), _ => .Err(.InvalidOutput), }
+}
+pub fn json(b: &mut ByteBuf, d: &JsonDoc, node: JsonId) -> Result<bool, Error> {
+  if let .Err(_) = d.stringify(node, b) { return .Err(.InvalidOutput) }
+  return .Ok(true)
+}
+
+pub enum Role { User, Assistant, Call, Tool }
+pub enum Kind {
+  Start, TextDelta, TextEnd, Arguments, ToolCall, ToolResult, Approval, Manual, Provider, Usage, Finish, Refusal, Source, Metadata
+}
+pub enum Finish { Stop, Tools, Length, Refused, Incomplete }
+pub struct Usage { pub input: Option<u64>, pub output: Option<u64>, pub cached: Option<u64> }
+pub fn unknown() -> Usage { return { .None, .None, .None } }
+pub owned struct Message {
+  pub role: Role,
+  pub text: ByteBuf,
+  pub id: ByteBuf,
+  pub name: ByteBuf,
+}
+pub fn message(a: AllocRef, role: Role, text: str, id: str, name: str) -> Result<Message, Error> {
+  return .Ok({ role, try copy(a, text), try copy(a, id), try copy(a, name) })
+}
+pub struct Part<'a> {
+  pub kind: Kind,
+  pub text: str<'a>,
+  pub id: str<'a>,
+  pub name: str<'a>,
+  pub finish: Finish,
+  pub usage: Usage,
+}
+pub owned struct Frame {
+  pub kind: Kind,
+  pub data: ByteBuf,
+  pub id: ByteBuf,
+  pub name: ByteBuf,
+  pub finish: Finish,
+  pub usage: Usage,
+}
+impl Frame {
+  pub fn new(a: AllocRef) -> Self {
+    return { .Start, ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a), .Stop, unknown() }
+  }
+  pub fn set(self: &mut Self, kind: Kind, text: str, id: str, name: str) -> Result<bool, Error> {
+    self.kind = kind
+    self.data.clear()
+    self.id.clear()
+    self.name.clear()
+    self.finish = .Stop
+    self.usage = unknown()
+    try put(&mut self.data, text)
+    try put(&mut self.id, id)
+    return put(&mut self.name, name)
+  }
+  pub fn view(self: &Self) -> Part {
+    return {
+      self.kind, self.data.asStr(), self.id.asStr(), self.name.asStr(), self.finish, self.usage
+    }
+  }
+}
+
+pub owned struct Reply {
+  pub a: AllocRef,
+  pub content: ByteBuf,
+  pub id: ByteBuf,
+  pub finish: Finish,
+  pub usage: Usage,
+  pub calls: Vec<Message>,
+  pub document: Option<JsonDoc>,
+}
+impl Reply {
+  pub fn new(a: AllocRef) -> Self {
+    return {
+      a, ByteBuf.new(a), ByteBuf.new(a), .Stop, unknown(), Vec<Message>.new(a), .None
+    }
+  }
+  pub fn text(self: &Self) -> str { return self.content.asStr() }
+  pub fn call(self: &mut Self, name: str, id: str, args: str) -> Result<bool, Error> {
+    if (name == "" || id == "" || id.len > 512 || name.len > 128 || args.len > 262144 || self.calls.len() >= 32) return .Err(.Protocol)
+    for (var i = 0usize; i < self.calls.len(); i++) {
+      if (self.calls.asSlice()[i].id.asStr() == id) return .Err(.Protocol)
+    }
+    var m = try message(self.a, .Call, args, id, name)
+    if let .Err(_) = self.calls.push(m) { return .Err(.Memory) }
+    return .Ok(true)
+  }
+}
+
+pub enum Mode { Local, Approval, Manual, Provider }
+pub struct Entry<'a> {
+  pub name: str<'a>,
+  pub description: str<'a>,
+  pub mode: Mode,
+  state: &'a u8,
+  schema: *unsafe fn(*const void, AllocRef) -> Result<ByteBuf, Error>,
+  invoke: *unsafe fn(*const void, AllocRef, str, bool, &mut ByteBuf) -> Result<bool, Error>,
+}
+// The caller must pair both callbacks with the exact concrete state type.
+pub unsafe fn entry<'a, T>(state: &'a T, name: str<'a>, description: str<'a>, mode: Mode,
+  schema: *unsafe fn(*const void, AllocRef) -> Result<ByteBuf, Error>,
+  invoke: *unsafe fn(*const void, AllocRef, str, bool, &mut ByteBuf) -> Result<bool, Error>) -> Entry<'a> {
+  return { name, description, mode, unsafe { &*@cast<*const u8>(state) }, schema, invoke }
+}
+impl<'a> Entry<'a> {
+  pub fn shape(self: &Self, a: AllocRef) -> Result<ByteBuf, Error> {
+    return unsafe { self.schema(@cast<*const void>(self.state), a) }
+  }
+  pub fn call(self: &Self, a: AllocRef, args: str, execute: bool, out: &mut ByteBuf) -> Result<bool, Error> {
+    return unsafe { self.invoke(@cast<*const void>(self.state), a, args, execute, out) }
+  }
+}
+pub enum ImageType { Png, Jpeg, Webp }
+pub struct Image<'a> { pub format: ImageType, pub bytes: &'a [u8] }
+pub enum Choice<'a> { Auto, None, Required, Named(str<'a>) }
+pub struct Request<'a> {
+  pub image: Option<Image<'a>>,
+  pub choice: Choice<'a>,
+  pub prompt: str<'a>,
+  pub system: str<'a>,
+  pub history: &'a [Message],
+  pub tools: &'a [Entry<'a>],
+  pub output: str<'a>,
+  pub jsonFallback: bool,
+  pub maxTokens: u32,
+  pub deadline: u64,
+  pub previous: str<'a>,
+}
+pub fn request(prompt: str) -> Request {
+  return { .None, .Auto, prompt, "", {}, {}, "", false, 1024, 0, "" }
+}
+pub fn withTools<'a>(r: Request<'a>, tools: &'a [Entry<'a>]) -> Request<'a> {
+  var v = r
+  v.tools = tools
+  return v
+}
+pub fn withImage<'a>(r: Request<'a>, format: ImageType, bytes: &'a [u8]) -> Request<'a> {
+  var v = r
+  v.image = .Some({ format, bytes })
+  return v
+}
+pub fn system<'a>(r: Request<'a>, instructions: str<'a>) -> Request<'a> {
+  var v = r
+  v.system = instructions
+  return v
+}
+pub fn toolChoice<'a>(r: Request<'a>, choice: Choice<'a>) -> Request<'a> {
+  var v = r
+  v.choice = choice
+  return v
+}
+pub fn maxOutputTokens(r: Request, n: u32) -> Request {
+  var v = r
+  v.maxTokens = n
+  return v
+}
+pub fn check(r: &Request) -> Result<bool, Error> {
+  if (r.deadline != 0 && Instant.now().ns >= r.deadline) return .Err(.Timeout)
+  if (r.maxTokens == 0 || (r.prompt == "" && r.history.len == 0)) return .Err(.InvalidInput)
+  if (r.prompt.len > 1048576 || r.system.len > 1048576 || r.history.len > 1024 || r.tools.len > 128) return .Err(.Limit)
+  if let .Some(image) = r.image {
+    if (image.bytes.len == 0 || r.prompt == "") return .Err(.InvalidInput)
+    if (image.bytes.len > 2097152) return .Err(.Limit)
+  }
+  if (r.output.len > 1048576) return .Err(.Limit)
+  if let .Required = r.choice { if (r.tools.len == 0) return .Err(.InvalidInput) }
+  var matched = !Type.isVariant(&r.choice, .Named)
+  for (var i = 0usize; i < r.tools.len; i++) {
+    const name = r.tools[i].name
+    if let .Named(wanted) = r.choice { if (wanted == name) matched = true }
+    if (name.len == 0 || name.len > 128) return .Err(.InvalidInput)
+    for (var j = 0usize; j < i; j++) {
+      if (name == r.tools[j].name) return .Err(.Conflict)
+    }
+  }
+  if (!matched) return .Err(.InvalidInput)
+  return .Ok(true)
+}
+
+pub struct ModelInfo<'a> {
+  pub provider: str<'a>, pub model: str<'a>,
+  pub streaming: bool, pub tools: bool, pub structured: bool, pub continuation: bool, pub images: bool,
+}
+pub interface LanguageModel {
+  fn describe(self: &mut Self) -> ModelInfo
+  fn generate(self: &mut Self, r: &Request) -> Result<Reply, Error>
+  fn stream(self: &mut Self, r: &Request) -> Result<Source, Error>
+}
+
+// The specialization and destructor are paired by source(). The provider is
+// never borrowed by the source. All stream state moves into one allocation.
+pub owned struct Source {
+  a: AllocRef,
+  state: *void,
+  pull: *unsafe fn(*void, &mut Frame) -> Result<bool, Error>,
+  release: *unsafe fn(*void, AllocRef),
+  ended: bool,
+  pub frame: Frame,
+  pub deadline: u64,
+  left: usize,
+  events: usize,
+}
+pub unsafe fn pullState<T>(ptr: *void, frame: &mut Frame) -> Result<bool, Error> {
+  return unsafe { (*@cast<*T>(ptr)).pull(frame) }
+}
+pub unsafe fn releaseState<T>(ptr: *void, a: AllocRef) {
+  unsafe {
+    const value = ops.read<T>(@cast<*T>(ptr))
+    freeRawArray<T>(a, @cast<*T>(ptr), 1)
+  }
+}
+pub fn source<T: 'static>(a: AllocRef, state: T) -> Result<Source, Error> {
+  const p = match allocRawArray<T>(a, 1) { .Ok(v) => v, _ => { return .Err(.Memory) }, }
+  unsafe { *p = state }
+  const s: Source = {
+    a, @cast<*void>(p), pullState<T>, releaseState<T>, false, Frame.new(a), 0, 16777216, 65536
+  }
+  return .Ok(s)
+}
+impl Drop for Source {
+  fn drop(self: &mut Self) { self.cancel() }
+}
+impl Source {
+  pub fn cancel(self: &mut Self) {
+    if (self.ended) return
+    self.ended = true
+    unsafe { self.release(self.state, self.a) }
+  }
+  pub fn advance(self: &mut Self) -> Result<bool, Error> {
+    if (self.ended) return .Ok(false)
+    if (self.deadline != 0 && Instant.now().ns >= self.deadline) {
+      self.cancel()
+      return .Err(.Timeout)
+    }
+    const more = match unsafe { self.pull(self.state, &mut self.frame) } {
+      .Ok(v) => v, .Err(e) => {
+        self.cancel()
+        return .Err(e)
+      },
+    }
+    if (!more) {
+      self.cancel()
+      return .Err(.Truncated)
+    }
+    const size = self.frame.data.len() + self.frame.id.len() + self.frame.name.len()
+    if (size > self.left || size > 1048576 || self.events == 0) {
+      self.cancel()
+      return .Err(.Limit)
+    }
+    self.events--
+    self.left -= size
+    if (self.frame.kind == Kind.Finish) self.cancel()
+    return .Ok(true)
+  }
+  pub fn next(self: &mut Self) -> Result<Option<Part>, Error> {
+    if (!(try self.advance())) return .Ok(.None)
+    return .Ok(.Some(self.frame.view()))
+  }
+}

@@ -1,0 +1,206 @@
+import identity { Cache }
+import core as c { Request, Reply, Source, ModelInfo, LanguageModel, Error, Frame, put }
+import std.net { TcpStream }
+import protocol as wire { Api }
+import events { Parser, Decode }
+import std.http.pool { Pool, Entry }
+import std.http.message { Message, Incoming }
+import std.http.head { Header, Head, HttpError }
+import std.http.codec
+import std.mem.allocator { AllocRef }
+import std.collections { ByteBuf }
+import std.time { Instant }
+import std.text
+// The caller chooses a plain pool for local servers or a verifying HTTPS pool.
+// One POST per operation. Credentials are applied to that exact URL only.
+pub type Encode = *fn(str, &Request, bool, &mut [u8]) -> Result<usize, Error>
+pub type Read = *fn(AllocRef, str) -> Result<Reply, Error>
+pub type Credential = *fn(&mut ByteBuf) -> Result<bool, Error>
+pub struct Hooks {
+  pub requestType: str<'static>,
+  pub replyType: str<'static>,
+  pub encode: Option<Encode>,
+  pub decode: Option<Read>,
+  pub event: Option<Decode>,
+  pub credential: Option<Credential>,
+}
+pub fn defaults() -> Hooks { return { "application/json", "application/json", .None, .None, .None, .None } }
+pub struct Config<'a> { pub model: str<'a>, pub apiKey: str<'a> }
+pub owned struct Client<'a, C> {
+  pub a: AllocRef,
+  pool: &'a mut Pool<C>,
+  pub api: Api,
+  pub config: Config<'a>,
+  url: str<'a>,
+  pub hooks: Hooks,
+  pub identity: Option<&'a mut Cache>,
+  pub statusCode: Option<u16>,
+  pub requestId: ByteBuf,
+  pub retryAfter: ByteBuf,
+  body: ByteBuf,
+}
+pub fn endpoint<'a, C>(a: AllocRef, pool: &'a mut Pool<C>, api: Api, url: str<'a>, config: Config<'a>) -> Result<Client<'a, C>, Error> {
+  if (config.model == "" || url == "") return .Err(.InvalidInput)
+  if (config.apiKey != "" && !text.startsWith(url, "https://")) return .Err(.Authentication)
+  return .Ok({
+    a, pool, api, config, url, defaults(), .None, .None, ByteBuf.new(a), ByteBuf.new(a), ByteBuf.new(a)
+  })
+}
+pub fn responses<'a, C>(a: AllocRef, pool: &'a mut Pool<C>, config: Config<'a>) -> Result<Client<'a, C>, Error> {
+  return endpoint(a, pool, .Responses, "https://api.openai.com/v1/responses", config)
+}
+pub fn messages<'a, C>(a: AllocRef, pool: &'a mut Pool<C>, config: Config<'a>) -> Result<Client<'a, C>, Error> {
+  return endpoint(a, pool, .Messages, "https://api.anthropic.com/v1/messages", config)
+}
+pub fn completions<'a, C>(a: AllocRef, pool: &'a mut Pool<C>, url: str<'a>, config: Config<'a>) -> Result<Client<'a, C>, Error> {
+  return endpoint(a, pool, .Completions, url, config)
+}
+
+pub fn encodeInto(a: AllocRef, api: Api, name: str, r: &Request, streaming: bool, hook: Option<Encode>, out: &mut ByteBuf) -> Result<bool, Error> {
+  out.clear()
+  try c.check(r)
+  if let .Some(f) = hook {
+    var cap = 512usize
+    while (cap <= 4194304) {
+      if let .Err(_) = out.pushRepeated(0, cap) { return .Err(.Memory) }
+      match f(name, r, streaming, out.asMutBytes()) {
+        .Ok(n) => {
+          if (n == 0 || n > cap) {
+            out.clear()
+            return .Err(.InvalidOutput)
+          }
+          out.truncate(n)
+          return .Ok(true)
+        },
+        .Err(e) => {
+          out.clear()
+          if let .NoSpace = e {
+            cap *= 2
+            continue
+          }
+          return .Err(e)
+        },
+      }
+    }
+    return .Err(.Limit)
+  }
+  if let .Err(e) = wire.write(a, api, name, r, streaming, out) {
+    out.clear()
+    return .Err(e)
+  }
+  if (out.len() > 4194304) {
+    out.clear()
+    return .Err(.Limit)
+  }
+  return .Ok(true)
+}
+pub fn status(code: u16, body: str) -> Error {
+  if (code == 401 || code == 403) return .Authentication
+  if (code == 408 || code == 504) return .Timeout
+  if (code == 429) {
+    if let .Some(_) = text.findStr(body, "insufficient_quota", 0) { return .Quota }
+    return .RateLimited
+  }
+  return .Http(code)
+}
+pub fn transport(e: HttpError) -> Error {
+  if (e == HttpError.Timeout) return .Timeout
+  if (e == HttpError.BodyTooLarge) return .Limit
+  return .Transport
+}
+pub owned struct Live<C> {
+  pub entry: Entry<C>, pub parser: Parser, pub framing: Incoming, pub msg: Message,
+  pub pos: usize, pub deadline: u64,
+}
+impl<C> Live<C> {
+  pub fn pull(self: &mut Self, f: &mut Frame) -> Result<bool, Error> {
+    while (true) {
+      if (self.parser.pop(f)) return .Ok(true)
+      if (self.deadline != 0 && Instant.now().ns >= self.deadline) return .Err(.Timeout)
+      if (self.pos < self.msg.body().len) {
+        try self.parser.consume(self.msg.body(), &mut self.pos)
+        continue
+      }
+      if (self.framing.done()) return .Err(.Truncated)
+      self.pos = 0
+      if let .Err(e) = self.framing.piece(&mut self.msg, &mut self.entry.stream) { return .Err(transport(e)) }
+    }
+  }
+}
+impl<'a, C> Client<'a, C> {
+  pub fn checkHead(self: &mut Self, head: Head, expected: str, body: str) -> Result<bool, Error> {
+    self.statusCode = .Some(head.status)
+    if let .Some(id) = head.header("x-request-id") { if (id.len < 512) try put(&mut self.requestId, id) }
+    if let .Some(id) = head.header("request-id") { if (id.len < 512 && self.requestId.isEmpty()) try put(&mut self.requestId, id) }
+    if let .Some(value) = head.header("retry-after") { if (value.len < 128) try put(&mut self.retryAfter, value) }
+    if (head.status != 200) return .Err(status(head.status, body))
+    const mime = match head.header("content-type") { .Some(v) => v, _ => { return .Err(.Protocol) }, }
+    if (!codec.media(mime, expected)) return .Err(.Protocol)
+    return .Ok(true)
+  }
+  pub fn prepare(self: &mut Self, r: &Request, stream: bool) -> Result<ByteBuf, Error> {
+    self.statusCode = .None
+    self.requestId.clear()
+    self.retryAfter.clear()
+    try encodeInto(self.a, self.api, self.config.model, r, stream, self.hooks.encode, &mut self.body)
+    var auth = ByteBuf.new(self.a)
+    if (self.config.apiKey != "" || Type.isVariant(&self.hooks.credential, .Some) || Type.isVariant(&self.identity, .Some)) {
+      if (!text.startsWith(self.url, "https://")) return .Err(.Authentication)
+      if (self.api != Api.Messages) try put(&mut auth, "Bearer ")
+      if let .Some(cache) = &mut self.identity { try cache.credential(&mut auth) }
+      else if let .Some(f) = self.hooks.credential { try f(&mut auth) }
+      else { try put(&mut auth, self.config.apiKey) }
+    }
+    return .Ok(auth)
+  }
+}
+pub fn headers(api: Api, key: str, stream: bool, hooks: Hooks) -> [4]Header {
+  return {
+    { "Content-Type", hooks.requestType }, { "Accept", stream ? "text/event-stream" : hooks.replyType },
+    { api == Api.Messages ? "x-api-key" : "Authorization", key }, { "anthropic-version", "2023-06-01" }
+  }
+}
+impl<'a, C: 'static> Client<'a, C> {
+  pub fn info(self: &mut Self) -> ModelInfo {
+    const provider = self.api == Api.Responses ? "openai" : (self.api == Api.Messages ? "anthropic" : "compatible")
+    return { provider, self.config.model, true, true, true, self.api == Api.Responses, true }
+  }
+  pub fn complete(self: &mut Self, r: &Request) -> Result<Reply, Error> {
+    const auth = try self.prepare(r, false)
+    const fields = headers(self.api, auth.asStr(), false, self.hooks)
+    const n = self.api == Api.Messages ? 4usize : (auth.isEmpty() ? 2usize : 3usize)
+    const raw = match self.pool.request("POST", self.url, fields[..n], self.body.asBytes()) {
+      .Ok(v) => v, .Err(e) => { return .Err(transport(e)) },
+    }
+    const head = match raw.head() { .Ok(v) => v, _ => { return .Err(.Protocol) }, }
+    try self.checkHead(head, self.hooks.replyType, raw.body())
+    if (raw.body().len > 16777216) return .Err(.Limit)
+    if let .Some(f) = self.hooks.decode { return f(self.a, raw.body()) }
+    return wire.decode(self.a, self.api, raw.body())
+  }
+  pub fn open(self: &mut Self, r: &Request) -> Result<Source, Error> {
+    const auth = try self.prepare(r, true)
+    const fields = headers(self.api, auth.asStr(), true, self.hooks)
+    const n = self.api == Api.Messages ? 4usize : (auth.isEmpty() ? 2usize : 3usize)
+    var entry = match self.pool.requestStream("POST", self.url, fields[..n], self.body.asBytes()) {
+      .Ok(v) => v, .Err(e) => { return .Err(transport(e)) },
+    }
+    var msg = Message.new(self.a)
+    var incoming = Incoming.streaming(16777216, 65536)
+    while (!incoming.started()) {
+      if let .Err(e) = incoming.piece(&mut msg, &mut entry.stream) { return .Err(transport(e)) }
+    }
+    const head = match msg.head() { .Ok(v) => v, _ => { return .Err(.Protocol) }, }
+    try self.checkHead(head, "text/event-stream", msg.body())
+    var parser = Parser.new(self.a, self.api)
+    parser.hook = self.hooks.event
+    const live: Live<C> = { entry, parser, incoming, msg, 0, r.deadline }
+    return c.source<Live<C>>(self.a, live)
+  }
+}
+
+impl<'a> LanguageModel for Client<'a, TcpStream> {
+  fn describe(self: &mut Self) -> ModelInfo { return self.info() }
+  fn generate(self: &mut Self, r: &Request) -> Result<Reply, Error> { return self.complete(r) }
+  fn stream(self: &mut Self, r: &Request) -> Result<Source, Error> { return self.open(r) }
+}

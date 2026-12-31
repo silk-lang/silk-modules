@@ -1,0 +1,137 @@
+import core as c { Error, Kind, Part, put, quote, field, get, at, num }
+import server { Sender }
+import tool
+import std.collections { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.json { JsonDoc }
+// AG-UI POST input and SSE runs. The host authenticates the caller and
+// selects the tools it is willing to expose. Frontend tools are manual.
+pub struct Input<'a> { pub thread: str<'a>, pub runId: str<'a>, pub prompt: str<'a> }
+pub fn input(d: &JsonDoc) -> Result<Input, Error> {
+  const root = d.root()
+  const list = get(d, root, "messages")
+  const n = d.arrayLen(list)
+  const thread = field(d, root, "threadId")
+  const runId = field(d, root, "runId")
+  if (thread == "" || runId == "" || n == 0 || n > 1024) return .Err(.InvalidInput)
+  const msg = at(d, list, n - 1)
+  if (field(d, msg, "role") != "user") return .Err(.Unsupported)
+  const prompt = field(d, msg, "content")
+  if (prompt == "") return .Err(.InvalidInput)
+  return .Ok({ thread, runId, prompt })
+}
+fn manual(a: AllocRef, args: str, out: &mut ByteBuf) -> Result<bool, Error> { return .Err(.Denied) }
+pub fn frontend(a: AllocRef, d: &JsonDoc, name: str) -> Result<tool.Dynamic, Error> {
+  const tools = get(d, d.root(), "tools")
+  if (d.arrayLen(tools) > 128) return .Err(.Limit)
+  for (var i = 0usize; i < d.arrayLen(tools); i++) {
+    const t = at(d, tools, i)
+    if (field(d, t, "name") != name) continue
+    var shape = ByteBuf.new(a)
+    try c.json(&mut shape, d, get(d, t, "parameters"))
+    return tool.Dynamic.new(a, shape.asStr(), manual)
+  }
+  return .Err(.Tool)
+}
+pub struct Run<'a> {
+  sender: &'a Sender,
+  input: Input<'a>,
+  message: u64,
+  writing: bool,
+  done: bool,
+}
+pub fn start<'a>(sender: &'a Sender, request: Input<'a>) -> Result<Run<'a>, Error> {
+  var state: Run = { sender, request, 0, false, false }
+  try state.lifecycle("RUN_STARTED")
+  return .Ok(state)
+}
+impl<'a> Run<'a> {
+  fn lifecycle(self: &Self, kind: str) -> Result<bool, Error> {
+    var b = ByteBuf.new(self.sender.a.asAllocRef())
+    try put(&mut b, "{\"type\":")
+    try quote(&mut b, kind)
+    try put(&mut b, ",\"threadId\":")
+    try quote(&mut b, self.input.thread)
+    try put(&mut b, ",\"runId\":")
+    try quote(&mut b, self.input.runId)
+    try put(&mut b, "}")
+    return self.sender.send(b.asStr())
+  }
+  fn text(self: &Self, kind: str, delta: str) -> Result<bool, Error> {
+    const a = self.sender.a.asAllocRef()
+    var id = try c.copy(a, self.input.runId)
+    try put(&mut id, "-")
+    try num(&mut id, self.message)
+    var b = ByteBuf.new(a)
+    try put(&mut b, "{\"type\":")
+    try quote(&mut b, kind)
+    try put(&mut b, ",\"messageId\":")
+    try quote(&mut b, id.asStr())
+    if (kind == "TEXT_MESSAGE_START") try put(&mut b, ",\"role\":\"assistant\"")
+    if (delta != "") {
+      try put(&mut b, ",\"delta\":")
+      try quote(&mut b, delta)
+    }
+    try put(&mut b, "}")
+    return self.sender.send(b.asStr())
+  }
+  fn endText(self: &mut Self) -> Result<bool, Error> {
+    if (!self.writing) return .Ok(true)
+    self.writing = false
+    return self.text("TEXT_MESSAGE_END", "")
+  }
+  fn event(self: &Self, kind: str, p: Part) -> Result<bool, Error> {
+    var b = ByteBuf.new(self.sender.a.asAllocRef())
+    try put(&mut b, "{\"type\":")
+    try quote(&mut b, kind)
+    try put(&mut b, ",\"toolCallId\":")
+    try quote(&mut b, p.id)
+    if (kind == "TOOL_CALL_START") {
+      try put(&mut b, ",\"toolCallName\":")
+      try quote(&mut b, p.name)
+    }
+    if (kind == "TOOL_CALL_ARGS") {
+      try put(&mut b, ",\"delta\":")
+      try quote(&mut b, p.text)
+    }
+    if (kind == "TOOL_CALL_RESULT") {
+      try put(&mut b, ",\"role\":\"tool\",\"messageId\":")
+      try quote(&mut b, p.id)
+      try put(&mut b, ",\"content\":")
+      try quote(&mut b, p.text)
+    }
+    try put(&mut b, "}")
+    return self.sender.send(b.asStr())
+  }
+  pub fn part(self: &mut Self, p: Part) -> Result<bool, Error> {
+    if (self.done) return .Err(.Conflict)
+    if (p.kind == Kind.TextDelta && p.text != "") {
+      if (!self.writing) {
+        self.message++
+        try self.text("TEXT_MESSAGE_START", "")
+        self.writing = true
+      }
+      return self.text("TEXT_MESSAGE_CONTENT", p.text)
+    }
+    if (p.kind == Kind.TextEnd || p.kind == Kind.Finish) return self.endText()
+    if (p.kind == Kind.ToolCall) {
+      try self.endText()
+      try self.event("TOOL_CALL_START", p)
+      try self.event("TOOL_CALL_ARGS", p)
+      return self.event("TOOL_CALL_END", p)
+    }
+    if (p.kind == Kind.ToolResult) return self.event("TOOL_CALL_RESULT", p)
+    return .Ok(true)
+  }
+  pub fn finish(self: &mut Self) -> Result<bool, Error> {
+    if (self.done) return .Err(.Conflict)
+    self.done = true
+    try self.endText()
+    return self.lifecycle("RUN_FINISHED")
+  }
+  pub fn failed(self: &mut Self) -> Result<bool, Error> {
+    if (self.done) return .Err(.Conflict)
+    self.done = true
+    return self.sender.send("{\"type\":\"RUN_ERROR\",\"message\":\"Generation failed\"}")
+  }
+}
