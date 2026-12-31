@@ -6,6 +6,8 @@ Use [Loom's static web backend](mod.silk) to generate HTML pages or fragments fr
 
 For a stateful application, [loom.runtime](runtime.silk) runs a typed model and message loop. [loom.dispatch](dispatch.silk) connects it to event paths supplied by a host. Opt into [DOM hydration](#dom-hydration) for browser adoption of a server-rendered view.
 
+See [Building agent-friendly controls](AGENT_GUIDE.md) to expose HTML forms, async pickers and reorderable lists to an agent. The [retained guide](experiments/retained/) covers typed actions against a Silk model and nested Parts. The [comparison](experiments/agent/RESULTS.md) includes the UI SDK trials and raw traces.
+
 From the checkout root, run the [example](example.silk) and [tests](tests.silk) with Silk on PATH.
 
 ```sh

@@ -21,6 +21,7 @@
 // The model must not change between a render and the dispatches that
 // follow it. The runtime guarantees this: an update marks the view dirty
 // and the host renders before delivering the next event.
+import loom.agent
 import loom.diff { DiffState, Child, Kind, textKey, NONE as NO_INDEX }
 import loom.dispatch { Input, Reply, Outcome, eventName }
 import loom.runtime { Runtime, Error as RuntimeError, Subscriptions, Event, Handle, Extension }
@@ -251,6 +252,8 @@ pub enum State : u8 { Base, Hover, Active, Focus, FocusVisible }
 // The parts of an entry that few nodes use, kept beside the entries
 // (`Arena.extras`, `Entry.extra`).
 pub struct Extra {
+  // Privacy for an agent probe is independent of accessibility.
+  pub agentHidden: bool,
   // Range and set position for assistive technology (`ui.relations`).
   pub hasRange: bool,
   pub rangeMin: f32,
@@ -448,6 +451,12 @@ pub fn blank(shape: Shape) -> Entry {
   return e
 }
 
+// An agent inherits restrictions and the enclosing group label.
+pub struct AgentScope {
+  pub access: agent.Access,
+  pub section: Span,
+}
+
 // One render: entries in creation order and the bytes their spans name.
 pub owned struct Arena {
   pub entries: Vec<Entry>,
@@ -463,6 +472,27 @@ impl Arena {
     var r: Self = { .entries = Vec<Entry>.new(a), .bytes = ByteBuf.new(a), .root = NO_ENTRY, .anchored = false, .extras = Vec<Extra>.new(a) }
     return r
   }
+  pub fn agentScope(self: &Self, index: u32, inherited: agent.Access) -> AgentScope {
+    var scope: AgentScope = { .access = inherited }
+    var i = index
+    while (i != NO_ENTRY && scope.access != agent.Access.Hidden) {
+      var e = self.at(i)
+      if (e.hidden || e.inert) scope.access = .Hidden
+      else if (e.disabled || e.readOnly == TriState.True) scope.access = .Disabled
+      if (e.extra != 0) {
+        var x = self.extra(e)
+        if (x.agentHidden) scope.access = .Hidden
+        else if (scope.access == agent.Access.Enabled && e.readOnly == TriState.Unset &&
+            x.hasEdit && x.edit.readOnly) scope.access = .Disabled
+      }
+      if (scope.section.len == 0 && (e.isChild || e.role == Role.Group || e.role == Role.Region)) {
+        scope.section = e.label
+      }
+      i = e.parent
+    }
+    return scope
+  }
+
   pub fn clear(self: &mut Self) {
     self.entries.clear()
     self.bytes.clear()
@@ -618,6 +648,9 @@ pub owned struct Ui<M> {
   last: Arena,
   answers: Vec<Answer<M>>,
   dispatching: bool,
+  agentProbe: *agent.Probe,
+  agentDirty: bool,
+  agentVersion: u64,
   kind: EventKind,
   event: *Input,
   // Tree ids: 0 is never used, so a zeroed id is visibly wrong. A child
@@ -2833,11 +2866,49 @@ impl<M> Node<M> {
     return self
   }
 
+  // Exclude this subtree, including mounted Parts, from discovery and
+  // agent actions. Keep its normal UI and accessibility unchanged.
+  pub fn agentHidden(self: Self) -> Self {
+    unsafe {
+      if let .Some(x) = (*self.ui).next.extraFor(self.index) { x.agentHidden = true }
+      else (*self.ui).broken = true
+    }
+    return self
+  }
+
+  // Bind a logical control to its ordinary message constructor. A probe
+  // replays the view synchronously, like event dispatch. Its metadata may
+  // borrow view locals. Normal renders retain no handlers or option lists.
+  pub fn agentControl(self: Self, control: agent.Control, handler: fn(agent.Argument) -> M) -> Self {
+    unsafe {
+      var ui = self.ui
+      var probe = (*ui).agentProbe
+      if (probe == nullptr || @cast<usize>(self.index) >= (*ui).last.len()) return self
+      var arena = &(*ui).last
+      var e = arena.at(self.index)
+      if (e.id == NONE) return self
+      var scope = arena.agentScope(self.index, (*probe).access)
+      if (scope.access == agent.Access.Hidden) return self
+      var x = arena.extra(e)
+      x.edit.filter.allowed = arena.str(x.allowed)
+      match (*probe).visit(e.id, &control, scope.access == agent.Access.Disabled, arena.str(scope.section), &x.edit) {
+        .Ok(value) => {
+          if let .Some(arg) = value {
+            var reply: Reply<M> = { .message = .Some(handler(arg)) }
+            self.reply(false, reply)
+          }
+        },
+        .Err(_) => { (*ui).broken = true },
+      }
+    }
+    return self
+  }
+
   // Events ------------------------------------------------------------------------
   fn listen(self: &Self, kind: EventKind) -> bool {
     var e = match self.element_() { .Some(e) => e, .None => { return false } }
     e.listeners = e.listeners | listenFlag(kind)
-    return unsafe { (*self.ui).dispatching && (*self.ui).kind == kind }
+    return unsafe { (*self.ui).dispatching && (*self.ui).event != nullptr && (*self.ui).kind == kind }
   }
   fn event(self: &Self) -> &Input { return unsafe { &*(*self.ui).event } }
   fn reply(self: &Self, capture: bool, reply: Reply<M>) {
@@ -4064,6 +4135,7 @@ impl<M> Ui<M> {
   // As `render`, with the view's root under the existing box `host`
   // instead of a new tree root. Child components render this way.
   pub fn renderAt<A>(self: &mut Self, tree: &mut Tree, host: u32, model: &A, view: fn(&A, &View<M>) -> Node<M>) -> Result<Stats, Failure> {
+    self.agentDirty = true
     self.stats = {}
     // Give anchored nodes their own styles back before the diff restyles them.
     for (var k: usize = 0; k < self.popups.len(); k++) { _ = self.popups.asMutSlice()[k].clear(tree) }
@@ -4112,6 +4184,8 @@ impl<M> Ui<M> {
     ops.swap<Arena>(&mut self.next, &mut self.last)
     ops.swap<Vec<Mark>>(&mut self.marks, &mut self.lastMarks)
     self.indexMarks()
+    self.agentDirty = false
+    self.agentVersion++
     self.renders++
     return .Ok(self.stats)
   }
@@ -4228,6 +4302,7 @@ impl<M> Ui<M> {
       if (l.ptr == nullptr) continue
       if (try (l.ops.render)(l.ptr, tree, e.id, pool, above)) any = true
     }
+    if (any) self.agentVersion++
     return .Ok(any)
   }
 
@@ -4334,6 +4409,113 @@ impl<M> Ui<M> {
     return .Ok(true)
   }
 
+  // Reuse dispatch-mode building without firing physical event listeners.
+  // A caller must render after every model change, as for dispatch().
+  fn probeAgent<A>(self: &mut Self, model: &A, view: fn(&A, &View<M>) -> Node<M>,
+      probe: &mut agent.Probe) -> Result<bool, Failure> {
+    if (self.renders == 0 || self.agentDirty || self.dispatching || !self.queue.isEmpty()) return .Ok(false)
+    self.begin(true)
+    self.agentProbe = probe
+    var built = self.build<A>(model, view)
+    self.agentProbe = nullptr
+    self.dispatching = false
+    try built
+    if (self.next.len() != self.last.len() || self.next.root != self.last.root) return .Ok(false)
+    // Never pair a previous tree id with a reordered view, different
+    // control, or newly private or disabled subtree. Compare after build
+    // because modifiers and parenting may follow agentControl().
+    var pool = self.pool()
+    for (var i: usize = 0; i < self.last.len(); i++) {
+      var index = @cast<u32>(i)
+      var before = self.last.at(index)
+      var after = self.next.at(index)
+      if (before.shape != after.shape || before.parent != after.parent || before.keyed != after.keyed ||
+          before.next != after.next || before.first != after.first || before.last != after.last ||
+          before.key != after.key || before.childTag != after.childTag || before.role != after.role ||
+          before.hidden != after.hidden || before.disabled != after.disabled || before.inert != after.inert ||
+          before.readOnly != after.readOnly || before.checked != after.checked || before.selected != after.selected ||
+          !sameStr(&self.last, before.label, &self.next, after.label) ||
+          !sameStr(&self.last, before.text, &self.next, after.text)) return .Ok(false)
+      if (before.extra != 0 || after.extra != 0) {
+        var x = self.last.extra(before)
+        var y = self.next.extra(after)
+        if (x.agentHidden != y.agentHidden || x.edit.readOnly != y.edit.readOnly) return .Ok(false)
+      }
+      if (!before.isChild || before.id == NONE || before.instance == NO_ENTRY) continue
+      var l = &self.lives.asSlice()[@cast<usize>(before.instance)]
+      if (l.ptr == nullptr) return .Ok(false)
+      var inherited = probe.access
+      var bytes = probe.sections.len()
+      var scope = self.last.agentScope(index, inherited)
+      probe.access = scope.access
+      if (scope.access != agent.Access.Hidden) try allocated<bool>(probe.enter(self.last.str(scope.section)))
+      var valid = try (l.ops.probe)(l.ptr, probe, pool)
+      probe.sections.truncate(bytes)
+      probe.access = inherited
+      if (!valid) return .Ok(false)
+    }
+    return .Ok(true)
+  }
+
+  // A snapshot is valid for this Ui and this render only. None means the
+  // view must render first. Element ids are shared by all mounted Parts.
+  pub fn agentSnapshot<A>(self: &mut Self, model: &A, view: fn(&A, &View<M>) -> Node<M>)
+      -> Result<Option<ByteBuf>, Failure> {
+    var p = agent.Probe.make(self.alloc, 0, .None)
+    return self.describeAgent<A>(model, view, &mut p)
+  }
+
+  // Read up to 50 items without opening a control or changing the model.
+  pub fn agentItems<A>(self: &mut Self, model: &A, view: fn(&A, &View<M>) -> Node<M>,
+      render: u64, id: u32, filter: str, offset: usize) -> Result<Option<ByteBuf>, Failure> {
+    if (render != self.agentVersion) return .Ok(.None)
+    var p = agent.Probe.make(self.alloc, id, .None)
+    p.itemQuery = true
+    p.filter = filter
+    p.offset = offset
+    return self.describeAgent<A>(model, view, &mut p)
+  }
+
+  fn describeAgent<A>(self: &mut Self, model: &A, view: fn(&A, &View<M>) -> Node<M>,
+      p: &mut agent.Probe) -> Result<Option<ByteBuf>, Failure> {
+    try allocated<bool>(p.json.pushStr("{\"render\":"))
+    try allocated<bool>(p.json.pushU64(self.agentVersion))
+    try allocated<bool>(p.json.pushStr(",\"controls\":["))
+    if (!try self.probeAgent<A>(model, view, p)) return .Ok(.None)
+    try allocated<bool>(p.json.pushStr("]}"))
+    var out = ByteBuf.new(self.alloc)
+    ops.swap<ByteBuf>(&mut out, &mut p.json)
+    return .Ok(.Some(out))
+  }
+
+  pub fn agentAct<A>(self: &mut Self, rt: &mut Runtime<A, M>, view: fn(&A, &View<M>) -> Node<M>,
+      render: u64, id: u32, request: agent.Action) -> Result<agent.Status, Failure> {
+    if (render != self.agentVersion) return .Ok(.Stale)
+    var p = agent.Probe.make(self.alloc, id, .Some(request))
+    if (!try self.probeAgent<A>(rt.model(), view, &mut p)) return .Ok(.Stale)
+    if (p.status != agent.Status.Sent) return .Ok(p.status)
+    // Exactly one handler accepted the request, possibly in a deep
+    // child. Reuse ordinary child updates and output mapping. Never
+    // synthesize a click or bubble through unrelated ancestor handlers.
+    self.agentDirty = true
+    var w: Walk = {}
+    try allocated<bool>(self.answerAt(id, false, &mut w))
+    var children = try self.postAnswers<A>(rt)
+    if (children != 0) self.childChanged = true
+    try delivered<usize>(rt.settle())
+    return .Ok(.Sent)
+  }
+
+  fn postAnswers<A>(self: &mut Self, rt: &mut Runtime<A, M>) -> Result<usize, Failure> {
+    self.answers.clear()
+    var children = try allocated<usize>(self.flushChildren())
+    for (var k: usize = 0; k < self.queue.len(); k++) {
+      if let .Some(msg) = ops.take<M>(&mut self.queue.asMutSlice()[k]) { rt.post(msg) }
+    }
+    self.queue.clear()
+    return .Ok(children)
+  }
+
   // Delivers `ev` along `ev.path`, tree ids from the root to the target,
   // to the handlers the view attaches for `ev.kind`, then settles the
   // runtime. A target at a text node is delivered to its element.
@@ -4365,12 +4547,7 @@ impl<M> Ui<M> {
         capture = false
       }
     }
-    self.answers.clear()
-    var children = try allocated<usize>(self.flushChildren())
-    for (var k: usize = 0; k < self.queue.len(); k++) {
-      if let .Some(msg) = ops.take<M>(&mut self.queue.asMutSlice()[k]) { rt.post(msg) }
-    }
-    self.queue.clear()
+    var children = try self.postAnswers<A>(rt)
     out.stopped = w.stop
     out.prevented = walk.defaultPrevented()
     if (!out.stopped && !out.prevented) {
@@ -4444,6 +4621,7 @@ pub struct ChildOps<M> {
   pub edit: *fn(*void, &Tree, &mut backend.Runtime) -> Result<bool, AllocError>,
   pub deliver: *fn(*void, u64, &Event, *void) -> Result<bool, AllocError>,
   pub collect: *fn(*void, &Input, *IdPool) -> Result<bool, Failure>,
+  pub probe: *fn(*void, &mut agent.Probe, *IdPool) -> Result<bool, Failure>,
   pub answer: *fn(*void, u32, bool, &mut Walk) -> Result<bool, AllocError>,
   pub flush: *fn(*void, *void) -> Result<usize, AllocError>,
   pub release: *fn(*void, *IdPool) -> Result<bool, Failure>,
@@ -4493,7 +4671,7 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
   pub fn ops() -> ChildOps<M> {
     var o: ChildOps<M> = {
       .tag = Type.id<Self>(), .mount = Self.mount, .refresh = Self.refresh, .dropPending = Self.dropPending,
-      .freePending = Self.freePending, .render = Self.render, .collect = Self.collect, .answer = Self.answer,
+      .freePending = Self.freePending, .render = Self.render, .collect = Self.collect, .probe = Self.probe, .answer = Self.answer,
       .flush = Self.flush, .release = Self.release, .restyle = Self.restyle, .settle = Self.settle,
       .place = Self.place, .destroy = Self.destroy, .subscribe = Self.subscribe, .fonts = Self.fonts, .geometry = Self.geometry, .deliver = Self.deliver, .relations = Self.relations, .edit = Self.edit,
     }
@@ -4579,6 +4757,17 @@ impl<A, P, CM, O, M> Instance<A, P, CM, O, M> {
       var view = (*i).part.view
       var props = &(*i).props
       return (*i).ui.prepare<A>(ev, &(*i).model, |m: &A, h: &View<CM>| -> Node<CM> { return view(m, props, h) })
+    }
+  }
+
+  fn probe(instance: *void, p: &mut agent.Probe, pool: *IdPool) -> Result<bool, Failure> {
+    unsafe {
+      var i = @cast<*Self>(instance)
+      if ((*i).dirty) return .Ok(false)
+      (*i).ui.shared = pool
+      var view = (*i).part.view
+      var props = &(*i).props
+      return (*i).ui.probeAgent<A>(&(*i).model, |m: &A, h: &View<CM>| -> Node<CM> { return view(m, props, h) }, p)
     }
   }
 
