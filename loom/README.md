@@ -21,6 +21,23 @@ Swatches, Hello, Board, Focus, Stopwatch and the bare tree examples.
 The [guide generator](guide/README.md#live-chapters-and-static-guide) builds the original 34 routes, browser demos and 18 screenshots. Selected
 apps also run in native X11 windows or as a display-free PNG snapshot.
 
+## Running a Silk guest in the browser
+
+Use [loom.browser](browser.silk) to drive existing HTML from a freestanding Wasm guest. Serve [loom-browser.mjs](wasm/web/loom-browser.mjs) beside your page and load it with `<script type="module" src="./loom-browser.mjs" data-wasm="./app.wasm"></script>`. The guest exports memory, `loom_start` for setup and `loom_event` for input. Read `browser.event()` once per dispatch. Copy any strings you need to keep before the next event reuses the read buffer. Return a nonzero value to prevent the default action and, for pointer presses, capture the pointer.
+
+The host loads `./agent.mjs` only when the guest publishes an agent. For guests with WebGPU imports, also serve [host.mjs](../gpu/browser/host.mjs) and [generated_schema.mjs](../gpu/browser/generated_schema.mjs) under `./gpu/browser/` relative to `loom-browser.mjs`.
+
+To run the [browser fixture](browser_fixture.silk) from the repository root, use Silk `13593-b908ed68f255` with its matching standard library on PATH. The fixture uses `std.mem.wasm`, which is newer than the native CI compiler. The test needs Node, `playwright-core` and Chromium; set `CHROMIUM` to your browser executable if needed. It serves all requests from local files.
+
+```sh
+mkdir -p build/loom
+silk --root . --target wasm32-unknown-unknown --backend=direct -O3 \
+  --cfg wasmHostImports loom/browser_fixture.silk -o build/loom/browser.wasm
+LOOM_BROWSER_WASM=build/loom/browser.wasm node --test loom/wasm/web/loom-browser.test.mjs
+```
+
+Repeat with `--cfg browserFixtureGpu` added to the compiler flags to exercise optional WebGPU loading.
+
 ## Building a view
 
 ```silk
