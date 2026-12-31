@@ -1,6 +1,6 @@
 # A drilled bracket and an open dye vat
 
-From `solids/example` in a `silk-modules` checkout, run with Silk `13526-b15d44023c9f`:
+From `solids/example` in a `silk-modules` checkout, run with Silk `13559-c59bb7a47a9e`:
 
 ```sh
 silk run --target check -O3

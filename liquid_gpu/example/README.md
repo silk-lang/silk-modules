@@ -4,7 +4,7 @@ Start with a small preset. Then pour a dyed jet into a rounded tank, save half a
 
 ## First run
 
-Use Silk `13526-b15d44023c9f`. From the `silk-modules` root, build the [Dawn library](../../gpu/README.md) once with `sh gpu/prepare.sh` on macOS or Linux. On macOS:
+Use Silk `13559-c59bb7a47a9e`. From the `silk-modules` root, build the [Dawn library](../../gpu/README.md) once with `sh gpu/prepare.sh` on macOS or Linux. On macOS:
 
 ```sh
 DAWN="$PWD/build/gpu/libsilk_dawn.dylib"

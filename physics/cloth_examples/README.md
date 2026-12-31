@@ -1,6 +1,6 @@
 # A scarf in the wind, then a sliding curtain
 
-These are two standalone Silk packages. They generate all the geometry and use only public imports. Run the commands from the indicated directories with Silk `13526-b15d44023c9f`. The examples use relative paths to the other packages in this checkout.
+These are two standalone Silk packages. They generate all the geometry and use only public imports. Run the commands from the indicated directories with Silk `13559-c59bb7a47a9e`. The examples use relative paths to the other packages in this checkout.
 
 The checks and the bake need no screen or GPU. For the window and PNGs, run `sh gpu/prepare.sh` once at the root of `silk-modules` to build Dawn. If you keep that library elsewhere, set `SILK_DAWN` to its absolute path.
 

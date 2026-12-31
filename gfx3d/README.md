@@ -29,7 +29,7 @@ cd gfx3d/examples
 
 Pictures and films need no window or screen. On a machine without a GPU, point `VK_DRIVER_FILES` at a software Vulkan driver such as lavapipe or SwiftShader. macOS draws with Metal and needs nothing.
 
-For the film examples and tests use Silk `13526-b15d44023c9f` with its matching standard library, as in the [repository setup](../README.md#quick-start). The [showcase](showcase/) has four dense-mesh examples: [Mirage](#mirage) for exploring a scene, [Sentinel](#sentinel) for inspecting one scan, [Inversion](#inversion) for instancing and [Vespers](#vespers) for combining carved surfaces with simulated cloth.
+For the film examples and tests use Silk `13559-c59bb7a47a9e` with its matching standard library, as in the [repository setup](../README.md#quick-start). The [showcase](showcase/) has four dense-mesh examples: [Mirage](#mirage) for exploring a scene, [Sentinel](#sentinel) for inspecting one scan, [Inversion](#inversion) for instancing and [Vespers](#vespers) for combining carved surfaces with simulated cloth.
 
 ## Browser
 
