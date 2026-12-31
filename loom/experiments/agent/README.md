@@ -33,7 +33,7 @@ quit
 
 ## Try the repository's MCP client
 
-Build `silk build --target ui-inspect-mcp` from the checkout root with the repository's CI release 11707-89fe9cefcced and matching standard library. Then from this directory run
+Build `silk build --target ui-inspect-mcp` from the checkout root with the repository's CI release 13526-b15d44023c9f and matching standard library. Then from this directory run
 
 ```sh
 node mcp.cjs loom-team

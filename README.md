@@ -4,23 +4,23 @@ Ports of [the original Silk modules at f87d615](https://github.com/silk-lang/mod
 
 ## Graphics quick start
 
-For [gfx3d](gfx3d/) use `tools/silk` from this checkout. It downloads Silk `11966-ba5700315b13` and its standard library on first use, checks the archive SHA-256 and runs the requested command. It supports Linux x86-64 and Apple Silicon macOS. Set `SILK_MODULES_HOME` to change the cache directory. Your default compiler stays in place.
+For [gfx3d](gfx3d/) use `tools/silk` from this checkout. It downloads Silk `13526-b15d44023c9f` and its standard library on first use, checks the archive SHA-256 and runs the requested command. It supports Linux x86-64 and Apple Silicon macOS. Set `SILK_MODULES_HOME` to change the cache directory. Your default compiler stays in place.
 
 ```sh
 (cd gfx3d/browser && ../../tools/silk build --target scene)
 python3 -m http.server 3000 --bind 127.0.0.1
 ```
 
-Open [the scene](http://localhost:3000/gfx3d/browser/) with WebGPU enabled. See [browser setup](gfx3d/README.md#browser) for the rendering API. If a newer compiler reports errors in the WebGPU bindings or exported functions, check that you ran the wrapper from the example directory. The launcher selects one compatible version for these examples. Other packages may still need the release below.
+Open [the scene](http://localhost:3000/gfx3d/browser/) with WebGPU enabled. See [browser setup](gfx3d/README.md#browser) for the rendering API.
 
 ## Quick start
 
-The commands below use Silk release [11707-89fe9cefcced](https://releases.silklang.org/releases.json). For the film, simulation and Lua packages use `11966-ba5700315b13` instead. Use the matching standard library included in the Linux x86-64 or macOS arm64 distribution. Some later compilers reject the task entry points, including `13210`.
+The commands below use Silk release [13526-b15d44023c9f](https://releases.silklang.org/releases.json). Use the matching standard library included in the Linux x86-64 or macOS arm64 distribution.
 
 Silk statements end at line breaks. Keep both semicolons in classic `for` headers. The full suite needs a system SQLite 3.37+ library. See [SQLite linking](sqlite/) for consumer flags.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh -s -- --release 11707-89fe9cefcced
+curl -fsSL https://raw.githubusercontent.com/silk-lang/silk/main/install.sh | sh -s -- --release 13526-b15d44023c9f
 export PATH="$HOME/.silk/bin:$PATH"
 silk task example > build-example.html
 silk task render svg
@@ -178,7 +178,7 @@ silk task timings svg both > timings.csv
 
 `check` uses `-O0` and `optimized` uses `-O3`. Select a library or `all`, then `direct` (default), `llvm` or `both`. Use `silk task packages` separately to run package consumers and package tests on both backends. The [X11 tests](window/X11.md), [native WebGPU](gpu/), [streaming and background compression](native_compression/), [D-Bus daemon example](dbus/), [HTTPS adapter](silkjs_pm/network/) and [JavaScript differential tests](silkjs/differential.sh) have additional requirements. The base suite does not download Dawn or require a display.
 
-For the [cloth](physics/cloth_examples/), [solids](solids/example/), [liquid](liquid_gpu/example/) and [film](gfx3d/film_example/) examples, use Silk `11966-ba5700315b13` with its matching standard library. Run `silk test --backend=direct` and `silk test --backend=llvm` in `physics/`, `cloth_bake/`, `solids/` or `liquid/` to test that package without a GPU. To try the clearance checks and mesh extraction, run `silk run --target check -O3` in `solids/example/`.
+For the [cloth](physics/cloth_examples/), [solids](solids/example/), [liquid](liquid_gpu/example/) and [film](gfx3d/film_example/) examples, use Silk `13526-b15d44023c9f` with its matching standard library. Run `silk test --backend=direct` and `silk test --backend=llvm` in `physics/`, `cloth_bake/`, `solids/` or `liquid/` to test that package without a GPU. To try the clearance checks and mesh extraction, run `silk run --target check -O3` in `solids/example/`.
 
 For a fixed surface, [wetness](wetness/) runs on the CPU with the same compiler. Check how slope changes runoff and how rotating the weave changes the spread, without preparing Dawn:
 
@@ -215,7 +215,7 @@ export SILK_DAWN="$PWD/build/gpu/libsilk_dawn.dylib"
 
 The example takes the library path as an argument. The test suite reads `SILK_DAWN` and skips device tests when it is unset. [Playback](liquid/REPLAY.md) only needs the saved take.
 
-To try [scripted direction](director/) without a GPU, set `SILK_LUA` to the absolute path of a stock PUC Lua 5.5 shared library (default ABI, not the interpreter or LuaJIT). Use Silk `11966-ba5700315b13`. The first command prints `21`; the next checks the moving camera during a robot stop. The last two bake a curtain once and check a forward, hold and reverse edit against the same file.
+To try [scripted direction](director/) without a GPU, set `SILK_LUA` to the absolute path of a stock PUC Lua 5.5 shared library (default ABI, not the interpreter or LuaJIT). Use Silk `13526-b15d44023c9f`. The first command prints `21`; the next checks the moving camera during a robot stop. The last two bake a curtain once and check a forward, hold and reverse edit against the same file.
 
 ```sh
 out=$(mktemp -d)

@@ -10,7 +10,7 @@ reconstruct a particular machine.
 
 Use a trusted, standard-build PUC Lua 5.5 shared library. Pass its path to
 the program, **not** the path to the `lua` executable. These commands use
-Silk `11966-ba5700315b13` and a Homebrew library on Apple silicon. Start in
+Silk `13526-b15d44023c9f` and a Homebrew library on Apple silicon. Start in
 `silk-modules`; adjust the two library paths for your installation.
 
 ```sh

@@ -4,7 +4,7 @@ Pour a dyed jet into a tank, inspect the flow, or save snapshots for [CPU playba
 
 ## First run
 
-Use Silk `11966-ba5700315b13`. From the `silk-modules` root on macOS:
+Use Silk `13526-b15d44023c9f`. From the `silk-modules` root on macOS:
 
 ```sh
 sh gpu/prepare.sh
