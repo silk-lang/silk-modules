@@ -13,10 +13,11 @@ import gfx3d as g
 import gfx_math { Vec2 }
 import mouse { moved, spotOf }
 import letters { Type, ok, openType }
-import rgba_image { unpremultiply }
+import retina_overlay { Overlay, straight }
 import silk_modules { canvas, event, graphics, layout, loomHost, loomTree, loomUi, loomUiDescribe, loomUiPaint, runtime, silkui, uiHost, ui_assets }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
+import std.num { f32IsFinite }
 import window { Event }
 
 // Nodes that one view can have.
@@ -56,8 +57,10 @@ pub owned struct Panel<A, M> {
   pixels: Vec<u32>,
   paperWidth: u32,
   picture: g.Texture,
-  // Pixels per point of the picture.
-  scale: f32,
+  overlay: Overlay,
+  pictureDirty: bool,
+  overlayDirty: bool,
+  accelerated: bool,
   drawn: usize,
   stale: bool,
   // Where the mouse is, in points, and whether it is over something that the view draws.
@@ -75,7 +78,14 @@ impl<A, M> Panel<A, M> {
   // `width` and `height` are in points. hear() makes them those of the window.
   pub fn open(a: AllocRef, model: A, program: runtime.Program<A, M>, view: fn(&A, &loomUi.View<M>) -> loomUi.Node<M>, width: f32, height: f32)
       -> Result<Self, g.Error> {
+    return Self.openScaled(a, model, program, view, width, height, 1)
+  }
+
+  pub fn openScaled(a: AllocRef, model: A, program: runtime.Program<A, M>, view: fn(&A, &loomUi.View<M>) -> loomUi.Node<M>,
+      width: f32, height: f32, scale: f32) -> Result<Self, g.Error> {
+    if (!(scale > 0) || !f32IsFinite(scale)) return .Err(.Window("invalid panel scale"))
     var paper = match canvas.Canvas.make(a) { .Some(v) => v, .None => { return .Err(.OutOfMemory) } }
+    paper.atlas = graphics.Atlas.withImagePages(a, { 1024, 4096, 4, 0 }, 4)
     // Letters that Noto Sans leaves out.
     _ = paper.addFace(ui_assets.geistFont(), 0.0)
     var letters = match openType(a) { .Some(v) => v, .None => { return .Err(.OutOfMemory) } }
@@ -84,12 +94,18 @@ impl<A, M> Panel<A, M> {
     if (!ok(nodes.pushRepeated({}, NODES)) || !ok(scratch.pushRepeated({}, NODES))) return .Err(.OutOfMemory)
     var tree = treeOver(&mut nodes)
     var host = match hostOf<A, M>(a, model, program, view, &letters, width, height) { .Some(v) => v, .None => { return .Err(.OutOfMemory) } }
+    host.scale = scale
     var p: Self = { .a = a, .host = host, .tree = tree, .nodes = nodes, .scratch = scratch, .letters = letters, .canvas = paper,
-      .atlas = graphics.AtlasPixels.make(a), .pixels = Vec<u32>.new(a), .picture = g.Texture.none(), .scale = 1.0, .stale = true, .said = "" }
+      .atlas = graphics.AtlasPixels.make(a), .pixels = Vec<u32>.new(a), .picture = g.Texture.none(),
+      .overlay = Overlay.new(a), .stale = true, .said = "" }
     return .Ok(p)
   }
 
   pub fn model(self: &Self) -> &A { return self.host.driver.runtime.model() }
+  pub fn forgetBitmap(self: &mut Self, key: u64) {
+    self.canvas.forgetImage(key | (1u64 << 63))
+    self.stale = true
+  }
   // What went wrong first, or nothing.
   pub fn problem(self: &Self) -> str { return self.said }
   fn report(self: &mut Self, what: str<'static>) { if (self.said.len == 0) self.said = what }
@@ -137,8 +153,7 @@ impl<A, M> Panel<A, M> {
     }
   }
   fn size(self: &mut Self, width: f32, height: f32, scale: f32) {
-    if (width == self.host.width && height == self.host.height && self.scale == scale) return
-    self.scale = scale
+    if (width == self.host.width && height == self.host.height && self.host.scale == scale) return
     var e: Event = .Resized(self.host.id, { @cast<f64>(width), @cast<f64>(height) }, @cast<f64>(scale))
     self.feed(&e)
     self.stale = true
@@ -208,8 +223,10 @@ impl<A, M> Panel<A, M> {
   }
   // Whether the view draws something at a point.
   pub fn covers(self: &Self, x: f32, y: f32) -> bool {
+    if (!(x >= 0.0 && y >= 0.0) || x >= self.host.width || y >= self.host.height) return false
+    if (self.accelerated) return self.overlay.covers(x * self.host.scale, y * self.host.scale)
     var width = @cast<usize>(self.paperWidth)
-    if (!(x >= 0.0 && y >= 0.0) || x >= self.host.width || y >= self.host.height || width == 0) return false
+    if (width == 0) return false
     var column = @cast<usize>(x * @cast<f32>(width) / self.host.width)
     var i = @cast<usize>(y * @cast<f32>(self.pixels.len() / width) / self.host.height) * width + column
     return i < self.pixels.len() && (*self.pixels.at(i) & 255) != 0
@@ -224,51 +241,88 @@ impl<A, M> Panel<A, M> {
 
   // Draws the view when it changed. Needs a scene to keep the texture in, always the same one.
   pub fn texture(self: &mut Self, scene: &mut g.Scene) -> g.Texture {
-    if (!self.stale && self.picture.exists()) return self.picture
-    var width = @cast<u32>(self.host.width + 0.5)
-    var height = @cast<u32>(self.host.height + 0.5)
+    if (!self.prepare()) return self.picture
+    if (!self.pictureDirty && self.picture.exists()) return self.picture
+    var width = @cast<u32>(self.host.width * self.host.scale + 0.5)
+    var height = @cast<u32>(self.host.height * self.host.scale + 0.5)
     if (width == 0 || height == 0) return self.picture
-    if (!self.paint(width, height)) {
+    if (!self.raster(width, height)) {
       self.report("the view could not be drawn")
       return self.picture
     }
     var image = g.Image.new(self.a, width, height)
-    if (image.width == 0) return self.picture
+    if (image.width == 0) {
+      self.report("the panel texture could not be allocated")
+      return self.picture
+    }
     var to = image.pixels.asMutSlice()
     var pixels = self.pixels.asSlice()
-    for (var i: usize = 0; i < pixels.len; i++) {
-      var p = unpremultiply(pixels[i])
-      to[i] = (p >> 24) | ((p >> 8) & 0xff00) | ((p << 8) & 0xff0000) | (p << 24)
-    }
+    for (var i: usize = 0; i < pixels.len; i++) to[i] = straight(pixels[i])
     if (self.picture.exists()) scene.updateTexture(self.picture, image)
     else self.picture = scene.texture(image)
-    self.stale = false
+    if (!self.picture.exists()) self.report("the panel texture could not be created")
+    self.pictureDirty = false
     return self.picture
   }
   // Puts the panel over the next picture of the scene, from corner to corner.
   pub fn show(self: &mut Self, scene: &mut g.Scene) {
+    if (!self.prepare()) return
+    if (self.overlayDirty) {
+      self.accelerated = self.overlay.rebuild(&self.canvas, &self.atlas, scene)
+      self.overlayDirty = false
+    }
+    if (self.accelerated) {
+      self.overlay.show(scene)
+      return
+    }
     var picture = self.texture(scene)
-    var all: [1]g.Quad = { { .width = self.host.width * self.scale, .height = self.host.height * self.scale, .rgba = 0xffffffff } }
+    var all: [1]g.Quad = { { .width = self.host.width * self.host.scale, .height = self.host.height * self.host.scale, .rgba = 0xffffffff } }
     if (picture.exists()) scene.overlay(picture, all)
   }
 
-  fn paint(self: &mut Self, width: u32, height: u32) -> bool {
+  fn prepare(self: &mut Self) -> bool {
+    if (!self.stale) return true
+    var width = self.host.width * self.host.scale
+    var height = self.host.height * self.host.scale
+    if (width <= 0 || height <= 0) return false
+    if (!(width <= 16777216 && height <= 16777216) || !self.paint(width, height)) {
+      self.report("the view could not be painted")
+      return false
+    }
+    self.stale = false
+    self.pictureDirty = true
+    self.overlayDirty = true
+    self.accelerated = false
+    return true
+  }
+
+  fn paint(self: &mut Self, width: f32, height: f32) -> bool {
     var c = &mut self.canvas
     c.failed = false
-    c.startClear(self.host.width, self.host.height, false)
-    loomUiPaint.paintEditing<M>(&self.host.driver.ui, &self.tree, &self.host.runtime, c)
+    c.startClear(width, height, false)
+    loomUiPaint.paintEditingScaled<M>(&self.host.driver.ui, &self.tree, &self.host.runtime, c, self.host.scale)
     if (c.failed || !ok(c.scene.finish()) || !ok(self.atlas.sync(&c.atlas))) return false
     var letters = c.cache.uploads()
-    for (var i: usize = 0; i < letters.len; i++) self.atlas.write(letters[i].tile, c.cache.uploadBytes()[letters[i].offset..])
+    for (var index: usize = 0; index < letters.len; index++) {
+      if (!self.overlay.changed(letters[index].tile)) return false
+      self.atlas.write(letters[index].tile, c.cache.uploadBytes()[letters[index].offset..])
+    }
     var images = c.imageUploads()
-    for (var i: usize = 0; i < images.len; i++) self.atlas.write(images[i].tile, c.imageUploadBytes()[images[i].offset..])
+    for (var index: usize = 0; index < images.len; index++) {
+      if (!self.overlay.changed(images[index].tile)) return false
+      self.atlas.write(images[index].tile, c.imageUploadBytes()[images[index].offset..])
+    }
     c.cache.clearUploads()
     c.clearImageUploads()
+    return true
+  }
+
+  fn raster(self: &mut Self, width: u32, height: u32) -> bool {
     self.pixels.clear()
     self.paperWidth = width
     if (!ok(self.pixels.pushRepeated(0, @cast<usize>(width) * height))) return false
     var textures = Vec<graphics.SceneTexture>.new(self.a)
     if (!ok(self.atlas.textures(&mut textures))) return false
-    return match graphics.drawScene(self.a, &c.scene, @cast<usize>(width), self.pixels.asMutSlice(), textures.asSlice()) { .Ok(v) => v, .Err(_) => false }
+    return match graphics.drawScene(self.a, &self.canvas.scene, @cast<usize>(width), self.pixels.asMutSlice(), textures.asSlice()) { .Ok(v) => v, .Err(_) => false }
   }
 }
