@@ -1,0 +1,212 @@
+// Semantic controls in a single, synchronous replay of a Loom view. No
+// closures, labels or option slices survive that pass. A host may expose a
+// subset of actions after applying its own authorization policy.
+import std.text
+import loom.journal { quote }
+import silkui.edit { EditConfig, applyFilter }
+import std.collections.bytes { ByteBuf }
+import std.mem.allocator { AllocRef }
+import std.mem.layout { AllocError }
+
+pub enum Access { Enabled, Disabled, Hidden }
+pub enum Kind { Button, Checkbox, Switch, Input, Select, Tabs }
+pub enum Action<'a> { Press, SetChecked(bool), SetValue(str<'a>), Select(str<'a>) }
+pub enum Status { Missing, Disabled, Unsupported, Invalid, Ambiguous, Stale, Unchanged, Sent }
+
+pub struct Control<'a> {
+  pub kind: Kind,
+  pub label: str<'a>,
+  pub checked: bool,
+  pub value: str<'a>,
+  pub options: &'a [str],
+  pub selected: usize,
+}
+
+pub struct Argument<'a> {
+  pub checked: bool,
+  pub value: str<'a>,
+  pub index: usize,
+}
+
+fn component(kind: Kind) -> str<'static> {
+  return match kind {
+    .Button => "button", .Checkbox => "checkbox", .Switch => "switch",
+    .Input => "input", .Select => "select", .Tabs => "tabs",
+  }
+}
+
+fn action(kind: Kind) -> str<'static> {
+  return match kind {
+    .Button => "press", .Checkbox => "setChecked", .Switch => "setChecked",
+    .Input => "setValue", .Select => "setValue", .Tabs => "select",
+  }
+}
+
+fn matches(value: str, needle: str) -> bool {
+  if (needle.len == 0) return true
+  if (needle.len > value.len) return false
+  for (var i: usize = 0; i <= value.len - needle.len; i++) {
+    if (text.eqIgnoreAsciiCase(value[i..i + needle.len], needle)) return true
+  }
+  return false
+}
+
+pub owned struct Probe<'a> {
+  pub json: ByteBuf,
+  // The host element of a mounted Part supplies the inherited access
+  // policy and qualified section while its child view is being replayed.
+  pub access: Access,
+  pub sections: ByteBuf,
+  pub target: u32,
+  pub request: Option<Action<'a>>,
+  pub status: Status,
+  pub itemQuery: bool,
+  pub filter: str<'a>,
+  pub offset: usize,
+  count: usize,
+}
+
+impl<'a> Probe<'a> {
+  pub fn make(a: AllocRef, target: u32, request: Option<Action<'a>>) -> Self {
+    var p: Self = { .json = ByteBuf.new(a), .sections = ByteBuf.new(a), .target = target, .request = request, .status = .Missing }
+    return p
+  }
+
+  pub fn enter(self: &mut Self, section: str) -> Result<bool, AllocError> {
+    if (section.len == 0) return .Ok(false)
+    if (self.sections.len() != 0) try self.sections.pushStr(" > ")
+    return self.sections.pushStr(section)
+  }
+
+  fn describe(self: &mut Self, id: u32, c: &Control, disabled: bool, section: str, edit: &EditConfig) -> Result<bool, AllocError> {
+    var before = self.sections.len()
+    try self.enter(section)
+    var out = &mut self.json
+    if (self.count != 0) try out.pushStr(",")
+    self.count++
+    try out.pushStr("{\"ref\":")
+    try out.pushU64(id)
+    try out.pushStr(",\"component\":")
+    try quote(out, component(c.kind))
+    try out.pushStr(",\"label\":")
+    try quote(out, c.label)
+    if (self.sections.len() != 0) {
+      try out.pushStr(",\"section\":")
+      try quote(out, self.sections.asStr())
+      self.sections.truncate(before)
+    }
+    if (c.kind == Kind.Checkbox || c.kind == Kind.Switch) {
+      try out.pushStr(c.checked ? ",\"checked\":true" : ",\"checked\":false")
+    } else if (c.kind == Kind.Input) {
+      try out.pushStr(",\"value\":")
+      try quote(out, c.value)
+      if (edit.filter.maxLength > 0) {
+        try out.pushStr(",\"maxLength\":")
+        try out.pushU64(edit.filter.maxLength)
+      }
+    } else if (c.kind == Kind.Select || c.kind == Kind.Tabs) {
+      try out.pushStr(",\"value\":")
+      if (c.selected < c.options.len) try quote(out, c.options[c.selected])
+      else try out.pushStr("null")
+      try out.pushStr(",\"items\":[")
+      var limit: usize = self.itemQuery ? 50 : 10
+      var matched: usize = 0
+      var sent: usize = 0
+      for (var i: usize = 0; i < c.options.len; i++) {
+        if (!matches(c.options[i], self.filter)) continue
+        matched++
+        if (matched <= self.offset || sent >= limit) continue
+        if (sent != 0) try out.pushStr(",")
+        sent++
+        try out.pushStr("{\"value\":")
+        try quote(out, c.options[i])
+        try out.pushStr(",\"label\":")
+        try quote(out, c.options[i])
+        try out.pushStr("}")
+      }
+      try out.pushStr("]")
+      if (matched > self.offset && matched - self.offset > sent) {
+        try out.pushStr(",\"more\":")
+        try out.pushU64(matched - self.offset - sent)
+      }
+    }
+    if (disabled) return out.pushStr(",\"disabled\":true,\"actions\":[]}")
+    try out.pushStr(",\"actions\":[")
+    try quote(out, action(c.kind))
+    return out.pushStr("]}")
+  }
+
+  pub fn visit(self: &mut Self, id: u32, c: &Control, disabled: bool, section: str, edit: &EditConfig) -> Result<Option<Argument<'a>>, AllocError> {
+    var request = match self.request {
+      .None => {
+        if (self.itemQuery && (id != self.target || (c.kind != Kind.Select && c.kind != Kind.Tabs))) return .Ok(.None)
+        try self.describe(id, c, disabled, section, edit)
+        return .Ok(.None)
+      },
+      .Some(r) => r,
+    }
+    if (id != self.target) return .Ok(.None)
+    if (self.status != Status.Missing) {
+      self.status = .Ambiguous
+      return .Ok(.None)
+    }
+    if (disabled) {
+      self.status = .Disabled
+      return .Ok(.None)
+    }
+    // Retain the typed Select convenience while matching the browser
+    // bridge's setValue action for a select.
+    if (c.kind == Kind.Select) {
+      if let .SetValue(label) = request { request = Action.Select(label) }
+    }
+    self.status = .Unsupported
+    var result: Argument = {}
+    match request {
+      .Press => { if (c.kind != Kind.Button) return .Ok(.None) },
+      .SetChecked(on) => {
+        if (c.kind != Kind.Switch && c.kind != Kind.Checkbox) return .Ok(.None)
+        if (on == c.checked) { self.status = .Unchanged
+          return .Ok(.None) }
+        result.checked = on
+      },
+      .SetValue(value) => {
+        if (c.kind != Kind.Input) return .Ok(.None)
+        if (value == c.value) { self.status = .Unchanged
+          return .Ok(.None) }
+        if (!edit.multiline) {
+          for (var i: usize = 0; i < value.len; i++) {
+            if (value[i] == 10 || value[i] == 13) {
+              self.status = .Invalid
+              return .Ok(.None)
+            }
+          }
+        }
+        // In action mode json is unused. Reuse it as filter scratch and
+        // reject truncation or transformations instead of silently editing.
+        if (!try applyFilter(&edit.filter, c.value, 0, c.value.len, value, &mut self.json) ||
+            self.json.asStr() != value) {
+          self.status = .Invalid
+          return .Ok(.None)
+        }
+        result.value = value
+      },
+      .Select(label) => {
+        if (c.kind != Kind.Select && c.kind != Kind.Tabs) return .Ok(.None)
+        var index = c.options.len
+        for (var i: usize = 0; i < c.options.len; i++) {
+          if (c.options[i] != label) continue
+          if (index != c.options.len) { self.status = .Ambiguous
+            return .Ok(.None) }
+          index = i
+        }
+        if (index == c.options.len) { self.status = .Invalid
+          return .Ok(.None) }
+        if (index == c.selected) { self.status = .Unchanged
+          return .Ok(.None) }
+        result.index = index
+      },
+    }
+    self.status = .Sent
+    return .Ok(.Some(result))
+  }
+}
