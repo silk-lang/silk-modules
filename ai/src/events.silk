@@ -1,0 +1,201 @@
+import std.mem.ops { replace }
+import protocol as wire { Api }
+import core as c { Error, Frame, Kind, Finish, Usage, field, get, at, put }
+import std.collections { ByteBuf, Vec }
+import std.json { JsonDoc, JsonId }
+import std.mem.allocator { AllocRef }
+import std.http.sse { Decoder }
+// Provider events -> ordered parts. Stream completion is explicit, never EOF.
+owned struct Pending {
+  index: u64, id: ByteBuf, name: ByteBuf, args: ByteBuf,
+}
+pub type Decode = *fn(&mut Parser, str, str) -> Result<bool, Error>
+pub owned struct Parser {
+  pub a: AllocRef,
+  pub api: Api,
+  pub decoder: Decoder,
+  pub hook: Option<Decode>,
+  pub queue: Vec<Frame>,
+  pending: Vec<Pending>,
+  started: bool,
+  ended: bool,
+  seenFinish: bool,
+  pub reason: Finish,
+  pub usage: Usage,
+  pub id: ByteBuf,
+  bytes: usize,
+}
+impl Parser {
+  pub fn new(a: AllocRef, api: Api) -> Self {
+    return {
+      a, api, Decoder.new(a), .None, Vec<Frame>.new(a), Vec<Pending>.new(a),
+      false, false, false, .Stop, c.unknown(), ByteBuf.new(a), 0
+    }
+  }
+  pub fn pop(self: &mut Self, out: &mut Frame) -> bool {
+    if let .Some(f) = self.queue.remove(0) {
+      *out = f
+      return true
+    }
+    return false
+  }
+  pub fn emit(self: &mut Self, kind: Kind, text: str, id: str, name: str) -> Result<bool, Error> {
+    if (self.ended || self.queue.len() > 128 || text.len > 1048576 || id.len > 512 || name.len > 128) return .Err(.Limit)
+    var f = Frame.new(self.a)
+    try f.set(kind, text, id, name)
+    f.finish = self.reason
+    f.usage = self.usage
+    if let .Err(_) = self.queue.push(f) { return .Err(.Memory) }
+    return .Ok(true)
+  }
+  fn text(self: &mut Self, value: str) -> Result<bool, Error> {
+    if (value == "") return .Ok(true)
+    if (!self.started) {
+      try self.emit(.Start, "", "", "")
+      self.started = true
+    }
+    return self.emit(.TextDelta, value, "", "")
+  }
+  fn fragment(self: &mut Self, index: u64, id: str, name: str, data: str) -> Result<bool, Error> {
+    var n = 0usize
+    while (n < self.pending.len() && self.pending.asSlice()[n].index != index) n++
+    if (n == self.pending.len()) {
+      if (n >= 32) return .Err(.Limit)
+      const p: Pending = { index, ByteBuf.new(self.a), ByteBuf.new(self.a), ByteBuf.new(self.a) }
+      if let .Err(_) = self.pending.push(p) { return .Err(.Memory) }
+    }
+    const p = &mut self.pending.asMutSlice()[n]
+    if ((!p.id.isEmpty() && id != "" && id != p.id.asStr()) || (!p.name.isEmpty() && name != "" && name != p.name.asStr())) return .Err(.Protocol)
+    if (p.id.isEmpty()) try put(&mut p.id, id)
+    if (p.name.isEmpty()) try put(&mut p.name, name)
+    if (data.len > 262144 - p.args.len() || p.id.len() > 512 || p.name.len() > 128) return .Err(.Limit)
+    try put(&mut p.args, data)
+    if (data == "") return .Ok(true)
+    const key = try c.copy(self.a, p.id.asStr())
+    return self.emit(.Arguments, data, key.asStr(), name)
+  }
+  pub fn complete(self: &mut Self) -> Result<bool, Error> {
+    if (self.started) try self.emit(.TextEnd, "", "", "")
+    if (self.pending.len() > 0 && self.reason == Finish.Stop && self.api == Api.Responses) self.reason = .Tools
+    if (self.reason == Finish.Tools) {
+      if (self.pending.isEmpty()) return .Err(.Protocol)
+      while (!self.pending.isEmpty()) {
+        if let .Some(p) = self.pending.remove(0) {
+          if (p.id.isEmpty() || p.name.isEmpty()) return .Err(.Protocol)
+          const args = p.args.isEmpty() && self.api == Api.Messages ? "{}" : p.args.asStr()
+          const d = try c.parse(self.a, args)
+          if (d.kind(d.root()) != .Object) return .Err(.InvalidInput)
+          try self.emit(.ToolCall, args, p.id.asStr(), p.name.asStr())
+        }
+      }
+    } else if (!self.pending.isEmpty() && self.reason == Finish.Stop) return .Err(.Protocol)
+    const id = try c.copy(self.a, self.id.asStr())
+    try self.emit(.Finish, "", id.asStr(), "")
+    self.ended = true
+    return .Ok(true)
+  }
+  // Consume up to one SSE event. The caller retains any unconsumed suffix.
+  pub fn consume(self: &mut Self, input: str, pos: &mut usize) -> Result<bool, Error> {
+    if (self.ended) return .Err(.Protocol)
+    const start = *pos
+    const ready = match self.decoder.read(input, pos, 1048576) { .Ok(b) => b, _ => { return .Err(.Protocol) }, }
+    self.bytes += *pos - start
+    if (self.bytes > 16777216) return .Err(.Limit)
+    if (!ready) return .Ok(false)
+    if let .Some(hook) = self.hook {
+      // Borrow both slices from the current SSE frame for the callback.
+      const decoder = replace(&mut self.decoder, Decoder.new(self.a))
+      const ev = decoder.event()
+      const result = hook(self, ev.name, ev.data)
+      self.decoder = decoder
+      return result
+    }
+    const ev = self.decoder.event()
+    if (ev.data == "[DONE]") {
+      if (self.api != Api.Completions || !self.seenFinish) return .Err(.Truncated)
+      return self.complete()
+    }
+    const d = try c.parse(self.a, ev.data)
+    return self.parseEvent(&d)
+  }
+  fn parseEvent(self: &mut Self, d: &JsonDoc) -> Result<bool, Error> {
+    const root = d.root()
+    const kind = field(d, root, "type")
+    if (kind == "error" || kind == "response.failed" || (get(d, root, "error").isSome() && !d.isNull(get(d, root, "error")))) return .Err(.Protocol)
+    const index = match d.getU64(root, self.api == Api.Responses ? "output_index" : "index") { .Some(n) => n, _ => 0u64, }
+    if (self.api == Api.Responses) {
+      if (kind == "response.output_text.delta") return self.text(field(d, root, "delta"))
+      if (kind == "response.refusal.delta") {
+        self.reason = .Refused
+        return self.emit(.Refusal, field(d, root, "delta"), "", "")
+      }
+      if (kind == "response.output_item.added") {
+        const item = get(d, root, "item")
+        if (field(d, item, "type") == "function_call") {
+          return self.fragment(index, field(d, item, "call_id"), field(d, item, "name"), field(d, item, "arguments"))
+        }
+      }
+      if (kind == "response.function_call_arguments.delta") return self.fragment(index, "", "", field(d, root, "delta"))
+      if (kind == "response.completed" || kind == "response.incomplete") {
+        const r = get(d, root, "response")
+        if (d.kind(r) != .Object) return .Err(.Protocol)
+        self.usage = wire.usage(d, r, self.api)
+        try put(&mut self.id, field(d, r, "id"))
+        if (kind == "response.incomplete") self.reason = wire.reason(field(d, get(d, r, "incomplete_details"), "reason"))
+        return self.complete()
+      }
+    } else if (self.api == Api.Messages) {
+      if (kind == "message_start") {
+        const msg = get(d, root, "message")
+        self.usage = wire.usage(d, msg, self.api)
+        try put(&mut self.id, field(d, msg, "id"))
+      }
+      if (kind == "content_block_start") {
+        const block = get(d, root, "content_block")
+        if (field(d, block, "type") == "tool_use") return self.fragment(index, field(d, block, "id"), field(d, block, "name"), "")
+        if (field(d, block, "type") == "text") return self.text(field(d, block, "text"))
+      }
+      if (kind == "content_block_delta") {
+        const delta = get(d, root, "delta")
+        if (field(d, delta, "type") == "text_delta") return self.text(field(d, delta, "text"))
+        if (field(d, delta, "type") == "input_json_delta") return self.fragment(index, "", "", field(d, delta, "partial_json"))
+      }
+      if (kind == "message_delta") {
+        self.usage.output = wire.usage(d, root, self.api).output
+        self.reason = wire.reason(field(d, get(d, root, "delta"), "stop_reason"))
+        self.seenFinish = true
+      }
+      if (kind == "message_stop") {
+        if (!self.seenFinish) return .Err(.Truncated)
+        return self.complete()
+      }
+    } else {
+      if (self.id.isEmpty()) try put(&mut self.id, field(d, root, "id"))
+      if (d.kind(get(d, root, "usage")) == .Object) self.usage = wire.usage(d, root, self.api)
+      const choice = at(d, get(d, root, "choices"), 0)
+      if (choice.isNone()) return .Ok(true)
+      if (self.seenFinish) return .Err(.Protocol)
+      const delta = get(d, choice, "delta")
+      try self.text(field(d, delta, "content"))
+      const refusal = field(d, delta, "refusal")
+      if (refusal != "") {
+        self.reason = .Refused
+        try self.emit(.Refusal, refusal, "", "")
+      }
+      const calls = get(d, delta, "tool_calls")
+      if (d.arrayLen(calls) > 32) return .Err(.Limit)
+      for (var i = 0usize; i < d.arrayLen(calls); i++) {
+        const call = at(d, calls, i)
+        const f = get(d, call, "function")
+        const n = match d.getU64(call, "index") { .Some(v) => v, _ => { return .Err(.Protocol) }, }
+        try self.fragment(n, field(d, call, "id"), field(d, f, "name"), field(d, f, "arguments"))
+      }
+      const end = field(d, choice, "finish_reason")
+      if (end != "") {
+        if (self.reason != Finish.Refused) self.reason = wire.reason(end)
+        self.seenFinish = true
+      }
+    }
+    return .Ok(true)
+  }
+}

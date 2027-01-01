@@ -1,0 +1,319 @@
+import core as c {
+  Error, Request, Reply, Role, Finish, Usage, Entry, Message, put, quote, num, field, at, get
+}
+import std.encoding.base64
+import tool
+import std.collections { ByteBuf }
+import std.json { JsonDoc, JsonId }
+import std.mem.allocator { AllocRef }
+// Wire profiles share message content, never endpoint or provider field names.
+pub enum Api { Responses, Messages, Completions }
+
+fn profile(api: Api, d: &JsonDoc, node: JsonId, out: &mut ByteBuf) -> Result<bool, Error> {
+  if (d.kind(node) == .Array) {
+    try put(out, "[")
+    for (var i = 0usize; i < d.arrayLen(node); i++) {
+      if (i > 0) try put(out, ",")
+      try profile(api, d, at(d, node, i), out)
+    }
+    return put(out, "]")
+  }
+  if (d.kind(node) != .Object) return c.json(out, d, node)
+  const props = get(d, node, "properties")
+  try put(out, "{")
+  var sep = false
+  var fields = d.entries(node)
+  while (true) {
+    const e = match fields.next() { .Some(v) => v, _ => { break }, }
+    // Messages rejects numeric bounds. Keep them on the local decoder.
+    if (api == Api.Messages && (e.key == "minimum" || e.key == "maximum" ||
+      e.key == "exclusiveMinimum" || e.key == "exclusiveMaximum" || e.key == "multipleOf" ||
+      e.key == "minLength" || e.key == "maxLength" || e.key == "maxItems")) continue
+    if (e.key == "$comment" || (props.isSome() && e.key == "required")) continue
+    if (sep) try put(out, ",")
+    sep = true
+    try quote(out, e.key)
+    try put(out, ":")
+    if (e.key == "properties") {
+      try put(out, "{")
+      var rows = d.entries(e.val)
+      var comma = false
+      while (true) {
+        const p = match rows.next() { .Some(v) => v, _ => { break }, }
+        if (comma) try put(out, ",")
+        comma = true
+        try quote(out, p.key)
+        try put(out, ":")
+        try profile(api, d, p.val, out)
+      }
+      try put(out, "},\"required\":[")
+      var names = d.entries(e.val)
+      comma = false
+      while (true) {
+        const p = match names.next() { .Some(v) => v, _ => { break }, }
+        if (comma) try put(out, ",")
+        comma = true
+        try quote(out, p.key)
+      }
+      _ = try put(out, "]")
+    } else { _ = try profile(api, d, e.val, out) }
+  }
+  return put(out, "}")
+}
+fn schema(api: Api, a: AllocRef, raw: str, out: &mut ByteBuf) -> Result<bool, Error> {
+  const d = try c.parse(a, raw)
+  if (field(&d, d.root(), "type") != "object") return .Err(.UnsupportedSchema)
+  return profile(api, &d, d.root(), out)
+}
+fn line(out: &mut ByteBuf, role: str, data: str) -> Result<bool, Error> {
+  try put(out, "{\"role\":")
+  try quote(out, role)
+  try put(out, ",\"content\":")
+  try quote(out, data)
+  return put(out, "}")
+}
+fn imagePrompt(out: &mut ByteBuf, api: Api, prompt: str, image: c.Image) -> Result<bool, Error> {
+  const media: [3]str = { "image/png", "image/jpeg", "image/webp" }
+  const mime = media[@cast<usize>(image.format)]
+  try put(out, "{\"role\":\"user\",\"content\":[{\"type\":")
+  try quote(out, api == Api.Responses ? "input_text" : "text")
+  try put(out, ",\"text\":")
+  try quote(out, prompt)
+  if (api == Api.Messages) {
+    try put(out, "},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+    try quote(out, mime)
+    try put(out, ",\"data\":\"")
+  } else {
+    try put(out, api == Api.Responses ? "},{\"type\":\"input_image\",\"image_url\":\"data:" : "},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:")
+    try put(out, mime)
+    try put(out, ";base64,")
+  }
+  const n = match base64.encodedLength(image.bytes.len, .Standard) { .Ok(v) => v, _ => { return .Err(.Limit) }, }
+  const start = out.len()
+  if let .Err(_) = out.pushRepeated(0, n) { return .Err(.Memory) }
+  if let .Err(_) = base64.encode(image.bytes, out.asMutBytes()[start..], .Standard) { return .Err(.InvalidInput) }
+  return put(out, api == Api.Responses ? "\"}]}" : "\"}}]}")
+}
+fn historyItem(a: AllocRef, api: Api, out: &mut ByteBuf, list: &[Message], pos: usize) -> Result<usize, Error> {
+  const m = &list[pos]
+  const call = m.role == Role.Call
+  const id = m.id.asStr()
+  const data = m.text.asStr()
+  if (m.role == Role.User || m.role == Role.Assistant) {
+    try line(out, m.role == Role.User ? "user" : "assistant", data)
+    return .Ok(pos + 1)
+  }
+  if (api == Api.Responses) {
+    try put(out, call ? "{\"type\":\"function_call\",\"call_id\":" : "{\"type\":\"function_call_output\",\"call_id\":")
+    try quote(out, id)
+    if (call) {
+      try put(out, ",\"name\":")
+      try quote(out, m.name.asStr())
+    }
+    try put(out, call ? ",\"arguments\":" : ",\"output\":")
+    try quote(out, data)
+    try put(out, "}")
+    return .Ok(pos + 1)
+  }
+  if (api == Api.Completions && !call) {
+    try put(out, "{\"role\":\"tool\",\"tool_call_id\":")
+    try quote(out, id)
+    try put(out, ",\"content\":")
+    try quote(out, data)
+    try put(out, "}")
+    return .Ok(pos + 1)
+  }
+  if (api == Api.Completions) try put(out, "{\"role\":\"assistant\",\"tool_calls\":[")
+  else try put(out, call ? "{\"role\":\"assistant\",\"content\":[" : "{\"role\":\"user\",\"content\":[")
+  var i = pos
+  while (i < list.len && list[i].role == m.role) {
+    const item = &list[i]
+    if (i != pos) try put(out, ",")
+    if (api == Api.Completions) {
+      try put(out, "{\"type\":\"function\",\"id\":")
+      try quote(out, item.id.asStr())
+      try put(out, ",\"function\":{\"name\":")
+      try quote(out, item.name.asStr())
+      try put(out, ",\"arguments\":")
+      try quote(out, item.text.asStr())
+      try put(out, "}}")
+    } else if (call) {
+      try put(out, "{\"type\":\"tool_use\",\"id\":")
+      try quote(out, item.id.asStr())
+      try put(out, ",\"name\":")
+      try quote(out, item.name.asStr())
+      try put(out, ",\"input\":")
+      const doc = try c.parse(a, item.text.asStr())
+      try c.json(out, &doc, doc.root())
+      try put(out, "}")
+    } else {
+      try put(out, "{\"type\":\"tool_result\",\"tool_use_id\":")
+      try quote(out, item.id.asStr())
+      try put(out, ",\"content\":")
+      try quote(out, item.text.asStr())
+      try put(out, "}")
+    }
+    i++
+  }
+  try put(out, "]}")
+  return .Ok(i)
+}
+pub fn write(a: AllocRef, api: Api, name: str, r: &Request, streaming: bool, out: &mut ByteBuf) -> Result<bool, Error> {
+  try c.check(r)
+  try put(out, "{\"model\":")
+  try quote(out, name)
+  if (streaming) {
+    try put(out, ",\"stream\":true")
+    if (api == Api.Completions) try put(out, ",\"stream_options\":{\"include_usage\":true}")
+  }
+  try put(out, api == Api.Responses ? ",\"max_output_tokens\":" : ",\"max_tokens\":")
+  try num(out, r.maxTokens)
+  if (r.previous != "") {
+    if (api != Api.Responses) return .Err(.Unsupported)
+    try put(out, ",\"previous_response_id\":")
+    try quote(out, r.previous)
+  }
+  if (r.system != "" && api != Api.Completions) {
+    try put(out, api == Api.Messages ? ",\"system\":" : ",\"instructions\":")
+    try quote(out, r.system)
+  }
+  try put(out, api == Api.Responses ? ",\"input\":[" : ",\"messages\":[")
+  var comma = false
+  if (api == Api.Completions && r.system != "") {
+    try line(out, "system", r.system)
+    comma = true
+  }
+  var atIndex = 0usize
+  while (atIndex < r.history.len) {
+    if (comma) try put(out, ",")
+    comma = true
+    atIndex = try historyItem(a, api, out, r.history, atIndex)
+    if (out.len() > 4194304) return .Err(.Limit)
+  }
+  if (r.prompt != "") {
+    if (comma) try put(out, ",")
+    if let .Some(image) = r.image { try imagePrompt(out, api, r.prompt, image) }
+    else { try line(out, "user", r.prompt) }
+  }
+  try put(out, "]")
+  if (r.output != "") {
+    if (r.jsonFallback) {
+      if (api != Api.Completions) return .Err(.Unsupported)
+      try put(out, ",\"response_format\":{\"type\":\"json_object\"}")
+    } else {
+      if (api == Api.Responses) try put(out, ",\"text\":{\"format\":{\"type\":\"json_schema\",\"strict\":true,\"name\":\"output\",\"schema\":")
+      else if (api == Api.Messages) try put(out, ",\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":")
+      else try put(out, ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"output\",\"strict\":true,\"schema\":")
+      try schema(api, a, r.output, out)
+      try put(out, "}}")
+    }
+  }
+  if (r.tools.len != 0) {
+    try put(out, ",\"tools\":[")
+    for (var i = 0usize; i < r.tools.len; i++) {
+      const t = r.tools[i]
+      const shape = try tool.describe(t, a)
+      if (i != 0) try put(out, ",")
+      if (api == Api.Completions) try put(out, "{\"type\":\"function\",\"function\":")
+      try put(out, api == Api.Responses ? "{\"type\":\"function\",\"strict\":false,\"name\":" : "{\"name\":")
+      try quote(out, t.name)
+      try put(out, ",\"description\":")
+      try quote(out, t.description)
+      try put(out, api == Api.Messages ? ",\"input_schema\":" : ",\"parameters\":")
+      // Tool inputs retain their normal optional field semantics.
+      try put(out, shape.asStr())
+      try put(out, api == Api.Completions ? "}}" : "}")
+      if (out.len() > 4194304) return .Err(.Limit)
+    }
+    try put(out, "]")
+    if let .Required = r.choice {
+      try put(out, api == Api.Messages ? ",\"tool_choice\":{\"type\":\"any\"}" : ",\"tool_choice\":\"required\"")
+    }
+    if let .None = r.choice {
+      try put(out, api == Api.Messages ? ",\"tool_choice\":{\"type\":\"none\"}" : ",\"tool_choice\":\"none\"")
+    }
+    if let .Named(wanted) = r.choice {
+      if (api == Api.Completions) try put(out, ",\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":")
+      else try put(out, api == Api.Messages ? ",\"tool_choice\":{\"type\":\"tool\",\"name\":" : ",\"tool_choice\":{\"type\":\"function\",\"name\":")
+      try quote(out, wanted)
+      try put(out, api == Api.Completions ? "}}" : "}")
+    }
+  }
+  return put(out, "}")
+}
+pub fn usage(d: &JsonDoc, node: JsonId, api: Api) -> Usage {
+  const u = get(d, node, "usage")
+  const compat = api == Api.Completions
+  const nested = get(d, u, compat ? "prompt_tokens_details" : "input_tokens_details")
+  return {
+    d.getU64(u, compat ? "prompt_tokens" : "input_tokens"),
+    d.getU64(u, compat ? "completion_tokens" : "output_tokens"),
+    api == Api.Messages ? d.getU64(u, "cache_read_input_tokens") : d.getU64(nested, "cached_tokens")
+  }
+}
+pub fn reason(s: str) -> Finish {
+  if (s == "stop" || s == "end_turn" || s == "stop_sequence" || s == "completed") return .Stop
+  if (s == "tool_calls" || s == "tool_use") return .Tools
+  if (s == "length" || s == "max_tokens" || s == "max_output_tokens") return .Length
+  if (s == "content_filter" || s == "refusal") return .Refused
+  return .Incomplete
+}
+fn blocks(d: &JsonDoc, arr: JsonId, reply: &mut Reply) -> Result<bool, Error> {
+  if (d.kind(arr) != .Array || d.arrayLen(arr) > 1024) return .Err(.Protocol)
+  for (var i = 0usize; i < d.arrayLen(arr); i++) {
+    const v = at(d, arr, i)
+    const kind = field(d, v, "type")
+    if (kind == "text" || kind == "output_text") try put(&mut reply.content, field(d, v, "text"))
+    if (kind == "refusal") reply.finish = .Refused
+    if (kind == "tool_use") {
+      var args = ByteBuf.new(reply.a)
+      try c.json(&mut args, d, get(d, v, "input"))
+      try reply.call(field(d, v, "name"), field(d, v, "id"), args.asStr())
+    }
+  }
+  return .Ok(true)
+}
+pub fn decode(a: AllocRef, api: Api, data: str) -> Result<Reply, Error> {
+  const d = try c.parse(a, data)
+  const root = d.root()
+  if (get(&d, root, "error").isSome() && !d.isNull(get(&d, root, "error"))) return .Err(.Protocol)
+  var r = Reply.new(a)
+  r.usage = usage(&d, root, api)
+  try put(&mut r.id, field(&d, root, "id"))
+  if (api == Api.Completions) {
+    const choice = at(&d, get(&d, root, "choices"), 0)
+    const msg = get(&d, choice, "message")
+    if (d.kind(msg) != .Object) return .Err(.Protocol)
+    r.finish = reason(field(&d, choice, "finish_reason"))
+    if (field(&d, msg, "refusal") != "") r.finish = .Refused
+    try put(&mut r.content, field(&d, msg, "content"))
+    const list = get(&d, msg, "tool_calls")
+    if (d.arrayLen(list) > 32) return .Err(.Limit)
+    for (var i = 0usize; i < d.arrayLen(list); i++) {
+      const item = at(&d, list, i)
+      const f = get(&d, item, "function")
+      try r.call(field(&d, f, "name"), field(&d, item, "id"), field(&d, f, "arguments"))
+    }
+  } else if (api == Api.Messages) {
+    r.finish = reason(field(&d, root, "stop_reason"))
+    _ = try blocks(&d, get(&d, root, "content"), &mut r)
+  } else {
+    r.finish = reason(field(&d, root, "status"))
+    if (r.finish == Finish.Incomplete) r.finish = reason(field(&d, get(&d, root, "incomplete_details"), "reason"))
+    const arr = get(&d, root, "output")
+    if (d.kind(arr) != .Array || d.arrayLen(arr) > 1024) return .Err(.Protocol)
+    for (var i = 0usize; i < d.arrayLen(arr); i++) {
+      const item = at(&d, arr, i)
+      const kind = field(&d, item, "type")
+      if (kind == "message") try blocks(&d, get(&d, item, "content"), &mut r)
+      if (kind == "function_call") {
+        try r.call(field(&d, item, "name"), field(&d, item, "call_id"), field(&d, item, "arguments"))
+        if (r.finish == Finish.Stop) r.finish = .Tools
+      }
+    }
+  }
+  if (r.finish == Finish.Stop && r.calls.len() != 0) return .Err(.Protocol)
+  if (r.finish == Finish.Tools && r.calls.isEmpty()) return .Err(.Protocol)
+  if (r.content.len() > 1048576) return .Err(.Limit)
+  return .Ok(r)
+}

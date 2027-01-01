@@ -2,6 +2,8 @@
 
 Ports of [the original Silk modules at f87d615](https://github.com/silk-lang/modules/tree/f87d6157f4d38a09894a14c2003acfd984765eb7) for [Silk](https://github.com/silk-lang/silk). Start with [Loom](loom/) for static HTML, [layout](layout/) for geometry or the [package example](examples/packages/) for a separate application. The [port inventory](porting/) maps every upstream Silk and npm manifest and lists the remaining work. These ports are partial.
 
+[AI](ai/) is a standalone package for typed model calls, streaming chat, tools and HTTP integrations. Its [offline example](ai/example/) uses a recent Silk toolchain. See the [AI guide](ai/README.md) for compiler requirements and checks.
+
 ## Graphics quick start
 
 For [gfx3d](gfx3d/) use `tools/silk` from this checkout. It downloads Silk `11966-ba5700315b13` and its standard library on first use, checks the archive SHA-256 and runs the requested command. It supports Linux x86-64 and Apple Silicon macOS. Set `SILK_MODULES_HOME` to change the cache directory. Your default compiler stays in place.
